@@ -18,7 +18,7 @@ stable + Owner-approved quality; speed work parked. Slice 2 measured 30.0 min/fm
 ## What blocks ship
 1. Preprod does not converge in 1 round. R5.1 (merged, OFF) fixes the whole-patch reject (S1 19 -> 5 steered), but
    findings of review r01 cannot be fixed under the 1-director-round cap. Next: unattended dry preprod (r01 and r02
-   counted apart); then the Owner decides the cap (2 rounds) or R5 step 2.
+   counted apart); cap is now 2 director rounds (decided 2026-12-01, SHIP_STOP_LINE).
 2. Stable. Slice 2 still needed hand steps: manual `describe_openings`/bind barrier (SO1 `inrun_handoff_v1` is the
    fix, merged OFF, untested on a real batch), STORY_FACT gate, S052b stuck (approved still refused by video spec
    `KF_LEAD_FACE_WEAK`, no re-key; s2-fixes merged: precheck at approval, flag OFF, + re-send on refusal). Agent approvals of flagged items are delegated
@@ -59,7 +59,7 @@ stable + Owner-approved quality; speed work parked. Slice 2 measured 30.0 min/fm
 - Running: `r5-patch` local_941f8fef: unattended dry preprod, fresh farmer window, flag ON. PARKED, not merged: `r3-min` branch `claude/wp-r3-min-6d3fb7`
   tip d24a5724 (WIP, Codex out unread).
 - Auto-resume: scheduled task `filmstudio-resume-after-limit` (every 30 min) resumes sessions stopped on a usage limit.
-- Next: unattended dry preprod (above) -> Owner: director-round cap -> ship run end to end (production flags that
+- Next: unattended dry preprod (above) -> ship run end to end (production flags that
   passed slice 2 + SO1 in-run hand-offs tried on a slice first) -> creative review -> Owner reviews the master.
 - Parked until after ship: R3, R4, probes P2-P5, upload poll fix, SO2 rubric, cooldown 15 s step.
 - Muse accounts ACTIVE: acc_39d43480, acc_524d3622, acc_731af8bd, acc_7b96073f, acc_7e5b5970, acc_aecf92e2,
@@ -79,5 +79,5 @@ stable + Owner-approved quality; speed work parked. Slice 2 measured 30.0 min/fm
 - Evidence (git-ignored): films/<id>/, projects/<id>/ (BENCH_SHIP.md, stage_times.csv, _review/).
 
 ## Caps (SHIP_STOP_LINE)
-- 1 director round, 2 attempts per still/take, 2 Codex rounds per WP. Note: the code allows 3 preprod director
-  rounds (`MAX_ROUNDS = 3`, src/muse_studio/core/preprod_director.py:82); s4 used all 3. Not reconciled yet.
+- 2 preprod director rounds (from 2026-12-01, `SHIP_STOP_LINE.md` caps; code default `MAX_ROUNDS = 1` at
+  preprod_director.py:87 until the R5 branch changes it), 2 attempts per still/take, 2 Codex rounds per WP.

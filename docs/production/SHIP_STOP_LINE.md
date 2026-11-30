@@ -28,7 +28,15 @@ Owner: "Chốt mốc dừng". This file is the single finish line. Anything not 
     most one confirm wave. Output: usable seconds per generation by shot type and requested length -> shot design rule.
   - B. Fill 30 slots: full-film wave scheduler, redos pooled into full batches, autopilot review without stopping,
     producer timeout ON, no duplicate full QC, assemble < 1 wall min per film min.
-- Caps unchanged: 1 director round, 2 attempts per still/take, 2 Codex rounds per WP.
+- Caps: 2 preprod director rounds (changed from 1 on 2026-12-01: Owner delegated the choice; see below), 2 attempts
+  per still/take, 2 Codex rounds per WP.
+- Director-round cap, 2026-12-01 (Owner: "về nghiệp vụ, hãy tự nghiên cứu trên mạng và chọn phương án tối ưu").
+  Evidence: critique-revise loops get most of their gain in rounds 1-3, and later rounds flatten or reverse
+  (CRITIC arXiv 2305.11738, GIER 2509.00325). Recent work says pair a hard cap with a no-progress stop (2606.27009).
+  Animation contracts commonly allow 1-2 storyboard feedback rounds. Ours: every r01 review raises 6-13 new keys
+  that a 1-round cap cannot answer (WP P b, b2, b3r; R5.1 b5pb2), so the last review always leaves open S1.
+  Rule: at most 2 director rounds; the existing no-progress stop still ends a run early. A third round only after
+  measured r02 data, never by default.
 
 ## Outcome rule
 - Benchmark meets 1-2 (3 suspended 2026-11-30) -> ship.
