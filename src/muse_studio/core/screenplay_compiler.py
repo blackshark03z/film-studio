@@ -2047,6 +2047,8 @@ class ScreenplayCompiler:
                         k: _b_dp[k] for k in ("inserted", "class", "anchor_beat_id") if k in _b_dp}
             if isinstance(b.get("speaker_id"), str) and b["speaker_id"].strip():
                 shots[-1]["speaker_id"] = b["speaker_id"].strip()
+            if isinstance(b.get("spoken_line"), str) and b["spoken_line"].strip() and b.get("spoken_line_src"):
+                shots[-1]["spoken_line"], shots[-1]["spoken_line_src"] = b["spoken_line"], b["spoken_line_src"]   # WP R2
             if "enforce_speaker_lip_qc" in b and isinstance(b["enforce_speaker_lip_qc"], bool):
                 shots[-1]["enforce_speaker_lip_qc"] = b["enforce_speaker_lip_qc"]
             if isinstance(b.get("story_fact_waivers"), dict) and b["story_fact_waivers"]:
