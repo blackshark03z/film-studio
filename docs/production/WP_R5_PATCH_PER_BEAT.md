@@ -167,8 +167,10 @@ Branch `claude/wp-r5-patch-per-beat-80d186` (merged origin/main, no rebase). Not
 9. Lens retry oscillation (b5pb2 r00, generability CH01 B012), a repeated defect: attempt 1 patch "holds his phone
    high" -> RED hands_on_small_prop; attempt 2 "hands out of shot" -> AXIS_MISMATCH; attempt 3 fixed the axis and
    brought back "holds his phone" -> RED again; attempt 4 (chest-up, no hands, no phone) passed.
-   Stage that missed it: the lens retry prompt. The review gate rewrites the task on every run, so only the latest
-   rejection was shown and an earlier one was free to come back (the validator itself caught it every time).
+   Stage that missed it: the lens retry prompt. `preprod_review._task_feedback` cuts the task at its feedback mark and
+   writes only the current errors on every gate run (the auto loop's own appended lines sit after the mark and go
+   too), so only the latest rejection was shown and an earlier one was free to come back (the validator itself
+   caught it every time).
    Fix (`8cfb43bc`, flag on): `auto_state["lens_reject_hist"]` keeps every error of the answer this round; a retry's
    task gets "Earlier answers REJECTED (still binding)" and the WAIT shows "rejected earlier (do not bring back)".
    Test `test_lens_retry_keeps_every_earlier_rejection_binding[True|None]`. The replay ran on `a6d6d18d` (one code
@@ -203,6 +205,9 @@ snapshot for the whole run, see open defect 6), flag ON, lenses answered by sonn
 - Wall: director attempts 214 s + 107 s; the rest is 19 lens answers, 4 of them for B012 (defect 9), and the
   orchestration between steps. The target needs fewer lens retries (defect 9 fix, not measured here) and the S1 left
   to be fixable in the same round.
+- The numbers are optimistic: two retry prompts were steered by the orchestrating session (B012 attempt 4 was told
+  "chest up, phone out of frame"; director attempt 2 was told about the two-shot cascade). An unattended run gives
+  the answerer only the task file, so it may need more attempts or hit the cap.
 - 0 Muse sends (preprod only, no stills, no takes).
 
 ### Tests
@@ -221,3 +226,5 @@ PYTHONPATH=src python -m pytest -q -p no:cacheprovider src/muse_studio/tests/ -k
    R5 step 2 should let the director round fix the r01 review's findings, or run the review before the director
    accepts (judge the patched beats in the same round).
 4. Before the flag goes on: defect 8 (insert keyframe reuse), defect 4 (restage re-rank).
+5. Not checked: whether the flag-on director retry loses its earlier rejections the same way (defect 9 was a lens
+   retry; the director task is rewritten each attempt too).
