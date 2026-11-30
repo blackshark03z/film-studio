@@ -37,6 +37,9 @@ identical to the pre-change HEAD (golden captured at `3dfdcbe4` before the chang
   shot once: a saved row is read only when no twin is pending, dropped once the last take is back or a new attempt
   is built, keeps a lane refusal (`t1_lane_refused`), and a custody-unsent take 1 is deferred to the last twin instead
   of being refunded at once (no double refund).
+- These twin rules follow the STORED wave: a wave built with the flag ON carries `wmeta[wid]["so5"] = true` (spare
+  waves too), and `_proc_video` reads that marker, never `takes_on`. A rollback ON -> OFF with twins in flight keeps
+  "a twin holds no attempt" (no refund, no second take 1). Flag OFF never writes the marker.
 - A SPEC_TAKES spare re-reads the rating under the policy: a shot that became RED (or AMBER) after its take 1 gets no
   spare.
 - Every take of one shot in one build carries the same `--shot-version`; takes are separated by `--take-index` and
@@ -111,13 +114,18 @@ Round 2 (final, scope = round-1 fix diff `d53a035c..c14d97f3`; 4 High, all regre
 | 4 High | the shared `quota.probe` flag cut every pull follow-up build to 1 take | `build(probe=...)` from the main loop's canary only; `test_r2_a_follow_up_build_during_a_quota_probe_keeps_its_takes`, `test_r2_a_quota_probe_round_sends_one_take_then_full_takes`, `test_a_probe_build_sends_one_take` (real breaker path) |
 
 All r2 tests fail on `ea8caf47` (10 failed) and pass with the fix. Codex rounds are capped at 2: the r2 fixes are
-not re-reviewed by Codex.
+not re-reviewed by Codex (a round 3 is the coordinator's call).
+
+Self-review after r2: the twin paths keyed on the CURRENT flag; ON -> OFF with a twin in flight sent take 1 a second
+time on a refunded attempt (`test_a_twin_unsent_after_a_rollback_to_flag_off_never_refunds_the_attempt`, feed / pull
+x on / mix: failed, 2 take-1 sends). Fixed with the stored `so5` marker (above).
 
 ## Invariant checklist
 
 | invariant | proof |
 |---|---|
 | Flag OFF = identical plans (golden at HEAD before the change) | `test_flag_off_matches_the_golden` (48 cases), `test_flags_are_on_only_for_the_json_literal_true` |
+| Rollback ON -> OFF with twins in flight: no refund, no second take 1 | `test_a_twin_unsent_after_a_rollback_to_flag_off_never_refunds_the_attempt` (feed / pull x on / mix) |
 | Resume idempotent across a flag flip, old and new wave shapes | `test_resume_across_a_flag_flip_replays_the_stored_waves_once` (feed-plan / pull-plan / pull-fed × mix→off, off→mix, on→mix, mix→on): stored wmeta unchanged, unsent waves sent once, fed waves once, all PASS |
 | SO1 `inrun_handoff_v1` pin per item in mixed waves | `test_so1_pin_is_per_item_in_mixed_waves` (handoff_variants / handoff_pull): no `pin_refused`, every send bound, identical pin for every take of a shot |
 | Attempt cap never exceeded | `test_g_takes_dialogue_near_its_cap_...`, `test_a_custody_unsent_twin_does_not_refund_the_shot_attempt`, attempts asserts in UNKNOWN / AMBER / resume tests |
@@ -142,17 +150,19 @@ not re-reviewed by Codex.
   counted twice against `variant_daily_cap` (same as the old variants). Only makes the cap stricter.
 - Runner resends (`lane_runner._free_take_index`) are not tracked in autopilot `wmeta` (pre-existing, not SO5).
 - Lines slightly over 120 chars in two places (no linter installed here).
-- Pre-existing: `Ctx._beat_file` (rating cache, `1a81b7ef`) keys on `st_mtime_ns` only; on Windows two writes in one
-  clock tick (~15 ms) keep the stale rating. Seen as a 1-in-15 flake of `test_a_shot_rated_red_after_its_take1_gets_no_spare`
-  (the test now forces a new mtime). A production rating rewrite that lands in the same tick as a read would be missed
-  until the next write; hardening (size / content hash in the key) is a separate fix.
+- RISK to an SO5 invariant (pre-existing code): `Ctx._beat_file` (rating cache, `1a81b7ef`) keys on `st_mtime_ns`
+  only; on Windows two writes in one clock tick (~15 ms) keep the stale rating. "RED never sent" for a SPEC_TAKES
+  spare (the `_spares` re-check) and the pick's rating gate both read through it, so a rating rewrite that lands in the
+  same tick as a read is missed until the next write. Seen as a 1-in-15 flake of
+  `test_a_shot_rated_red_after_its_take1_gets_no_spare`; the test now forces a new mtime and asserts the new rating is
+  read. Hardening (size / content hash in the cache key) is a separate fix.
 - Pre-existing (old variants too): a custody-unsent take 1 that comes back after its twins were all sent is refunded
   and requeued; the sent twin's verdict is not used.
 
 **Test commands**
 ```
 PYTHONPATH=src TEMP=D:/tmp_so5 TMP=D:/tmp_so5 python -m pytest -q -p no:cacheprovider tests/test_so5_takes_policy.py tests/test_s1_autopilot.py tests/test_wp1_scheduler.py tests/test_spec_takes_v1.py tests/test_so1_inrun_handoff.py tests/test_rule_scope_guards.py tests/test_so4c_autopilot_reprobe.py tests/test_wp_s_account_reroute.py
--> 398 passed, 2 xfailed in 28.64s (3 runs)
+-> 402 passed, 2 xfailed in 28.31s
 PYTHONPATH=src python -m pytest -q -p no:cacheprovider src/muse_studio/tests/test_p1_lane_design.py
 -> 41 passed in 28.32s
 ```

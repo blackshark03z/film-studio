@@ -467,6 +467,7 @@ def test_a_shot_rated_red_after_its_take1_gets_no_spare(tmp_path, monkeypatch):
             S.rate(w, flipped)
             if man.stat().st_mtime_ns == before:   # same clock tick on Windows: the rating cache keys on mtime_ns
                 os.utime(man, ns=(before, before + 1_000_000))
+            assert all(self.rating(v)[0] == lv for v, (lv, _, _) in flipped.items())   # the premise: the new rating is read
         return out
     monkeypatch.setattr(AP.Ctx, "build", build)
     w.go()
@@ -592,3 +593,39 @@ def test_r2_a_follow_up_build_during_a_quota_probe_keeps_its_takes(tmp_path, mon
     monkeypatch.setattr(AP.Ctx, "build", build)
     w.go()
     assert sorted(t for _, t in _video_takes(w, "V3")) == [1, 2, 3]
+
+
+@pytest.mark.parametrize("first", [S.ON, S.MIX], ids=["on->off", "mix->off"])
+@pytest.mark.parametrize("pull", [False, True], ids=["feed", "pull"])
+def test_a_twin_unsent_after_a_rollback_to_flag_off_never_refunds_the_attempt(tmp_path, monkeypatch, first, pull):
+    """Resume across a flag flip on the gone / unsent path: waves stored under ON, crash before any send, resume with
+    the flag OFF; every twin comes back custody-unsent. The stored shape decides, so the twins give nothing back and
+    the shot is decided from its take 1 (one attempt, PASS), never requeued with a refunded attempt."""
+    w = _on_world(tmp_path, {"V3": ("UNKNOWN", 3, "")}, first, pull=pull, max_attempts_per_shot=1)
+    real_save = AP.Ctx.save
+    hit = {"n": 0}
+
+    def save(self):
+        real_save(self)
+        if self.st.get("current") and not hit["n"] and any(m.get("kind") == "video" for m in self.st["wmeta"].values()):
+            hit["n"] = 1
+            raise RuntimeError("crash")
+    monkeypatch.setattr(AP.Ctx, "save", save)
+    with pytest.raises(RuntimeError):
+        w.go()
+    monkeypatch.setattr(AP.Ctx, "save", real_save)
+    S.rules(w, OFF)
+    inner = w.exec_wave
+
+    def ex(wd, prefix="j-"):
+        row = inner(wd, prefix)
+        meta = w.state()["wmeta"].get(wd["wave_id"]) or {}
+        if wd["kind"] == "video" and "V3" in wd["ids"] and AP._item_take(meta, "V3") >= 2:
+            row = {**row, "custody_unsent": ["V3"]}
+        return row
+    w.exec_wave = ex
+    w.go()
+    v3 = w.state()["video"]["V3"]
+    firsts = {x["wave"]["wave_id"] for x in w.sent if x["wave"]["kind"] == "video" and "V3" in x["wave"]["ids"]
+              and AP._item_take(w.state()["wmeta"][x["wave"]["wave_id"]], "V3") == 1}
+    assert v3["status"] == "PASS" and v3["attempts"] == 1 and len(firsts) == 1

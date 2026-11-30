@@ -1285,13 +1285,14 @@ class Ctx:
                 self.st["metrics"]["spares_dropped"] = self.st["metrics"].get("spares_dropped", 0) + 1
         # SPEC_TAKES_V1: a spare that never left gives back only its own attempt; its shot is decided from the take 1
         gone = self._spare_gone(wid, row, all_ids, unsent) if meta.get("spare") else set()
-        if self.takes_on and not meta.get("spare"):   # WP SO5: a twin that never left, like a spare, but no attempt
+        so5 = bool(meta.get("so5"))   # WP SO5: the stored wave shape, not the flag now (a resume after a flag flip)
+        if so5 and not meta.get("spare"):   # WP SO5: a twin that never left, like a spare, but no attempt
             gone = self._twin_gone(wid, row, meta, all_ids, unsent)
         for sid in all_ids:
             if sid in unsent and sid not in gone:
                 if wid in self.video[sid]["pending"]:
                     self.video[sid]["pending"].remove(wid)
-                if self.takes_on and _item_take(meta, sid) == 1 and self.video[sid]["pending"]:
+                if so5 and _item_take(meta, sid) == 1 and self.video[sid]["pending"]:
                     # WP SO5: its twins are still out: the last one back decides (once), from this row if none leaves
                     self.video[sid]["spare_t1_row"] = {"state": "NOT_RUN", "reason": "sibling shot custody held",
                                                        "wave_ids": list(all_ids)}
@@ -1314,14 +1315,14 @@ class Ctx:
             it = self.video[sid]
             if wid in it["pending"]:
                 it["pending"].remove(wid)
-            if meta.get("spare") or (self.takes_on and not it["pending"]):   # WP SO5: the last take back decides
+            if meta.get("spare") or (so5 and not it["pending"]):   # WP SO5: the last take back decides
                 it.pop("spare_t1_row", None)
             elif any((self.st["wmeta"].get(w) or {}).get("spare") for w in it["pending"]) or (
-                    self.takes_on and it["pending"] and _item_take(meta, sid) == 1):   # WP SO5: twins still out
+                    so5 and it["pending"] and _item_take(meta, sid) == 1):   # WP SO5: twins still out
                 # SPEC_TAKES_V1: the take 1 row, for the verdict if its spare never leaves (e.g. a SPEC_FAILED refusal)
                 it["spare_t1_row"] = {**{k: row.get(k) for k in ("state", "reason", "job_dir", "qc_unverified")
                                          if row.get(k) is not None}, "wave_ids": list(ids)}   # a refusal names its shots
-                if self.takes_on and sid in refused:
+                if so5 and sid in refused:
                     it["spare_t1_row"]["t1_lane_refused"] = True   # WP SO5: the take 1 was refused before any send
             it["sent_any"] = it["sent_any"] or (bool(jd) and sid not in refused)
             it["reg_any"] = it["reg_any"] or sid in reg or (bool(jd) and not children)
@@ -1336,7 +1337,7 @@ class Ctx:
             if not held:
                 self._breaker(row)
         report = _read_json(self.muse / "qc_audit_report.json", {}) if jd or gone else {}
-        rows = {sid: self._spare_take1_row(sid) for sid in gone if not (self.takes_on and self.video[sid]["pending"])}
+        rows = {sid: self._spare_take1_row(sid) for sid in gone if not (so5 and self.video[sid]["pending"])}
         for sid in all_ids:
             it = self.video[sid]
             row = rows.get(sid, row_in)
@@ -2172,6 +2173,8 @@ class Ctx:
                           "shot_version": ver}
             if tmap is not None:   # SO5b: per-id logical take (the wave's --take-index is only the physical one)
                 metas[wid]["takes"] = dict(tmap)
+            if self.takes_on:
+                metas[wid]["so5"] = True   # WP SO5: twin rules follow the stored wave, never the flag at resume
         try:   # validate before anything is committed
             LR.load_plan({**self.base, "waves": waves, "logs_dir": str(rdir)})
         except LR.PlanError as exc:
@@ -2319,6 +2322,9 @@ class Ctx:
         except LR.PlanError as exc:
             self._jsonl("spare_takes.jsonl", {"at": self.iso(), "round": rnd, "error": str(exc)[:300]})
             return []
+        if self.takes_on:
+            for meta in metas.values():
+                meta["so5"] = True   # WP SO5: the stored wave decides the twin rules at resume
         now = self.now()
         st["seq"] = seq
         for wid, meta in metas.items():
