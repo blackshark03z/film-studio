@@ -72,7 +72,9 @@ Updated: 2026-11-30, P+S+D merged; slice measured 38.4 wall min/film min (redo 1
   SO1 in-run hand-offs (wp-so1-handoff, Opus, astra pre-review), SO4 send pacing (wp-so4-pacing, Sonnet, astra
   pre-review), R0 guards + R2 S053 expected-text (wp-r0-r2), R1 readable insert as post asset (wp-r1-insert; Muse I2V
   on a Codex still waits for P-IMG). R1 and R2 both touch preprod: merge sequentially. Finished sessions archived.
-- Next: merge SO1/SO4/R0-R2/R1 as they report; then G-JUDGE/G-ID replays -> SO2/SO3; P-COOL after SO4. T2V lane WP
+- Next: merge SO1/SO4/R0-R2/R1 as they report; then G-JUDGE/G-ID replays -> SO2/SO3; P-COOL after SO4. After SO1+SO4 merge: swap
+  lane_autopilot._stale_probe to LaneRunner.reprobe_many and _default_free_check to Broker.cooldown_for (SO4c,
+  saves 0 until then). T2V lane WP
   waits. Muse capacity: 3 FREE accounts with quota (acc_524d3622, acc_731af8bd, acc_7e5b5970); acc_af885766 FREE at
   0 %; s2 leases sit on 0 % accounts (2 ambiguous, not released).
 - Disk 2026-11-30: `runtime prune` removed tags 20261128-41, 20261129-45/-46 (5.2 GB); D: 11 GB free.
