@@ -2051,6 +2051,125 @@ def _strip_no_hand_phrases(text: str) -> str:
     return _NO_HANDS.sub(" ", text or "")
 
 
+# WP R5 step 1 (world_rules.preprod_patch_per_beat_v1; default OFF, only JSON true): the director patch is judged per
+# beat (preprod_director), a must_show item survives the RED retries and the rule restage, and a pronoun object of a
+# hand ("hand rests flat on it") resolves to the pinned prop it names (b5 B002 entered the director round AMBER).
+PATCH_PER_BEAT_KEY = "preprod_patch_per_beat_v1"
+
+
+def patch_per_beat_enabled(bible: Optional[Mapping[str, Any]]) -> bool:
+    rules = (bible or {}).get("world_rules") if isinstance(bible, Mapping) else None
+    return isinstance(rules, Mapping) and rules.get(PATCH_PER_BEAT_KEY) is True
+
+
+# contact prepositions only: "holds it" names the hand's own pose ("closes his hand into a fist and holds it")
+_HAND_ON_PRONOUN = re.compile(r"\b(?:hand|hands|palm|palms|fingers|fingertips|fist)\b[^.;]{0,40}?"
+                              r"\b(?:on|onto|upon|around|over)\s+(?P<pron>it|them)\b", re.I)
+_SENTENCE = re.compile(r"[^.!?]+[.!?]*")
+# an object named between the prop and the pronoun ("He pulls up a chair and rests his hand on it") takes the reference
+_ARTICLE_NP = re.compile(r"\b(?:a|an|the)\s+((?:(?!(?:and|or|on|onto|upon|in|into|with|of|at|to|by|from|under|over|"
+                         r"beside|near|while|as)\b)[a-z][\w'-]*\s*){1,4})", re.I)
+
+
+def _last_keyword(text: str, prop_kw: List[str]) -> Optional[Tuple[int, str]]:
+    best: Optional[Tuple[int, str]] = None
+    for k in prop_kw:
+        for m in re.finditer(rf"\b{re.escape(k)}\b", text):
+            if best is None or m.end() > best[0]:
+                best = (m.end(), k)
+    return best
+
+
+def _pronoun_prop(text: str, other: str, prop_kw: List[str]) -> Optional[str]:
+    """A hand on "it" / "them" whose antecedent is a pinned prop: "<hand phrase> (it = <keyword>)", else None. The
+    antecedent is the nearest ledger keyword before the pronoun in its own sentence; else in an earlier sentence of the
+    same field, or (the field names no prop) in the beat's other picture field - only when every object the pronoun's
+    sentence names before it is also named there (the same thing described twice, not a new object)."""
+    low, other_low = text.lower(), other.lower()
+    for m in _HAND_ON_PRONOUN.finditer(low):
+        pos = m.start("pron")
+        sent = next((s for s in _SENTENCE.finditer(low) if s.start() <= pos < s.end()), None)
+        s0 = sent.start() if sent else 0
+        prefix = low[s0:pos]
+        own = _last_keyword(prefix, prop_kw)
+        if own:
+            return f"{text[m.start():m.end()]} ({m.group('pron')} = {own[1]})"
+        ctx = low[:s0] if _last_keyword(low[:s0], prop_kw) else (other_low if not _last_keyword(low, prop_kw) else "")
+        hit = _last_keyword(ctx, prop_kw) if ctx else None
+        if not hit:
+            continue
+        named = [[w for w in np.group(1).split() if len(w) >= 3] for np in _ARTICLE_NP.finditer(prefix)]
+        if all(not ws or any(re.search(rf"\b{re.escape(w)}\b", ctx) for w in ws) for ws in named):
+            return f"{text[m.start():m.end()]} ({m.group('pron')} = {hit[1]})"
+    return None
+
+
+_HAND_CLAUSE = re.compile(r"\b(?:hand|hands|palm|palms|finger|fingers|fingertips|fist|fists|knuckles|grip|grips|"
+                          r"gripping)\b", re.I)
+
+
+def must_show_plain(what: str) -> str:
+    """A must_show item without its hand clauses ("..., under Andre's scarred hand" -> "..."): what a static insert
+    can show with no hands in frame. Clauses are split at commas / semicolons; empty when every clause holds a hand."""
+    parts = re.split(r"([,;])", str(what or ""))
+    keep: List[str] = []
+    for i in range(0, len(parts), 2):
+        clause = parts[i]
+        if clause.strip() and not _HAND_CLAUSE.search(clause):
+            keep.append((parts[i - 1] if keep and i else "") + clause)
+    return "".join(keep).strip().rstrip(",;.").strip()
+
+
+def must_show_insert(what: str) -> Tuple[str, str]:
+    """(action_summary, opening_state) of a static insert of a must_show item: the item at rest, no hands, no
+    readable print (WP R5 step 1)."""
+    plain = must_show_plain(what)
+    return (f"Insert: {plain}, at rest in view, untouched; any print on it too small to read; no hands in frame.",
+            f"{plain}, at rest, no hands in frame.")
+
+
+def _names_a_character(text: str, bible: Mapping[str, Any]) -> bool:
+    for c in bible.get("characters") or []:
+        name = str(c.get("name") or "").strip()
+        for n in {name, name.split(" ")[0] if name else ""}:
+            if len(n) >= 3 and re.search(rf"\b{re.escape(n)}\b", text):
+                return True
+    return False
+
+
+def _must_show_restage(b: Dict[str, Any], beats: List[Dict[str, Any]], bible: Dict[str, Any]
+                       ) -> Optional[Tuple[Dict[str, Any], str]]:
+    """WP R5 step 1: a RED beat that is the best carrier of a must_show item becomes a static insert of the item
+    (framing Insert, no hands, no readable print) instead of a face / empty-set frame-out that drops it. Only when the
+    item without its hand clauses names no character (the insert shows nobody), the insert is not RED, and every
+    must_show item covered before stays covered. Returns (fields, note) or None (today's restage)."""
+    try:
+        from . import preprod_review as _R
+    except ImportError:  # pragma: no cover - legacy flat import path
+        from core import preprod_review as _R
+    if not bible.get("must_show"):
+        return None
+    cover = _R._must_show_cover(beats, bible)
+    bid = b.get("beat_id")
+    item = next(((i, c) for i, c in enumerate(cover) if c["covers"] and c["covers"][0][0] == bid), None)
+    if item is None:
+        return None
+    i, c = item
+    plain = must_show_plain(c["what"])
+    if not plain or _names_a_character(plain, bible):
+        return None
+    action, opening = must_show_insert(c["what"])
+    fields = {"framing": "Insert", "action_summary": action, "opening_state": opening}
+    cand = {k: v for k, v in b.items() if k != "staging"}
+    cand.update(fields)
+    if rate_shot(dict(cand), bible)["level"] == "RED":
+        return None
+    after = _R._must_show_cover([cand if x is b else x for x in beats], bible)
+    if any(old["covers"] and not new["covers"] for old, new in zip(cover, after)):
+        return None
+    return fields, f"static insert of must_show [{i}] (item in view at rest, hands out of frame, no readable print)"
+
+
 def rate_shot(shot: Dict[str, Any], bible: Dict[str, Any]) -> Dict[str, Any]:
     """Rule rating of one compiled shot (generability.md). Returns {level, reasons[], takes}."""
     reasons: List[Dict[str, str]] = []
@@ -2060,6 +2179,7 @@ def rate_shot(shot: Dict[str, Any], bible: Dict[str, Any]) -> Dict[str, Any]:
     present = shot.get("characters_present") or []
     prop_kw = sorted({k.lower() for p in bible.get("props_ledger", []) for k in p.get("keywords") or [] if k},
                      key=len, reverse=True)
+    per_beat = patch_per_beat_enabled(bible)
 
     def add(level: str, phase: str, family: str, evidence: str) -> None:
         reasons.append({"level": level, "phase": phase, "family": family, "evidence": evidence.strip()[:160]})
@@ -2085,6 +2205,10 @@ def rate_shot(shot: Dict[str, Any], bible: Dict[str, Any]) -> Dict[str, Any]:
             if hit:
                 add("RED", phase, "hand rests on pinned prop", m.group(0))
                 break
+        if per_beat and not any(x["family"] == "hand rests on pinned prop" and x["phase"] == phase for x in reasons):
+            pron = _pronoun_prop(clean, _strip_no_hand_phrases(opening if phase == "action" else action), prop_kw)
+            if pron:
+                add("RED", phase, "hand rests on pinned prop", pron)
     clean_action = _strip_no_hand_phrases(action)
     if _OFFSCREEN_TURN.search(clean_action):
         add("UNKNOWN", "action", "turn/look toward off-screen person or crowd", _OFFSCREEN_TURN.search(clean_action).group(0))
@@ -2210,6 +2334,7 @@ def restage_red(beats: List[Dict[str, Any]], manifest: Dict[str, Any], ratings: 
     log: List[Dict[str, Any]] = []
     done: set = set()
     mf2 = mf2_enabled(bible)
+    per_beat = patch_per_beat_enabled(bible)
     for shot in manifest.get("shots", []):
         r = ratings.get(shot["shot_id"]) or {}
         if r.get("level") != "RED":
@@ -2237,6 +2362,12 @@ def restage_red(beats: List[Dict[str, Any]], manifest: Dict[str, Any], ratings: 
                 b["staging"] = {"kind": "omit", "purpose": "restaged RED source_action: cut around it",
                                 "source_field": "action_summary", "source_excerpt": b["action_summary"]}
                 choice = "omit (cut around)"
+        elif per_beat and (ms := _must_show_restage(b, beats, bible)):
+            # WP R5: an object insert of a must_show carrier (not a character framing, so allow_tighten does not
+            # apply); the face / empty-set restage below would drop the item
+            b.pop("staging", None)
+            b.update(ms[0])
+            choice = ms[1]
         else:
             spk = char_by_name.get(b.get("speaker") or "")
             cid = (spk or {}).get("id") or next(iter(b.get("characters_present") or []), None)
