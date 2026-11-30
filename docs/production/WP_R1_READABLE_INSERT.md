@@ -91,6 +91,13 @@ first part's. Tests: `test_director_answer_gate_*`, `test_merge_and_split_*`, `t
 ## Invariant checklist (test evidence)
 
 Run: `PYTHONPATH=src python -m pytest src/muse_studio/tests/test_wp_r1_readable_insert.py -q`
+Result after the round-2 fixes: `26 passed in 95.12s`.
+Regression set (second command under "Test commands"): `1 failed, 325 passed, 9 xfailed in 226.00s`; the failure is
+`seq_frames-afp` (see open defects).
+
+Not proven by these tests: the round-2 fixes had no further Codex review (2-round cap used);
+`test_the_web_merge_passes_the_project_dir_to_the_assembler` is a source check, the web endpoint is not run; no real
+Codex draw has run.
 
 - [x] Flag default OFF, JSON `true` only: `test_flag_is_json_true_only_and_window_rules`.
 - [x] Flag OFF = byte-identical outputs: `test_flag_off_assemble_is_byte_identical_and_ignores_the_insert` (normalised clip
@@ -152,7 +159,7 @@ Run: `PYTHONPATH=src python -m pytest src/muse_studio/tests/test_wp_r1_readable_
 
 ```
 PYTHONPATH=src python -m pytest src/muse_studio/tests/test_wp_r1_readable_insert.py -q
-PYTHONPATH=src python -m pytest src/muse_studio/tests/test_assemble_fast.py tests/test_astra_post_merge_review.py tests/test_qc_review_gaps.py src/muse_studio/tests/test_wp_n_story_facts_review.py src/muse_studio/tests/test_wp_mf_preprod_carry.py src/muse_studio/tests/test_wp_mf_preprod_director.py src/muse_studio/tests/test_wp_mf2_preprod.py src/muse_studio/tests/test_wp_p_preprod_converge.py src/muse_studio/tests/test_blank_sign_v1.py tests/test_provider_boundary_constants.py tests/test_provider_boundary_coverage.py tests/test_provider_boundary_registry.py tests/test_provider_boundary_sync.py -q
+PYTHONPATH=src python -m pytest src/muse_studio/tests/test_assemble_fast.py tests/test_astra_post_merge_review.py tests/test_qc_review_gaps.py src/muse_studio/tests/test_wp_n_story_facts_review.py src/muse_studio/tests/test_wp_mf_preprod_carry.py src/muse_studio/tests/test_wp_mf_preprod_director.py src/muse_studio/tests/test_wp_mf2_preprod.py src/muse_studio/tests/test_wp_p_preprod_converge.py src/muse_studio/tests/test_blank_sign_v1.py tests/test_provider_boundary_constants.py tests/test_provider_boundary_coverage.py tests/test_provider_boundary_registry.py tests/test_provider_boundary_sync.py -q -p no:cacheprovider
 ```
 
 Next step: Owner/tech lead decides whether to run `draw` on a real film; I2V option stays behind its own future flag.
