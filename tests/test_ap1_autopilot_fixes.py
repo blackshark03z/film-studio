@@ -152,6 +152,22 @@ def test_a_take_rejected_every_time_caps_with_the_reject_reason(tmp_path):
     assert sum(1 for x in w.sent if x["wave"]["kind"] == "stills") == 2 and code == 1
 
 
+def test_a_weak_lead_face_refusal_is_sent_again_like_a_rejected_take(tmp_path):
+    # WP slice2 fixes: the still-approval face precheck refuses (KF_LEAD_FACE_WEAK); the still is re-keyed under the cap
+    w = RejectWorld(tmp_path, reject={"S1": ["KF_LEAD_FACE_WEAK"]}, max_attempts_per_shot=3)
+    out, code = w.go()
+    st = w.state()
+    assert out["code"] == "DONE" and code == 0
+    assert st["stills"]["S1"]["status"] == "PASS" and st["stills"]["S1"]["attempts"] == 2
+
+
+def test_a_weak_lead_face_every_time_caps_with_that_reason(tmp_path):
+    w = RejectWorld(tmp_path, reject={"S1": ["KF_LEAD_FACE_WEAK"] * 2}, max_attempts_per_shot=2)
+    w.go()
+    st = w.state()
+    assert st["stills"]["S1"]["status"] == "CAPPED" and st["stills"]["S1"]["reason"].startswith("KF_LEAD_FACE_WEAK")
+
+
 class VideoSpecFailWorld(World):
     """The spec of every video wave holding ``bad`` is refused, naming only ``bad`` (as the KF lead-face check does)."""
 

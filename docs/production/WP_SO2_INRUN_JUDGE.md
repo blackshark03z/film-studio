@@ -142,12 +142,43 @@ Follow-up in the same pass: the judge paths also dedupe with `_approval_recorded
 
 Flag default stays OFF; flag-OFF paths unchanged (golden byte-identity tests pass).
 
-## 4d. Real-batch shadow (slice 2, 2026-11-30): flag stays OFF
+## 4d. Real-batch shadow (slice 2, 2026-11-30): flag stays OFF; rubric so2.2 (WP slice2 fixes)
 
-`SLICE2_20261130.md` §5: 11 judge calls on the slice 2 flagged items, agreement with the agent 1/11 (7 stills and 3
-takes REJECT). Rubric fixes before another shadow: (a) a still is a first frame: judge it against the opening state /
-pre-action, not the card's action peak; (b) identity "unclear" (small, turned or blurred face) with wardrobe and
-keyframe continuity routes to INCONCLUSIVE (agent/Owner), not REJECT.
+`SLICE2_20261130.md` §5: 11 judge calls on the slice 2 flagged items (7 stills, 4 takes), agreement with the agent 1/11
+(7 stills and 3 takes REJECT). Two rubric defects, fixed in prompt version **so2.2** (`inrun_judge.PROMPT_VERSION`):
+
+- **(a) A still is a first frame.** The `still` prompt says STILL is the FIRST FRAME of a video shot and `content` is
+  judged against the OPENING state (who is in frame, where they stand, what they hold, which way they face, what is
+  about to start), not against the action peak or end of the card. "fail" only when who / where / props / screen side
+  contradict the opening, or the action has already finished. Why: 6 of 7 slice 2 still REJECTs were "pose is not the
+  card's action peak" (fist hangs instead of driving into the bag, one fist raised instead of both hanging).
+- **(b) An unreadable face is INCONCLUSIVE, not REJECT.** New verdict `INCONCLUSIVE`, derived in `parse` from the
+  checks (not trusted from the model): for kind `still` or `identity`, when the ONLY check that is not `ok` is
+  `identity` = `unclear` (face too small, turned or blurred; look / content / artifacts or stable / look are ok) the
+  verdict is INCONCLUSIVE whatever the model wrote (REJECT, PASS or INCONCLUSIVE). A visible face that differs is
+  `fail` = REJECT; any other `fail` or `unclear` check stays REJECT; a PASS or INCONCLUSIVE the checks do not support
+  is a forced REJECT as before. `dialogue` and `row` keep the old rule. INCONCLUSIVE is recorded, never applied:
+  `bound_ok` and the autopilot's `_judge_pass` need PASS, so the item stays FLAGGED (its existing reason) for the
+  agent / Owner. No autopilot change was needed (`_judge_stills` / `_judge_takes` only act on PASS or REJECT).
+
+Replay with so2.2 (Codex `gpt-6.1-sol`, 0 Muse sends, same evidence sheets as the slice 2 replay, 49 s wall):
+
+| result | n | items |
+|---|---|---|
+| PASS (agrees with the agent's ACCEPT) | 2 | still S048, take S053 |
+| INCONCLUSIVE (handed to the agent, nothing released) | 7 | stills S046, S050, S051, S043, S052b; takes S046, S051 |
+| REJECT | 2 | still S042b__dp_movement1 (placed well inside the barn facing screen-left, contradicts the opening); take S052 (identity AND stable unclear: blurred / turned, the kept window cannot be confirmed) |
+
+Agreement with the agent: **2 of 11 PASS** (slice 2 before: 1/11); **9 of 11 no longer REJECT** (before: 1/11). The
+judge still releases only 2 items: INCONCLUSIVE saves no review time, it stops forcing a redo on each (no REJECT-driven
+re-render) and keeps the item with the agent. Not fixed by the rubric: the 7 INCONCLUSIVE items are faces the judge
+cannot read; the agent accepted them on wardrobe + staging, so a release path for them stays an agent decision.
+
+False accepts on the SO2 negatives with so2.2 (still + identity negatives, 12 calls, serial-4): **0 PASS**.
+`still_S048_wrong_anchor` REJECT x3 (identity fail), NEG S035 REJECT x3 (identity + stable fail), NEG S602 REJECT x3
+(identity fail), NEG S510 INCONCLUSIVE x3 (face unreadable; before so2.2 it was REJECT or no verdict). S510 is a
+negative that is now held as INCONCLUSIVE instead of REJECT: still not released, but the proposal no longer says
+"wrong person". Dialogue / row negatives were not re-run (their prompt and rule are unchanged).
 
 ## 5. Handoff
 

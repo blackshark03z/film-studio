@@ -1059,7 +1059,7 @@ class Ctx:
         it = self.st[kind][ident]
         if it["attempts"] >= self.max_attempts:
             self.set_status(kind, ident, "CAPPED",
-                            why if kind == "video" or why.startswith(("TAKE_REJECTED",) + KF_DRIFT_CODES)
+                            why if kind == "video" or why.startswith(("TAKE_REJECTED", "KF_LEAD_FACE_WEAK") + KF_DRIFT_CODES)
                             else "KF_CHECK_UNRESOLVED")
         else:
             it["reason"] = str(why)[:200]
@@ -1264,10 +1264,11 @@ class Ctx:
                                 + (["--expect-sha256", str(judge.get("take_sha256") or "")] if judge is not None else []))
         res = _json_out(out)
         code = str(res.get("code") or "")
-        if code == "TAKE_REJECTED":
+        if code in ("TAKE_REJECTED", "KF_LEAD_FACE_WEAK"):
             # AP1: the take failed the image check (e.g. Muse returned 3:2 for a 16:9 ask): a provider miss, not a
-            # design fault, so the still is sent again under the attempt cap instead of being flagged.
-            self._retry_or_cap("stills", ident, f"TAKE_REJECTED: {res.get('reason') or ''}")
+            # design fault, so the still is sent again under the attempt cap instead of being flagged. Slice 2 fixes:
+            # the same for a still whose lead face the approval-time precheck refused (a re-roll of that still).
+            self._retry_or_cap("stills", ident, f"{code}: {res.get('reason') or ''}")
             return
         if not (res.get("ok") is True or code == "ALREADY_PROMOTED"):
             tail = (out or "").strip().splitlines()[-1:] if not code else []
@@ -3053,7 +3054,7 @@ class Ctx:
             except Exception:   # noqa: BLE001 - unknown age: the runner's own refusal path handles a stale probe
                 age = None
             if age is not None and age >= after:
-                if not _pacing_reprobe_on():
+                if not _pacing_reprobe_on(self.base):
                     res = self._do_reprobe(acct, f"probe is {int(age)} s old")
                     if res == "halt":
                         self.stop("STOP_HALTED", f"re-probe login of {acct} was blocked")
@@ -3491,9 +3492,12 @@ def _machine_halted() -> bool:
         return False
 
 
-def _pacing_reprobe_on() -> bool:
+def _pacing_reprobe_on(base: Optional[Mapping[str, Any]] = None) -> bool:
+    """Same resolution as ``LR.load_plan``: the plan's explicit ``reprobe_parallel``, else the process env overlaid by the
+    plan's ``env`` (default ON; ``AFP_PACING_REPROBE_V1=0`` is the off switch)."""
     from film_pipeline.agentic import send_pacing
-    return send_pacing.reprobe_enabled()
+    base = base or {}
+    return send_pacing.reprobe_parallel(base.get("reprobe_parallel"), base.get("env"))
 
 
 def _pacing_cooldown_on() -> bool:

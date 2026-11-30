@@ -89,6 +89,27 @@ def test_profile_file_and_flag_gate(tmp_path, monkeypatch):
         assert SP.flag(name, {}) is False and SP.flag(name, {name: "0"}) is False and SP.flag(name, {name: "on"})
 
 
+# ---- WP slice2 fixes: AFP_PACING_REPROBE_V1 is default ON, "0" is the off switch ------------------------------------
+
+@pytest.mark.parametrize("value,expected", [(None, True), ("", True), ("1", True), ("on", True),
+                                            ("0", False), ("false", False), ("off", False), ("no", False), (" 0 ", False)])
+def test_reprobe_default_on_with_explicit_off_switch(value, expected):
+    env = {} if value is None else {SP.REPROBE_FLAG: value}
+    assert SP.reprobe_enabled(env) is expected
+
+
+def test_reprobe_off_switch_reaches_the_plan(tmp_path, monkeypatch):
+    monkeypatch.delenv(SP.REPROBE_FLAG, raising=False)
+    monkeypatch.delenv(SP.COOLDOWN_FLAG, raising=False)
+    assert make_plan(tmp_path, [wave("w1")])["world_rules"]["send_pacing_v1"] == {"reprobe_parallel": True}   # default ON
+    monkeypatch.setenv(SP.REPROBE_FLAG, "0")
+    off = make_plan(tmp_path, [wave("w1")])
+    assert "send_pacing_v1" not in (off.get("world_rules") or {})
+    monkeypatch.delenv(SP.REPROBE_FLAG)                                   # the switch set only in plan.env counts too
+    off_env = make_plan(tmp_path, [wave("w1")], env={SP.REPROBE_FLAG: "0"})
+    assert "send_pacing_v1" not in (off_env.get("world_rules") or {})
+
+
 # ---- G-PACE: scoped value per provider/account, Flow unchanged ---------------------------------------------------------
 
 def test_scoped_cooldown_per_provider_and_account_flow_unchanged(tmp_path):
@@ -159,8 +180,8 @@ def test_flag_off_behaviour_is_byte_identical(tmp_path, monkeypatch):
 
 
 def test_load_plan_flags_off_leave_the_plan_as_before(tmp_path, monkeypatch):
-    for name in (SP.COOLDOWN_FLAG, SP.REPROBE_FLAG):
-        monkeypatch.delenv(name, raising=False)
+    monkeypatch.delenv(SP.COOLDOWN_FLAG, raising=False)
+    monkeypatch.setenv(SP.REPROBE_FLAG, "0")     # reprobe is default ON (WP slice2 fixes); "0" is the off switch
     plan = make_plan(tmp_path, [wave("w1")])
     assert "send_pacing_v1" not in (plan.get("world_rules") or {}) and "reprobe_parallel" not in plan
     monkeypatch.setenv(SP.COOLDOWN_FLAG, "1")
@@ -368,6 +389,159 @@ def test_upload_probe_needs_a_finished_upload_request_chip_and_no_busy():
     assert verdict(None) is False
 
 
+class _SizedReq:
+    """A Playwright-like request: method, url (may carry a query string with secrets), body bytes, secret headers."""
+    def __init__(self, url: str, method: str = "POST", body: int | None = 0, headers: Dict[str, str] | None = None) -> None:
+        self.url, self.method = url, method
+        self.post_data_buffer = None if body is None else b"x" * body
+        self.headers = headers or {"authorization": "Bearer SECRET", "cookie": "sid=SECRET"}
+
+
+def _sized_probe(zip_size: int, res=None):
+    HM = _hm()
+    page = _Page(res or {"chip": True, "busy": False})
+    probe, detach = HM.make_upload_probe(page, "b1.zip", min_body_bytes=zip_size)
+    return page, probe, detach
+
+
+def _run(page, probe, *events):
+    for ev, req in events:
+        page.handlers[ev](req)
+    return asyncio.run(probe())
+
+
+def test_upload_probe_slice2_unrelated_small_post_is_no_evidence():
+    page, probe, _ = _sized_probe(1_000_000)
+    ping = _SizedReq("https://muse.example/api/ping?token=SECRET", body=200)
+    assert _run(page, probe, ("request", ping), ("requestfinished", ping)) is False     # the ~10 s periodic POST
+    ev = probe.evidence()
+    assert ev["matched"] is None and ev["ignored"] == [{"path": "/api/ping", "method": "POST", "body_bytes": 200}]
+
+
+def test_upload_probe_counts_a_request_with_body_at_least_the_zip_and_records_it():
+    page, probe, _ = _sized_probe(1_000_000)
+    up = _SizedReq("https://muse.example/api/upload/part?sig=SECRET", body=1_000_300)
+    assert _run(page, probe, ("request", up), ("requestfinished", up)) is True
+    assert probe.evidence()["matched"] == {"path": "/api/upload/part", "method": "POST", "body_bytes": 1_000_300}
+
+
+def test_upload_probe_unknown_body_size_does_not_count_and_endpoint_once_seen_does():
+    page, probe, _ = _sized_probe(1_000_000)
+    blind = _SizedReq("https://muse.example/api/upload", body=None)
+    assert _run(page, probe, ("request", blind), ("requestfinished", blind)) is False
+    big = _SizedReq("https://muse.example/api/upload", body=2_000_000)
+    assert _run(page, probe, ("request", big), ("requestfinished", big)) is True
+    small_same_path = _SizedReq("https://muse.example/api/upload", body=10)      # endpoint seen: same path counts
+    assert _run(page, probe, ("request", small_same_path), ("requestfinished", small_same_path)) is True
+
+
+def test_upload_probe_evidence_never_carries_query_headers_or_cookies():
+    import json
+    page, probe, _ = _sized_probe(10)
+    up = _SizedReq("https://muse.example/api/u?sig=SECRET#frag", body=50)
+    _run(page, probe, ("request", up), ("requestfinished", up))
+    blob = json.dumps(probe.evidence())
+    assert "SECRET" not in blob and "sig" not in blob and "cookie" not in blob.lower() and "frag" not in blob
+
+
+def test_upload_probe_receipt_masks_path_segments_that_may_be_credentials():
+    import json
+    page, probe, _ = _sized_probe(10)
+    up = _SizedReq("https://muse.example/upload/session/MOCK_TOKEN;jsessionid=MOCK_SESSION/v2/a1b2c3d4e5f6?x=1", body=50)
+    _run(page, probe, ("request", up), ("requestfinished", up))
+    ev = probe.evidence()
+    assert ev["matched"]["path"] == "/upload/session/<id>/v2/<id>"
+    assert "MOCK" not in json.dumps(ev) and "jsessionid" not in json.dumps(ev)
+    small = _SizedReq("https://muse.example/ping/ABCDEF1234", body=1)
+    _run(page, probe, ("request", small), ("requestfinished", small))
+    assert probe.evidence()["ignored"][0]["path"] == "/ping/<id>"
+
+
+def test_upload_probe_receipt_path_keeps_only_known_route_words():
+    page, probe, _ = _sized_probe(10)
+    tok = _SizedReq("https://muse.example/api/upload/session/abcdefghijklmnop", body=50)   # an all-lowercase token
+    _run(page, probe, ("request", tok), ("requestfinished", tok))
+    assert probe.evidence()["matched"]["path"] == "/api/upload/session/<id>"
+
+
+class _Resp:
+    def __init__(self, req, status: int) -> None:
+        self.request, self.status = req, status
+
+
+def test_upload_probe_http_error_response_is_a_failed_upload_not_evidence():
+    for status in (302, 413, 503):   # a redirect (to a login page) is no success either
+        page, probe, _ = _sized_probe(10)
+        up = _SizedReq("https://muse.example/api/upload", method="PUT", body=50)
+        page.handlers["request"](up)
+        page.handlers["response"](_Resp(up, status))
+        page.handlers["requestfinished"](up)          # Playwright emits requestfinished for HTTP errors too
+        assert asyncio.run(probe()) is False and probe.evidence()["matched"] is None
+    page, probe, detach = _sized_probe(10)            # a 2xx response is still evidence
+    up = _SizedReq("https://muse.example/api/upload", method="PUT", body=50)
+    page.handlers["request"](up)
+    page.handlers["response"](_Resp(up, 200))
+    page.handlers["requestfinished"](up)
+    assert asyncio.run(probe()) is True
+    detach()
+    assert not page.handlers
+
+
+def test_upload_probe_preflight_and_head_are_not_evidence_when_a_size_is_required():
+    page, probe, _ = _sized_probe(1_000_000)
+    pre = _SizedReq("https://muse.example/api/upload", method="OPTIONS", body=0)
+    post = _SizedReq("https://muse.example/api/upload", method="POST", body=2_000_000)
+    page.handlers["request"](post)
+    page.handlers["request"](pre)
+    page.handlers["requestfinished"](pre)
+    page.handlers["requestfinished"](post)
+    assert asyncio.run(probe()) is True
+    assert probe.evidence()["matched"] == {"path": "/api/upload", "method": "POST", "body_bytes": 2_000_000}
+    assert probe.evidence()["ignored"] == []
+
+
+def test_upload_probe_endpoint_is_compared_on_the_full_path_not_the_truncated_receipt_path():
+    page, probe, _ = _sized_probe(1_000_000)
+    long = "/" + "a" * 300
+    big = _SizedReq("https://muse.example" + long + "/A", body=2_000_000)
+    page.handlers["request"](big)
+    other = _SizedReq("https://muse.example" + long + "/B", body=5)       # same first 200 chars, other endpoint
+    page.handlers["request"](other)
+    page.handlers["requestfinished"](other)
+    page.handlers["requestfinished"](big)
+    assert asyncio.run(probe()) is True
+    assert probe.evidence()["matched"]["body_bytes"] == 2_000_000
+    assert probe.evidence()["ignored"][0]["body_bytes"] == 5
+
+
+def test_upload_probe_content_length_beats_a_partial_post_data_buffer():
+    page, probe, _ = _sized_probe(1_000_000)
+    up = _SizedReq("https://muse.example/api/upload", body=4, headers={"content-length": "1048776"})
+    assert _run(page, probe, ("request", up), ("requestfinished", up)) is True
+    assert probe.evidence()["matched"]["body_bytes"] == 1_048_776
+
+
+def test_upload_probe_without_a_min_body_keeps_the_old_any_write_rule():
+    HM = _hm()
+    page = _Page({"chip": True, "busy": False})
+    probe, _ = HM.make_upload_probe(page, "b1.zip")
+    r = _Req()
+    page.handlers["request"](r)
+    page.handlers["requestfinished"](r)
+    assert asyncio.run(probe()) is True
+
+
+def test_wait_for_upload_puts_the_probe_evidence_into_the_receipt():
+    class P:
+        def __call__(self):
+            return False
+        def evidence(self):
+            return {"matched": None, "ignored": []}
+    out = _wait(P(), 5.0)
+    assert out["evidence"] == {"matched": None, "ignored": []} and out["mode"] == "cap"
+    assert "evidence" not in _wait(lambda: False, 5.0)     # a plain probe: receipt exactly as before
+
+
 def test_upload_poll_a_hung_probe_cannot_outlive_the_cap():
     async def hung():
         await asyncio.sleep(3600)
@@ -408,7 +582,7 @@ def test_reprobe_halt_skips_unstarted_accounts_and_a_failure_is_never_ok():
 
 
 def test_reprobe_many_retires_failed_accounts_and_stops_on_halt(tmp_path, monkeypatch):
-    monkeypatch.delenv(SP.REPROBE_FLAG, raising=False)
+    monkeypatch.setenv(SP.REPROBE_FLAG, "0")
     plan = make_plan(tmp_path, [wave("w1")], accounts=("A", "B", "C"))
     r = LR.LaneRunner(plan, runner=Fake(), sleep=lambda s: None, base_env={})
     order: List[str] = []
@@ -478,3 +652,30 @@ def test_reprobe_many_never_reports_a_failed_login_as_ok(tmp_path):
     r = LR.LaneRunner(plan, runner=fake, sleep=lambda s: None, base_env={})
     out = r.reprobe_many(["A"], "preprod")
     assert out["A"].startswith("retire:") and r.accounts["A"].retired and fake.probes == []
+
+
+# ---- WP slice2 fixes (review r1): one resolution of the parallel re-probe switch for load_plan and the autopilot --------------
+@pytest.mark.parametrize("proc,plan_env,explicit,want", [
+    (None, None, None, True),            # default ON
+    ("0", None, None, False),            # process env off switch
+    (None, "0", None, False),            # plan env off switch
+    ("0", "1", None, True),              # the runner overlays plan env on the process env: effective value is 1
+    ("1", "0", None, False),
+    ("0", "0", True, True),              # an explicit plan value wins
+    (None, None, False, False),
+])
+def test_s2_reprobe_parallel_resolution(monkeypatch, proc, plan_env, explicit, want):
+    if proc is None:
+        monkeypatch.delenv(SP.REPROBE_FLAG, raising=False)
+    else:
+        monkeypatch.setenv(SP.REPROBE_FLAG, proc)
+    env = None if plan_env is None else {SP.REPROBE_FLAG: plan_env}
+    assert SP.reprobe_parallel(explicit, env) is want
+
+
+def test_s2_autopilot_honours_the_plan_level_off_switches(monkeypatch):
+    from film_pipeline.agentic import lane_autopilot as AP
+    monkeypatch.delenv(SP.REPROBE_FLAG, raising=False)
+    assert AP._pacing_reprobe_on({}) is True
+    assert AP._pacing_reprobe_on({"env": {SP.REPROBE_FLAG: "0"}}) is False
+    assert AP._pacing_reprobe_on({"reprobe_parallel": False}) is False
