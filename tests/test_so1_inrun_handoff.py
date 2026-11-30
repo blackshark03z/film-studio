@@ -168,6 +168,22 @@ def _promoted(w: HWorld) -> Dict[str, str]:
     return {s: _sha(Path(it["promoted"])) for s, it in st["stills"].items() if it.get("promoted")}
 
 
+def _bind_now(w: HWorld, sid: str, data: bytes = b"still-bytes") -> str:
+    """Bind ``sid`` now with the real Muse writer (its still written first when absent); the base sha."""
+    ff = w.muse / w.manifest()[sid]["first_frame_path"]
+    if not ff.is_file():
+        ff.parent.mkdir(parents=True, exist_ok=True)
+        ff.write_bytes(data)
+    res = sd.handoff_apply(w.muse, sid, _sha(ff), "the farmer stands at the gate holding a pail")
+    assert res["ok"] and res["code"] == "BOUND", res
+    return _sha(ff)
+
+
+def _pin_entry(w: HWorld, sid: str, base: str, **kw: Any) -> Dict[str, Any]:
+    return {"base_sha256": base, "render_fingerprint": AP._render_fingerprint(w.muse, w.manifest()[sid], False,
+                                                                               muse_paths=True), **kw}
+
+
 # -- flag OFF: byte-identical ------------------------------------------------------------------------------------------
 @pytest.mark.parametrize("mode", GOLDEN_MODES)
 @pytest.mark.parametrize("flags", [None, {"inrun_handoff_v1": False}])
@@ -333,12 +349,147 @@ def test_pin_check_refuses_a_replaced_predecessor_take(tmp_path, monkeypatch):
     man = json.loads((w.muse / "shots_manifest.json").read_text(encoding="utf-8"))
     man["shots"][0]["chain"] = {"prev_shot_id": "V0"}
     (w.muse / "shots_manifest.json").write_text(json.dumps(man), encoding="utf-8")
+    base = _bind_now(w, "V1")
     monkeypatch.setattr(tc, "_accepted", lambda project, shots: {"V0": str(clip)})
-    shot = json.loads((w.muse / "shots_manifest.json").read_text(encoding="utf-8"))["shots"][0]
-    pin = {"V1": {"render_fingerprint": AP._render_fingerprint(w.muse, shot, False), "chain_clip_sha256": _sha(clip)}}
+    pin = {"V1": _pin_entry(w, "V1", base, chain_clip_sha256=_sha(clip))}
     assert sd.handoff_pin_check(w.muse, ["V1"], pin) == []
     clip.write_bytes(b"take-2")
     assert "predecessor take" in sd.handoff_pin_check(w.muse, ["V1"], pin)[0]
+
+
+# -- r2 regressions (Codex astra round 2) -----------------------------------------------------------------------------
+def _sent_pins(w: HWorld) -> List[Dict[str, Any]]:
+    out = []
+    for send in w.video_sends:
+        sargs = send["wave"]["spec_args"]
+        out.append(json.loads(Path(sargs[sargs.index("--handoff-pin") + 1]).read_text(encoding="utf-8")))
+    return out
+
+
+def test_every_sent_pin_carries_the_promoted_base_sha(tmp_path, monkeypatch):
+    # r2 H1: the pin names the still the binding was verified on, so a swap after the check is refused by Muse
+    w = HWorld(tmp_path, monkeypatch, stills=("S1", "S2"), video=("V1", "V2"), streaming=True, flags=ON)
+    out, code = w.go()
+    assert (code, out["code"]) == (0, "DONE")
+    prom = _promoted(w)
+    pins = {sid: e for pin in _sent_pins(w) for sid, e in pin.items()}
+    assert pins["V1"]["base_sha256"] == prom["S1"] and pins["V2"]["base_sha256"] == prom["S2"]
+    assert w.state()["video"]["V1"]["handoff_pin"] == pins["V1"]
+
+
+def test_pin_uses_the_verified_sha_and_a_spare_reuses_take_ones_pin(tmp_path, monkeypatch):
+    # r2 H1: take 1's pin is the sha verified at dispatch (never re-read later); a spare re-sends that entry verbatim
+    w = HWorld(tmp_path, monkeypatch, flags=ON)
+    base = _bind_now(w, "V1")
+    ctx = AP.Ctx.__new__(AP.Ctx)
+    ctx.muse, ctx.st = w.muse, {"video": {"V1": {}}, "stills": {}}
+    rdir = tmp_path / "rd"
+    rdir.mkdir()
+    args = ctx._handoff_pin(rdir, "w1", ["V1"], {"V1": base})
+    take1 = json.loads(Path(args[1]).read_text(encoding="utf-8"))["V1"]
+    assert take1["base_sha256"] == base and ctx.video["V1"]["handoff_pin"] == take1
+    assert sd.handoff_pin_check(w.muse, ["V1"], {"V1": take1}) == []
+    (w.muse / w.manifest()["V1"]["first_frame_path"]).write_bytes(b"S1-swapped-after-the-check")   # A -> B
+    assert "promoted still changed" in sd.handoff_pin_check(w.muse, ["V1"], {"V1": take1})[0]
+    spare = json.loads(Path(ctx._handoff_pin(rdir, "w2", ["V1"])[1]).read_text(encoding="utf-8"))["V1"]
+    assert spare == take1   # the spare carries the design take 1 was sent with, so it is refused too
+
+
+def test_muse_paths_fingerprint_matches_muse_resolution(tmp_path, monkeypatch):
+    # r2 M10: a prefix-relative extra ref resolves as Muse resolve_paths does; the default digest is unchanged
+    from muse_studio.core.design_check import render_fingerprint, resolve_paths
+
+    w = HWorld(tmp_path, monkeypatch, flags=ON)
+    ref = w.muse / "assets" / "ref_x.png"
+    ref.parent.mkdir(parents=True, exist_ok=True)
+    ref.write_bytes(b"ref-bytes")
+    shot = dict(w.manifest()["V1"], extra_refs=[f"{w.muse.name}/assets/ref_x.png"])
+    muse = render_fingerprint(resolve_paths(w.muse, shot), False)
+    assert AP._render_fingerprint(w.muse, shot, False, muse_paths=True) == muse
+    assert AP._render_fingerprint(w.muse, shot, False) == AP._render_fingerprint(w.muse, shot)   # default untouched
+
+
+def test_no_opening_is_not_eligible_once_the_shot_has_characters(tmp_path, monkeypatch):
+    # r2 M9: NO_OPENING was recorded for a shot without characters; a recompile that added one needs a hand-off
+    w = HWorld(tmp_path, monkeypatch, flags=ON)
+    ff = w.muse / w.manifest()["V1"]["first_frame_path"]
+    ff.parent.mkdir(parents=True, exist_ok=True)
+    ff.write_bytes(b"still")
+    sha = _sha(ff)
+    doc = json.loads((w.muse / "shots_manifest.json").read_text(encoding="utf-8"))
+    doc["shots"][0]["shot_design"] = {"version": "shot_design/1", "opening_source": "planned", "frame_sha256": sha}
+    doc["shots"][0]["characters_present"] = []
+    (w.muse / "shots_manifest.json").write_text(json.dumps(doc), encoding="utf-8")
+    ctx = AP.Ctx.__new__(AP.Ctx)
+    ctx.muse, ctx.cfg = w.muse, {"needs": {}}
+    ctx.st = {"stills": {}, "video": {"V1": {"handoff": {"state": "NO_OPENING", "sha": sha}}}}
+    assert ctx._handoff_ok("V1", {})[0] is True
+    doc["shots"][0]["characters_present"] = ["C1"]
+    (w.muse / "shots_manifest.json").write_text(json.dumps(doc), encoding="utf-8")
+    assert ctx._handoff_ok("V1", {})[0] is False
+    ctx.video["V1"]["handoff"]["state"] = "HELD"   # held with characters but only a planned opening: not bound
+    assert ctx._handoff_ok("V1", {})[0] is False
+
+
+@pytest.mark.parametrize("streaming", [False, True])
+def test_a_flagged_parent_releases_its_chained_child_in_the_same_pick(tmp_path, monkeypatch, streaming):
+    # r2 M5: the gate flagged every candidate; the child the parent held back is picked again, never stranded
+    # only the two chained shots are left (no still in this run, nothing in flight): the probe's exit case
+    w = HWorld(tmp_path, monkeypatch, stills=(), video=("V1", "V2"), needs={}, streaming=streaming, flags=ON)
+    doc = json.loads((w.muse / "shots_manifest.json").read_text(encoding="utf-8"))
+    for shot in doc["shots"]:
+        shot["first_frame_path"] = f"assets/setups/{shot['shot_id']}.png"
+        (w.muse / shot["first_frame_path"]).parent.mkdir(parents=True, exist_ok=True)
+        (w.muse / shot["first_frame_path"]).write_bytes(shot["shot_id"].encode())
+    (w.muse / "shots_manifest.json").write_text(json.dumps(doc), encoding="utf-8")
+    monkeypatch.setattr(AP.Ctx, "_chain_on", lambda self: True)
+    monkeypatch.setattr(AP.Ctx, "_chain_deps", lambda self: {"V1": None, "V2": "V1"})
+    monkeypatch.setattr(AP.Ctx, "_chain_refresh", lambda self, videos: videos)   # no chain frame in this fake
+    w.describe_fail["V1"] = 99
+    out, code = w.go()
+    assert out["items"]["video"]["V1"] == "FLAGGED" and out["items"]["video"]["V2"] == "PASS"
+    assert [i for s in w.video_sends for i in s["wave"]["ids"]] == ["V2"]
+
+
+def _crash_before_the_runner(w: HWorld) -> Path:
+    def boom(p, feed=None):
+        raise RuntimeError("kill")
+    with pytest.raises(RuntimeError):
+        w.go(run_round=boom)
+    assert w.state()["current"] is not None and not w.video_sends
+    return Path(w.state()["current"]["plan"]).parent
+
+
+def _flag_on(w: HWorld) -> None:
+    p = w.muse / "story_bible.json"
+    bible = json.loads(p.read_text(encoding="utf-8"))
+    bible["world_rules"].update(ON)
+    p.write_text(json.dumps(bible), encoding="utf-8")
+
+
+def test_resumed_unpinned_wave_is_withdrawn_and_sent_bound(tmp_path, monkeypatch):
+    # r2 H4: a wave planned with the flag off carries no pin; resumed with the flag on it never goes out unbound
+    w = HWorld(tmp_path, monkeypatch, stills=(), video=("V1",), needs={})
+    doc = json.loads((w.muse / "shots_manifest.json").read_text(encoding="utf-8"))
+    doc["shots"][0]["first_frame_path"] = "assets/setups/V1.png"   # an existing still (no still in this run)
+    (w.muse / "shots_manifest.json").write_text(json.dumps(doc), encoding="utf-8")
+    _crash_before_the_runner(w)
+    _flag_on(w)
+    _bind_now(w, "V1")
+    out, code = w.go()
+    assert "HANDOFF_WITHDRAWN" in w.attention()
+    assert out["items"]["video"]["V1"] == "PASS" and len(w.video_sends) == 1   # re-picked, then sent once, pinned
+    _assert_every_send_bound(w)
+
+
+def test_resumed_unpinned_wave_that_may_have_started_stops_the_run(tmp_path, monkeypatch):
+    w = HWorld(tmp_path, monkeypatch, stills=(), video=("V1",), needs={})
+    rdir = _crash_before_the_runner(w)
+    (rdir / "runner_state.json").write_text(json.dumps(
+        {"waves": {"ap0_video_0": {"state": "RUNNING", "attempts": 1}}}), encoding="utf-8")
+    _flag_on(w)
+    out, code = w.go()
+    assert code != 0 and out["code"] == "STOP_HANDOFF_RESUME" and not w.video_sends
 
 
 # -- G-HANDOFF 5: kill / resume mid-hand-off ---------------------------------------------------------------------------

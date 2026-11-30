@@ -278,6 +278,7 @@ def describe_openings(project_dir: Any, manifest: Mapping[str, Any], bible: Mapp
     cache = _load_json(path, {})
     rows = cache.get("shots") if isinstance(cache.get("shots"), dict) else {}
     want = set(only) if only is not None else None
+    handoff = handoff_enabled(bible)
     if describer is None:
         def describer(frame, shot, names):  # noqa: E306 - default: one read-only Codex exec per frame
             return tc.codex_opening_describer(frame, shot, names, prompt=_OPEN_PROMPT)
@@ -286,6 +287,8 @@ def describe_openings(project_dir: Any, manifest: Mapping[str, Any], bible: Mapp
         sid = str(shot.get("shot_id"))
         if want is not None and sid not in want:
             continue
+        if handoff:   # inrun_handoff_v1: the shot's own still, never a first-frame chain's predecessor frame
+            shot = tc._strip_chain(shot)
         frame = _resolve(project, shot.get("first_frame_path"))
         if frame is None or not tc._characters(shot):
             continue
@@ -304,7 +307,6 @@ def describe_openings(project_dir: Any, manifest: Mapping[str, Any], bible: Mapp
         return sid, frame, sha, tc.clean_opening(text)
 
     done, failed = [], []
-    handoff = handoff_enabled(bible)
     loaded = copy.deepcopy(rows) if handoff else {}
 
     def save():
@@ -315,7 +317,9 @@ def describe_openings(project_dir: Any, manifest: Mapping[str, Any], bible: Mapp
         # inrun_handoff_v1: an in-run hand-off may have merged keys since this run loaded the cache. Re-read and merge
         # under the film lock; a key whose live row is no longer the one loaded (a newer frame was handed off) is kept.
         with _film_lock(project):
-            live = _load_json(path, {})
+            live, err = _load_json_strict(path)
+            if err:   # never merge into an unreadable file (it would lose every other key): the next save retries
+                return
             merged = dict(live.get("shots")) if isinstance(live, dict) and isinstance(live.get("shots"), dict) else {}
             for sid in done:
                 if merged.get(sid) == loaded.get(sid):
@@ -857,6 +861,10 @@ def _handoff_patch(tc: Any, shot: Mapping[str, Any], sha: str, text: Optional[st
         why = _reapply_chain(tc, new, applied)
         if why:
             return new, {}, f"chain block: {why}"
+    final = new.get("compiled_prompt") or ""
+    if final.count("Hold the exact opening state of image 1:") + final.count("Opening state:") > 1:
+        # e.g. an anchorless prompt with a first-frame chain: the chain opening was appended beside the inserted one
+        return new, {}, "the prompt would carry two opening-state clauses"
     return new, rec, ""
 
 
@@ -878,7 +886,15 @@ def _handoff_apply_locked(tc: Any, project: Path, sid: str, expect_sha: str, tex
     # _held_openings: a take of this design exists / is coming -> its opening does not move while image 1 is unchanged
     if old.get("frame_sha256") in (None, sha) and \
             (sid in tc._accepted(project, [shot]) or sid in tc._sent_designs(project, [shot])):
+        if old.get("frame_sha256") != sha or (chars and old.get("opening_source") != "model"):
+            # held, but not bound to this still: a re-send would carry an opening no hand-off wrote (never sent)
+            return {"ok": False, "code": "HELD_UNBOUND", "shot_id": sid, "sha": sha,
+                    "reason": "a take of this design exists / is in flight and its opening is not bound to the still"}
         return {"ok": True, "code": "HELD", "shot_id": sid, "sha": sha, "written": False}
+    path = project / OPENINGS_FILE
+    cache, err = _load_json_strict(path) if text else ({}, "")
+    if err:
+        return {"ok": False, "code": "OPENINGS_UNREADABLE", "shot_id": sid, "sha": sha, "reason": err}
     new, rec, why = _handoff_patch(tc, shot, sha, text, old)
     if why:
         return {"ok": False, "code": "PATCH_REFUSED", "shot_id": sid, "sha": sha, "reason": why[:200]}
@@ -895,8 +911,6 @@ def _handoff_apply_locked(tc: Any, project: Path, sid: str, expect_sha: str, tex
     # always has its cache row; a kill between the two leaves the row, and the next call finishes the manifest)
     written = False
     if text:
-        path = project / OPENINGS_FILE
-        cache = _load_json(path, {})
         rows = dict(cache.get("shots")) if isinstance(cache, dict) and isinstance(cache.get("shots"), dict) else {}
         row = {"frame": str(frame), "frame_sha256": sha, "text": text, "source": "model"}
         if rows.get(sid) != row:
@@ -915,8 +929,9 @@ PIN_STALE = "HANDOFF_PIN_STALE"
 
 def handoff_pin_check(project_dir: Any, ids: Sequence[str], pin: Mapping[str, Any]) -> List[str]:
     """Spec-time re-check of an in-run hand-off (``lane-design spec --handoff-pin``): the autopilot pinned, at dispatch
-    and after the chain refresh, the render fingerprint each shot was checked with (and the predecessor take a chain
-    frame came from). Returns one ``"<id>: HANDOFF_PIN_STALE ..."`` per shot whose live design is not that one."""
+    and after the chain refresh, the base still sha it verified the binding on, the render fingerprint and the
+    predecessor take a chain frame came from. Returns one ``"<id>: HANDOFF_PIN_STALE ..."`` per shot whose live design
+    is not that one, whose opening is no longer bound to that still, or that has no pin (fail closed)."""
     tc = _tc()
     try:
         from muse_studio.core.design_check import render_fingerprint, resolve_paths
@@ -927,27 +942,77 @@ def handoff_pin_check(project_dir: Any, ids: Sequence[str], pin: Mapping[str, An
     shots = [s for s in (doc or {}).get("shots") or [] if isinstance(s, dict)]
     by_id = {str(s.get("shot_id")): s for s in shots}
     passed: Optional[Dict[str, str]] = None
+    qc: Optional[Dict[str, Any]] = None
+    rows: Optional[Dict[str, Any]] = None
     bad: List[str] = []
     for sid in ids:
         want = pin.get(sid)
-        if not isinstance(want, Mapping):
+        if not isinstance(want, Mapping) or not want.get("base_sha256") or not want.get("render_fingerprint"):
+            bad.append(f"{sid}: {PIN_STALE} the pin has no entry for this shot")
             continue
         shot = by_id.get(sid)
         if shot is None:
             bad.append(f"{sid}: {PIN_STALE} the shot is no longer in the manifest")
             continue
+        base = _base_frame(project, shot, tc)
+        sha = want["base_sha256"]
+        if base is None or _sha256(base) != sha:
+            bad.append(f"{sid}: {PIN_STALE} the promoted still changed after dispatch")
+            continue
+        rec = shot.get("shot_design") if isinstance(shot.get("shot_design"), dict) else {}
+        if rec.get("frame_sha256") != sha:
+            bad.append(f"{sid}: {PIN_STALE} the manifest opening is not bound to the dispatched still")
+            continue
+        if tc._characters(tc._strip_chain(shot)):
+            if rows is None:
+                cache = _load_json(project / OPENINGS_FILE, {})
+                rows = cache.get("shots") if isinstance(cache, dict) and isinstance(cache.get("shots"), dict) else {}
+            row = rows.get(sid) if isinstance(rows.get(sid), dict) else {}
+            if rec.get("opening_source") != "model" or row.get("frame_sha256") != sha:
+                bad.append(f"{sid}: {PIN_STALE} the shot has characters and no model opening bound to the still")
+                continue
         if render_fingerprint(resolve_paths(project, shot), False) != want.get("render_fingerprint"):
             bad.append(f"{sid}: {PIN_STALE} the design changed after dispatch (prompt or image bytes)")
             continue
+        chain = shot.get("chain") if isinstance(shot.get("chain"), dict) else {}
+        applied = chain.get("applied") if isinstance(chain.get("applied"), dict) else {}
         clip_want = want.get("chain_clip_sha256")
-        if clip_want:
+        if clip_want or applied.get("ref"):
             passed = tc._accepted(project, shots) if passed is None else passed
-            chain = shot.get("chain") if isinstance(shot.get("chain"), dict) else {}
-            clip = passed.get(str(chain.get("prev_shot_id") or ""))
+            prev = str(chain.get("prev_shot_id") or "")
+            clip = passed.get(prev)
             path = _resolve(project, clip) if clip else None
-            if path is None or _sha256(path) != clip_want:
+            if path is None or (clip_want and _sha256(path) != clip_want):
                 bad.append(f"{sid}: {PIN_STALE} the predecessor take the chain frame came from changed")
+                continue
+            if applied.get("ref") and applied.get("mode") == "first_frame":
+                qc = tc._qc_entries(project) if qc is None else qc
+                if not tc._replay_valid(project, applied, str(path), by_id.get(prev), qc.get(prev)):
+                    bad.append(f"{sid}: {PIN_STALE} the chain frame no longer matches the predecessor's used window")
     return bad
+
+
+def handoff_spec_digests(pin: Mapping[str, Any], spec: Mapping[str, Any]) -> List[str]:
+    """After ``lane_plan.spec`` (which re-reads the manifest): each slot's ``input_digest`` must be the render
+    fingerprint the pin check accepted, else the slot was built from a design that moved between the two reads."""
+    bad: List[str] = []
+    for slot in (spec.get("slots") or []) if isinstance(spec, Mapping) else []:
+        sid = str(slot.get("shot_id")) if isinstance(slot, Mapping) else ""
+        want = pin.get(sid) if isinstance(pin.get(sid), Mapping) else {}
+        if not sid or slot.get("input_digest") != want.get("render_fingerprint"):
+            bad.append(f"{sid}: {PIN_STALE} the design moved while the spec was built")
+    return bad
+
+
+def _load_json_strict(path: Path) -> Tuple[Any, str]:
+    """(doc, "") or (None, error). A missing file is an empty doc; any other read / parse failure is an error, never
+    an empty doc (a writer that merges into it would drop every other key)."""
+    try:
+        return json.loads(path.read_text(encoding="utf-8")), ""
+    except FileNotFoundError:
+        return {}, ""
+    except (OSError, ValueError) as exc:
+        return None, f"{type(exc).__name__}: {exc}"[:200]
 
 
 def main(argv: Optional[List[str]] = None) -> int:

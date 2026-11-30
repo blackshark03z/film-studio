@@ -173,14 +173,52 @@ def _load_design_items(film: Path) -> Dict[str, Dict[str, Any]]:
     return items
 
 
-def _render_fingerprint(film: Path, shot: Mapping[str, Any], simulate: bool = False) -> str:
-    """Pure stdlib shot/design digest matching ``muse_studio.core.design_check.render_fingerprint(resolve_paths(...))``."""
+def _muse_in_film(film: Path, raw: str) -> Optional[Path]:
+    """``muse_studio.core.design_check.resolve_in_film_path`` (stdlib copy): a relative path resolves strictly inside
+    ``film``, also with a legacy project prefix (``proj/assets/KF.png``); an escaping one resolves to nothing."""
+    root = Path(os.path.abspath(film))
+
+    def inside(c: Path) -> Optional[Path]:
+        c = Path(os.path.abspath(c))
+        if not (c.is_relative_to(root) and c.is_file()):
+            return None
+        try:
+            return c if c.resolve().is_relative_to(root.resolve()) else None
+        except OSError:
+            return None
+
+    p = Path(raw)
+    hit = inside(root / p)
+    if hit is not None:
+        return hit
+    parts, rparts = p.parts, root.parts
+    norm = (lambda t: tuple(x.lower() for x in t)) if os.name == "nt" else (lambda t: t)
+    for k in range(min(len(parts) - 1, len(rparts)), 0, -1):
+        if norm(parts[:k]) == norm(rparts[-k:]):
+            hit = inside(root / Path(*parts[k:]))
+            if hit is not None:
+                return hit
+    return None
+
+
+def _render_fingerprint(film: Path, shot: Mapping[str, Any], simulate: bool = False, *,
+                        muse_paths: bool = False) -> str:
+    """Pure stdlib shot/design digest matching ``muse_studio.core.design_check.render_fingerprint(resolve_paths(...))``.
+    ``muse_paths`` (WP SO1 pin only): relative paths resolve exactly as Muse ``resolve_paths`` does (legacy project
+    prefix, no escape); off = ``film / raw`` as always (fingerprints already in run state keep their value)."""
     film = Path(film)
 
     def resolve_hash(raw: Any) -> Optional[str]:
         if not raw:
             return None
-        p = Path(raw) if Path(str(raw)).is_absolute() else (film / str(raw))
+        if Path(str(raw)).is_absolute():
+            p = Path(raw)
+        elif muse_paths:
+            p = _muse_in_film(film, str(raw))
+            if p is None:
+                return None
+        else:
+            p = film / str(raw)
         if not p.is_file():
             return None
         h = hashlib.sha256()
@@ -793,6 +831,10 @@ class Ctx:
             check, gate = ((self._rating_block, self._rating_gate) if video
                            else (self._review_block, self._review_gate))
             blocked = [i for i in w["ids"] if check(i)]
+            kind = "RATING" if video else "REVIEW"
+            if video and self.handoff_on and "--handoff-pin" not in (w.get("spec_args") or []):
+                # WP SO1: a video wave planned while inrun_handoff_v1 was off carries no pin: never resumed unbound
+                blocked, kind = list(w["ids"]), "HANDOFF"
             if not blocked:
                 for ident in w["ids"]:
                     gate(ident)   # passes: only logs an override of this resumed send
@@ -805,7 +847,14 @@ class Ctx:
             if _never_rerun(row, (state.get("fingerprints") or {}).get(wid), planned):
                 continue
             started = wid in st["processed"] or _wave_started(rdir, wid, row)
-            (unclear if started else withdraw)[wid] = ("RATING" if video else "REVIEW", blocked)
+            (unclear if started else withdraw)[wid] = (kind, blocked)
+        if unclear and any(k == "HANDOFF" for k, _ in unclear.values()):
+            ids = sorted({i for k, v in unclear.values() if k == "HANDOFF" for i in v})
+            self.stop("STOP_HANDOFF_RESUME",
+                      f"{','.join(ids)}: wave(s) {','.join(w for w, (k, _) in unclear.items() if k == 'HANDOFF')} were "
+                      f"planned without the in-run hand-off pin (inrun_handoff_v1 was off) and may already have started; "
+                      f"nothing dispatched. Settle them (or turn inrun_handoff_v1 off for this run), then rerun", ids)
+            return False
         if unclear:
             ids = sorted({i for _, v in unclear.values() for i in v})
             rating = any(k == "RATING" for k, _ in unclear.values())
@@ -1452,7 +1501,11 @@ class Ctx:
             elif all(self.stills[n]["status"] == "PASS" for n in need) and not self._chain_wait(sid, deps):
                 v.append(sid)
         if self.handoff_on and v and (single or both or not s):
-            v = self._handoff_gate(v)   # WP SO1: only shots whose opening is bound to their promoted still go out
+            cand, v = v, self._handoff_gate(v)   # WP SO1: only shots bound to their promoted still go out
+            if not v and any(self.video[x]["status"] != "PENDING" for x in cand):
+                # every candidate was flagged: a chained successor it held back may be free now. Bounded: each repeat
+                # follows at least one more FLAGGED shot
+                return self.pick(single, both)
         if single:
             return ([], v[:1]) if v else (s[:1], [])
         if both:
@@ -1502,10 +1555,11 @@ class Ctx:
         if state == "BOUND":
             row = rows.get(sid) if isinstance(rows.get(sid), dict) else {}
             ok = rec.get("opening_source") == "model" and rec.get("frame_sha256") == sha and row.get("frame_sha256") == sha
-        elif state == "NO_OPENING":
-            ok = rec.get("frame_sha256") == sha
+        elif state == "NO_OPENING":   # still no characters: a recompile that added one needs a hand-off again
+            ok = rec.get("frame_sha256") == sha and not shot.get("characters_present")
         elif state == "HELD":
-            ok = rec.get("frame_sha256") in (None, sha)
+            ok = rec.get("frame_sha256") == sha and (rec.get("opening_source") == "model"
+                                                    or not shot.get("characters_present"))
         else:
             ok = False
         return ok, sha, ""
@@ -1616,16 +1670,25 @@ class Ctx:
         if why or it["handoff_stale"] > HANDOFF_PIN_STALE_MAX:
             self.set_status("video", sid, "FLAGGED", (why or code)[:200])
 
-    def _handoff_pin(self, rdir: Path, wid: str, chunk: Sequence[str]) -> List[str]:
-        """``--handoff-pin`` args for a video wave: the render fingerprint each shot is dispatched with (after the chain
-        refresh) and the predecessor take its chain frame came from; the spec refuses a shot whose design moved since."""
+    def _handoff_pin(self, rdir: Path, wid: str, chunk: Sequence[str],
+                     verified: Optional[Mapping[str, str]] = None) -> List[str]:
+        """``--handoff-pin`` args for a video wave: per shot the base still sha its binding was verified on at dispatch
+        (``verified``, after the chain refresh), the render fingerprint and the predecessor take its chain frame came
+        from; the spec refuses a shot whose still, binding or design moved since. Without ``verified`` (a spare) the
+        entry its take 1 was sent with is reused verbatim (``video[sid]["handoff_pin"]``)."""
         pin: Dict[str, Any] = {}
         for sid in chunk:
+            if verified is None:
+                pin[sid] = dict(self.video[sid].get("handoff_pin") or {})
+                continue
             shot = self._handoff_shot(sid)
             chain = shot.get("chain") if isinstance(shot.get("chain"), dict) else {}
             applied = chain.get("applied") if isinstance(chain.get("applied"), dict) else {}
-            pin[sid] = {"render_fingerprint": _render_fingerprint(self.muse, shot, False) if shot else "",
+            pin[sid] = {"base_sha256": verified.get(sid) or "",
+                        "render_fingerprint": (_render_fingerprint(self.muse, shot, False, muse_paths=True)
+                                               if shot else ""),
                         "chain_clip_sha256": (applied.get("clip_sha256") or None) if applied.get("ref") else None}
+            self.video[sid]["handoff_pin"] = dict(pin[sid])
         path = rdir / f"handoff_pin_{wid}.json"
         _write_json(path, pin)
         return ["--handoff-pin", str(path)]
@@ -1861,10 +1924,12 @@ class Ctx:
                 # next pick (which hands it off again), never goes out on the old frame
                 rows = self._openings_rows()
                 keep = []
+                self._handoff_verified = {}
                 for sid in videos:
-                    ok, _, why = self._handoff_ok(sid, rows)
+                    ok, sha, why = self._handoff_ok(sid, rows)
                     if ok:
                         keep.append(sid)
+                        self._handoff_verified[sid] = sha
                     else:
                         self._handoff_stale(sid, why, "HANDOFF_NOT_BOUND_AT_DISPATCH")
                 videos = keep
@@ -1976,7 +2041,7 @@ class Ctx:
                     _write_json(cf, corr)
                     sargs += ["--corrections", str(cf)]
                 if self.handoff_on:   # WP SO1: the spec refuses a shot whose design moved after this check
-                    sargs += self._handoff_pin(rdir, wid, chunk)
+                    sargs += self._handoff_pin(rdir, wid, chunk, self._handoff_verified)
                 waves.append({"wave_id": wid, "kind": "video", "ids": list(chunk), "spec_args": sargs})
                 metas[wid] = {"kind": "video", "ids": list(chunk), "round": rnd, "take": take, "variant": var,
                               "shot_version": ver}
@@ -2072,6 +2137,7 @@ class Ctx:
             if (it["status"] != "PENDING" or it["pending"] != [wid] or sid in held or it.get("done_no_ev")
                     or it["attempts"] >= self.max_attempts
                     or _design_fingerprint(self.muse, sid) != it.get("sent_fingerprint")
+                    or (self.handoff_on and not (it.get("handoff_pin") or {}).get("base_sha256"))
                     or any(a["_shot"] == sid and a.get("status") in lane_ledger.BLOCKING_STATUSES
                            and (a["_version"] != ver or a.get("status") in self._SPARE_UNCERTAIN) for a in attempts)):
                 continue   # settled, held, uncertain (in custody or the ledger), at its cap, redesigned, or another
@@ -2111,7 +2177,7 @@ class Ctx:
                 cf = rdir / f"take_corrections_{wid}.json"
                 _write_json(cf, corr)
                 sargs += ["--corrections", str(cf)]
-            if self.handoff_on:   # WP SO1: same pin as take 1 (the spare must carry the design take 1 was sent with)
+            if self.handoff_on:   # WP SO1: take 1's own pin entries (the spare carries the design take 1 was sent with)
                 sargs += self._handoff_pin(rdir, wid, chunk)
             waves.append({"wave_id": wid, "kind": "video", "ids": list(chunk), "spec_args": sargs})
             metas[wid] = {"kind": "video", "ids": list(chunk), "round": rnd, "take": 2, "variant": True,
@@ -3303,7 +3369,7 @@ CHAIN_REFRESH_BACKOFF_S = (5.0, 15.0, 45.0)   # WP S (iv): waits between tries o
 HANDOFF_TRIES = 2   # WP SO1: hand-off passes per pick before a shot whose opening will not bind is FLAGGED
 HANDOFF_WORKERS = 4   # parallel read-only describes per pass
 HANDOFF_OK = frozenset({"BOUND", "NO_OPENING", "HELD"})
-HANDOFF_TRANSIENT = frozenset({"DESCRIBE_FAILED", "LOCK_BUSY", "SHA_MISMATCH", "RC"})
+HANDOFF_TRANSIENT = frozenset({"OPENINGS_UNREADABLE", "DESCRIBE_FAILED", "LOCK_BUSY", "SHA_MISMATCH", "RC"})
 HANDOFF_PIN_STALE_MAX = 2   # pin refusals of one shot before it is FLAGGED (each one is re-handed-off first)
 CHAIN_REFRESH_PARK_ROUNDS = 2   # failed rounds before a parked chained shot is FLAGGED
 

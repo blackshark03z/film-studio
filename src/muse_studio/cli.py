@@ -3177,19 +3177,23 @@ def cmd_lane_design(args) -> int:
             except (OSError, ValueError) as exc:
                 bad = f"--corrections unreadable: {type(exc).__name__}: {exc}"[:300]
         stale: List[str] = []
+        pin = None
         if not missing and not bad and getattr(args, "handoff_pin", None):
-            # WP SO1 (inrun_handoff_v1): the design each shot was checked with at dispatch must still be the live one
+            # WP SO1 (inrun_handoff_v1): the design each shot was checked with at dispatch must still be the live one.
+            # Flag off = the pin is ignored (a wave persisted while the flag was on keeps today's flag-off spec).
             try:
-                pin = json.loads(Path(args.handoff_pin).read_text(encoding="utf-8"))
-                if not isinstance(pin, dict):
-                    raise ValueError("not a JSON object")
+                from .core import shot_design as _sd
+            except ImportError:  # pragma: no cover
+                from core import shot_design as _sd
+            if _sd.handoff_enabled(_sd._load_json(project / "story_bible.json", {})):
                 try:
-                    from .core.shot_design import handoff_pin_check
-                except ImportError:  # pragma: no cover
-                    from core.shot_design import handoff_pin_check
-                stale = handoff_pin_check(project, [i.strip() for i in args.ids.split(",")], pin)
-            except (OSError, ValueError) as exc:
-                bad = f"--handoff-pin unreadable: {type(exc).__name__}: {exc}"[:300]
+                    pin = json.loads(Path(args.handoff_pin).read_text(encoding="utf-8"))
+                    if not isinstance(pin, dict):
+                        raise ValueError("not a JSON object")
+                    stale = _sd.handoff_pin_check(project, [i.strip() for i in args.ids.split(",")], pin)
+                except (OSError, ValueError) as exc:
+                    pin = None
+                    bad = f"--handoff-pin unreadable: {type(exc).__name__}: {exc}"[:300]
         out = ({"ok": False, "code": "USAGE", "reason": f"spec needs --{', --'.join(m.replace('_', '-') for m in missing)}"}
                if missing else {"ok": False, "code": "USAGE", "reason": bad} if bad else
                {"ok": False, "code": "HANDOFF_PIN_STALE", "reason": "; ".join(stale)[:900]} if stale else main_json(
@@ -3200,6 +3204,11 @@ def cmd_lane_design(args) -> int:
                    corrections=corrections, parallel=bool(args.parallel_take),
                    strict_face=(True if getattr(args, "strict_face", False) else
                                 False if getattr(args, "no_strict_face", False) else None)))
+        if pin is not None and out.get("ok"):
+            # the spec re-read the manifest: its slots must carry the fingerprints the pin check accepted
+            moved = _sd.handoff_spec_digests(pin, out.get("spec") or {})
+            if moved:
+                out = {"ok": False, "code": "HANDOFF_PIN_STALE", "reason": "; ".join(moved)[:900]}
         if out.get("ok") and args.out:
             Path(args.out).write_text(json.dumps(out["spec"], indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
             out = {**out, "spec_path": str(Path(args.out).resolve())}
