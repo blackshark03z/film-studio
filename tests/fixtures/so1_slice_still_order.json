@@ -1,0 +1,9 @@
+{
+  "source": "films/farmer25_slice1/_autopilot/slice1_stills/approvals.jsonl (2026-11-29 stills-only run): still ids in promote order, grouped by promote time; one video per still (video id = still id without KF_), as in slice1_video",
+  "passes": [
+    ["KF_S045", "KF_S047", "KF_S044", "KF_S053"],
+    ["KF_S052b", "KF_S054"],
+    ["KF_S042b__dp_movement1", "KF_S042b", "KF_S043", "KF_S046", "KF_S048", "KF_S055"],
+    ["KF_S049", "KF_S052", "KF_S050", "KF_S051"]
+  ]
+}
