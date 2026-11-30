@@ -1,0 +1,376 @@
+"""WP R5 step 1 (OE2): a director patch is accepted or rejected per failing beat, a must_show item survives the RED
+retries and the code restage, and `rate_shot` resolves a pronoun object ("hand rests on it"). All behind
+world_rules.preprod_patch_per_beat_v1 (default OFF, only JSON true). Built from the b5 cases (WP P round 4b)."""
+from __future__ import annotations
+
+import copy
+import json
+from pathlib import Path
+
+import pytest
+
+from muse_studio.core import preprod as pp
+from muse_studio.core import preprod_director as pd
+from muse_studio.core import preprod_review as rv
+from muse_studio.tests.test_wp_mf_preprod_director import (  # noqa: F401 (no_fact_audit is a fixture)
+    _director_fix, _fake_model, _finished, _load, _prepared, no_fact_audit)
+
+FLAG = pp.PATCH_PER_BEAT_KEY
+B5 = Path("D:/film-work/wp_p_arms/b5")
+
+# b5 must_show [0] and B002 at r00 (the chunk answer's opening, the r00 lens patch's action)
+ITEM = ("The county final notice on the porch bench, a white sheet stamped with a county seal and a typed 30-day "
+        "deadline, under Andre's scarred hand")
+PLAIN = ("The county final notice on the porch bench, a white sheet stamped with a county seal and a typed 30-day "
+         "deadline")
+B002 = {"beat_id": "B002", "chapter_id": "CH01", "location": "LOC_QUINN_PORCH", "framing": "Insert",
+        "characters_present": ["CHAR_ANDRE_QUINN"], "staging": None,
+        "action_summary": ("Close on the county final notice on the porch bench, a white sheet with a county seal and a "
+                           "typed 30-day deadline; Andre's scarred hand settles flat onto it and lies still."),
+        "opening_state": ("A white folded sheet lies on the wooden porch bench; Andre's scarred right hand rests flat "
+                          "and still on it, fingers relaxed, only the hand and wrist in frame.")}
+# b5 attempt 1 / 3: the hand stays ON the notice (named, so RED with the flag off too)
+HAND_ON_NOTICE = dict(B002, action_summary=("Close on the county final notice on the porch bench, a white sheet with a "
+                                            "county seal and a typed 30-day deadline; Andre's scarred hand pressed "
+                                            "flat on the county final notice."),
+                      opening_state="Andre's scarred hand rests flat and still on the county final notice.")
+
+
+def _bible(flag=True):
+    return {"world_rules": {FLAG: True} if flag else {},
+            "characters": [{"id": "CHAR_ANDRE_QUINN", "name": "Andre Quinn"}],
+            "props_ledger": [
+                {"id": "PROP_FINAL_NOTICE", "name": "final notice", "keywords": ["final notice", "piece of paper"],
+                 "state_tracking": {}},
+                {"id": "PROP_MUG", "name": "coffee mug", "keywords": ["mug"], "state_tracking": {}},
+                {"id": "PROP_GLOVES", "name": "boxing gloves", "keywords": ["gloves"], "state_tracking": {}}],
+            "must_show": [{"what": ITEM, "chapter_id": "CH01"}]}
+
+
+def _red_families(beat, bible):
+    return [x for x in pp.rate_shot(dict(beat), bible)["reasons"] if x["family"] == "hand rests on pinned prop"]
+
+
+# ------------------------------------------------------------------------------- 2. must_show insert arithmetic
+def test_must_show_insert_rates_green_and_keeps_the_item_covered():
+    """The insert a RED must_show carrier becomes: not RED, and it still covers the item (>= 50 % of its words)."""
+    assert pp.must_show_plain(ITEM) == PLAIN
+    action, opening = pp.must_show_insert(ITEM)
+    assert "no hands in frame" in action and "too small to read" in action and PLAIN in action
+    beat = dict(B002, framing="Insert", action_summary=action, opening_state=opening)
+    assert pp.rate_shot(dict(beat), _bible())["level"] != "RED"
+    cover = rv._must_show_cover([beat], _bible())
+    assert cover[0]["covers"] and cover[0]["covers"][0][0] == "B002" and cover[0]["covers"][0][3] >= 0.5
+    # a clause with a hand in it goes, the rest stays (b5 must_show [1] names a person: kept as written)
+    assert pp.must_show_plain("Andre on the porch with a mug; his hand tightening around the mug") == \
+        "Andre on the porch with a mug"
+
+
+# ------------------------------------------------------------------------------- 3. pronoun objects in rate_shot
+@pytest.mark.parametrize("flag", [True, False])
+def test_rate_shot_resolves_a_pronoun_object_only_with_the_flag(flag):
+    """b5 B002 entered the director round AMBER: "hand rests flat and still on it" names no ledger keyword."""
+    r = pp.rate_shot(dict(B002), _bible(flag))
+    red = _red_families(B002, _bible(flag))
+    if flag:
+        assert r["level"] == "RED" and red
+        assert any("(it = final notice)" in x["evidence"] for x in red)
+        assert {x["phase"] for x in red} == {"action", "opening"}   # "onto it" (action), "on it" -> the action's notice
+    else:
+        assert r["level"] != "RED" and not red
+
+
+@pytest.mark.parametrize("text, red", [
+    ("Andre sits on the porch with a mug in his lap; both hands around it, knuckles pale.", True),   # b4 B005
+    ("The notice lies on the bench. His hand rests on it.", False),   # "notice" alone is no ledger keyword
+    ("The final notice lies on the bench. His hand rests on it.", True),   # farmer25 B226
+    ("Andre pulls the gloves off, closes his hand into a fist and holds it.", False),   # the hand's own pose
+    ("Andre looks at the gloves, makes fists and holds them up.", False),
+    ("Andre picks up the mug and sets it down; his hands rest at his sides.", False),
+])
+def test_rate_shot_pronoun_rule_is_contact_prepositions_only(text, red):
+    beat = dict(B002, action_summary=text, opening_state="Andre on the porch.", framing="Medium Shot")
+    assert bool(_red_families(beat, _bible(True))) is red
+    assert not _red_families(beat, _bible(False))
+
+
+# ------------------------------------------------------------------------------- 2. restage of a RED carrier
+def _restage(beat, bible):
+    beats = [copy.deepcopy(beat)]
+    manifest = {"shots": [{"shot_id": "B002_S01", "beat_id": "B002"}]}
+    ratings = {"B002_S01": pp.rate_shot(dict(beat), bible)}
+    assert ratings["B002_S01"]["level"] == "RED"
+    log = pp.restage_red(beats, manifest, ratings, bible, cinematic_cutaways=True)
+    return beats[0], log
+
+
+def test_restage_red_keeps_a_must_show_carrier_as_a_static_insert():
+    bible = _bible(True)
+    b, log = _restage(HAND_ON_NOTICE, bible)
+    action, opening = pp.must_show_insert(ITEM)
+    assert (b["framing"], b["action_summary"], b["opening_state"]) == ("Insert", action, opening)
+    assert "must_show" in b["restage_note"] and log[0]["restage"] == b["restage_note"]
+    assert b["restage_from"][0]["action_summary"] == HAND_ON_NOTICE["action_summary"]
+    assert pp.rate_shot(dict(b), bible)["level"] != "RED"
+    assert rv._must_show_cover([b], bible)[0]["covers"]
+
+
+def test_restage_red_flag_off_frames_the_item_out_as_today():
+    """Today's face restage drops the item (b5 MUST_SHOW_UNSHOWN): pinned so flag off stays byte-identical."""
+    bible = _bible(False)
+    b, _ = _restage(HAND_ON_NOTICE, bible)
+    assert b["framing"] == "Medium Close-up" and "below the bottom frame edge" in b["action_summary"]
+    assert not rv._must_show_cover([b], bible)[0]["covers"]
+
+
+def test_restage_red_of_a_person_item_or_a_non_carrier_is_unchanged():
+    bible = _bible(True)
+    bible["must_show"] = [{"what": "Andre Quinn on the porch with a pen; his hand on the final notice"}]
+    other = dict(HAND_ON_NOTICE, action_summary="Andre's hand grips the final notice on the bench.")
+    b, _ = _restage(other, bible)
+    assert b["framing"] == "Medium Close-up"   # the item names a person: no insert of it, today's restage
+
+
+# ------------------------------------------------------------------------------- 2. red_gate hint / task section
+@pytest.mark.parametrize("flag", [True, False])
+def test_red_gate_hint_keeps_the_must_show_item_in_view(flag):
+    errs = pd.red_gate([B002], [HAND_ON_NOTICE], _bible(flag))
+    assert len(errs) == 1 and errs[0].startswith("B002: still RED after this patch")
+    if flag:
+        assert f"keep {PLAIN} in view" in errs[0] and "take the hands off it" in errs[0]
+        assert "the hands and the prop out of view" not in errs[0]
+    else:
+        assert pd._RED_HINT in errs[0]
+
+
+def test_director_task_lines_name_the_red_must_show_carrier():
+    f = {"class": "RED_SHOT_OPEN", "s": "S1", "beat_id": "B002", "key": "code|RED_SHOT_OPEN|B002|"}
+    lines = pd.must_show_red_lines([B002], _bible(True), [f])
+    assert lines and any("B002" in x and f"keep {PLAIN} in view" in x for x in lines)
+    assert pd.must_show_red_lines([B002], _bible(False), [f]) == []
+    assert pd.must_show_red_lines([B002], _bible(True), [{**f, "s": "S2"}]) == []
+
+
+# ------------------------------------------------------------------------------- 1. error attribution formats
+@pytest.mark.parametrize("err, kind, ref", [
+    ("ops[77] (prop): prop needs a size", "op", "77"),
+    ("ops[3]: op must be one of ('set', 'merge')", "op", "3"),
+    ("ops[4] (set): beat 'B9' not found (judged on the ops that applied)", "op", "4"),
+    ("B002: still RED after this patch: x (opening: \"y\"); z (set op)", "beat", "B002"),
+    ("B002: still RED after this patch: x (set op) (judged on the ops that applied)", "beat", "B002"),
+    ("B001__mf_merge: this patch adds HARD LOCATION_JUMP (x); change the op", "beat", "B001__mf_merge"),
+    ("B003: PRESENCE_CUT_HIDDEN stays open: CHAR_A stands in frame", "beat", "B003"),
+    ("B003: MISSING_CARRIER stays open: money '$5' carried by no caption", "beat", "B003"),
+    ("B003: this patch drops a story fact a caption or line carried before: money '$5'", "beat", "B003"),
+    ("B003: caption fact money '$5' is not in the source text", "beat", "B003"),
+    ("B003: fields outside the whitelist changed: ['x']", "beat", "B003"),
+    ("this patch adds film-wide HARD MUST_SHOW_UNSHOWN (must_show 'x' 43% covered); keep a picture field", "film",
+     "MUST_SHOW_UNSHOWN"),
+    ("this patch adds film-wide HARD LOCATION_UNKNOWN (x); keep", "whole", None),
+    ("the beats of this patch no longer compile (ValueError); fix the op that broke them", "whole", None),
+    ("source text changed (words added ['x'], lost [])", "whole", None),
+    ("segment order changed", "whole", None),
+    ("B999: still RED after this patch: x", "whole", None),   # no beat of the film
+    ("something nobody wrote a parser for", "whole", None),
+])
+def test_error_target_of_every_gate_message(err, kind, ref):
+    ids = {"B001", "B002", "B003", "B001__mf_merge"}
+    assert pd.error_target(err, ids) == (kind, ref)
+
+
+def test_op_beats_reduces_derived_ids_to_their_base():
+    assert pd.op_beats({"op": "set", "beat_id": "B010__mf_split1"}) == {"B010"}
+    assert pd.op_beats({"op": "merge", "beat_ids": ["B001__mf_merge", "B003"]}) == {"B001", "B003"}
+    assert pd.op_beats({"op": "insert_bridge", "after": "B004", "fields": {}}) == {"B004"}
+    assert pd.op_beats({"op": "must_show", "index": 0, "plant_beat": "B002", "payoff_beat": "B040"}) == {"B002", "B040"}
+    assert pd.op_beats({"op": "prop", "prop_id": "P1"}) == set()
+
+
+# ------------------------------------------------------------------------------- 1. reduce on real gates (fixture)
+RED_TEXT = "Andre picks up the keys from the table."
+
+
+def _reduce(P, ops, findings=()):
+    bible = _load(P, "story_bible.json")
+    bible["world_rules"][FLAG] = True
+    return pd.reduce_answer(bible, _load(P, "beats.json"), ops, pd._segments(P), list(findings),
+                            fact_source=pd._fact_source(P))
+
+
+def test_reduce_keeps_the_good_ops_and_drops_the_failing_beats(tmp_path):
+    """b5 attempt 1 shape: good ops, an op that leaves a beat RED, an op error. Today all ops go."""
+    P, _, _ = _finished(tmp_path)
+    beats = _load(P, "beats.json")
+    quiet = [b["beat_id"] for b in beats if not b.get("dialogue")]
+    ops = [{"op": "set", "beat_id": beats[0]["beat_id"], "fields": {"subtext": "good one"}},
+           {"op": "set", "beat_id": quiet[1], "fields": {"action_summary": RED_TEXT}},
+           {"op": "prop", "prop_id": "PROP_NEW"},
+           {"op": "set", "beat_id": beats[-1]["beat_id"], "fields": {"subtext": "good two"}}]
+    red = _reduce(P, ops)
+    assert red["whole"] == [] and red["kept"] == [ops[0], ops[3]]
+    dropped = {i for d in red["dropped"] for i in d["ops"]}
+    assert dropped == {1, 2}
+    assert any("still RED" in e for d in red["dropped"] for e in d["errors"])
+    assert red["residual"] == [] and red["unfixed"] == []
+
+
+def test_reduce_rejects_whole_on_an_unattributable_error(tmp_path):
+    P, _, _ = _finished(tmp_path)
+    beats = _load(P, "beats.json")
+    spoken = next(b for b in beats if b.get("dialogue"))
+    ops = [{"op": "set", "beat_id": beats[0]["beat_id"], "fields": {"subtext": "good one"}},
+           {"op": "merge", "beat_ids": [beats[0]["beat_id"], beats[1]["beat_id"]]}]
+    red = _reduce(P, ops)
+    if red["whole"]:   # a merge across lines may break the source guard: the whole answer goes, as today
+        assert red["kept"] == []
+    red = _reduce(P, [{"op": "set", "beat_id": spoken["beat_id"], "fields": {"subtext": "ok"}}])
+    assert red["whole"] == [] and len(red["kept"]) == 1
+
+
+def test_reduce_keeps_a_must_show_item_covered(tmp_path):
+    """b5 attempt 2 shape: the hand came off the carrier and the item left with it (film-wide MUST_SHOW_UNSHOWN).
+    The ops on the item's carriers are dropped; the item stays covered; the other ops land."""
+    P, _, _ = _finished(tmp_path)
+    beats, bible = _load(P, "beats.json"), _load(P, "story_bible.json")
+    cover = rv._must_show_cover(copy.deepcopy(beats), copy.deepcopy(bible))
+    carriers = [c[0] for c in cover[0]["covers"]]
+    assert carriers, "fixture: must_show [0] is covered before the patch"
+    blank = {k: "Andre breathes slowly." for k in ("action_summary", "opening_state")}
+    blank.update({k: "" for k in ("subtext", "gaze") if any(b.get(k) for b in beats)})
+    good = next(b["beat_id"] for b in beats if b["beat_id"] not in carriers)
+    ops = [{"op": "set", "beat_id": bid, "fields": blank} for bid in carriers]
+    ops.append({"op": "set", "beat_id": good, "fields": {"subtext": "good one"}})
+    red = _reduce(P, ops)
+    assert red["whole"] == [] and red["kept"] == [ops[-1]], red
+    after = [dict(b, subtext="good one") if b["beat_id"] == good else b for b in beats]
+    assert rv._must_show_cover(after, bible)[0]["covers"]
+
+
+def test_reduce_lists_an_untouched_open_red_beat_as_unfixed(tmp_path):
+    """An answer that leaves an open RED_SHOT_OPEN beat alone: status quo, allowed and listed (the review raises the
+    finding again and it still blocks the verdict); the other ops land."""
+    P, _, _ = _finished(tmp_path)
+    beats = _load(P, "beats.json")
+    quiet = [b["beat_id"] for b in beats if not b.get("dialogue")]
+    src = P / "beats.json"
+    data = json.loads(src.read_text(encoding="utf-8"))
+    for b in data:
+        if b["beat_id"] == quiet[1]:
+            b["action_summary"] = RED_TEXT
+    src.write_text(json.dumps(data), encoding="utf-8")
+    f = {"class": "RED_SHOT_OPEN", "s": "S1", "beat_id": quiet[1], "key": f"code|RED_SHOT_OPEN|{quiet[1]}|"}
+    ops = [{"op": "set", "beat_id": beats[0]["beat_id"], "fields": {"subtext": "good one"}}]
+    red = _reduce(P, ops, [f])
+    assert red["whole"] == [] and red["kept"] == ops and red["unfixed"] == [quiet[1]]
+    assert red["residual"] and "still RED" in red["residual"][0]
+
+
+def test_merge_kept_new_ops_replace_the_kept_ops_of_their_beats():
+    kept = [{"op": "set", "beat_id": "B001", "fields": {"subtext": "a"}},
+            {"op": "set", "beat_id": "B002", "fields": {"subtext": "b"}},
+            {"op": "prop", "prop_id": "P1", "description": "x"}]
+    new = [{"op": "set", "beat_id": "B002__mf_split1", "fields": {"subtext": "c"}},
+           {"op": "prop", "prop_id": "P1", "description": "x"},
+           {"op": "set", "beat_id": "B005", "fields": {"subtext": "d"}}]
+    assert pd.merge_kept(kept, new) == [kept[0], kept[2], new[0], new[2]]
+
+
+# ------------------------------------------------------------------------------- 1. auto loop, flag on / off
+BAD_OPS = None
+
+
+def _flagged(call, flag):
+    def wrapped(prompt):
+        if "story bible for" in prompt:
+            bible = json.loads(call(prompt))
+            rules = bible.setdefault("world_rules", {})
+            rules.pop(FLAG, None)
+            if flag is not None:
+                rules[FLAG] = flag
+            return json.dumps(bible)
+        return call(prompt)
+    return wrapped
+
+
+def _bad_extra(P):
+    beats = _load(P, "beats.json")
+    quiet = [b["beat_id"] for b in beats if not b.get("dialogue")]
+    return [{"op": "set", "beat_id": quiet[-1], "fields": {"action_summary": RED_TEXT}},
+            {"op": "prop", "prop_id": "PROP_NEW"}]
+
+
+def _director(always_bad):
+    tries = []
+
+    def director(P, rnd, prompt):
+        tries.append(prompt)
+        ans = _director_fix(P, rnd, prompt)
+        if always_bad or len(tries) == 1:
+            ans["ops"] = ans["ops"] + _bad_extra(P)
+        return ans
+    return director, tries
+
+
+def test_auto_flag_on_keeps_the_good_ops_across_the_retry(tmp_path, no_fact_audit):
+    P, segs, man = _prepared(tmp_path)
+    director, tries = _director(always_bad=False)
+    code, info = pd.auto_run(P, _flagged(_fake_model(P, segs, man, director=director), True))
+    assert len(tries) == 2, info.get("summary")
+    assert "ops passed and are kept" in tries[1] and "still RED" in tries[1] and "ops[" in tries[1]
+    assert not pd.kept_path(P, 1).is_file()
+    final = json.loads(pd.director_answer(P, 1).read_text(encoding="utf-8"))
+    assert not any(op.get("op") == "prop" for op in final["ops"])
+    assert not any(op.get("fields", {}).get("action_summary") == RED_TEXT for op in final["ops"])
+    assert code in (pd.EXIT_PASS, pd.EXIT_WARN), info["summary"]
+
+
+def test_auto_flag_on_accepts_the_kept_subset_at_the_reject_cap(tmp_path, no_fact_audit):
+    P, segs, man = _prepared(tmp_path)
+    director, tries = _director(always_bad=True)
+    code, info = pd.auto_run(P, _flagged(_fake_model(P, segs, man, director=director), True))
+    st = _load(P, "preprod/director/auto_state.json")
+    assert len(tries) == pd.MAX_REJECTS and st["round"] == 1, info.get("summary")
+    part = st["partial"]["1"]
+    assert part["kept"] > 0 and part["dropped"] >= 2
+    final = json.loads(pd.director_answer(P, 1).read_text(encoding="utf-8"))
+    assert len(final["ops"]) == part["kept"]
+    assert not any(op.get("op") == "prop" for op in final["ops"])
+    assert "rejected 3 times" not in info["summary"]
+
+
+@pytest.mark.parametrize("flag", [None, False, "true", 1])
+def test_auto_flag_off_rejects_the_whole_answer_as_today(tmp_path, no_fact_audit, flag):
+    P, segs, man = _prepared(tmp_path)
+    director, tries = _director(always_bad=True)
+    code, info = pd.auto_run(P, _flagged(_fake_model(P, segs, man, director=director), flag))
+    st = _load(P, "preprod/director/auto_state.json")
+    assert code == pd.EXIT_BLOCKED and "rejected 3 times" in info["summary"]
+    assert "partial" not in st and st["round"] == 0
+    assert "ops passed and are kept" not in tries[1]
+    assert not pd.kept_path(P, 1).is_file()
+
+
+# ------------------------------------------------------------------------------- b5 bed (the real answers)
+def _b5_reduce(n):
+    from muse_studio.core import preprod_director as D
+    beats, bible = pp._read_json(B5 / "beats.json"), pp._read_json(B5 / "story_bible.json")
+    bible["world_rules"][FLAG] = True
+    findings = D.open_findings(B5)
+    ops = json.loads((B5 / f"preprod/answers/director_patch_r01.rejected{n}.json").read_text(encoding="utf-8"))["ops"]
+    red = D.reduce_answer(bible, beats, ops, D._segments(B5), findings, fact_source=D._fact_source(B5),
+                          cinematic_cutaways=True)
+    return beats, bible, ops, red
+
+
+@pytest.mark.skipif(not (B5 / "preprod/answers/director_patch_r01.rejected1.json").is_file(), reason="b5 bed absent")
+@pytest.mark.parametrize("n", [1, 2, 3])
+def test_b5_answers_keep_their_good_ops(n):
+    beats, bible, ops, red = _b5_reduce(n)
+    assert red["whole"] == [], red["whole"]
+    assert len(red["kept"]) >= len(ops) // 2, (len(red["kept"]), red["dropped"])
+    dropped_beats = {b for d in red["dropped"] for i in d["ops"] for b in pd.op_beats(ops[i])}
+    assert "B002" in dropped_beats   # every b5 attempt failed on the county notice carrier
+    # what lands keeps must_show [0] covered (b5 attempt 2 lost it)
+    nb, nbeats, _, errs = pd.apply_ops(bible, beats, red["kept"], pd._segments(B5), fact_source=pd._fact_source(B5))
+    assert errs == []
+    assert rv._must_show_cover(nbeats, nb)[0]["covers"]
