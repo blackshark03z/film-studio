@@ -271,12 +271,15 @@ def test_old_small_face_hold_is_never_promoted_to_pass():
 # ---- rule 5: PASS set within old PASS + {old REJECT with clean quality evidence} ---------------------------------------
 def test_pass_set_is_a_subset_by_construction():
     """Seeded random takes (quality and low-quality frames drawn from separate similarity levels): every new PASS is
-    an old PASS, or an old REJECT whose quality samples (>= 3) are clean under the old median and run rules."""
+    an old PASS, or an old REJECT whose quality samples (>= 3) are clean under the old median and run rules. A third
+    of the takes mark the lead ``lead_face_required: false`` (advisory): there a new NOT_APPLICABLE counts as passed
+    too and needs an old pass-like verdict (replay s3 S027)."""
     import random
     rng = random.Random(20261130)
     spec = {"ok": {}, "blur": dict(sharp=5.0), "small": dict(hr=0.10), "yaw": dict(yaw=0.8),
             "lowscore": dict(score=0.7), "tiny": dict(hr=0.05)}
-    seen = {"old_pass": 0, "moved": 0, "held": 0, "reject_kept": 0}
+    seen = {"old_pass": 0, "moved": 0, "held": 0, "reject_kept": 0, "adv_old_reject": 0}
+    passlike = ("PASS", "NOT_APPLICABLE")
     for _ in range(400):
         n = rng.randint(3, 14)
         good, bad = rng.choice([0.38, 0.47, 0.55, 0.7]), rng.choice([0.25, 0.4, 0.6])
@@ -290,17 +293,19 @@ def test_pass_set_is_a_subset_by_construction():
         def faces_fn(fr, kmap=kmap):
             return [] if fr[1] is None else [face(fr[1], **spec[kmap[fr[0]]])]
         kw = dict(frames_fn=lambda c, st, frs=frs: frs, faces_fn=faces_fn, refs={"CHAR_A": [ANCHOR]}, needed_s=needed)
-        old = fi.run_gate(Path("f"), {"lead": "CHAR_A"}, **kw)
-        new = fi.run_gate(Path("f"), on_ctx(), **kw)
-        if new["status"] != "PASS":
+        adv = {"advisory": ["CHAR_A"]} if rng.random() < 0.33 else {}
+        old = fi.run_gate(Path("f"), {"lead": "CHAR_A", **adv}, **kw)
+        new = fi.run_gate(Path("f"), on_ctx(**adv), **kw)
+        seen["adv_old_reject"] += bool(adv) and old["status"] == "REJECT"
+        if new["status"] not in passlike:
             seen["held" if new["status"] == "IDENTITY_INCONCLUSIVE" else "reject_kept"] += 1
             continue
-        if old["status"] == "PASS":
+        if old["status"] in passlike:
             seen["old_pass"] += 1
             continue
         seen["moved"] += 1
         ch = new["characters"]["CHAR_A"]
-        assert old["status"] == "REJECT", (sims, kinds, old["status"])
+        assert old["status"] == "REJECT" and ch["status"] == "PASS", (sims, kinds, old["status"], ch["status"])
         assert ch["quality_samples"] >= fi.QUALITY_MIN_SAMPLES and ch["quality_median"] >= fi.FACE_ID_MIN
         q = [(t, x, None) for (t, (_, x)), k in zip(frs, kinds) if x is not None and k == "ok"]
         # the old rules on the full sequence with every low NON-quality sample removed must not reject
@@ -359,6 +364,26 @@ def test_absent_second_character_keeps_the_old_not_run_handling(legacy):
     base = legacy.judge_take(tracks, needed_s=None, lead="CHAR_A")
     new = fi.judge_take(tracks, needed_s=None, lead="CHAR_A", identity_v1=True, quality=quality)
     assert base["status"] == new["status"] == "PASS" and new["characters"]["CHAR_B"]["status"] == "NOT_RUN"
+
+
+@pytest.mark.parametrize("g4", [False, True])
+def test_old_advisory_large_face_reject_is_never_lifted(legacy, g4):
+    """G-ID replay s3 S027: lead_face_required false, 3 large wrong-face frames (old: advisory REJECT), none a quality
+    sample -> identity_v1 is too_few_quality_samples; it must be held, not downgraded to ADVISORY and passed."""
+    ts = [0.25 + 0.5 * i for i in range(20)]
+    lead_s = {5.75: 0.05, 7.75: -0.16, 9.25: 0.04}
+    lead_h = {5.75: 0.054, 7.75: 0.3355, 9.25: 0.3988}
+    tracks = {"CHAR_A": [(t, lead_s.get(t), None) for t in ts],
+              "CHAR_B": [(t, 0.6, None) for t in ts]}
+    heights = {"CHAR_A": [[t, lead_h.get(t)] for t in ts], "CHAR_B": [[t, 0.2] for t in ts]}
+    quality = {"CHAR_A": [[t, 0.5, lead_h[t], 50.0, 0.0, 0] for t in lead_s],          # detector score too low
+               "CHAR_B": [[t, 0.9, 0.2, 50.0, 0.0, 0] for t in ts]}
+    kw = dict(needed_s=None, lead="CHAR_A", heights=heights, advisory=["CHAR_A"], gap_g4_v1=g4)
+    base = legacy.judge_take(tracks, **kw)
+    new = fi.judge_take(tracks, identity_v1=True, quality=quality, **kw)
+    assert base["status"] == "REJECT"
+    assert new["status"] == "IDENTITY_INCONCLUSIVE", new["characters"]["CHAR_A"]
+    assert new["characters"]["CHAR_A"]["reason"] == "old_advisory_large_face_off_identity"
 
 
 def test_own_keyframe_under_another_path_and_multi_step_chains_are_excluded(tmp_path):

@@ -360,6 +360,7 @@ def judge_take(tracks: dict[str, list[Sample]], *, needed_s: float | None = None
                                  min_sim=FACE_ID_MIN if lead is None or cid == lead else OTHER_ID_MIN,
                                  heights=(heights or {}).get(cid), kf_anchor_cos=(kf_cos or {}).get(cid))
            for cid, s in tracks.items()}
+    old_per = per   # identity_v1: the old gate's per-track verdicts (G4's when both are on), for the advisory floor
     if identity_v1 is True:
         per = {cid: judge_identity_track(s, (quality or {}).get(cid), needed_s=needed_s, from_s=from_s,
                                          min_sim=FACE_ID_MIN if lead is None or cid == lead else OTHER_ID_MIN,
@@ -367,11 +368,13 @@ def judge_take(tracks: dict[str, list[Sample]], *, needed_s: float | None = None
                                          kf_anchor_cos=(kf_cos or {}).get(cid))
                for cid, s in tracks.items()}
         if gap_g4_v1 is True:   # both ON: the G4 verdict is the old verdict; identity_v1 never lifts it to PASS
+            old_per = dict(old_per)
             for cid, s in tracks.items():
                 g4 = judge_profile_track(s, needed_s=needed_s, from_s=from_s,
                                          min_sim=FACE_ID_MIN if lead is None or cid == lead else OTHER_ID_MIN,
                                          heights=(heights or {}).get(cid), kf_anchor_cos=(kf_cos or {}).get(cid),
                                          profiles=(profiles or {}).get(cid, []))
+                old_per[cid] = g4
                 r = per[cid]
                 r["g4_status"] = g4["status"]
                 if r["status"] == PASS and g4["status"] == REJECT:
@@ -399,7 +402,22 @@ def judge_take(tracks: dict[str, list[Sample]], *, needed_s: float | None = None
             continue
         run = _large_off_identity_run(r, from_s, needed_s)
         hr = _drift_face_hr(r, from_s, needed_s) if r["status"] == REJECT else None
-        if run is not None or (r["status"] == REJECT and (hr is None or hr >= SMALL_FACE_HR)):
+        hit = run is not None or (r["status"] == REJECT and (hr is None or hr >= SMALL_FACE_HR))
+        o = old_per.get(cid) if identity_v1 is True else None
+        if not hit and o is not None and o["status"] not in (PASS, UNVERIFIED_PROFILE):
+            # identity_v1 never lifts the old advisory REJECT (a judgeable wrong face) to ADVISORY: a new REJECT stays
+            # REJECT on the old evidence, any other new outcome is held (IDENTITY_INCONCLUSIVE), never counted as passed
+            orun = _large_off_identity_run(o, from_s, needed_s)
+            ohr = _drift_face_hr(o, from_s, needed_s) if o["status"] == REJECT else None
+            if orun is not None or (o["status"] == REJECT and (ohr is None or ohr >= SMALL_FACE_HR)):
+                r["old_advisory_reject"] = "LARGE_FACE_OFF_IDENTITY"
+                if r["status"] != REJECT:
+                    r["judged_status"], r["status"] = r["status"], IDENTITY_INCONCLUSIVE
+                    r["reason"] = "old_advisory_large_face_off_identity"
+                    r.pop("suggested_trim_out_s", None)
+                    continue
+                hit, run, hr = True, orun, ohr
+        if hit:
             r["advisory_reject"] = "LARGE_FACE_OFF_IDENTITY"   # a judgeable wrong face: still a REJECT
             if run is not None:
                 r["large_face_run_s"], r["large_face_run_hr"] = run
