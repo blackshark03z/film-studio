@@ -71,7 +71,9 @@ Updated: 2026-11-30, P+S+D merged; slice measured 38.4 wall min/film min (redo 1
 - MERGED 2026-11-30: R0 guards + R2 expected-text (c6460e04; S053 WER 0.57 -> 0.0; old manifests identical;
   doc `WP_R0_R2_GUARDS_EXPECTED_TEXT.md`); SO4 send pacing (9e56c6fd; flags AFP_PACING_COOLDOWN_V1 / _UPLOAD_POLL_V1
   (off|shadow|1) / _REPROBE_V1, all OFF; astra r1 9 findings fixed; doc `WP_SO4_SEND_PACING.md`, P-COOL recipe there).
-- RUNNING (own worktrees; resumed after the 5-h limit): SO1 in-run hand-offs (wp-so1-handoff, Opus), R1 readable
+- SO1 DONE on claude/wp-so1-handoff-936a0e tip 49b9e5b6 (43 so1 tests pass; merges clean): HOLD merge until astra r2,
+  which stopped on Codex credits-out (Owner: switch the Codex account). Leads: WP_SO1_INRUN_HANDOFF.md section 5.
+- RUNNING (own worktree; resumed after the 5-h limit): R1 readable
   insert as post asset (wp-r1-insert; merge after R2, Muse I2V on a Codex still waits for P-IMG).
 - Next: merge SO1, R1 as they report; G-JUDGE/G-ID replays -> SO2/SO3; P-COOL + upload poll in shadow on the next real
   batch. After SO1 merge: swap lane_autopilot._stale_probe to LaneRunner.reprobe_many and _default_free_check to
