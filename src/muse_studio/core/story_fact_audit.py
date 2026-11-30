@@ -24,6 +24,8 @@ import re
 from pathlib import Path
 from typing import Any, Iterable
 
+from studio_face import readable_insert as _ri
+
 STORY_FACT_AUDIT_VERSION = "2026-11-27.1"
 
 SPOKEN_MODES = {"NATIVE_DIALOGUE", "DIALOGUE", "LIPSYNC", "HYBRID_VO"}
@@ -213,9 +215,14 @@ def shot_carriers(
     rendered_card_texts: dict[str, str] | None = None,
     trimmed_durations: dict[str, float] | None = None,
     rendered_shot_ids: set[str] | None = None,
+    planned_inserts: bool = False,
+    rendered_insert_texts: dict[str, str] | None = None,
 ) -> list[tuple[str, str]]:
     """``[(field, text)]`` the audience hears or reads in this shot. ``rendered_shot_ids`` (the master lock's
-    shot_timeline): a shot that is not in the master carries nothing."""
+    shot_timeline): a shot that is not in the master carries nothing.
+    ``planned_inserts`` / ``rendered_insert_texts`` (``world_rules.readable_insert_v1``, default off): the readable
+    insert carrier. Before a master exists a valid ``readable_insert`` whose window can be read counts (planned); once
+    the lock is read only its ``insert_log`` counts (kept)."""
     if rendered_shot_ids is not None and str(shot.get("shot_id") or "") not in rendered_shot_ids:
         return []
     mode = str(shot.get("audio_mode") or "").upper()
@@ -229,6 +236,9 @@ def shot_carriers(
         locked_txt = rendered_card_texts.get(sid, "")
         if locked_txt.strip():
             out.append(("scene_card_overlay", locked_txt))
+        kept_insert = (rendered_insert_texts or {}).get(sid, "")
+        if kept_insert.strip():
+            out.append((_ri.FIELD, kept_insert))
         return out
     raw_dur = (
         trimmed_durations[sid]
@@ -247,6 +257,15 @@ def shot_carriers(
             card_visible = False
     if card_visible:
         out += [(f, str(shot[f])) for f in TEXT_FIELDS if isinstance(shot.get(f), str) and shot[f].strip()]
+    if planned_inserts:
+        # the shorter of the planned duration and an (older) QC trim: a stale longer trim never widens the window
+        plan_dur = shot.get("target_trim_duration_s") if shot.get("target_trim_duration_s") is not None             else shot.get("duration_s")
+        durs = [float(d) for d in (plan_dur, (trimmed_durations or {}).get(sid))
+                if isinstance(d, (int, float)) and not isinstance(d, bool)]
+        has_plan = isinstance(plan_dur, (int, float)) and not isinstance(plan_dur, bool)   # a trim alone: no credit
+        planned = _ri.planned_text(shot, min(durs)) if has_plan else None
+        if planned:
+            out.append((_ri.FIELD, planned))
     return out
 
 
@@ -326,13 +345,16 @@ def audit(
     rendered_card_texts: dict[str, str] | None = None,
     trimmed_durations: dict[str, float] | None = None,
     rendered_shot_ids: set[str] | None = None,
+    planned_inserts: bool = False,
+    rendered_insert_texts: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     chars = chars or []
     carriers = [
         (s.get("shot_id"), f, t)
         for s in shots
         for f, t in shot_carriers(s, rendered_card_texts=rendered_card_texts, trimmed_durations=trimmed_durations,
-                                  rendered_shot_ids=rendered_shot_ids)
+                                  rendered_shot_ids=rendered_shot_ids, planned_inserts=planned_inserts,
+                                  rendered_insert_texts=rendered_insert_texts)
     ]
     facts: list[dict[str, Any]] = []
     sources = [(s.get("shot_id"), str(s.get("narration") or ""), s) for s in shots if s.get("narration")]
@@ -350,7 +372,9 @@ def audit(
             waived = next((r for k, r in waivers.items() if _waiver_matches(f, k)), None)
             status = "CARRIED" if hits else ("WAIVED" if waived else "MISSING_CARRIER")
             row = {"shot_id": sid, **({"srt_cue": shot["_cue"]} if "_cue" in shot else {}), **f, "status": status,
-                   "severity": "HIGH" if f["kind"] in HIGH_KINDS else "MEDIUM", "carriers": hits[:5]}
+                   "severity": "HIGH" if f["kind"] in HIGH_KINDS else "MEDIUM",
+                   # the readability gate judges every carrier once an insert is among them (never just the first five)
+                   "carriers": hits if any(h["field"] == _ri.FIELD for h in hits) else hits[:5]}
             if status == "WAIVED":
                 row["waiver"] = waived
             facts.append(row)
@@ -397,8 +421,47 @@ def protected_srt_paths(project: Path, srt_path: Path | None = None) -> list[Pat
     return found
 
 
-def _resolve_lock_cards(project: Path, master_path: Path | None = None) -> tuple[dict[str, str] | None, str | None]:
-    """Return ``(rendered_cards_or_None, lock_error_or_None)``.
+def parse_insert_log(lock_doc: Any) -> tuple[dict[str, dict[str, Any]], str | None]:
+    """Strict read of a lock's ``insert_log`` (readable_insert_v1): ``({shot_id: entry}, None)`` or ``({}, reason)``.
+    Every entry must be complete and inside its own clip (0 <= t0 < t1 <= clip_dur_s, a sha256 of the asset) AND inside
+    that shot's row of the lock's ``shot_timeline`` (what was delivered); one bad entry rejects the whole log, so no
+    partial credit survives a lock error."""
+    log = lock_doc.get("insert_log", []) if isinstance(lock_doc, dict) else None
+    if not isinstance(log, list):
+        return {}, "an invalid insert_log"
+    out: dict[str, dict[str, Any]] = {}
+
+    def num(v: Any) -> float | None:
+        # the range test first excludes NaN, infinities and integers too large for float()
+        return float(v) if isinstance(v, (int, float)) and not isinstance(v, bool) and -1e9 < v < 1e9 else None
+
+    rows = lock_doc.get("shot_timeline")
+    delivered: dict[str, float] = {}
+    for row in rows if isinstance(rows, list) else []:
+        if isinstance(row, dict) and isinstance(row.get("shot_id"), str) and num(row.get("duration_s")) is not None:
+            delivered[row["shot_id"].strip()] = float(row["duration_s"])
+
+    for x in log:
+        if not isinstance(x, dict):
+            return {}, "a non-object insert_log entry"
+        sid, txt = x.get("shot_id"), x.get("text")
+        t0, t1, cd = num(x.get("t0_s")), num(x.get("t1_s")), num(x.get("clip_dur_s"))
+        sha = x.get("asset_sha256")
+        if (not isinstance(sid, str) or not sid.strip() or not isinstance(txt, str) or not txt.strip()
+                or t0 is None or t1 is None or cd is None or not 0 <= t0 < t1 <= cd + 1e-3
+                or not isinstance(sha, str) or not re.fullmatch(r"[0-9a-fA-F]{64}", sha)
+                or sid.strip() in out):
+            return {}, "a malformed insert_log entry"
+        if sid.strip() not in delivered or t1 > delivered[sid.strip()] + 0.05:      # one frame of probe rounding
+            return {}, "an insert_log entry outside its shot in shot_timeline"
+        out[sid.strip()] = x
+    return out, None
+
+
+def _resolve_lock_cards(project: Path, master_path: Path | None = None,
+                        inserts_out: dict[str, dict[str, Any]] | None = None) -> tuple[dict[str, str] | None, str | None]:
+    """Return ``(rendered_cards_or_None, lock_error_or_None)``. ``inserts_out`` (readable_insert_v1 only): filled with
+    the lock's validated ``insert_log`` entries (shot id -> entry); a malformed log is a lock error, nothing is credited.
     When no master lock exists in the project and ``master_path`` is None, returns ``(None, None)`` (pre-assembly).
     When a lock exists (or ``master_path`` was supplied) and is unreadable/invalid/ambiguous, returns ``({}, err)`` so
     manifest cards are never falsely credited against an unverified master."""
@@ -414,9 +477,14 @@ def _resolve_lock_cards(project: Path, master_path: Path | None = None) -> tuple
         mp = None
         found = sorted(p for p in project.rglob("master_lock.json") if p.is_file()) if project.is_dir() else []
         if not found:
+            if inserts_out is not None and any((project / "MASTER_OUTPUT").glob("*.mp4")):
+                return {}, "FileNotFoundError: a master mp4 exists but there is no master_lock.json"
             return None, None
         if len(found) == 1:
             locks = found
+            home = project / "MASTER_OUTPUT"
+            if inserts_out is not None and any(home.glob("*.mp4")) and found[0].parent != home:
+                return {}, "FileNotFoundError: a master mp4 in MASTER_OUTPUT has no master_lock.json next to it"
         else:
             rels = [str(p.relative_to(project)) for p in found]
             return {}, f"AmbiguousMasterLock: multiple master_lock.json files in project ({rels}); pass --master"
@@ -465,6 +533,17 @@ def _resolve_lock_cards(project: Path, master_path: Path | None = None) -> tuple
             if not isinstance(txt_val, str) or not txt_val.strip():
                 return {}, f"ValueError: {target_lock} has a blank or non-string card text in super_log"
             cards[sid_val.strip()] = txt_val
+    if inserts_out is not None:
+        entries, why = parse_insert_log(lock_doc)
+        if why:
+            return {}, f"ValueError: {target_lock} has {why}"
+        if entries and mp is None:
+            # insert credit needs the very mp4 the lock describes: verify it like an explicit --master
+            name = lock_doc.get("master_mp4")
+            if not isinstance(name, str) or not name or Path(name).name != name:
+                return {}, f"ValueError: {target_lock} names no master mp4 for its insert_log"
+            return _resolve_lock_cards(project, target_lock.parent / name, inserts_out=inserts_out)
+        inserts_out.update(entries)
     return cards, None
 
 
@@ -505,7 +584,11 @@ def audit_project(project: Path, srt_path: Path | None = None, master_path: Path
             pass
     excerpt_span = (min(starts), max(ends)) if (starts and ends and max(ends) > min(starts)) else None
     srt_path, use_span = resolve_source_srt(project, srt_path)
-    rendered_cards, lock_error = (None, None) if plan_only else _resolve_lock_cards(project, master_path)
+    insert_on = _ri.enabled(bible)   # readable_insert_v1 (default OFF): the insert carrier is read only when ON
+    kept_entries: dict[str, dict[str, Any]] | None = {} if insert_on else None
+    rendered_cards, lock_error = ((None, None) if plan_only
+                                  else _resolve_lock_cards(project, master_path, inserts_out=kept_entries))
+    kept_inserts = {k: str(v["text"]) for k, v in kept_entries.items()} if kept_entries is not None else None
     trimmed_durs: dict[str, float] = {}
     qc_p = project / "qc_audit_report.json"
     if qc_p.is_file():
@@ -536,7 +619,8 @@ def audit_project(project: Path, srt_path: Path | None = None, master_path: Path
         srt_error = "FileNotFoundError: no source_srt_path in story_bible.json and no final/*.srt found"
     rendered_ids = _lock_shot_ids(Path(master_path)) if (master_path is not None and not lock_error) else None
     res = audit(shots, chars, cues, rendered_card_texts=rendered_cards, trimmed_durations=trimmed_durs or None,
-                rendered_shot_ids=rendered_ids)
+                rendered_shot_ids=rendered_ids, planned_inserts=insert_on,
+                rendered_insert_texts=kept_inserts if insert_on else None)
     res["source_srt"] = str(srt_path) if srt_path else None
     if use_span and excerpt_span is not None:
         res["source_span_s"] = [round(excerpt_span[0], 3), round(excerpt_span[1], 3)]

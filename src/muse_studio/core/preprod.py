@@ -31,6 +31,7 @@ from typing import Any, Callable, Dict, List, Mapping, Optional, Tuple
 
 try:
     from . import dialogue_budget
+    from . import spoken_line as _spoken_line
     from .srt_diarizer import parse_srt
     from .srt_normalizer import SRTNormalizer
     from .screenplay_compiler import ScreenplayCompiler, StoryBibleError
@@ -46,6 +47,7 @@ try:
     from .director_pass import TIGHTNESS as _TIGHTNESS, size_class, tightness as _tightness, _TIME_CUE
 except ImportError:  # pragma: no cover - legacy flat import path
     from core import dialogue_budget
+    from core import spoken_line as _spoken_line
     from core.srt_diarizer import parse_srt
     from core.srt_normalizer import SRTNormalizer
     from core.screenplay_compiler import ScreenplayCompiler, StoryBibleError
@@ -1873,6 +1875,9 @@ def merge_answers(project_dir: Path, man: Dict[str, Any], segments: List[Dict[st
             for n, line in enumerate(lines):
                 beat = dict(base)
                 beat["dialogue"] = line
+                clean_line = _spoken_line.clean_spoken_line(line)   # WP R2: the words QC scores, apart from a direction
+                if clean_line:
+                    beat["spoken_line"], beat["spoken_line_src"] = clean_line, _spoken_line.source_key(line)
                 if n > 0:
                     if (bible.get("world_rules") or {}).get("craft_s2_v1") is True and "scene_turn" in beat:
                         beat["scene_turn"] = False   # splitting a line must not multiply its authored turn

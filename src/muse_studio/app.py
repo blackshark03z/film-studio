@@ -538,6 +538,7 @@ async def merge_videos(project_id: str):
             clip_paths_by_shot=clip_map,
             output_mp4=output_merged,
             story_bible=bible,
+            project_dir=p_dir,   # readable_insert_v1: the output is outside the project, its inserts are not
         )
         return {
             "success": True,

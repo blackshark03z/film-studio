@@ -72,6 +72,8 @@ except ImportError:  # pragma: no cover - legacy flat import path
     from core import gap_g1 as _g1
     from core import muse_io_budget as _mio
 
+from studio_face import readable_insert as _ri
+
 FLAG = "model_first_preprod_v1"
 # Directing flags `finish` writes into world_rules when FLAG is on (the set farmer25_s3 ran with, minus the provider
 # choice muse_request_10s). Only an absent key is written: an explicit false stays false.
@@ -256,7 +258,7 @@ def _sigs(found: Sequence[Mapping[str, Any]]) -> List[str]:
 
 
 def _caption_guard(before: Sequence[Mapping[str, Any]], after: Sequence[Mapping[str, Any]],
-                   segments: Sequence[Mapping[str, Any]]) -> List[str]:
+                   segments: Sequence[Mapping[str, Any]], inserts_on: bool = False) -> List[str]:
     """A caption (scene_card_overlay) only restates the source: every money / deadline / number / stake / name fact in
     a new or changed caption must be stated by some source segment of the film."""
     old = {b.get("beat_id"): str(b.get("scene_card_overlay") or "") for b in before}
@@ -269,13 +271,21 @@ def _caption_guard(before: Sequence[Mapping[str, Any]], after: Sequence[Mapping[
             by_ch.setdefault(str(sg.get("chapter_id") or ""), []).append(str(sg["text"]))
     source += [" ".join(v) for v in by_ch.values()]
     errs: List[str] = []
+    old_ins = {b.get("beat_id"): (b.get(_ri.FIELD) or {}).get("text") if isinstance(b.get(_ri.FIELD), Mapping) else None
+               for b in before}
     for b in after:
         cap = str(b.get("scene_card_overlay") or "")
-        if not cap or old.get(b.get("beat_id")) == cap:
-            continue
-        for f in _sfa.extract_facts(cap):
-            if not any(_sfa._carries(f, t) for t in source):
-                errs.append(f"{b.get('beat_id')}: caption fact {f['kind']} '{f['text']}' is not in the source text")
+        if cap and old.get(b.get("beat_id")) != cap:
+            for f in _sfa.extract_facts(cap):
+                if not any(_sfa._carries(f, t) for t in source):
+                    errs.append(f"{b.get('beat_id')}: caption fact {f['kind']} '{f['text']}' is not in the source text")
+        # readable_insert_v1: the text of a planned insert restates the source too (same rule as a caption)
+        ins = b.get(_ri.FIELD) if inserts_on else None
+        ins_txt = str(ins.get("text") or "") if isinstance(ins, Mapping) else ""
+        if ins_txt and old_ins.get(b.get("beat_id")) != ins_txt:
+            for f in _sfa.extract_facts(ins_txt):
+                if not any(_sfa._carries(f, t) for t in source):
+                    errs.append(f"{b.get('beat_id')}: insert fact {f['kind']} '{f['text']}' is not in the source text")
     return errs
 
 
@@ -286,7 +296,8 @@ def _craft_on(bible: Optional[Mapping[str, Any]]) -> bool:
 
 def patch_fields(bible: Optional[Mapping[str, Any]]) -> Tuple[str, ...]:
     """The beat fields a patch may set for this film (``CRAFT_FIELDS`` join only with craft_s2_v1 on)."""
-    return BEAT_FIELDS + CRAFT_FIELDS if _craft_on(bible) else BEAT_FIELDS
+    fields = BEAT_FIELDS + CRAFT_FIELDS if _craft_on(bible) else BEAT_FIELDS
+    return fields + (_ri.FIELD,) if _ri.enabled(bible) else fields   # readable_insert_v1: one more settable field
 
 
 def _whitelist_guard(before: Sequence[Mapping[str, Any]], after: Sequence[Mapping[str, Any]],
@@ -432,7 +443,19 @@ def _carried(beats: Sequence[Mapping[str, Any]], bible: Mapping[str, Any]) -> Tu
         facts[b.get("beat_id")] = [f for f in _sfa.extract_facts(str(b["narration"]), on_screen_words=on)
                                    if not any(_sfa._waiver_matches(f, k) for k in waivers)]
     texts = [str(b.get(k)) for b in beats for k in ("scene_card_overlay", "dialogue") if b.get(k)]
+    if _ri.enabled(bible):      # readable_insert_v1: a planned page carries its facts like a caption
+        texts += [t for t in (_page_text(b) for b in beats) if t]
     return facts, texts
+
+
+def _page_text(b: Mapping[str, Any]) -> Optional[str]:
+    """The beat's planned page when it can be read inside its host: the beat's own trim / duration when it sets one,
+    else the longest take. The compiled plan is judged again on the real duration by the ``plan_only`` audit."""
+    for key in ("target_trim_duration_s", "duration_s"):
+        v = b.get(key)
+        if isinstance(v, (int, float)) and not isinstance(v, bool):
+            return _ri.planned_text(b, v)
+    return _ri.planned_text(b, _ri.HOST_MAX_S)
 
 
 def carrier_gate(before: Sequence[Mapping[str, Any]], after: Sequence[Mapping[str, Any]], bible: Mapping[str, Any],
@@ -454,9 +477,10 @@ def carrier_gate(before: Sequence[Mapping[str, Any]], after: Sequence[Mapping[st
     told = {e.split(":")[0] for e in errs}
     for b in before:
         cap = str(b.get("scene_card_overlay") or "")
-        if not cap or str(b.get("beat_id")) in told:
+        page = (_page_text(b) or "") if _ri.enabled(bible) else ""   # a page holds its facts like a caption does
+        if not (cap or page) or str(b.get("beat_id")) in told:
             continue
-        lost = [f for f in _sfa.extract_facts(cap) if f["kind"] in _sfa.HIGH_KINDS
+        lost = [f for held in (cap, page) if held for f in _sfa.extract_facts(held) if f["kind"] in _sfa.HIGH_KINDS
                 and not any(_sfa._carries(f, t) for t in t1)]
         if lost:
             errs.append(f"{b.get('beat_id')}: this patch drops a story fact its caption carried before: "
@@ -619,6 +643,11 @@ def _field_value(key: str, value: Any, bible: Mapping[str, Any]) -> Any:
         if not text or len(text) > CAPTION_MAX:
             raise PatchError(f"scene_card_overlay must be one line of at most {CAPTION_MAX} characters")
         return text
+    if key == _ri.FIELD and _ri.enabled(bible):
+        try:
+            return _ri.normalise(value)
+        except ValueError as exc:
+            raise PatchError(str(exc))
     if key == "scene_turn" and _craft_on(bible):
         if not isinstance(value, bool):
             raise PatchError("scene_turn must be true or false")
@@ -729,6 +758,10 @@ def _op_merge(beats: List[Dict[str, Any]], op: Mapping[str, Any], bible: Mapping
         if k in first:
             m[k] = copy.deepcopy(first[k])
     _strip_shape(m)
+    if _ri.enabled(bible):      # the page stays on the head; a later member's at_s no longer fits
+        m.pop(_ri.FIELD, None)
+        if first.get(_ri.FIELD) is not None:
+            m[_ri.FIELD] = copy.deepcopy(first[_ri.FIELD])
     segs: List[str] = []
     for b in group:
         segs.extend(s for s in b.get("segment_ids") or [] if s not in segs)
@@ -786,6 +819,8 @@ def _op_split(beats: List[Dict[str, Any]], op: Mapping[str, Any], bible: Mapping
         _strip_shape(nb)
         for k in TEXT_FIELDS:
             nb.pop(k, None)
+        if n > 1 and _ri.enabled(bible):
+            nb.pop(_ri.FIELD, None)     # one page, one host: the later parts do not repeat it
         dlg: List[str] = []
         nar: List[str] = []
         snd: List[str] = []
@@ -1089,7 +1124,7 @@ def apply_ops(bible: Dict[str, Any], beats: List[Dict[str, Any]], ops: Sequence[
     op_failed = bool(errs)
     guards = (source_guard(beats, nbeats, segments)
               + _whitelist_guard(beats, nbeats, bible, _a1.BEAT_KEYS if _a1.enabled(nb) else ())
-              + _caption_guard(beats, nbeats, fact_source if fact_source is not None else segments))
+              + _caption_guard(beats, nbeats, fact_source if fact_source is not None else segments, _ri.enabled(nb)))
     errs.extend(f"{g} (judged on the ops that applied)" if op_failed else g for g in guards)
     if partial is not None:
         partial.update({"bible": nb, "beats": nbeats, "op_failed": op_failed})
@@ -1409,6 +1444,13 @@ def write_director_task(project_dir: Path, rnd: int, findings: Sequence[Mapping[
     if (bible.get("world_rules") or {}).get("craft_s2_v1") is True:
         lines += ["", "craft_s2_v1: prop ops may set `description`; include a physical size word or dimension "
                   "(palm-sized, A4-sheet, 20 cm). Correct scale in the description, preserving the prop's identity."]
+    if _ri.enabled(bible):
+        lines += ["", "readable_insert_v1: a letter, sign or document the audience must READ is never asked of the video "
+                  "model (it invents the text). Set `readable_insert` on the beat that shows it: an object "
+                  "{\"text\": the page's words as the source states them (at most " + str(_ri.TEXT_MAX) + " characters), "
+                  "\"hold_s\": seconds on screen (optional), \"at_s\": seconds into the shot (optional)}. The master cuts "
+                  "a drawn full-frame still in over this beat; the shot itself is staged without any readable page. The "
+                  "text may only restate facts the source states, and it is never a subtitle."]
     path = director_task(project_dir, rnd)
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text("\n".join(lines) + "\n", encoding="utf-8")

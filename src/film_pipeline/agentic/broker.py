@@ -57,6 +57,7 @@ from film_pipeline.production.halt import (OWNER, _BY_RE, halt_file_lock, read_o
 
 SCHEMA_VERSION = 5
 DB_FILENAME = "lease_pool.sqlite3"
+_PROFILE_FROM_ENV = object()   # WP SO4: "read AFP_PACING_PROFILE" (flag off: None)
 UNCERTAIN = "QUARANTINED_PENDING_RECONCILE"
 _HELD = ("ACTIVE", UNCERTAIN)
 RECONCILE_ACTIONS = ("RECONCILE_RESULT", "RECONCILE_LATE_RESULT", "RECONCILE_LATE_FAILED",
@@ -262,12 +263,20 @@ class Broker:
         machine_caps: dict[str, Any] | None = None,
         provider_caps: dict[str, dict[str, Any]] | None = None,
         require_owner: bool = True,
+        cooldown_profile: Any = _PROFILE_FROM_ENV,
     ) -> None:
         self.require_owner = require_owner   # False only for a private rehearsal pool (no real account)
         # Test-root guard (M3 step 5): an explicit `db_path` (CLI `--db`) is validated like the default.
         self.db_path = require_test_owned(Path(db_path) if db_path is not None else default_db_path())
         self.min_reserve_credits = float(min_reserve_credits)
         self.cooldown_s = float(cooldown_s)
+        # WP SO4: a per provider/account cooldown (None = the one global value, today's behaviour). Read here so every
+        # constructor of the machine broker (broker_api, machine_pool, cli) resolves it the same way; a pool with a zero
+        # global cooldown (a rehearsal) never gets one.
+        if cooldown_profile is _PROFILE_FROM_ENV:
+            from film_pipeline.agentic.send_pacing import load_profile
+            cooldown_profile = load_profile()
+        self.cooldown_profile = cooldown_profile if self.cooldown_s > 0 else None
         self.honor_halt = honor_halt
         if machine_caps is None or provider_caps is None:
             dm, dp = default_caps()
@@ -276,6 +285,11 @@ class Broker:
         self.machine_caps = {u: _cap_value(v) for u, v in machine_caps.items()}
         self.provider_caps = {p: {u: _cap_value(v) for u, v in c.items()} for p, c in provider_caps.items()}
         self._init_db()
+
+    def cooldown_for(self, provider: str, account_id: str) -> float:
+        """The cooldown a settle gives this account: its scoped profile value (Muse, flag on) else ``cooldown_s``."""
+        from film_pipeline.agentic.send_pacing import resolve_cooldown_s
+        return resolve_cooldown_s(provider, account_id, self.cooldown_s, self.cooldown_profile)
 
     # ---- connection / transaction (the leaf lock) -------------------------------------------------------------------
     def _connect(self) -> sqlite3.Connection:
@@ -1612,6 +1626,10 @@ class Broker:
         if all(c["final"] for c in children):
             spent = round(sum(float(c["spent"]) for c in children), 6)
             cd = self.cooldown_s if cooldown is None else float(cooldown)
+            if cooldown is None and self.cooldown_profile and lease["account_id"]:   # WP SO4: scoped, Muse only
+                arow = conn.execute("SELECT provider FROM accounts WHERE account_id = ?", (lease["account_id"],)).fetchone()
+                if arow is not None:
+                    cd = self.cooldown_for(arow["provider"], lease["account_id"])
             conn.execute("UPDATE leases SET state = 'RELEASED', settled_credits = ?, note = CASE WHEN ? != '' THEN ? "
                          "ELSE note END WHERE lease_key = ?", (spent, note, note, lease_key))
             if lease["account_id"]:

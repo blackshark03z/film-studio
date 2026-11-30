@@ -30,11 +30,13 @@ from PIL import Image, ImageDraw
 try:
     from . import exposure as exposure_mod
     from . import trim_quality as trim_quality_mod
+    from .spoken_line import expected_spoken_text
     from .keyframe_composer import KeyframeComposer
     from .staging import is_legacy_generated_cutaway
 except ImportError:
     from core import exposure as exposure_mod
     from core import trim_quality as trim_quality_mod
+    from core.spoken_line import expected_spoken_text
     from core.keyframe_composer import KeyframeComposer
     from core.staging import is_legacy_generated_cutaway
 
@@ -2473,14 +2475,15 @@ class FilmQCEngine:
         speech_end_s = None
         repeat_cap_out_s: Optional[float] = None
         if has_dialogue:
-            asr_res = (cls.verify_native_dialogue(clip_path, expected_dialogue, world_rules=world_rules) if g7
-                       else cls.verify_native_dialogue(clip_path, expected_dialogue))
+            spoken = expected_spoken_text(shot_spec, expected_dialogue)   # WP R2: the clean line when preprod wrote one, else `dialogue`
+            asr_res = (cls.verify_native_dialogue(clip_path, spoken, world_rules=world_rules) if g7
+                       else cls.verify_native_dialogue(clip_path, spoken))
             metrics["dialogue_qc"] = asr_res
             speech_start_s = asr_res.get("speech_start_s")
             speech_end_s = asr_res.get("speech_end_s")
             if asr_res.get("passed") and asr_res.get("words"):
                 # the line said twice in a row: keep the first copy (the window is cut before the second one)
-                repeat = cls.find_repeated_copy(asr_res["words"], expected_dialogue)
+                repeat = cls.find_repeated_copy(asr_res["words"], spoken)
                 if repeat is not None:
                     asr_res["repeat"] = repeat
                     gap = float(repeat["second_start_s"]) - float(repeat["first_end_s"])

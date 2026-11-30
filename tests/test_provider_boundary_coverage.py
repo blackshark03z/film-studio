@@ -38,6 +38,7 @@ KNOWN_GAPS: Dict[Tuple[str, str], str] = {
     ("studio_face.kf_insert", "muse"): "2026-11-27 insert-still clause tested only in the AFP suite (S1 group 3)",
     ("studio_face.view_gate", "afp"): "2026-11-27 view gate tested only in the Muse suite (S1 group 12)",
     ("studio_face.temporal_objects", "afp"): "2026-11-28 temporal object check (G9) wired and tested only in the Muse suite",
+    ("studio_face.readable_insert", "afp"): "2026-11-30 readable insert route (WP R1) wired and tested only in the Muse suite",
 }
 
 
