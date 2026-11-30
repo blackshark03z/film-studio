@@ -3022,6 +3022,7 @@ def _assemble(args) -> int:
         clip_paths_by_shot=clip_map,
         output_mp4=out_mp4,
         story_bible=bible,
+        project_dir=pdir,
         qc_reports=qc_reports,
         bgm_path=Path(args.bgm) if args.bgm else None,
         room_tone_path=Path(args.room_tone) if args.room_tone else None,
@@ -3085,27 +3086,43 @@ def _master_story_fact_gate(pdir: Path, bible: Any, out_mp4: Path) -> Optional[D
     source_only = [f for f in unplaced if f not in dropped]
     # a fact carried only by burned-in cards must stay up long enough to read (lock super_log t0 / t1)
     cards: Dict[str, Dict[str, Any]] = {}
+    inserts: Dict[str, Dict[str, Any]] = {}   # readable_insert_v1: lock insert_log, one per shot
     try:
         lock = json.loads((Path(out_mp4).parent / "master_lock.json").read_text(encoding="utf-8"))
         cards = {str(x.get("shot_id")): x for x in lock.get("super_log") or []
                  if isinstance(x, dict) and x.get("kind") == "card"}
-    except (OSError, ValueError, AttributeError):
+        from studio_face import readable_insert as _ri0
+        if _ri0.enabled(bible):      # flag OFF: the key is never read (a stray insert_log cannot crash the gate)
+            from .core.story_fact_audit import parse_insert_log
+            inserts = parse_insert_log(lock)[0]
+    except (OSError, ValueError, AttributeError, TypeError):
         cards = {}
+    from studio_face import readable_insert as _ri
+    on_picture = {"scene_card_overlay", _ri.FIELD}
     unreadable = []
     for f in high:
         hits = f.get("carriers") or [] if f.get("status") == "CARRIED" else []
-        if not hits or any(h.get("field") != "scene_card_overlay" for h in hits):
+        if not hits or any(h.get("field") not in on_picture for h in hits):
             continue
+        def _log(h: Dict[str, Any]) -> Dict[str, Any]:
+            src = inserts if h.get("field") == _ri.FIELD else cards
+            return src.get(str(h.get("shot_id"))) or {}
+
         def _shown(h: Dict[str, Any]) -> float:
-            c = cards.get(str(h.get("shot_id"))) or {}
+            c = _log(h)
             try:
                 return float(c.get("t1_s")) - float(c.get("t0_s"))
             except (TypeError, ValueError):
                 return 0.0
-        best = max(hits, key=_shown)
-        c = cards.get(str(best.get("shot_id"))) or {}
-        need = card_read_s(str(c.get("text") or ""))
-        if _shown(best) < need:
+
+        def _need(h: Dict[str, Any]) -> float:
+            txt = str(_log(h).get("text") or "")
+            return _ri.read_s(txt) if h.get("field") == _ri.FIELD else card_read_s(txt)
+        # card-only facts keep the original pick (longest shown); with an insert the best margin decides
+        best = max(hits, key=(lambda h: _shown(h) - _need(h)) if any(h.get("field") == _ri.FIELD for h in hits)
+                   else _shown)
+        need = _need(best)
+        if _shown(best) < need - (_ri.EPS_S if best.get("field") == _ri.FIELD else 0.0):
             unreadable.append({"kind": f.get("kind"), "text": f.get("text"), "shot_id": best.get("shot_id"),
                                "shown_s": round(_shown(best), 2), "needs_s": round(need, 2)})
     errors = {k: rep[k] for k in ("srt_error", "lock_error", "audit_error") if rep.get(k)}

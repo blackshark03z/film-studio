@@ -1301,6 +1301,7 @@ class MasterAssembler:
         stem_ok: Optional[bool] = None,
         loudness_target: Optional[Dict[str, float]] = None,
         super_log: Optional[List[Dict[str, Any]]] = None,
+        insert_log: Optional[List[Dict[str, Any]]] = None,
     ) -> Path:
         """Records THE delivered master (and the shot timeline inside it) next to it.
 
@@ -1310,34 +1311,30 @@ class MasterAssembler:
         master_mp4 = Path(master_mp4)
         lock_path = master_mp4.parent / cls.LOCK_NAME
         st = master_mp4.stat()
-        lock_path.write_text(
-            json.dumps(
-                {
-                    "schema": 1,
-                    "master_mp4": master_mp4.name,
-                    "master_abs": str(master_mp4.resolve()),
-                    "size_bytes": st.st_size,
-                    "sha256": _file_sha256(master_mp4),
-                    "loudness_ok": loudness_ok,
-                    "loudness": loudness or {},
-                    "loudness_target": loudness_target or {
-                        "integrated_lufs": cls.LOUDNESS_TARGET_LUFS,
-                        "true_peak_dbfs": cls.TRUE_PEAK_MAX_DBFS,
-                    },
-                    "stem_ok": stem_ok,
-                    "duration_s": round(float(duration_s), 3),
-                    "build_dir": str(Path(build_dir).resolve()),
-                    "normalized_clips_dir": str((Path(build_dir) / "normalized_clips").resolve()),
-                    "title": title,
-                    "music_policy": music_policy or {},
-                    "super_log": super_log or [],
-                    "shot_timeline": shot_timeline,
+        lock_doc: Dict[str, Any] = {
+                "schema": 1,
+                "master_mp4": master_mp4.name,
+                "master_abs": str(master_mp4.resolve()),
+                "size_bytes": st.st_size,
+                "sha256": _file_sha256(master_mp4),
+                "loudness_ok": loudness_ok,
+                "loudness": loudness or {},
+                "loudness_target": loudness_target or {
+                    "integrated_lufs": cls.LOUDNESS_TARGET_LUFS,
+                    "true_peak_dbfs": cls.TRUE_PEAK_MAX_DBFS,
                 },
-                indent=2,
-                ensure_ascii=False,
-            ),
-            encoding="utf-8",
-        )
+                "stem_ok": stem_ok,
+                "duration_s": round(float(duration_s), 3),
+                "build_dir": str(Path(build_dir).resolve()),
+                "normalized_clips_dir": str((Path(build_dir) / "normalized_clips").resolve()),
+                "title": title,
+                "music_policy": music_policy or {},
+                "super_log": super_log or [],
+                "shot_timeline": shot_timeline,
+        }
+        if insert_log:  # readable_insert_v1 only: a lock without inserts stays byte-identical
+            lock_doc["insert_log"] = insert_log
+        lock_path.write_text(json.dumps(lock_doc, indent=2, ensure_ascii=False), encoding="utf-8")
         return lock_path
 
     @classmethod
@@ -1538,6 +1535,7 @@ class MasterAssembler:
         music_policy: Optional[str] = None,
         include_narration_in_srt: Optional[bool] = None,
         dissolve_s: Optional[float] = None,
+        project_dir: Optional[Path] = None,
     ) -> Dict[str, Any]:
         """
         Hậu kỳ & xuất bản Master 1920x1080 @ 24fps hoàn chỉnh:
@@ -1686,6 +1684,15 @@ class MasterAssembler:
         # 2. Chuẩn hóa từng shot (DI Color + Grain + 1080p24 + Face-Aware Tag + Dialogue Cleanup + Timbre Lock)
         tagged_characters: Set[str] = set()
         super_log: List[Dict[str, Any]] = []  # every title super burnt into a shot, with its window
+        # readable_insert_v1 (default OFF): a reviewed insert still cut in over its host shot; see studio_face.readable_insert
+        from studio_face import readable_insert as _ri
+        insert_on = _ri.enabled(story_bible)
+        insert_log: List[Dict[str, Any]] = []
+        insert_project: Optional[Path] = None
+        if insert_on:
+            insert_project = Path(project_dir) if project_dir else (
+                output_mp4.parent.parent if output_mp4.parent.name == "MASTER_OUTPUT" else None
+            )
         normalized_files: List[Path] = []
         srt_shot_specs: List[Dict[str, Any]] = []
         sdh_shot_specs: List[Dict[str, Any]] = []
@@ -1940,6 +1947,32 @@ class MasterAssembler:
             extra_inputs = 1
             filter_chains: List[str] = [f"[0:v]{base_vf}[v0]"]
             v_cur = "[v0]"
+
+            if insert_on and insert_project is not None:
+                # the readable insert goes UNDER the tag and the card: a card logged in super_log stays visible
+                ins_sp = _ri.spec(s)
+                ins_w = _ri.window(ins_sp, clip_dur) if ins_sp else None
+                ins_png = norm_dir / f"insert_{sid}.png"
+                ins_sha = _ri.verified_copy(insert_project, sid, ins_sp, ins_png) if ins_w else None
+                if ins_sha is not None:
+                    extra_inputs += 1
+                    i_idx = extra_inputs
+                    # the still lives exactly as long as its window; eof_action=pass hands the rest to the host, so
+                    # the clip keeps its length (a longer overlay stream would stretch the shot and shift later audio)
+                    cmd_norm.extend([
+                        "-framerate", str(_ri.FPS), "-loop", "1", "-t", f"{ins_w[1] - ins_w[0]:.3f}",
+                        "-i", str(ins_png),
+                    ])
+                    filter_chains.append(_ri.ken_burns_chain(i_idx, ins_w[0], ins_w[1]))
+                    filter_chains.append(
+                        f"{v_cur}[insv]overlay=0:0:eof_action=pass:"
+                        f"enable='between(t,{ins_w[0]:.3f},{ins_w[1]:.3f})'[vins]"
+                    )
+                    v_cur = "[vins]"
+                    insert_log.append({
+                        "shot_id": sid, "t0_s": round(ins_w[0], 3), "t1_s": round(ins_w[1], 3),
+                        "text": ins_sp["text"], "asset_sha256": ins_sha, "clip_dur_s": round(clip_dur, 3),
+                    })
 
             if tag_png is not None:
                 extra_inputs += 1
@@ -2780,7 +2813,7 @@ class MasterAssembler:
             cls.write_master_lock(
                 output_mp4, shot_timeline, master_dur, work_dir, title=str(project_title), music_policy=music_info,
                 stem_ok=stem_check.get("stem_ok"), loudness_ok=loudness_ok, loudness=loudness,
-                loudness_target=loudness_target_dict, super_log=super_log,
+                loudness_target=loudness_target_dict, super_log=super_log, insert_log=insert_log,
             )
         )
         # The delivered SRT follows this edited timeline; the compile-time one (source times) is only a preview.
