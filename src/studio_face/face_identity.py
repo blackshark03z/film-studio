@@ -845,6 +845,45 @@ def build_context(shot: dict[str, Any], chars: list[dict[str, Any]], anchors_dir
     return ctx
 
 
+def still_candidates_from_shots(shots: list[dict[str, Any]]) -> dict[str, list[str]]:
+    """identity_v1 candidate stills per character: the ``first_frame_path`` of every manifest shot that lists the
+    character (the promoted, signed stills of this film). ``build_context`` drops chained frames and missing files."""
+    out: dict[str, set[str]] = {}
+    for s in shots or []:
+        ff = s.get("first_frame_path") if isinstance(s, dict) else None
+        if not isinstance(ff, str) or not ff:
+            continue
+        for cid in s.get("characters_present") or []:
+            out.setdefault(str(cid), set()).add(ff)
+    return {cid: sorted(v) for cid, v in sorted(out.items())}
+
+
+@lru_cache(maxsize=16)
+def _still_candidates(manifest_path: str, mtime_ns: int) -> dict[str, list[str]]:
+    try:
+        manifest = json.loads(Path(manifest_path).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    shots = manifest.get("shots") if isinstance(manifest, dict) else manifest
+    base = Path(manifest_path).parent
+    fixed = [dict(s, first_frame_path=str(base / s["first_frame_path"]))
+             if isinstance(s, dict) and isinstance(s.get("first_frame_path"), str) and s["first_frame_path"]
+             and not Path(s["first_frame_path"]).is_absolute() else s
+             for s in shots or [] if isinstance(s, dict)]
+    return still_candidates_from_shots(fixed)
+
+
+def still_candidates_for_project(muse_film: Path) -> dict[str, list[str]]:
+    """``still_candidates_from_shots`` of the project's shots_manifest.json (relative paths resolved against the project
+    folder; {} when absent or unreadable); cached by mtime. A copy: callers may not mutate the cache."""
+    path = Path(muse_film) / "shots_manifest.json"
+    try:
+        got = _still_candidates(str(path), path.stat().st_mtime_ns)
+    except OSError:
+        return {}
+    return {cid: list(v) for cid, v in got.items()}
+
+
 @lru_cache(maxsize=512)
 def _image_faces(path: str, sha: str) -> tuple[dict[str, Any], ...]:
     """``real_faces`` of an image file (cached by path + content sha); () when it cannot be read."""

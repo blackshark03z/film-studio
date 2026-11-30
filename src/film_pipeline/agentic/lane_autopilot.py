@@ -425,7 +425,8 @@ def retake_correction(record: Mapping[str, Any], codes: Sequence[str]) -> str:
 
 def shot_verdict(report: Any, sid: str) -> Tuple[str, str, List[str]]:
     """One verdict per shot from BOTH structures of qc_audit_report.json: ("PASS", "", lines) or ("FAIL", reason, lines)
-    with reason QC_REJECT | MISSING_CLIP | STALE_RENDER | INTEGRITY_FAILED | LANE_CUSTODY_AMBIGUOUS | CUT_OVERRIDE | MISSING."""
+    with reason QC_REJECT | MISSING_CLIP | STALE_RENDER | INTEGRITY_FAILED | LANE_CUSTODY_AMBIGUOUS | CUT_OVERRIDE | MISSING
+    | IDENTITY_INCONCLUSIVE (SO3: identity not measurable; FLAGGED for a signed judge verdict, never resent)."""
     rep = report if isinstance(report, Mapping) else {}
     passed = rep.get("passed_clips")
     pq = (rep.get("per_shot_qc") or {}).get(sid) if isinstance(rep.get("per_shot_qc"), Mapping) else None
@@ -2579,6 +2580,10 @@ class Ctx:
             it = self.video[s]
             if it.get("done_no_ev"):   # F2: a resend could double a take whose result is still unknown
                 self.set_status("video", s, "FLAGGED", "DONE_WITHOUT_JOB_EVIDENCE")
+            elif shot_verdict(report, s)[1] == "IDENTITY_INCONCLUSIVE":
+                # SO3: a face the gate cannot measure is no reason to pay for another take: held for a signed verdict
+                it.update(reason="IDENTITY_INCONCLUSIVE", rejected=False)
+                self.set_status("video", s, "FLAGGED", "IDENTITY_INCONCLUSIVE")
             elif st["final_loops"] < 1 and self._rounds_used() < self.cfg["max_rounds"] and it["attempts"] < self.max_attempts:
                 it.update(status="PENDING", reason="FINAL_AUDIT_REJECT", rejected=True)
                 _status, reason, lines = shot_verdict(report, s)
