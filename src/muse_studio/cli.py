@@ -1480,6 +1480,17 @@ def _gap_g7_on(bible: Any) -> bool:
     return isinstance(rules, dict) and rules.get("gap_g7_v1") is True
 
 
+def _identity_v1_on(bible: Any) -> bool:
+    """SO3 identity verdict: ``world_rules.identity_verdict_v1`` is JSON ``true`` AND the film is on this pipeline's own
+    video route (``world_rules.video_provider`` absent, empty or this route). Any other route keeps today's verdict and
+    a byte-identical ``face_gate`` block (RULE_SCOPE_AUDIT test 13)."""
+    rules = bible.get("world_rules") if isinstance(bible, dict) else None
+    if not isinstance(rules, dict) or rules.get("identity_verdict_v1") is not True:
+        return False
+    route = rules.get("video_provider")
+    return route is None or (isinstance(route, str) and route.strip().lower() in ("", "muse"))
+
+
 def _take_drift_key(bible: Any) -> Optional[str]:
     """The per-shot spec value of ``take_drift_gate`` (the analysis version, so it is part of the QC cache key) when
     ``world_rules.take_drift_gate_v1`` is JSON ``true``, else None (flag OFF: the shot record is left untouched)."""
@@ -1497,11 +1508,12 @@ def _take_drift_key(bible: Any) -> Optional[str]:
 
 def _with_face_gate(shot: Dict[str, Any], pdir: Path, chars: List[Dict[str, Any]], lead: Optional[str],
                     setup_error: Optional[str] = None,
-                    lead_counts: Optional[Dict[str, int]] = None) -> Dict[str, Any]:
+                    lead_counts: Optional[Dict[str, int]] = None, identity_v1: bool = False) -> Dict[str, Any]:
     """A copy of ``shot`` carrying the ``face_gate`` context (anchor images + SHA-256, keyframe, lead) the QC engine's
     take identity gate reads; being part of the shot record it is part of the QC cache key, so a new anchor re-audits.
     A shot that lists characters whose context cannot be prepared gets an explicit NOT_RUN block (reason recorded by the
-    engine), never none. Shots with no character at all, or no anchored human character, are returned unchanged."""
+    engine), never none. Shots with no character at all, or no anchored human character, are returned unchanged.
+    ``identity_v1`` (``_identity_v1_on``): the block also carries the SO3 identity verdict context (this film's stills)."""
     if not shot.get("characters_present"):
         return shot
 
@@ -1517,7 +1529,11 @@ def _with_face_gate(shot: Dict[str, Any], pdir: Path, chars: List[Dict[str, Any]
         ctx = face_identity.build_context(flagged, chars, face_identity.anchors_dir_for(shot, pdir), lead=lead,
                                          ref_pack_v2=face_identity.ref_pack_v2_for_project(pdir),
                                          lead_counts=lead_counts,
-                                         gap_g4_v1=face_identity.gap_g4_for_project(pdir))
+                                         gap_g4_v1=face_identity.gap_g4_for_project(pdir),
+                                         **({"identity_v1": True,
+                                             "still_candidates": face_identity.still_candidates_for_project(pdir),
+                                             "signed_stills": face_identity.signed_stills_for_project(pdir)}
+                                            if identity_v1 else {}))
     except Exception as exc:  # noqa: BLE001
         return not_run(f"FACE_GATE_CONTEXT_ERROR: {type(exc).__name__}: {exc}")
     return {**shot, "face_gate": ctx} if ctx.get("anchors") else shot
@@ -1527,7 +1543,8 @@ def _qc_eval_shot(resolved_shot: Dict[str, Any], pdir: Path, bible: Any, bible_c
                   lead_id: Optional[str], gate_setup_error: Optional[str], lead_counts: Optional[Dict[str, int]],
                   turn_tail: bool) -> Dict[str, Any]:
     """The shot record a candidate is evaluated against (and so part of its QC cache key)."""
-    qc_shot = _with_face_gate(resolved_shot, pdir, bible_chars, lead_id, gate_setup_error, lead_counts)
+    qc_shot = _with_face_gate(resolved_shot, pdir, bible_chars, lead_id, gate_setup_error, lead_counts,
+                              identity_v1=_identity_v1_on(bible))
     if turn_tail:   # part of the QC cache key, so switching the flag re-evaluates the take
         qc_shot = {**qc_shot, "reaction_tail_s": FilmQCEngine.REACTION_TAIL_S}
     if (drift_key := _take_drift_key(bible)):   # take_drift_gate_v1: kept window vs keyframe / plan (default OFF)
@@ -2195,11 +2212,17 @@ def _qc_audit(args, stats: Optional[Dict[str, Any]] = None,
         else:
             if stale_canonical.exists():
                 stale_canonical.unlink()
+            # SO3: a current take whose only defect is IDENTITY_INCONCLUSIVE is held for a signed judge verdict (the
+            # lane flags it, 0 sends), never resent as a QC_REJECT and never kept without that verdict
+            held = [c for c in candidates if c.get("fingerprint_status") == "current" and c.get("verdict") != "PASS"
+                    and c.get("defects") and all(str(d).startswith("DEFECT_IDENTITY_INCONCLUSIVE")
+                                                 for d in c["defects"])]
             failed_or_missing.append({
                 "shot_id": sid,
-                "reason": "QC_REJECT",
+                "reason": "IDENTITY_INCONCLUSIVE" if held else "QC_REJECT",
                 "clip_path": chosen_info["clip_path"],
                 "defects": best_res.get("defects", []),
+                **({"inconclusive_takes": [c["clip_path"] for c in held]} if held else {}),
             })
 
     # Kept takes the agent should still look at: the engine trimmed them on its own (cut / repeated line) or saw a
@@ -2426,6 +2449,14 @@ def _promote_take(args) -> int:
         pin.update(trim_in_s=round(t_in, 3), trim_out_s=round(t_out, 3))
     if allow_rej:
         pin["allow_qc_reject"] = True
+        if any(str(d).startswith("DEFECT_IDENTITY_INCONCLUSIVE") for d in chosen.get("defects") or []):
+            # SO3: the signed verdict releases THIS kept window of THIS clip (sha in the promotion record): pin it, so a
+            # later engine window can never widen what the judge looked at
+            pin["identity_release"] = True
+            tw2 = (chosen.get("metrics") or {}).get("trim_window") or {}
+            if ("trim_in_s" not in pin and tw2.get("trim_in_s") is not None and tw2.get("trim_out_s") is not None
+                    and float(tw2["trim_out_s"]) - float(tw2["trim_in_s"]) >= 1.0):
+                pin.update(trim_in_s=round(float(tw2["trim_in_s"]), 3), trim_out_s=round(float(tw2["trim_out_s"]), 3))
         if "trim_in_s" not in pin:
             # A rejected take can carry a degenerate engine window; the assembler would silently fall back to the whole
             # clip. Record the window actually used so the pin is explicit about it.

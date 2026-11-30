@@ -2791,6 +2791,11 @@ class FilmQCEngine:
                 _hr = [((face_gate_res.get("characters") or {}).get(c) or {}).get("median_face_hr") for c in _ic]
                 warnings.append(f"FACE_IDENTITY_INCONCLUSIVE_SMALL_FACE: {','.join(_ic)} similarity below threshold on faces "
                                 f"only {_hr} of frame height; keyframe matches the anchor, check identity visually.")
+            if face_gate_res.get("status") == "IDENTITY_INCONCLUSIVE":
+                # identity_v1 (set only when the shot's face_gate block carries it): too few measurable faces in the
+                # kept window: held as a defect, never a PASS; a signed judge verdict on the kept window releases it
+                from studio_face import face_identity as _fid
+                defects.append(_fid.inconclusive_message(face_gate_res))
             if face_gate_res.get("status") == "REJECT":
                 from studio_face import face_identity as _fid
                 defects.append(_fid.defect_message(face_gate_res))
