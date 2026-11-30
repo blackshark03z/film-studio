@@ -170,3 +170,41 @@ Command: `PYTHONPATH=src python -m pytest -q -p no:cacheprovider tests/test_so4_
 `lane_runner.py` (`reprobe_accounts_parallel`, `reprobe_many`, `_pace_halt_*`, `load_plan` flags),
 `src/muse_studio/core/headless_muse_client.py` (`upload_poll_mode`, `wait_for_upload`, `make_upload_probe`, receipt
 `upload_wait`), `tests/test_so4_send_pacing.py` (new), this doc.
+
+## 10. SO4c autopilot follow-up (branch `claude/wp-so4c-autopilot-0e5281`)
+
+Closes the first bullet of §8. Only `src/film_pipeline/agentic/lane_autopilot.py` changed (plus `tests/test_so4c_autopilot_reprobe.py`).
+
+**Files / decisions**
+* `Ctx._stale_probe`: with `AFP_PACING_REPROBE_V1` OFF the loop is the old serial `_do_reprobe` call per stale account (same
+  `why` text, same `halt` -> `STOP_HALTED`). ON: the stale accounts are collected first, then re-probed together by
+  `Ctx._reprobe_stale_parallel`:
+  * default path: `LR.LaneRunner(plan with reprobe_parallel).reprobe_many(accts, why)` = strict (a login that did not reach
+    READY/COOLDOWN is `retire:`, never `ok`; the probe is not recorded, so the broker keeps refusing the account; a challenge
+    quarantines the account with `broker halt`); the machine-wide halt is checked before each login starts;
+  * injected `reprobe` (tests / custom driver): `LR.reprobe_accounts_parallel` with the same halt rule.
+  A `halt` result **or** `skipped:halt` (a machine halt already standing) stops the autopilot with `STOP_HALTED` before any wave
+  is sent. `retire:` results are not a stop (as before): the account is simply not probed, so the runner's refusal path excludes it.
+* `_default_free_check`: with `AFP_PACING_COOLDOWN_V1` ON the look-ahead per account is `Broker.cooldown_for("muse", account) + 1`
+  (was `broker.cooldown_s + 1`); OFF = unchanged. Read-only: it never writes `cooldown_until`, so a quarantine is never shortened.
+* SO4c proper ("spec after eligibility") is **not built** (§5 stands until a G-PACE replay proves it).
+* No randomisation, no jitter, no disguise; no real Muse send.
+
+**Tests** (`tests/test_so4c_autopilot_reprobe.py`, 16): flag-OFF parity (serial order, `why`, parallel fn never touched, halt/retire
+semantics); ON runs all stale accounts concurrently (barrier), only stale ones, a halt skips unstarted accounts and stops before
+any wave, a failed login stays excluded (`fake.probes` lacks it) via `reprobe_many`, a login challenge quarantines + stops, a standing
+machine halt starts no login; look-ahead OFF = global, ON = scoped per account (provider vs `muse:<id>`), quarantine untouched and DB unchanged.
+
+Command: `TEMP=D:/_tmp_so4c TMP=D:/_tmp_so4c PYTHONPATH=src python -m pytest -q -p no:cacheprovider tests/test_so4c_autopilot_reprobe.py tests/test_rule_scope_guards.py tests/test_so4_send_pacing.py tests/test_s1_autopilot.py tests/test_ap1_autopilot_fixes.py tests/test_so1_inrun_handoff.py` -> `216 passed, 2 xfailed`;
+`... tests/test_lane_runner.py tests/test_wp1_scheduler.py tests/test_spec_takes_v1.py` -> `336 passed`.
+
+**Codex astra r1 (read-only, 4 P1 + 2 P2) and dispositions** - round 2 not run (changes are small and covered by tests).
+* Fixed (flag ON only): a `retire:` result is now kept out of the next plan (`Ctx._probe_excluded`, in `_plan_accounts`; rebuilt on
+  every `_stale_probe`, so a recovered account is tried again; OFF = empty set = today); the injected re-prober now also honours the
+  machine-wide halt (`_machine_halted` as `halt_check`); accounts the lane refused as not ACTIVE (`st.inactive_accounts`) are not logged
+  in again; a standing halt is reported as "a machine-wide halt stands", not blamed on account A.
+* Open, pre-existing and shared with the serial path (left alone, flag OFF must stay byte-identical): (a) `_default_probe_age` reads
+  only `probed_at`, so a broker `NEEDS_LOGIN` row with a stale probe still gets a login attempt (broker refuses its lease regardless);
+  (b) `LaneRunner._reprobe` / `reprobe_many` call `broker probe|halt` without `--db`, so a spec `broker_db` override (tests only; production
+  uses the default DB) is not written to; (c) `_default_free_check` reads `AFP_PACING_*` from the process env, not from `plan.env` (the
+  worker reads both): set the flag/profile in the autopilot's own env.
