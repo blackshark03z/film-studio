@@ -36,6 +36,8 @@ from studio_face import take_drift
 SCHEMA = 2
 STATE_REV = 2   # 2: video items carry done_no_ev (F2); an older state with processed rows is not resumed
 SIGNED = "agent:autopilot (delegated by owner-khoikk03, OWNER_POLICY.md)"
+# WP SO2 (world_rules.inrun_judge_v1): a release by the in-run judge is signed as the delegated tech-lead, never owner
+JUDGE_SIGNED = "agent:tech-lead (delegated by owner-khoikk03, OWNER_POLICY.md)"
 GIB = 1024 ** 3
 AP_KEYS = ("stills", "video", "needs", "wave_size", "max_attempts_per_shot", "max_sends", "max_rounds",
            "stills_spec_args", "video_spec_args", "run_id", "streaming", "variants", "variant_daily_cap", "breaker_n",
@@ -619,6 +621,7 @@ def _beat_rows(path: Path, key: str = "beats") -> Dict[str, Dict[str, Any]]:
 class Ctx:
     """State + spec + paths + injected callables of one autopilot run (also the home of ``_process_wave``)."""
     handoff_on = False   # WP SO1 flag; class default for a Ctx built without __init__ (tests)
+    judge_on = False     # WP SO2 flag; same
 
     def __init__(self, cfg: Dict[str, Any], base: Dict[str, Any], run_dir: Path, st: Dict[str, Any], *,
                  run_round: Callable[..., Tuple[Dict[str, Any], int]], muse_cmd: Callable[[List[str]], Tuple[int, str]],
@@ -659,6 +662,10 @@ class Ctx:
         _rules = bible.get("world_rules") if isinstance(bible, Mapping) else None
         self.handoff_on = (isinstance(_rules, Mapping) and _rules.get("shot_design_v1") is True
                            and _rules.get("inrun_handoff_v1") is True)
+        # WP SO2 (world_rules.inrun_judge_v1, only with inrun_handoff_v1; OFF = nothing changes): FLAGGED stills and
+        # takes get one read-only Codex verdict each; this process (the lock holder) re-checks and applies a PASS
+        self.judge_on = (isinstance(_rules, Mapping) and _rules.get("inrun_judge_v1") is True
+                         and _rules.get("inrun_handoff_v1") is True)
         self._late_checked: Set[str] = set()   # held keys looked at by a check that began past held_max_wait_s
         self._audited = False   # a full qc-audit ran in this process (WAVE_SCHEDULER_V1: one even on a stop)
         if self.ws_on:
@@ -1125,11 +1132,13 @@ class Ctx:
             elif kf is not None and (str(kf.get("status") or "").upper() == "NOT_RUN"
                                      or any(str(r.get("verdict") or "").upper() == "NOT_RUN" for r in mine)):
                 self.set_status("stills", i, "FLAGGED", f"KF_NOT_RUN:{_kf_not_run_note(kf, mine)}"[:200])
+                self._judge_candidate(i, mine)
             elif any(str(r.get("verdict") or "").upper() == "UNVERIFIED_BY_DESIGN" for r in mine):
                 # AP1: the staging hides the face the check needs (head down, back to camera); an identical resend
                 # gets the same verdict, so the still goes to agent review instead of burning its attempts.
                 notes = next((r.get("notes") for r in mine if r.get("notes")), None) or []
                 self.set_status("stills", i, "FLAGGED", f"KF_UNVERIFIED_BY_DESIGN:{notes[0] if notes else ''}"[:200])
+                self._judge_candidate(i, mine)
             else:
                 self._retry_or_cap("stills", i, self._drift_redraw(i, mine) or "KF_CHECK_UNRESOLVED")
 
@@ -1212,7 +1221,8 @@ class Ctx:
         self.attention("REVIEW", [ident], f"approved still kept; review the restaged take {path}, then approve "
                                           f"{ident}=<take> to replace it")
 
-    def _promote(self, ident: str, krow: Mapping[str, Any]) -> None:
+    def _promote(self, ident: str, krow: Mapping[str, Any], *, signed: str = SIGNED,
+                 judge: Optional[Mapping[str, Any]] = None) -> None:
         it, path = self.stills[ident], str(krow.get("path") or "")
         if it.get("redo") and self._g5_on() and self._was_approved(ident):
             self._hold_for_review(ident, path, krow)
@@ -1235,7 +1245,8 @@ class Ctx:
         seen = {(r.get("id"), r.get("sha256")) for r in self._approval_rows()}
         if (ident, sha) not in seen and not self._jsonl(
                 "approvals.jsonl", {"at": self.iso(), "kind": "still", "id": ident, "take": path, "sha256": sha,
-                                    "kf_verdict": dict(krow), "signed": SIGNED}):
+                                    "kf_verdict": dict(krow), "signed": signed,
+                                    **({"judge": dict(judge)} if judge is not None else {})}):
             self.set_status("stills", ident, "FLAGGED", "APPROVAL_NOT_RECORDED")   # F5: no signature, no PASS
             return
         it.update(promoted=path, redo=False, correction="")
@@ -1508,6 +1519,8 @@ class Ctx:
 
     def pick(self, single: bool = False, both: bool = False) -> Tuple[List[str], List[str]]:
         """(stills, video) ready to send now: not in flight, not held. Round mode: stills first, else video."""
+        if self.judge_on:
+            self._judge_stills()   # WP SO2: before a FLAGGED still marks the shots that need it
         held = self._held_ids()
         for i, it in self.stills.items():   # a still PENDING at its cap can never be sent again
             if it["status"] == "PENDING" and not it["pending"] and it["attempts"] >= self.max_attempts                     and i not in held:      # a held one has a result still to be read (_consume_reconciled decides)
@@ -1553,6 +1566,143 @@ class Ctx:
         if both:
             return s, v
         return (s, []) if s else ([], v)
+
+    # -- WP SO2 in-run judge (world_rules.inrun_judge_v1 + inrun_handoff_v1; OFF = none of this runs) --
+    def _judge_candidate(self, ident: str, rows: Sequence[Mapping[str, Any]]) -> None:
+        """A still FLAGGED because the check could not measure it keeps the take it can be judged on."""
+        if not self.judge_on:
+            return
+        row = next((r for r in reversed(list(rows)) if r.get("path") and Path(str(r["path"])).is_file()), None)
+        if row is not None:
+            self.stills[ident]["judge_candidate"] = {"path": str(row["path"]), "kf": dict(row)}
+
+    def _judge_call(self, kind: str, item: str, out: Path, extra: List[str]) -> Tuple[str, Dict[str, Any]]:
+        """(code, proposal) of one read-only judge child (one Codex call, never batched). The proposal is on disk
+        before anything is applied; an existing one (resume) is reused, never judged again."""
+        prop = _read_json(out, None) if out.is_file() else None
+        if not isinstance(prop, dict):
+            out.parent.mkdir(parents=True, exist_ok=True)
+            rc, txt = self.muse_cmd([self.py, "-m", "muse_studio.core.inrun_judge", "judge", str(self.muse),
+                                     "--kind", kind, "--item", item, "--out", str(out)] + list(extra))
+            code = str(_json_out(txt).get("code") or f"JUDGE_RC_{rc}")
+            if code != "JUDGED":
+                return code, {}
+            prop = _read_json(out, None)
+        return ("JUDGED", prop) if isinstance(prop, dict) else ("JUDGE_PROPOSAL_MISSING", {})
+
+    @staticmethod
+    def _judge_pass(prop: Mapping[str, Any], kind: str, item: str, sha: str) -> bool:
+        b = prop.get("bound") if isinstance(prop.get("bound"), Mapping) else {}
+        return (prop.get("flag") == "inrun_judge_v1" and prop.get("status") == "OK" and prop.get("verdict") == "PASS"
+                and prop.get("kind") == kind and str(prop.get("item")) == item and bool(sha)
+                and b.get("take_sha256") == sha and bool(b.get("sheet_sha256")))
+
+    @staticmethod
+    def _judge_stamp(prop: Mapping[str, Any], out: Path) -> Dict[str, Any]:
+        b = prop.get("bound") if isinstance(prop.get("bound"), Mapping) else {}
+        j = prop.get("judge") if isinstance(prop.get("judge"), Mapping) else {}
+        return {"proposal": str(out), "model": j.get("model"), "prompt_sha256": j.get("prompt_sha256"),
+                "sheet_sha256": b.get("sheet_sha256"), "take_sha256": b.get("take_sha256"), "trim": b.get("trim"),
+                "evidence": str(prop.get("evidence") or "")[:300], "signed": JUDGE_SIGNED}
+
+    def _judge_book(self, key: str, entry: Dict[str, Any]) -> None:
+        self.st.setdefault("judge", {})[key] = {k: entry.get(k) for k in ("code", "verdict", "applied")}
+        self._jsonl("judge.jsonl", entry)
+
+    def _judge_stills(self) -> None:
+        """One judge verdict per FLAGGED still take (id + SHA-256). PASS: re-checked here (same item, same bytes, still
+        FLAGGED) and promoted through the normal path, signed JUDGE_SIGNED; REJECT / no verdict: stays FLAGGED."""
+        book = self.st.get("judge") or {}
+        for i, it in self.stills.items():
+            cand = it.get("judge_candidate")
+            if it["status"] != "FLAGGED" or not isinstance(cand, Mapping) or not Path(str(cand.get("path"))).is_file():
+                continue
+            path = Path(str(cand["path"]))
+            sha = _sha256(path)
+            key = f"{i}.{sha[:12]}"
+            if key in book:
+                continue
+            out = self.D / "judge" / f"{key}.json"
+            code, prop = self._judge_call("still", i, out, ["--still", str(path)])
+            ok = (code == "JUDGED" and self._judge_pass(prop, "still", i, sha) and _sha256(path) == sha
+                  and it["status"] == "FLAGGED")
+            entry = {"at": self.iso(), "kind": "still", "id": i, "sha256": sha, "code": code,
+                     "status": prop.get("status"), "verdict": prop.get("verdict"), "proposal": str(out), "applied": ok}
+            if ok:
+                # booked only after the apply: a kill in between reuses the proposal file, and the promote and the
+                # approvals row are idempotent (ALREADY_PROMOTED; one row per id + SHA-256)
+                self._promote(i, {**dict(cand.get("kf") or {}), "path": str(path)}, signed=JUDGE_SIGNED,
+                              judge=self._judge_stamp(prop, out))
+                entry["applied"] = it["status"] == "PASS"
+                if entry["applied"]:
+                    self._judge_release_shots(i)
+            elif prop.get("verdict") == "REJECT":
+                self.set_status("stills", i, "FLAGGED", f"JUDGE_REJECT:{it.get('reason') or ''}"[:200])
+            self._judge_book(key, entry)
+
+    def _judge_release_shots(self, ident: str) -> None:
+        """Shots FLAGGED only because this still was FLAGGED go back to PENDING when every still they need is PASS
+        (attempts unchanged: a shot at its cap stays put), then must bind like any other."""
+        for sid, need in self.cfg["needs"].items():
+            v = self.video.get(sid)
+            if (not v or ident not in need or v["status"] != "FLAGGED" or v.get("reason") != f"STILL_FLAGGED:{ident}"
+                    or int(v.get("attempts") or 0) >= self.max_attempts
+                    or not all(self.stills[n]["status"] == "PASS" for n in need)):
+                continue
+            if self._bound(sid, need):
+                v.update(status="PENDING", reason="REQUEUE:still judged")
+            else:
+                self.set_status("video", sid, "FLAGGED", "FIRST_FRAME_NOT_BOUND")
+
+    def _judge_takes(self) -> None:
+        """One judge verdict per FLAGGED take (shot + audited SHA-256) after the full audit. PASS: applied through
+        ``promote-take --judge-proposal``, which re-checks item, SHA, kept window and custody; the shot is PASS only
+        with a signed approvals row. Anything else leaves it FLAGGED (never resent from here)."""
+        report = _read_json(self.muse / "qc_audit_report.json", {}) or {}
+        psq = report.get("per_shot_qc") if isinstance(report.get("per_shot_qc"), Mapping) else {}
+        book = self.st.get("judge") or {}
+        for sid, it in self.video.items():
+            reason = str(it.get("reason") or "")
+            if it["status"] != "FLAGGED" or it.get("done_no_ev") or reason.startswith(("STILL_", "DONE_WITHOUT")):
+                continue
+            rec = psq.get(sid) if isinstance(psq.get(sid), Mapping) else {}
+            raw, sha = rec.get("source_clip_path") or rec.get("clip_path"), str(rec.get("sha256") or "")
+            if not raw or not sha or not Path(str(raw)).is_file():
+                continue
+            key = f"{sid}.{sha[:12]}"
+            if key in book:
+                continue
+            out = self.D / "judge" / f"{key}.json"
+            code, prop = self._judge_call("identity", sid, out, [])
+            applied = False
+            if code == "JUDGED" and self._judge_pass(prop, "identity", sid, sha):
+                pin = rec.get("pin") if isinstance(rec.get("pin"), Mapping) else {}
+                if shot_verdict(report, sid)[0] == "PASS" and any(
+                        isinstance(j, Mapping) and j.get("take_sha256") == sha for j in pin.get("judge") or []):
+                    applied, code = True, "ALREADY_APPLIED"   # resume after the promote, before the state was saved
+                else:
+                    take = (prop.get("bound") or {}).get("take") or raw
+                    rc, txt = self.muse_cmd([self.py, "-m", "muse_studio.cli", "promote-take", str(self.muse), sid,
+                                             str(take), "--judge-proposal", str(out)])
+                    res = _json_out(txt)
+                    applied = rc == 0 and res.get("success") is True
+                    code = "PROMOTED" if applied else str(res.get("error") or res.get("code") or f"PROMOTE_RC_{rc}")
+            entry = {"at": self.iso(), "kind": "take", "id": sid, "sha256": sha, "code": code,
+                     "status": prop.get("status"), "verdict": prop.get("verdict"), "proposal": str(out),
+                     "applied": applied}
+            if applied:
+                seen = {(r.get("id"), r.get("sha256")) for r in self._approval_rows()}
+                if (sid, sha) not in seen and not self._jsonl(
+                        "approvals.jsonl", {"at": self.iso(), "kind": "take", "id": sid, "take": str(raw),
+                                            "sha256": sha, "judge": self._judge_stamp(prop, out),
+                                            "signed": JUDGE_SIGNED}):
+                    entry["applied"], entry["code"] = False, "APPROVAL_NOT_RECORDED"
+                    self.set_status("video", sid, "FLAGGED", "APPROVAL_NOT_RECORDED")   # F5: no signature, no PASS
+                else:
+                    self.set_status("video", sid, "PASS", "")
+            elif prop.get("verdict") == "REJECT":
+                self.set_status("video", sid, "FLAGGED", f"JUDGE_REJECT:{reason}"[:200])
+            self._judge_book(key, entry)
 
     # -- WP SO1 in-run hand-off (world_rules.inrun_handoff_v1; OFF = none of this runs) --
     def _handoff_shot(self, sid: str) -> Dict[str, Any]:
@@ -3007,6 +3157,8 @@ class Ctx:
                     continue
                 if self.final_audit():
                     continue
+                if self.judge_on:
+                    self._judge_takes()   # WP SO2: FLAGGED / INCONCLUSIVE takes, after the one full audit
                 return
             if self._rounds_used() >= cfg["max_rounds"]:
                 self.stop("STOP_ROUNDS", f"max_rounds {cfg['max_rounds']} used by this run "

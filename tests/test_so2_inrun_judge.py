@@ -1,0 +1,581 @@
+"""WP SO2 (world_rules.inrun_judge_v1): the in-run judge and the invariant checklist of docs/production/WP_SO2_INRUN_JUDGE.md.
+
+Fakes only (no Muse, no account, no model): the Codex runner is replaced by a scripted function; the judge child and
+``promote-take`` run in process; the lane autopilot runs on the World / HWorld fakes of the SO1 tests."""
+from __future__ import annotations
+
+import contextlib
+import hashlib
+import inspect
+import io
+import json
+import re
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any, Callable, Dict, List, Optional
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "tests"))
+
+from film_pipeline.agentic import lane_autopilot as AP  # noqa: E402
+from muse_studio.core import inrun_judge as J  # noqa: E402
+from muse_studio.core import take_chaining as tc  # noqa: E402
+from so1_scenario import GOLDEN, GOLDEN_MODES, capture, golden_world  # noqa: E402
+from test_so1_inrun_handoff import HWorld  # noqa: E402
+
+ON = {"inrun_handoff_v1": True, "inrun_judge_v1": True}
+INC = "DEFECT_IDENTITY_INCONCLUSIVE: identity not measurable for CHAR_A (1 quality samples)"
+
+
+@pytest.fixture(autouse=True)
+def _env(monkeypatch):
+    monkeypatch.setenv("AFP_AUTOPILOT_NO_PROBE_CHECK", "1")
+    monkeypatch.setenv("AFP_MIN_FREE_GB", "1")
+
+
+def _sha(p: Path) -> str:
+    return hashlib.sha256(Path(p).read_bytes()).hexdigest()
+
+
+def answer(kind: str, verdict: str = "PASS", value: str = "ok", evidence: str = "same man, same coat") -> str:
+    return json.dumps({"verdict": verdict, "checks": {c: value for c in J.CHECKS[kind]}, "evidence": evidence})
+
+
+def _dummy_sheet(out: Path) -> Path:
+    out = Path(out)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_bytes(b"sheet:" + out.name.encode())
+    return out
+
+
+@pytest.fixture
+def sheets(monkeypatch):
+    """The sheet builders draw from real images / clips; the fakes write a small stand-in sheet instead."""
+    def still(still_path, anchors, out):
+        return _dummy_sheet(out)
+
+    def take(clip, trim, anchors, out, **kw):
+        return _dummy_sheet(out)
+
+    def row(cells, out):
+        return _dummy_sheet(out)
+    monkeypatch.setattr(J, "still_sheet", still)
+    monkeypatch.setattr(J, "take_sheet", take)
+    monkeypatch.setattr(J, "row_sheet", row)
+
+
+# ---- 1. the judge call: a Codex error, timeout or garbage is never a PASS ----------------------------------------------
+def _call(tmp_path, runner) -> Dict[str, Any]:
+    sheet = tmp_path / "s.jpg"
+    sheet.write_bytes(b"x")
+    return J.judge("still", "S1", sheet, {"card": "c"}, {"kind": "still", "item": "S1", "take_sha256": "a" * 64},
+                   runner=runner)
+
+
+def _raise_timeout(*a, **k):
+    raise subprocess.TimeoutExpired("codex", 1)
+
+
+def _raise_os(*a, **k):
+    raise OSError("codex not found")
+
+
+@pytest.mark.parametrize("runner", [
+    lambda *a, **k: None,                                   # codex_text failure (rc != 0, no output)
+    _raise_timeout, _raise_os,                              # a runner that raises
+    lambda *a, **k: "",
+    lambda *a, **k: "I think it is fine.",                  # prose, no JSON
+    lambda *a, **k: '{"verdict": "PASS"}',                  # no checks / evidence
+    lambda *a, **k: '{"verdict": "MAYBE", "checks": {}, "evidence": "x"}',
+    lambda *a, **k: answer("still").replace('"ok"', '"great"', 1),   # a check word outside ok|fail|unclear
+    lambda *a, **k: answer("still", evidence=""),
+])
+def test_codex_error_timeout_or_garbage_is_no_verdict(tmp_path, runner):
+    p = _call(tmp_path, runner)
+    assert p["status"] == "NO_VERDICT" and p["verdict"] is None
+    assert J.bound_ok(p, kind="still", item="S1", take_sha256="a" * 64)[0] is False
+
+
+def test_a_pass_with_any_check_not_ok_is_a_reject(tmp_path):
+    for value in ("unclear", "fail"):
+        p = _call(tmp_path, lambda *a, **k: answer("still", value=value))
+        assert (p["status"], p["verdict"], p.get("forced_reject")) == ("OK", "REJECT", True)
+
+
+# ---- 2. the binding re-check ---------------------------------------------------------------------------------------------
+def _prop(kind="identity", item="S1", sha="a" * 64, trim=(0.5, 4.5), verdict="PASS", **bound):
+    return {"flag": J.FLAG, "kind": kind, "item": item, "status": "OK", "verdict": verdict, "evidence": "e",
+            "judge": {"model": "m", "prompt_sha256": "p" * 64},
+            "bound": {"take_sha256": sha, "trim": list(trim), "sheet_sha256": "s" * 64, **bound}}
+
+
+def test_bound_ok_refuses_every_mismatch():
+    ok = dict(kind="identity", item="S1", take_sha256="a" * 64, trim=[0.5, 4.5])
+    assert J.bound_ok(_prop(), **ok) == (True, "")
+    assert J.bound_ok(_prop(), **{**ok, "trim": [0.51, 4.49]})[0] is True             # within the trim tolerance
+    assert J.bound_ok({**_prop(), "judge": {}}, **ok)[0] is False                    # unsigned: no prompt hash
+    assert J.bound_ok(_prop(), **{**ok, "item": "S2"})[0] is False
+    assert J.bound_ok(_prop(), **{**ok, "take_sha256": "b" * 64})[0] is False
+    assert J.bound_ok(_prop(), **{**ok, "trim": [0.5, 3.0]})[0] is False                # a trim-only change
+    assert J.bound_ok(_prop(verdict="REJECT"), **ok)[0] is False
+    assert J.bound_ok({**_prop(), "status": "NO_VERDICT"}, **ok)[0] is False
+    assert J.bound_ok({**_prop(), "flag": "other"}, **ok)[0] is False
+    assert J.bound_ok(_prop(kind="dialogue"), **{**ok, "kind": "dialogue"}) == (False, "JUDGE_ADVISORY_ONLY")
+
+
+def test_dialogue_is_advisory_only_and_never_releases_a_take():
+    assert "dialogue" in J.ADVISORY_KINDS
+    assert J.judge_kinds(["DEFECT_DIALOGUE_MISMATCH: WER 0.57"]) == []
+    assert J.judge_kinds([INC]) == ["identity"]
+    assert J.judge_kinds([INC, "DEFECT_HARD_CUT: x"]) == []          # a real defect next to it is never judged away
+
+
+# ---- 3. flag OFF: nothing runs, nothing is written -------------------------------------------------------------------
+@pytest.mark.parametrize("rules", [None, {}, {"inrun_judge_v1": True}, {"inrun_handoff_v1": True},
+                                   {"inrun_judge_v1": "true", "inrun_handoff_v1": True},
+                                   {"inrun_judge_v1": 1, "inrun_handoff_v1": True}])
+def test_judge_cli_flag_off_creates_no_file(tmp_path, rules, capsys):
+    proj = tmp_path / "proj"
+    proj.mkdir()
+    if rules is not None:
+        (proj / "story_bible.json").write_text(json.dumps({"world_rules": rules}), encoding="utf-8")
+    before = sorted(p.name for p in tmp_path.rglob("*"))
+    still = tmp_path / "s.png"
+    rc = J.main(["judge", str(proj), "--kind", "still", "--item", "S1", "--still", str(still),
+                 "--out", str(tmp_path / "out" / "x.json")])
+    assert rc == 1 and json.loads(capsys.readouterr().out)["code"] == "JUDGE_FLAG_OFF"
+    assert sorted(p.name for p in tmp_path.rglob("*")) == before
+
+
+@pytest.mark.parametrize("mode", GOLDEN_MODES)
+@pytest.mark.parametrize("flags", [{"inrun_judge_v1": True}, {"inrun_judge_v1": True, "inrun_handoff_v1": "true"}])
+def test_autopilot_judge_without_its_handoff_flag_is_byte_identical_to_the_golden(tmp_path, mode, flags):
+    w = golden_world(tmp_path, mode, flags)
+    got = capture(w, w.go())
+    assert got == json.loads(GOLDEN.read_text(encoding="utf-8"))[mode]
+    assert not (w.film / "_autopilot" / "r1" / "judge").exists()
+    assert not (w.film / "_autopilot" / "r1" / "judge.jsonl").exists()
+
+
+# ---- the autopilot world -------------------------------------------------------------------------------------------
+class JWorld(HWorld):
+    """HWorld + the judge child run in process (scripted Codex) + a fake ``promote-take --judge-proposal``."""
+
+    def __init__(self, tmp: Path, monkeypatch, **kw: Any) -> None:
+        super().__init__(tmp, monkeypatch, **kw)
+        self.codex: Callable[..., Optional[str]] = lambda prompt, image=None, timeout=0: answer(self._kind(prompt))
+        self.codex_calls: List[str] = []
+        self.after_judge: Optional[Callable[[List[str]], None]] = None
+        self.promote_takes: List[List[str]] = []
+        self.promote_take_result: Optional[Dict[str, Any]] = None
+        self.takes: Dict[str, Path] = {}
+        self.kill_promote: Optional[str] = None
+        monkeypatch.setattr(tc, "codex_text", self._codex)
+
+    @staticmethod
+    def _kind(prompt: str) -> str:
+        for k in J.KINDS:
+            if all(f'"{c}"' in prompt for c in J.CHECKS[k]):
+                return k
+        return "still"
+
+    def _codex(self, prompt, image=None, timeout=0):
+        self.codex_calls.append(prompt)
+        return self.codex(prompt, image=image, timeout=timeout)
+
+    def take_record(self, sid: str, defects: List[str]) -> Path:
+        """An audited take of ``sid`` on disk with its candidate entry (what qc-audit writes)."""
+        clip = self.film / "takes" / f"{sid}_t1.mp4"
+        clip.parent.mkdir(parents=True, exist_ok=True)
+        clip.write_bytes(b"clip-" + sid.encode())
+        self.takes[sid] = clip
+        return clip
+
+    def exec_wave(self, wd, prefix="j-"):
+        row = super().exec_wave(wd, prefix)
+        if wd["kind"] == "video":
+            for sid in wd["ids"]:
+                if sid in self.takes:
+                    self._write_record(sid)
+        return row
+
+    def _write_record(self, sid: str) -> None:
+        clip = self.takes[sid]
+        bad = [r for r in self.report["failed_or_missing"] if r["shot_id"] == sid]
+        defects = list(bad[-1]["defects"]) if bad else []
+        cand = {"take": 1, "clip_path": str(clip), "sha256": _sha(clip), "verdict": "REJECT" if defects else "PASS",
+                "defects": defects, "metrics": {"trim_window": {"trim_in_s": 0.5, "trim_out_s": 4.5}}}
+        self.report["per_shot_qc"][sid] = {**cand, "source_clip_path": str(clip), "qc_defects": defects,
+                                           "candidates": [cand]}
+        (self.muse / "qc_audit_report.json").write_text(json.dumps(self.report), encoding="utf-8")
+
+    def muse_cmd(self, argv):
+        if len(argv) > 3 and argv[2] == "muse_studio.core.inrun_judge":
+            self.muse_calls.append(list(argv))
+            with self._io:
+                buf = io.StringIO()
+                with contextlib.redirect_stdout(buf):
+                    rc = J.main(argv[3:])
+            if self.after_judge:
+                self.after_judge(argv)
+            return rc, buf.getvalue()
+        if len(argv) > 3 and argv[3] == "promote-take":
+            self.muse_calls.append(list(argv))
+            self.promote_takes.append(list(argv))
+            return self._promote_take(argv)
+        if len(argv) > 5 and argv[3] == "lane-design" and argv[5] == "promote" and self.kill_promote:
+            sid = argv[argv.index("--shot-id") + 1]
+            if sid == self.kill_promote:
+                self.kill_promote = None
+                rc, out = super().muse_cmd(argv)
+                from test_so1_inrun_handoff import Kill
+                raise Kill()
+        return super().muse_cmd(argv)
+
+    def _promote_take(self, argv):
+        """The checks ``promote-take --judge-proposal`` makes, on the fake report (the real CLI: test 9)."""
+        if self.promote_take_result is not None:
+            return 1, json.dumps(self.promote_take_result)
+        sid, take = argv[5], Path(argv[6])
+        prop = J.read_proposal(Path(argv[argv.index("--judge-proposal") + 1]))
+        rec = self.report["per_shot_qc"][sid]
+        if not J.enabled(json.loads((self.muse / "story_bible.json").read_text(encoding="utf-8"))):
+            return 1, json.dumps({"success": False, "error": "JUDGE_FLAG_OFF"})
+        ok, why = J.bound_ok(prop, kind="identity", item=sid, take_sha256=_sha(take), trim=J.trim_of(rec))
+        if not ok:
+            return 1, json.dumps({"success": False, "error": why})
+        rec["pin"] = {"trim_in_s": 0.5, "trim_out_s": 4.5, "judge": [J.stamp(prop)]}
+        self.report["passed_clips"][sid] = str(take)
+        self.report["failed_or_missing"] = [r for r in self.report["failed_or_missing"] if r["shot_id"] != sid]
+        (self.muse / "qc_audit_report.json").write_text(json.dumps(self.report), encoding="utf-8")
+        return 0, json.dumps({"success": True})
+
+    def judge_rows(self) -> List[Dict[str, Any]]:
+        p = self.film / "_autopilot" / "r1" / "judge.jsonl"
+        return [json.loads(x) for x in p.read_text(encoding="utf-8").splitlines()] if p.exists() else []
+
+    def approvals(self) -> List[Dict[str, Any]]:
+        p = self.film / "_autopilot" / "r1" / "approvals.jsonl"
+        return [json.loads(x) for x in p.read_text(encoding="utf-8").splitlines() if x.strip()] if p.exists() else []
+
+    def video_sent(self, sid: str) -> int:
+        return sum(1 for s in self.sent if s["wave"]["kind"] == "video" and sid in s["wave"]["ids"])
+
+
+def _still_world(tmp_path, monkeypatch, flags=None, **kw):
+    w = JWorld(tmp_path, monkeypatch, stills=("S1", "S2"), video=("V1", "V2"), flags=flags if flags is not None else ON,
+               **kw)
+    w.still_script["S1"] = ["NOT_RUN"]
+    return w
+
+
+# ---- 4. flag ON vs hand-off alone: judge OFF changes nothing ------------------------------------------------------------
+@pytest.mark.parametrize("judge", [False, "true", 1])
+def test_judge_off_next_to_the_handoff_is_byte_identical_to_the_handoff_alone(tmp_path, monkeypatch, sheets, judge):
+    base = _still_world(tmp_path / "a", monkeypatch, flags={"inrun_handoff_v1": True})
+    other = _still_world(tmp_path / "b", monkeypatch, flags={"inrun_handoff_v1": True, "inrun_judge_v1": judge})
+    a, b = capture(base, base.go()), capture(other, other.go())
+    assert a == b
+    assert not other.codex_calls and not (other.film / "_autopilot" / "r1" / "judge").exists()
+    assert not other.judge_rows()
+
+
+# ---- 5. a FLAGGED still: one judge call, applied by the lock holder, signed --------------------------------------------
+def test_flagged_still_judged_pass_is_promoted_signed_and_its_shot_is_sent(tmp_path, monkeypatch, sheets):
+    w = _still_world(tmp_path, monkeypatch)
+    out, code = w.go()
+    st = w.state()
+    assert st["stills"]["S1"]["status"] == "PASS" and st["video"]["V1"]["status"] == "PASS"
+    assert len(w.codex_calls) == 1 and w.video_sent("V1") == 1
+    row = [r for r in w.approvals() if r["id"] == "S1"]
+    assert len(row) == 1 and row[0]["signed"] == AP.JUDGE_SIGNED == J.SIGNED
+    assert row[0]["judge"]["take_sha256"] == row[0]["sha256"] and row[0]["judge"]["sheet_sha256"]
+    assert row[0]["judge"]["prompt_sha256"]
+    assert all("judge" not in r and r["signed"] == AP.SIGNED for r in w.approvals() if r["id"] != "S1")
+    j = w.judge_rows()
+    assert [(r["id"], r["verdict"], r["applied"]) for r in j] == [("S1", "PASS", True)]
+    assert not any(c[3] in ("approve", "requeue") for c in w.muse_calls if len(c) > 3)
+
+
+@pytest.mark.parametrize("codex", [
+    lambda *a, **k: None,
+    _raise_timeout,
+    lambda *a, **k: "garbage",
+    lambda *a, **k: answer("still", value="unclear"),
+    lambda *a, **k: answer("still", verdict="REJECT", value="fail"),
+])
+def test_a_still_without_a_judge_pass_stays_flagged_and_its_shot_is_never_sent(tmp_path, monkeypatch, sheets, codex):
+    w = _still_world(tmp_path, monkeypatch)
+    w.codex = codex
+    w.go()
+    st = w.state()
+    assert st["stills"]["S1"]["status"] == "FLAGGED" and st["video"]["V1"]["status"] == "FLAGGED"
+    assert w.video_sent("V1") == 0 and len(w.codex_calls) == 1
+    assert not [r for r in w.approvals() if r["id"] == "S1"]
+    assert [r["applied"] for r in w.judge_rows()] == [False]
+
+
+def test_a_judge_child_that_crashes_or_prints_nothing_leaves_the_still_flagged(tmp_path, monkeypatch, sheets):
+    w = _still_world(tmp_path, monkeypatch)
+    real = w.muse_cmd
+
+    def broken(argv):
+        if len(argv) > 3 and argv[2] == "muse_studio.core.inrun_judge":
+            w.muse_calls.append(list(argv))
+            return 1, "Traceback (most recent call last): boom"
+        return real(argv)
+    w.muse_cmd = broken
+    w.go()
+    st = w.state()
+    assert st["stills"]["S1"]["status"] == "FLAGGED" and w.video_sent("V1") == 0
+    assert [(r["code"], r["applied"]) for r in w.judge_rows()] == [("JUDGE_RC_1", False)]
+
+
+def test_a_still_replaced_after_the_verdict_is_never_promoted_on_that_verdict(tmp_path, monkeypatch, sheets):
+    """The bytes change between the verdict and the apply: that verdict is dropped; the new bytes get their own call."""
+    w = _still_world(tmp_path, monkeypatch)
+
+    def swap(argv):
+        Path(argv[argv.index("--still") + 1]).write_bytes(b"another take")
+    w.after_judge = swap
+    w.go()
+    rows = w.judge_rows()
+    assert [r["applied"] for r in rows] == [False, True] and rows[0]["sha256"] != rows[1]["sha256"]
+    new = hashlib.sha256(b"another take").hexdigest()
+    s1 = [r for r in w.approvals() if r["id"] == "S1"]
+    assert [(r["sha256"], r["judge"]["take_sha256"]) for r in s1] == [(new, new)]
+    assert len(w.codex_calls) == 2
+
+
+def test_a_proposal_for_another_item_or_bytes_is_not_applied(tmp_path, monkeypatch, sheets):
+    w = _still_world(tmp_path, monkeypatch)
+
+    def forge(argv):
+        out = Path(argv[argv.index("--out") + 1])
+        p = json.loads(out.read_text(encoding="utf-8"))
+        p["item"] = "S2"
+        out.write_text(json.dumps(p), encoding="utf-8")
+    w.after_judge = forge
+    w.go()
+    assert w.state()["stills"]["S1"]["status"] == "FLAGGED"
+
+
+# ---- 6. resume is idempotent ---------------------------------------------------------------------------------------
+def test_kill_between_verdict_and_apply_resumes_without_a_second_codex_call(tmp_path, monkeypatch, sheets):
+    from test_so1_inrun_handoff import Kill
+    w = _still_world(tmp_path, monkeypatch)
+    w.kill_promote = "S1"
+    with pytest.raises(Kill):
+        w.go()
+    assert len(w.codex_calls) == 1
+    w.go()
+    st = w.state()
+    assert st["stills"]["S1"]["status"] == "PASS" and st["video"]["V1"]["status"] == "PASS"
+    assert len(w.codex_calls) == 1                                   # the proposal on disk is reused
+    assert len([r for r in w.approvals() if r["id"] == "S1"]) == 1
+    assert w.video_sent("V1") == 1
+
+
+# ---- 7. an INCONCLUSIVE take: judged once after the full audit, applied by promote-take, never resent ------------------
+def _take_world(tmp_path, monkeypatch, defects=(INC,)):
+    w = JWorld(tmp_path, monkeypatch, stills=("S1",), video=("V1",), flags=ON)
+    w.take_record("V1", list(defects))
+    w.video_script["V1"] = [("IDENTITY_INCONCLUSIVE", list(defects))]
+    return w
+
+
+def test_inconclusive_take_judged_pass_is_released_through_promote_take(tmp_path, monkeypatch, sheets):
+    w = _take_world(tmp_path, monkeypatch)
+    w.go()
+    st = w.state()
+    assert st["video"]["V1"]["status"] == "PASS" and w.video_sent("V1") == 1
+    assert len(w.promote_takes) == 1 and "--judge-proposal" in w.promote_takes[0]
+    assert not any(a in w.promote_takes[0] for a in ("--allow-qc-reject", "--why", "--cut"))
+    row = [r for r in w.approvals() if r["kind"] == "take"]
+    assert len(row) == 1 and row[0]["signed"] == AP.JUDGE_SIGNED and row[0]["judge"]["trim"] == [0.5, 4.5]
+    assert w.report["per_shot_qc"]["V1"]["pin"]["judge"][0]["signed"] == J.SIGNED
+
+
+@pytest.mark.parametrize("codex", [lambda *a, **k: None, lambda *a, **k: answer("identity", "REJECT", "fail")])
+def test_inconclusive_take_without_a_pass_stays_flagged_and_is_never_resent(tmp_path, monkeypatch, sheets, codex):
+    w = _take_world(tmp_path, monkeypatch)
+    w.codex = codex
+    w.go()
+    st = w.state()
+    assert st["video"]["V1"]["status"] == "FLAGGED" and w.video_sent("V1") == 1 and not w.promote_takes
+    assert not [r for r in w.approvals() if r["kind"] == "take"]
+    assert "V1" not in w.report["passed_clips"]
+
+
+def test_a_refused_promote_take_leaves_the_take_flagged_with_no_signature(tmp_path, monkeypatch, sheets):
+    w = _take_world(tmp_path, monkeypatch)
+    w.promote_take_result = {"success": False, "error": "JUDGE_STALE_SHA"}
+    w.go()
+    st = w.state()
+    assert st["video"]["V1"]["status"] == "FLAGGED"
+    assert [(r["code"], r["applied"]) for r in w.judge_rows()] == [("JUDGE_STALE_SHA", False)]
+    assert not [r for r in w.approvals() if r["kind"] == "take"]
+
+
+def test_a_take_with_a_real_defect_is_not_judged(tmp_path, monkeypatch, sheets):
+    w = _take_world(tmp_path, monkeypatch, defects=(INC, "DEFECT_HARD_CUT: x"))
+    w.go()
+    assert w.state()["video"]["V1"]["status"] == "FLAGGED" and not w.codex_calls and not w.promote_takes
+
+
+# ---- 8. thresholds unchanged / Codex only, read-only ---------------------------------------------------------------
+def test_identity_thresholds_unchanged():
+    from film_pipeline.agentic import kf_check
+    from studio_face import face_identity as fi
+    assert kf_check.LEAD_ID_MIN == 0.50 and kf_check.ID_MIN == 0.35
+    assert fi.FACE_ID_MIN == 0.45
+
+
+def test_judge_is_codex_only_and_read_only():
+    src = (ROOT / "src" / "muse_studio" / "core" / "inrun_judge.py").read_text(encoding="utf-8")
+    ap = inspect.getsource(AP.Ctx._judge_call) + inspect.getsource(AP.Ctx._judge_stills) + \
+        inspect.getsource(AP.Ctx._judge_takes)
+    for text in (src, ap):
+        # an import, a call or a quoted command/path of Gemini / agy (the docstring may name them as forbidden)
+        assert not re.search(r"(import|from)\s+\S*(gemini|agy)|(gemini|agy|antigravity)\w*\(|['\"/](gemini|agy)",
+                             text, re.I)
+    assert "from .take_chaining import codex_text as runner" in src
+    assert '"-s", "read-only"' in inspect.getsource(tc.codex_text)
+    assert AP.JUDGE_SIGNED == "agent:tech-lead (delegated by owner-khoikk03, OWNER_POLICY.md)"
+    assert not re.search(r"\.approve\(|\.requeue\(", ap)
+
+
+# ---- 9. end to end on a real project: judge_project -> promote-take --judge-proposal -> qc-audit --------------------
+def _real_project(tmp_path, monkeypatch, capsys, flags=ON):
+    sys.path.insert(0, str(ROOT / "tests"))
+    from test_so3_identity_verdict import _audit, _eval
+    from muse_studio.tests.test_qc_auto_review import _two_takes
+    proj, sid, c1, c2 = _two_takes(tmp_path)
+    bp = proj / "story_bible.json"
+    bible = json.loads(bp.read_text(encoding="utf-8")) if bp.exists() else {}
+    bible.setdefault("world_rules", {}).update(flags)
+    bp.write_text(json.dumps(bible), encoding="utf-8")
+    _eval(monkeypatch, {"A1": [INC], "A2": [INC]})
+    rep = _audit(proj, capsys)
+    assert sid not in rep["passed_clips"]
+    return proj, sid, lambda: _audit(proj, capsys)
+
+
+def _promote(proj, sid, out, capsys, take=None):
+    from muse_studio import cli
+    prop = json.loads(Path(out).read_text(encoding="utf-8"))
+    rc = cli.main(["promote-take", str(proj), sid, str(take or prop["bound"]["take"]), "--judge-proposal", str(out)])
+    return rc, json.loads(capsys.readouterr().out)
+
+
+def test_e2e_judged_inconclusive_take_enters_passed_clips_with_its_window_and_stamp(tmp_path, monkeypatch, capsys,
+                                                                                     sheets):
+    proj, sid, audit = _real_project(tmp_path, monkeypatch, capsys)
+    out = tmp_path / "judge" / f"{sid}.json"
+    res = J.judge_project(proj, "identity", sid, out, runner=lambda *a, **k: answer("identity"))
+    assert res["code"] == "JUDGED" and res["verdict"] == "PASS"
+    rc, got = _promote(proj, sid, out, capsys)
+    assert rc == 0 and got.get("success") is True, got
+    rep = audit()
+    rec = rep["per_shot_qc"][sid]
+    assert sid in rep["passed_clips"]
+    assert [rec["pin"]["trim_in_s"], rec["pin"]["trim_out_s"]] == json.loads(out.read_text())["bound"]["trim"]
+    assert rec["pin"]["judge"][0]["signed"] == J.SIGNED and rec["pin"]["judge"][0]["verdict"] == "PASS"
+    assert AP.shot_verdict(rep, sid)[0] == "PASS"
+
+
+@pytest.mark.parametrize("tamper,code", [
+    (lambda p: p.update(verdict="REJECT"), None),
+    (lambda p: p["bound"].update(take_sha256="0" * 64), None),
+    (lambda p: p["bound"].update(trim=[0.5, 3.0]), None),          # a trim-only change
+    (lambda p: p.update(item="OTHER"), None),
+    (lambda p: p.update(status="NO_VERDICT", verdict=None), None),
+])
+def test_e2e_promote_take_refuses_a_proposal_that_does_not_bind(tmp_path, monkeypatch, capsys, sheets, tamper, code):
+    proj, sid, audit = _real_project(tmp_path, monkeypatch, capsys)
+    out = tmp_path / "judge" / f"{sid}.json"
+    J.judge_project(proj, "identity", sid, out, runner=lambda *a, **k: answer("identity"))
+    p = json.loads(out.read_text(encoding="utf-8"))
+    take = p["bound"]["take"]
+    tamper(p)
+    out.write_text(json.dumps(p), encoding="utf-8")
+    rc, got = _promote(proj, sid, out, capsys, take=take)
+    assert rc != 0 and got.get("success") is not True
+    assert sid not in audit()["passed_clips"]
+
+
+def test_e2e_promote_take_judge_proposal_is_refused_with_the_flag_off(tmp_path, monkeypatch, capsys, sheets):
+    proj, sid, audit = _real_project(tmp_path, monkeypatch, capsys)
+    out = tmp_path / "judge" / f"{sid}.json"
+    J.judge_project(proj, "identity", sid, out, runner=lambda *a, **k: answer("identity"))
+    bp = proj / "story_bible.json"
+    bible = json.loads(bp.read_text(encoding="utf-8"))
+    bible["world_rules"]["inrun_judge_v1"] = False
+    bp.write_text(json.dumps(bible), encoding="utf-8")
+    rc, got = _promote(proj, sid, out, capsys)
+    assert rc != 0 and got["error"] == "JUDGE_FLAG_OFF"
+    assert sid not in audit()["passed_clips"]
+
+
+# ---- 10. scene rows: the verdict binds shots, SHAs and kept windows; a trim-only change makes it STALE ----------------
+def _row_world(tmp_path, flags):
+    from muse_studio.core import scene_row_review as SR
+    from muse_studio.tests.test_scene_row_review_v1 import TWO_SCENES, _world
+    proj, manifest = _world(tmp_path, TWO_SCENES)
+    (proj / "shots_manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+    audit = json.loads((proj / "qc_audit_report.json").read_text(encoding="utf-8"))
+    audit["per_shot_qc"] = {s["shot_id"]: {"metrics": {"trim_window": {"trim_in_s": 0.2, "trim_out_s": 0.9}}}
+                            for s in TWO_SCENES}
+    (proj / "qc_audit_report.json").write_text(json.dumps(audit), encoding="utf-8")
+    bible = {"world_rules": {"scene_row_review_v1": True, **flags}}
+    (proj / "story_bible.json").write_text(json.dumps(bible), encoding="utf-8")
+    return SR, proj, manifest, bible
+
+
+def _retrim(proj, sid, out_s):
+    audit = json.loads((proj / "qc_audit_report.json").read_text(encoding="utf-8"))
+    audit["per_shot_qc"][sid]["metrics"]["trim_window"]["trim_out_s"] = out_s
+    (proj / "qc_audit_report.json").write_text(json.dumps(audit), encoding="utf-8")
+
+
+def test_row_judge_pass_is_recorded_bound_and_goes_stale_on_a_trim_only_change(tmp_path, sheets):
+    SR, proj, manifest, bible = _row_world(tmp_path, ON)
+    out = tmp_path / "judge" / "porch.json"
+    res = J.judge_project(proj, "row", "porch", out, runner=lambda *a, **k: answer("row"))
+    assert res["verdict"] == "PASS", res
+    SR.record(proj, manifest, "porch", "", "", "", bible=bible, proposal=J.read_proposal(out))
+    assert SR.check(proj, manifest, bible=bible)["porch"]["status"] == "PASS"
+    rec = json.loads((proj / SR.VERDICT_FILE).read_text(encoding="utf-8"))["scenes"]["porch"]
+    assert rec["reviewer"] == J.REVIEWER and rec["judge"]["signed"] == J.SIGNED and rec["trims"]["S1"] == [0.2, 0.9]
+    _retrim(proj, "S2", 0.8)                                                  # same clip bytes, new kept window
+    assert SR.check(proj, manifest, bible=bible)["porch"]["status"] == "STALE"
+    SR.build(proj, manifest, sheets=False, bible=bible)
+    assert SR.check(proj, manifest, bible=bible)["porch"]["status"] == "STALE"
+    with pytest.raises(ValueError):                                           # the old proposal no longer binds
+        SR.record(proj, manifest, "porch", "", "", "", bible=bible, proposal=J.read_proposal(out))
+
+
+def test_row_judge_reject_or_wrong_scene_is_never_recorded(tmp_path, sheets):
+    SR, proj, manifest, bible = _row_world(tmp_path, ON)
+    out = tmp_path / "judge" / "porch.json"
+    J.judge_project(proj, "row", "porch", out, runner=lambda *a, **k: answer("row", "REJECT", "fail"))
+    with pytest.raises(ValueError):
+        SR.record(proj, manifest, "porch", "", "", "", bible=bible, proposal=J.read_proposal(out))
+    J.judge_project(proj, "row", "porch", out, runner=lambda *a, **k: answer("row"))
+    with pytest.raises(ValueError):
+        SR.record(proj, manifest, "barn", "", "", "", bible=bible, proposal=J.read_proposal(out))
+    assert SR.check(proj, manifest, bible=bible)["porch"]["status"] == "PENDING"
+
+
+def test_row_review_flag_off_ignores_trims_and_refuses_proposals(tmp_path, sheets):
+    SR, proj, manifest, bible = _row_world(tmp_path, {"inrun_handoff_v1": True})
+    SR.record(proj, manifest, "porch", "PASS", "porch.jpg cells 1-2 fine", "agent:claude", bible=bible)
+    _retrim(proj, "S2", 0.8)
+    assert SR.check(proj, manifest, bible=bible)["porch"]["status"] == "PASS"     # OFF: trims are not bound
+    rec = json.loads((proj / SR.VERDICT_FILE).read_text(encoding="utf-8"))["scenes"]["porch"]
+    assert "trims" not in rec and "judge" not in rec
+    with pytest.raises(ValueError, match="JUDGE_FLAG_OFF"):
+        SR.record(proj, manifest, "porch", "", "", "", bible=bible, proposal=_prop(kind="row", item="porch"))
