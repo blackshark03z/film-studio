@@ -1261,14 +1261,17 @@ class Ctx:
             # SO2: the promoted bytes are not the judged bytes (file replaced in between): no signature, no PASS
             self.set_status("stills", ident, "FLAGGED", "JUDGE_STALE_SHA")
             return
-        seen = {(r.get("id"), r.get("sha256")) for r in self._approval_rows()}
-        if (ident, sha) not in seen and not self._jsonl(
+        if judge is not None:   # SO2: a per-line read, so a torn line never hides (or duplicates) the signed row
+            done = self._approval_recorded(ident, sha, signed)
+        else:
+            done = (ident, sha) in {(r.get("id"), r.get("sha256")) for r in self._approval_rows()}
+        if not done and not self._jsonl(
                 "approvals.jsonl", {"at": self.iso(), "kind": "still", "id": ident, "take": path, "sha256": sha,
                                     "kf_verdict": dict(krow), "signed": signed,
                                     **({"judge": dict(judge)} if judge is not None else {})}):
             self.set_status("stills", ident, "FLAGGED", "APPROVAL_NOT_RECORDED")   # F5: no signature, no PASS
             return
-        if judge is not None and not self._approval_recorded(ident, sha):
+        if judge is not None and not self._approval_recorded(ident, sha, signed):
             # SO2: the row must read back (a torn earlier line would swallow it): no readable signature, no PASS
             self.set_status("stills", ident, "FLAGGED", "APPROVAL_NOT_RECORDED")
             return
@@ -1281,8 +1284,9 @@ class Ctx:
                     and not self._bound(sid, need):
                 self.set_status("video", sid, "FLAGGED", "FIRST_FRAME_NOT_BOUND")
 
-    def _approval_recorded(self, ident: str, sha: str) -> bool:
-        """SO2: a readable approvals row for ``ident`` + ``sha`` (line by line: a torn line is skipped, not fatal)."""
+    def _approval_recorded(self, ident: str, sha: str, signed: str) -> bool:
+        """SO2: a readable approvals row for ``ident`` + ``sha`` signed ``signed`` (line by line: a torn line is
+        skipped, not fatal)."""
         try:
             lines = self._approvals().read_text(encoding="utf-8").splitlines()
         except OSError:
@@ -1292,7 +1296,7 @@ class Ctx:
                 r = json.loads(ln)
             except ValueError:
                 continue
-            if isinstance(r, dict) and r.get("id") == ident and r.get("sha256") == sha:
+            if isinstance(r, dict) and r.get("id") == ident and r.get("sha256") == sha and r.get("signed") == signed:
                 return True
         return False
 
@@ -1753,12 +1757,11 @@ class Ctx:
                      "status": prop.get("status"), "verdict": prop.get("verdict"), "proposal": str(out),
                      "applied": applied}
             if applied:
-                seen = {(r.get("id"), r.get("sha256")) for r in self._approval_rows()}
-                if (sid, sha) not in seen:
+                if not self._approval_recorded(sid, sha, JUDGE_SIGNED):
                     self._jsonl("approvals.jsonl", {"at": self.iso(), "kind": "take", "id": sid, "take": str(raw),
                                                     "sha256": sha, "judge": self._judge_stamp(prop, out),
                                                     "signed": JUDGE_SIGNED})
-                if not self._approval_recorded(sid, sha):   # not written, or swallowed by a torn earlier line
+                if not self._approval_recorded(sid, sha, JUDGE_SIGNED):   # not written, or swallowed by a torn line
                     entry["applied"], entry["code"] = False, "APPROVAL_NOT_RECORDED"
                     self.set_status("video", sid, "FLAGGED", "APPROVAL_NOT_RECORDED")   # F5: no signature, no PASS
                     self._jsonl("judge.jsonl", entry)

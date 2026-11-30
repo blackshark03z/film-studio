@@ -654,6 +654,40 @@ def test_r2_4_resume_without_the_canonical_copy_is_re_promoted(tmp_path, monkeyp
     assert w.state()["video"]["V1"]["status"] == "PASS"
 
 
+def test_r2_4_the_real_canonical_copy_carries_the_judged_sha(tmp_path, monkeypatch, capsys, sheets):
+    """ALREADY_APPLIED compares the canonical copy with the judged SHA: the real promote-take copies those bytes."""
+    proj, sid, audit = _real_project(tmp_path, monkeypatch, capsys)
+    out = tmp_path / "judge" / f"{sid}.json"
+    J.judge_project(proj, "identity", sid, out, runner=lambda *a, **k: answer("identity"))
+    rc, got = _promote(proj, sid, out, capsys)
+    rep = audit()
+    judged = J.read_proposal(out)["bound"]["take_sha256"]
+    assert rc == 0 and _sha(rep["passed_clips"][sid]) == rep["per_shot_qc"][sid]["sha256"] == judged
+
+
+def test_r2_5_a_resume_after_a_bad_line_never_duplicates_a_readable_signed_row(tmp_path, monkeypatch, sheets):
+    """The judge paths dedupe line by line: a bad line elsewhere does not make the signed row look missing."""
+    from test_so1_inrun_handoff import Kill
+    w = _take_world(tmp_path, monkeypatch)
+    real = AP.Ctx._judge_book
+    left = {"n": 1}
+
+    def book(self, key, entry):
+        if left["n"] and entry.get("kind") == "take":
+            left["n"] -= 1
+            raise Kill()   # killed after the signed row, before the book entry is saved
+        return real(self, key, entry)
+    monkeypatch.setattr(AP.Ctx, "_judge_book", book)
+    with pytest.raises(Kill):
+        w.go()
+    ap = w.film / "_autopilot" / "r1" / "approvals.jsonl"
+    with open(ap, "a", encoding="utf-8", newline="") as fh:
+        fh.write('{"kind": "take", "id": "Z9"' + chr(10))   # a bad (but terminated) line
+    w.go()
+    assert w.state()["video"]["V1"]["status"] == "PASS"
+    assert len([r for r in _readable(ap) if r.get("id") == "V1"]) == 1
+
+
 def _tear_before(monkeypatch, match):
     """The first matching approvals row is appended right after a torn line (a crash mid-write, no newline)."""
     real = AP.Ctx._jsonl

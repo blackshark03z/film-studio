@@ -138,6 +138,8 @@ Closed per r2: r1 #1, #2, #3 (window), #8, #12. R2 findings, what changed (tests
 | R2-7 | Med | flag OFF + a stored judge pin: `_pin_accepts_reject` still scopes it | kept (decision): a judge pin exists only if the flag was ON when it was applied; scoping it never releases more than was judged (it can only turn PASS into REJECT on a new defect). Reviewer pins (no judge stamps) keep today's behaviour | existing `test_pin_accepts_reject_only_for_the_judged_defects`, `test_e2e_a_judge_pin_never_passes_a_later_audit_with_another_defect` |
 | R2-8 | Med | `--still judge/S1.jpg --out judge/S1.json` overwrote the still with the sheet | `judge_project` refuses JUDGE_BAD_OUT when the sheet path is `--still` / `--clip`, or a file exists there that this proposal did not write (`prev.sheet` must be that path); a rerun on its own proposal is fine | `test_r2_8_the_sheet_next_to_out_never_overwrites_an_input_or_a_foreign_file` |
 
+Follow-up in the same pass: the judge paths also dedupe with `_approval_recorded(id, sha, signed)` (a bad line elsewhere never duplicates the signed row; `test_r2_5_a_resume_after_a_bad_line_never_duplicates_a_readable_signed_row`), and the real `promote-take` canonical copy is shown to carry the judged SHA (`test_r2_4_the_real_canonical_copy_carries_the_judged_sha`). Known side effect of R2-8 (fail-closed): a judge child killed after writing the sheet but before the proposal leaves a sheet with no proposal; the resume gets JUDGE_BAD_OUT and that SHA stays FLAGGED (a new take / SHA gets a new key).
+
 Flag default stays OFF; flag-OFF paths unchanged (golden byte-identity tests pass).
 
 ## 5. Handoff
@@ -152,7 +154,7 @@ Flag default stays OFF; flag-OFF paths unchanged (golden byte-identity tests pas
 - `src/film_pipeline/agentic/lane_autopilot.py`: `Ctx.judge_on`; `_judge_candidate/_judge_call/_judge_pass/
   _judge_stamp/_judge_book/_judge_stills/_judge_release_shots/_judge_takes`; `_promote(signed=, judge=)`. AFP
   never imports muse_studio (M3): the judge runs as a child via `muse_cmd`.
-- `tests/test_so2_inrun_judge.py` (new, 47 test functions, 86 cases).
+- `tests/test_so2_inrun_judge.py` (new, 49 test functions, 88 cases).
 
 **Open defects**
 - **D1 judge too strict / wrong evidence for stills and identity** — 0 of 11 labelled ACCEPTs released; it cites
@@ -180,11 +182,11 @@ Flag default stays OFF; flag-OFF paths unchanged (golden byte-identity tests pas
 ```
 export TEMP='D:\tmp_so2' TMP='D:\tmp_so2'
 PYTHONPATH=src python -X utf8 -m pytest tests/test_so2_inrun_judge.py -q -p no:cacheprovider
-  -> 86 passed in 9.57s
+  -> 88 passed
 PYTHONPATH=src python -X utf8 -m pytest tests/test_so2_inrun_judge.py tests/test_so1_inrun_handoff.py tests/test_so1_handoff_muse.py tests/test_so3_identity_verdict.py tests/test_rule_scope_guards.py tests/test_s1_autopilot.py tests/test_ap1_autopilot_fixes.py src/muse_studio/tests/test_scene_row_review_v1.py src/muse_studio/tests/test_qc_auto_review.py -q -p no:cacheprovider
   -> 1 failed, 380 passed, 2 xfailed in 38.11s (the 1 failure is the D8 SO3 flake; the file alone: 69 passed)
 PYTHONPATH=src python -X utf8 -m pytest tests/test_so2_inrun_judge.py tests/test_so1_inrun_handoff.py tests/test_s1_autopilot.py tests/test_ap1_autopilot_fixes.py tests/test_rule_scope_guards.py tests/test_so4c_autopilot_reprobe.py -q -p no:cacheprovider
-  -> 278 passed, 2 xfailed in 23.45s (after the R2 fixes)
+  -> 280 passed, 2 xfailed in 23.84s (after the R2 fixes)
 ```
 
 **Next step**: fix D2 (log the failure class) and D1 (frame choice), re-run G-JUDGE on the same cases; turn the
