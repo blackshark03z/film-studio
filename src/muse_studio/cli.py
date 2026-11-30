@@ -1531,7 +1531,8 @@ def _with_face_gate(shot: Dict[str, Any], pdir: Path, chars: List[Dict[str, Any]
                                          lead_counts=lead_counts,
                                          gap_g4_v1=face_identity.gap_g4_for_project(pdir),
                                          **({"identity_v1": True,
-                                             "still_candidates": face_identity.still_candidates_for_project(pdir)}
+                                             "still_candidates": face_identity.still_candidates_for_project(pdir),
+                                             "signed_stills": face_identity.signed_stills_for_project(pdir)}
                                             if identity_v1 else {}))
     except Exception as exc:  # noqa: BLE001
         return not_run(f"FACE_GATE_CONTEXT_ERROR: {type(exc).__name__}: {exc}")

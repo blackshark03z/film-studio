@@ -21,6 +21,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import re
 from functools import lru_cache
 from pathlib import Path
 from statistics import median
@@ -68,11 +69,15 @@ G4_JUDGE_VERSION = "gap_g4_v1.2"
 G4_SUFFIX = "+" + G4_JUDGE_VERSION
 PROFILE_VIEWS = ("profile", "profile_left", "profile_right", "three_quarter", "three_quarter_left", "three_quarter_right")
 
-# SO3 identity verdict (world_rules.identity_verdict_v1 JSON true, routed by the caller; default OFF). The track is
-# judged on QUALITY samples only (a face the models can measure) against a multi-reference anchor (portrait refs + this
-# film's approved stills that pass the still gate's lead bar). Too few quality samples is IDENTITY_INCONCLUSIVE: held,
-# never a PASS, released only by a signed judge verdict. No similarity floor changes (FACE_ID_MIN / OTHER_ID_MIN stay).
-IDV1_VERSION = "identity_v1.1"
+# SO3 identity verdict (world_rules.identity_verdict_v1 JSON true, routed by the caller; default OFF). Conservative by
+# construction (v1.2, after the G-ID replay of v1.1 accepted two drift positives): faces are named and scored against the
+# PORTRAIT refs only, exactly as the old gate, so the old verdict is reproduced; the old rules (median floor, DRIFT_RUN_S
+# run) then run again on the QUALITY samples only (a face the models can measure). A take may PASS only when the quality
+# evidence is clean; an old REJECT becomes PASS only when its rejecting evidence came from low-quality samples alone.
+# Too few quality samples is IDENTITY_INCONCLUSIVE: held, never a PASS, released only by a signed judge verdict. Signed,
+# out-of-lineage stills are measured as confidence only (``still_median``): they never change a verdict. No similarity
+# floor changes (FACE_ID_MIN / OTHER_ID_MIN stay).
+IDV1_VERSION = "identity_v1.2"
 IDV1_SUFFIX = "+" + IDV1_VERSION
 IDENTITY_INCONCLUSIVE = "IDENTITY_INCONCLUSIVE"
 QUALITY_MIN_SCORE = 0.80        # YuNet score of a quality sample (detector floor FACE_MIN_SCORE is 0.70)
@@ -80,7 +85,7 @@ QUALITY_MIN_HR = SMALL_FACE_HR  # face height / frame height: smaller faces are 
 QUALITY_MIN_SHARPNESS = 15.0    # variance of the Laplacian of the face crop scaled to 112 px high (heavy blur under it)
 QUALITY_MIN_SAMPLES = 3         # fewer quality samples in the kept window = IDENTITY_INCONCLUSIVE
 QUALITY_RUN_SAMPLES = 3         # consecutive quality samples under the floor = drift
-STILL_MIN_COS = 0.50            # = agentic.kf_check.LEAD_ID_MIN: a still joins the reference set only above the still bar
+STILL_MIN_COS = 0.50            # = agentic.kf_check.LEAD_ID_MIN: a still is measured only above the still bar
 SHARPNESS_ROWS = 112            # face crop height the sharpness is measured at
 
 PARAMS = {"face_id_min": FACE_ID_MIN, "other_id_min": OTHER_ID_MIN, "drift_run_s": DRIFT_RUN_S, "step_s": STEP_S, "face_min_score": FACE_MIN_SCORE,
@@ -220,51 +225,55 @@ def _quality_run(good: list[Sample], min_sim: float) -> float | None:
 
 def judge_identity_track(samples: list[Sample], quality: list[list[Any]] | None, *, needed_s: float | None = None,
                          from_s: float | None = None, min_sim: float = FACE_ID_MIN, yaw_free: bool = False,
-                         heights: list[list[Any]] | None = None) -> dict[str, Any]:
-    """identity_v1 verdict of one track over the kept window ``[from_s, needed_s)``, on quality samples only.
+                         heights: list[list[Any]] | None = None, kf_anchor_cos: float | None = None) -> dict[str, Any]:
+    """identity_v1.2 verdict of one track over the kept window ``[from_s, needed_s)``. ``samples`` are the portrait
+    scores (as the old gate). Conservative by construction:
 
-    NOT_RUN under ``MIN_FACE_FRAMES`` face frames (as today); IDENTITY_INCONCLUSIVE under ``QUALITY_MIN_SAMPLES``
-    quality samples in the kept window; REJECT on a run of ``QUALITY_RUN_SAMPLES`` low quality samples or a quality
-    median under ``min_sim`` (a run that starts at or after ``needed_s`` with a clean kept window is a
-    ``suggested_trim_out_s``, as today); else PASS."""
+    1. the old verdict (``judge_face_track`` on all samples) is kept in ``old_status`` / ``old_reason``; NOT_RUN stays;
+    2. under ``QUALITY_MIN_SAMPLES`` quality samples in the kept window -> IDENTITY_INCONCLUSIVE;
+    3. the old rules run again on the quality samples only (median floor, ``DRIFT_RUN_S`` run, trim hint), plus a run of
+       ``QUALITY_RUN_SAMPLES`` consecutive low quality samples: any hit -> REJECT, as today;
+    4. an old small-face INCONCLUSIVE stays held (IDENTITY_INCONCLUSIVE); else PASS. An old REJECT reaching PASS here
+       had its rejecting evidence in low-quality samples only.
+    PASS set within {old PASS} + {old REJECT with >= 3 quality samples clean under the old rules}."""
+    old = judge_face_track(samples, needed_s=needed_s, from_s=from_s, min_sim=min_sim, heights=heights,
+                           kf_anchor_cos=kf_anchor_cos)
     samples = _rounded(samples)
-    qby = {round(float(q[0]), 3): q for q in quality or [] if q}
-    out: dict[str, Any] = {"min_sim": min_sim, "samples": [[t, a, k] for t, a, k in samples], "identity_v1": True,
-                           "yaw_free": bool(yaw_free), "quality": [list(q) for q in quality or [] if q]}
-    if heights:
-        out["heights"] = [[round(float(t), 3), None if h is None else round(float(h), 4)] for t, h in heights]
-    win = [s for s in samples if (from_s is None or s[0] >= from_s - 1e-9)]
-    face = [s for s in win if s[1] is not None]
-    out.update(frames=len(win), face_frames=len(face), window_from_s=None if from_s is None else round(float(from_s), 2))
-    if len(face) < MIN_FACE_FRAMES:
-        return {**out, "status": NOT_RUN, "reason": "NO_FACE" if not face else "TOO_FEW_FACE_FRAMES", **_stats([]),
-                "quality_samples": 0, "first_below_s": None}
-
-    def good(sub: list[Sample]) -> list[Sample]:
-        return [s for s in sub if s[1] is not None and quality_ok(qby.get(s[0]), yaw_free)]
-
-    used_q = good([s for s in win if needed_s is None or s[0] < needed_s - 1e-9])
-    all_q = good(win)
-    sims = [float(s[1]) for s in used_q]
-    below = next((s[0] for s in used_q if s[1] < min_sim), None)
-    out.update(_stats(sims), quality_samples=len(used_q), first_below_s=None if below is None else round(below, 2))
+    qrows = [list(q) for q in quality or [] if q]
+    qby = {round(float(q[0]), 3): q for q in qrows}
+    drop = ("status", "reason", "drift_start_s", "suggested_trim_out_s", "median_face_hr")
+    out: dict[str, Any] = {**{k: v for k, v in old.items() if k not in drop}, "identity_v1": True,
+                           "yaw_free": bool(yaw_free), "quality": qrows, "old_status": old["status"],
+                           "old_reason": old.get("reason", "")}
+    if old["status"] == NOT_RUN:
+        return {**out, "status": NOT_RUN, "reason": old.get("reason", ""), "quality_samples": 0}
+    q_all = [s for s in samples if s[1] is not None and quality_ok(qby.get(s[0]), yaw_free)]
+    win_q = [s for s in q_all if from_s is None or s[0] >= from_s - 1e-9]
+    used_q = [s for s in win_q if needed_s is None or s[0] < needed_s - 1e-9]
+    qs = _stats([float(s[1]) for s in used_q])
+    still = [float(qby[s[0]][6]) for s in used_q if len(qby[s[0]]) > 6 and qby[s[0]][6] is not None]
+    out.update(quality_samples=len(used_q), quality_median=qs["median"], quality_min=qs["min"],
+               still_median=round(float(median(still)), 3) if still else None)
     if len(used_q) < QUALITY_MIN_SAMPLES:
         return {**out, "status": IDENTITY_INCONCLUSIVE, "reason": "too_few_quality_samples"}
-
-    def drift(sub: list[Sample]) -> tuple[float | None, bool]:
-        fs = [float(s[1]) for s in sub]
-        return _quality_run(sub, min_sim), len(fs) >= QUALITY_MIN_SAMPLES and float(median(fs)) < min_sim
-
-    start_all, med_all = drift(all_q)
-    if start_all is None and not med_all:
-        return {**out, "status": PASS, "reason": ""}
-    if needed_s is not None and start_all is not None and start_all >= needed_s - 1e-9:
-        start_used, med_used = drift(used_q)
-        if start_used is None and not med_used:
-            return {**out, "status": PASS, "reason": "DRIFT_AFTER_NEEDED", "drift_start_s": round(start_all, 2),
-                    "suggested_trim_out_s": round(start_all, 2)}
-    why = "median_below_min" if med_all and start_all is None else "run_below_min"
-    return {**out, "status": REJECT, "reason": why, "drift_start_s": None if start_all is None else round(start_all, 2)}
+    # the old rules on the quality samples only (samples before from_s seed "matched" as today; no small-face downgrade)
+    qj = judge_face_track(q_all, needed_s=needed_s, from_s=from_s, min_sim=min_sim)
+    qrun = _quality_run(win_q, min_sim)
+    if qj["status"] == REJECT:
+        return {**out, "status": REJECT, "reason": f"quality_{qj['reason']}", "drift_start_s": qj.get("drift_start_s")}
+    if qs["median"] is not None and float(qs["median"]) < min_sim:
+        return {**out, "status": REJECT, "reason": "quality_median_below_min", "drift_start_s": None}
+    if qrun is not None and (needed_s is None or qrun < needed_s - 1e-9):
+        return {**out, "status": REJECT, "reason": "quality_run_below_min", "drift_start_s": round(qrun, 2)}
+    if old["status"] not in (PASS, REJECT):   # old small-face hold: never promoted to PASS here, the judge decides
+        return {**out, "status": IDENTITY_INCONCLUSIVE, "reason": f"old_{old['status'].lower()}"}
+    trims = [t for t in (old.get("suggested_trim_out_s") if old["status"] == PASS else None,
+                         qj.get("suggested_trim_out_s"), None if qrun is None else round(qrun, 2)) if t is not None]
+    res = {**out, "status": PASS,
+           "reason": ("" if old["status"] == PASS else "OLD_EVIDENCE_LOW_QUALITY_ONLY") if not trims else "DRIFT_AFTER_NEEDED"}
+    if trims:
+        res["suggested_trim_out_s"] = res["drift_start_s"] = min(trims)
+    return res
 
 
 def inconclusive_message(result: dict[str, Any]) -> str:
@@ -350,7 +359,8 @@ def judge_take(tracks: dict[str, list[Sample]], *, needed_s: float | None = None
     if identity_v1 is True:
         per = {cid: judge_identity_track(s, (quality or {}).get(cid), needed_s=needed_s, from_s=from_s,
                                          min_sim=FACE_ID_MIN if lead is None or cid == lead else OTHER_ID_MIN,
-                                         yaw_free=bool((yaw_free or {}).get(cid)), heights=(heights or {}).get(cid))
+                                         yaw_free=bool((yaw_free or {}).get(cid)), heights=(heights or {}).get(cid),
+                                         kf_anchor_cos=(kf_cos or {}).get(cid))
                for cid, s in tracks.items()}
     elif gap_g4_v1 is True:
         per = {cid: judge_profile_track(s, needed_s=needed_s, from_s=from_s,
@@ -681,14 +691,16 @@ def analyse_clip(clip: Path, refs: dict[str, list[list[float]]], kf_faces: list[
                  heights_out: dict[str, list[list[Any]]] | None = None,
                  profile_refs: dict[str, list[list[float]]] | None = None,
                  profiles_out: dict[str, list[list[Any]]] | None = None,
-                 quality_out: dict[str, list[list[Any]]] | None = None
+                 quality_out: dict[str, list[list[Any]]] | None = None,
+                 still_refs: dict[str, list[list[float]]] | None = None
                  ) -> tuple[dict[str, list[Sample]], dict[str, float | None]]:
     """Per character ``(t, cos to anchor, cos to keyframe)`` samples of ``clip`` and the keyframe-vs-anchor cosine.
 
     ``kf_faces``: ``faces_fn`` output of the shot keyframe (None when there is none). ``heights_out``, when given, is
     filled with ``[t, face height / frame height or None]`` per character (the small-face rule needs it).
     ``quality_out`` (identity_v1), when given, gets ``[t, score, hr, sharpness, yaw, index of the winning reference]``
-    per character for every sample with a face."""
+    per character for every sample with a face, plus (``still_refs``) the best cosine to the character's signed stills
+    (confidence only: stills never name a face nor score the track)."""
     frames = (frames_fn or real_frames)(clip, step_s)
     detect = faces_fn or real_faces
     kf_by = _assign(kf_faces, refs, profile_refs) if kf_faces else {}
@@ -733,7 +745,9 @@ def analyse_clip(clip: Path, refs: dict[str, list[list[float]]], kf_faces: list[
                 quality_out.setdefault(cid, []).append([
                     float(t), None if g.get("score") is None else round(float(g["score"]), 3),
                     None if g.get("hr") is None else round(float(g["hr"]), 4), g.get("sharpness"), g.get("yaw"),
-                    max(range(len(coss)), key=coss.__getitem__) if coss else None])
+                    max(range(len(coss)), key=coss.__getitem__) if coss else None,
+                    *([round(max(cosine(g["emb"], r) for r in still_refs[cid]), 4) if (still_refs or {}).get(cid)
+                       else None] if still_refs is not None else [])])
             if profiles_out is not None:
                 rs = (profile_refs or {}).get(cid) or []
                 cos = max((cosine(g["emb"], r) for r in rs), default=None) if g is not None else None
@@ -766,7 +780,8 @@ def anchors_dir_for(shot: dict[str, Any], project_dir: Path | None = None) -> Pa
 def build_context(shot: dict[str, Any], chars: list[dict[str, Any]], anchors_dir: Path | None, *,
                   lead: str | None = None, ref_pack_v2: bool = False,
                   lead_counts: dict[str, int] | None = None, gap_g4_v1: bool = False,
-                  identity_v1: bool = False, still_candidates: dict[str, list[str]] | None = None) -> dict[str, Any]:
+                  identity_v1: bool = False, still_candidates: dict[str, list[list[Any]]] | None = None,
+                  signed_stills: set[str] | frozenset[str] | None = None) -> dict[str, Any]:
     """The JSON ``face_gate`` block put into a shot record: the expected human characters that have anchor images
     (path + sha, so the QC cache key follows the anchors), the lead and the shot keyframe. Empty ``anchors`` when the
     shot has no gated character. ``ref_pack_v2`` (world_rules flag, default OFF) swaps in the v2 reference set and appends
@@ -775,9 +790,11 @@ def build_context(shot: dict[str, Any], chars: list[dict[str, Any]], anchors_dir
     = shots per human) so a Jaylen-led shot is judged on Jaylen. ``unverified_by_design`` lists the gated characters
     whose face ``opening_state`` puts out of reach (see ``design_exempt``).
 
-    ``identity_v1`` (SO3; the caller decides the route): adds ``identity_verdict_v1``, the candidate ``identity_stills``
-    per gated character (``still_candidates`` minus chained / take-derived frames, path + sha), ``yaw_free`` per
-    character and ``IDV1_SUFFIX`` + a reference-set hash to the gate version. OFF: the block is unchanged."""
+    ``identity_v1`` (SO3; the caller decides the route): adds ``identity_verdict_v1``, the ``identity_stills`` per gated
+    character (path + sha), ``yaw_free`` per character and ``IDV1_SUFFIX`` + a reference-set hash to the gate version.
+    A still candidate (``[path, shot id, chain parent]``, ``still_candidates_from_shots``) is kept only when its file's
+    sha256 is in ``signed_stills`` (signed approval records) and it is outside this shot's lineage (same base shot id,
+    e.g. S510 / S510b, or a chain parent / child) and not a chained frame. OFF: the block is unchanged."""
     by_id = {str(c.get("id")): c for c in chars if isinstance(c, dict) and c.get("id")}
     anchors: dict[str, list[list[str]]] = {}
     if anchors_dir is not None:
@@ -828,12 +845,21 @@ def build_context(shot: dict[str, Any], chars: list[dict[str, Any]], anchors_dir
         ctx["advisory"] = [str(lead)]
     if identity_v1 is True and anchors:
         stills: dict[str, list[list[str]]] = {}
+        lineage = _lineage(shot, still_candidates)
+        signed = frozenset(signed_stills or ())
         for cid in anchors:
             seen: list[Path] = []
-            for raw in sorted({str(x) for x in (still_candidates or {}).get(cid) or [] if isinstance(x, str) and x}):
+            cands = sorted({(str(c[0]), c[1], c[2]) for c in (still_candidates or {}).get(cid) or []
+                            if isinstance(c, (list, tuple)) and len(c) >= 3 and isinstance(c[0], str) and c[0]},
+                           key=lambda c: (c[0], str(c[1]), str(c[2])))
+            for raw, sid, parent in cands:
                 sp = Path(raw)
                 if "chain" in {part.lower() for part in sp.parts[:-1]} or not sp.is_file() or sp in seen:
                     continue   # a chained first frame is cut from a take: never an identity reference
+                if not sid or shot_base(sid) in lineage or (parent is not None and shot_base(parent) in lineage):
+                    continue   # the take's own keyframe / its lineage can never vouch for the take
+                if (ffp is not None and sp == ffp) or _sha256(str(sp), sp.stat().st_mtime_ns) not in signed:
+                    continue   # unsigned first_frame_path: not an approved still
                 seen.append(sp)
             stills[cid] = [[str(f), _sha(f)] for f in seen]
         ctx["identity_verdict_v1"] = True
@@ -845,17 +871,45 @@ def build_context(shot: dict[str, Any], chars: list[dict[str, Any]], anchors_dir
     return ctx
 
 
-def still_candidates_from_shots(shots: list[dict[str, Any]]) -> dict[str, list[str]]:
-    """identity_v1 candidate stills per character: the ``first_frame_path`` of every manifest shot that lists the
-    character (the promoted, signed stills of this film). ``build_context`` drops chained frames and missing files."""
-    out: dict[str, set[str]] = {}
+def shot_base(sid: Any) -> str:
+    """Base shot id of a lineage: S510b / S510 / S014__dp_listener1 -> S510 / S510 / S014."""
+    m = re.match(r"[A-Za-z]*\d+", str(sid))
+    return m.group(0) if m else str(sid)
+
+
+def _chain_parent(shot: dict[str, Any]) -> str | None:
+    ch = shot.get("chain")
+    if not isinstance(ch, dict) or str(ch.get("decision") or "NONE").upper() == "NONE" or not ch.get("prev_shot_id"):
+        return None
+    return str(ch["prev_shot_id"])
+
+
+def _lineage(shot: dict[str, Any], cands: dict[str, list[list[Any]]] | None) -> set[str]:
+    """Base ids of the shot's lineage: its own, its chain parent's and its chain children's."""
+    own = shot_base(shot.get("shot_id") or "")
+    out = {own}
+    parent = _chain_parent(shot)
+    if parent:
+        out.add(shot_base(parent))
+    for lst in (cands or {}).values():
+        for c in lst or []:
+            if isinstance(c, (list, tuple)) and len(c) >= 3 and c[1] and c[2] is not None and shot_base(c[2]) == own:
+                out.add(shot_base(c[1]))
+    return out
+
+
+def still_candidates_from_shots(shots: list[dict[str, Any]]) -> dict[str, list[list[Any]]]:
+    """identity_v1 candidate stills per character: ``[first_frame_path, shot id, chain parent or None]`` of every
+    manifest shot that lists the character. ``build_context`` keeps only signed, out-of-lineage, existing files."""
+    out: dict[str, dict[tuple[str, str], Any]] = {}
     for s in shots or []:
         ff = s.get("first_frame_path") if isinstance(s, dict) else None
         if not isinstance(ff, str) or not ff:
             continue
+        sid, parent = str(s.get("shot_id") or ""), _chain_parent(s)
         for cid in s.get("characters_present") or []:
-            out.setdefault(str(cid), set()).add(ff)
-    return {cid: sorted(v) for cid, v in sorted(out.items())}
+            out.setdefault(str(cid), {})[(ff, sid)] = parent
+    return {cid: [[ff, sid, par] for (ff, sid), par in sorted(v.items())] for cid, v in sorted(out.items())}
 
 
 @lru_cache(maxsize=16)
@@ -873,7 +927,7 @@ def _still_candidates(manifest_path: str, mtime_ns: int) -> dict[str, list[str]]
     return still_candidates_from_shots(fixed)
 
 
-def still_candidates_for_project(muse_film: Path) -> dict[str, list[str]]:
+def still_candidates_for_project(muse_film: Path) -> dict[str, list[list[Any]]]:
     """``still_candidates_from_shots`` of the project's shots_manifest.json (relative paths resolved against the project
     folder; {} when absent or unreadable); cached by mtime. A copy: callers may not mutate the cache."""
     path = Path(muse_film) / "shots_manifest.json"
@@ -881,7 +935,56 @@ def still_candidates_for_project(muse_film: Path) -> dict[str, list[str]]:
         got = _still_candidates(str(path), path.stat().st_mtime_ns)
     except OSError:
         return {}
-    return {cid: list(v) for cid, v in got.items()}
+    return {cid: [list(c) for c in v] for cid, v in got.items()}
+
+
+@lru_cache(maxsize=4096)
+def _sha256(path: str, mtime_ns: int) -> str:
+    try:
+        return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+    except OSError:
+        return ""
+
+
+@lru_cache(maxsize=16)
+def _signed_shas(files: tuple[tuple[str, int], ...]) -> frozenset[str]:
+    out: set[str] = set()
+    for path, _mtime in files:
+        try:
+            lines = Path(path).read_text(encoding="utf-8").splitlines()
+        except OSError:
+            continue
+        for line in lines:
+            try:
+                row = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(row, dict) and row.get("kind") == "still" and str(row.get("signed") or "").strip() \
+                    and isinstance(row.get("sha256"), str) and row["sha256"]:
+                out.add(row["sha256"])
+    return frozenset(out)
+
+
+def signed_still_shas(films_root: Path | None) -> frozenset[str]:
+    """sha256 of every still with a signed approval record (``approvals.jsonl`` rows ``kind: still`` with a non-empty
+    ``signed``) under ``films_root/*/_autopilot/*/``; cached by file mtimes. Empty when there is none."""
+    if films_root is None or not Path(films_root).is_dir():
+        return frozenset()
+    files = []
+    for f in sorted(Path(films_root).glob("*/_autopilot/*/approvals.jsonl")):
+        try:
+            files.append((str(f), f.stat().st_mtime_ns))
+        except OSError:
+            continue
+    return _signed_shas(tuple(files))
+
+
+def signed_stills_for_project(muse_film: Path) -> frozenset[str]:
+    """``signed_still_shas`` of the ``films`` folder next to the nearest ancestor of the project that has one."""
+    for anc in Path(muse_film).resolve().parents:
+        if (anc / "films").is_dir():
+            return signed_still_shas(anc / "films")
+    return frozenset()
 
 
 @lru_cache(maxsize=512)
@@ -1026,10 +1129,9 @@ def _run_gate(clip: Path, ctx: dict[str, Any] | None, *, needed_s: float | None 
         idv1 = ctx.get("identity_verdict_v1") is True
         quality: dict[str, list[list[Any]]] = {}
         ref_log: dict[str, Any] = {}
-        if idv1:   # SO3: portrait refs + accepted stills; G4 profile routing is not applied (see judge_take)
+        if idv1:   # SO3 v1.2: named + scored on portrait refs only; signed stills measured as confidence only
             extra, ref_log = still_reference_embeddings(ctx.get("identity_stills") or {}, refs, still_faces_fn)
-            refs = {cid: list(rs) + extra.get(cid, []) for cid, rs in refs.items()}
-            kwargs: dict[str, Any] = {"quality_out": quality}
+            kwargs: dict[str, Any] = {"quality_out": quality, "still_refs": extra}
         else:
             kwargs = {"profile_refs": profile_refs, "profiles_out": profiles} if g4 else {}
         tracks, kf_cos = analyse_clip(clip, refs, kf_faces, frames_fn=frames_fn, faces_fn=faces_fn, heights_out=heights, **kwargs)

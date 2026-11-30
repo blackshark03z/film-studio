@@ -127,43 +127,204 @@ def test_rejudge_keeps_the_identity_v1_verdict_on_the_kept_window():
 
 
 # ---- multi-reference anchor --------------------------------------------------------------------------------------------
-def test_stills_join_the_reference_set_only_when_they_match_the_portrait(tmp_path):
-    good, off, chained = tmp_path / "KF_S1.png", tmp_path / "KF_S2.png", tmp_path / "chain" / "S3_first.png"
+def _sha256(path):
+    import hashlib
+    return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+
+
+def test_only_signed_out_of_lineage_stills_are_kept(tmp_path):
+    """Rule 1: signed approval record only; never the take's own keyframe, its shot lineage (S1 / S1b) or a chain
+    parent / child; never a chained frame, a missing file, a bare path string or an unsigned first_frame_path."""
+    names = ["KF_S2.png", "KF_S3.png", "KF_S1b.png", "KF_S4.png", "KF_S5.png", "KF_S7.png", "KF_S8.png"]
+    paths = {n: tmp_path / n for n in names}
+    chained = tmp_path / "chain" / "S6_first.png"
     chained.parent.mkdir()
-    for p in (good, off, chained):
-        p.write_bytes(p.name.encode())
-    by_name = {"KF_S1.png": [face(0.6)], "KF_S2.png": [face(0.2)], "S3_first.png": [face(0.9)]}
+    for f in [*paths.values(), chained]:
+        f.write_bytes(f.name.encode())
+    unsigned = {"KF_S3.png"}
+    signed = {_sha256(f) for n, f in paths.items() if n not in unsigned} | {_sha256(chained)}
+    shot = {"shot_id": "S1", "characters_present": ["CHAR_A"], "first_frame_path": str(paths["KF_S7.png"]),
+            "chain": {"version": "take_chaining/1", "prev_shot_id": "S5", "decision": "CHAIN"}}
+    cands = {"CHAR_A": [
+        [str(paths["KF_S2.png"]), "S2", None],          # kept
+        [str(paths["KF_S3.png"]), "S3", None],          # unsigned
+        [str(paths["KF_S1b.png"]), "S1b", None],        # same base shot id
+        [str(paths["KF_S4.png"]), "S4", "S1"],          # chain child of S1
+        [str(paths["KF_S5.png"]), "S5", None],          # chain parent of S1
+        [str(paths["KF_S7.png"]), "S7", None],          # the shot's own first_frame_path
+        [str(chained), "S6", None],                     # cut from a take
+        [str(tmp_path / "gone.png"), "S9", None],       # missing
+        str(paths["KF_S8.png"]),                        # no shot id: not a candidate
+    ]}
+    chars = [{"id": "CHAR_A", "anchor_image": "a.png"}]
+    (tmp_path / "a.png").write_bytes(b"anchor")
+    ctx = fi.build_context(shot, chars, tmp_path, lead="CHAR_A", identity_v1=True, still_candidates=cands,
+                           signed_stills=signed)
+    assert [Path(p).name for p, _ in ctx["identity_stills"]["CHAR_A"]] == ["KF_S2.png"]
+    none = fi.build_context(shot, chars, tmp_path, lead="CHAR_A", identity_v1=True, still_candidates=cands)
+    assert none["identity_stills"]["CHAR_A"] == []         # no signed set -> no stills at all
+    child = fi.build_context({"shot_id": "S1b", "characters_present": ["CHAR_A"]}, chars, tmp_path, lead="CHAR_A",
+                             identity_v1=True, still_candidates=cands, signed_stills=signed)
+    assert "KF_S1b.png" not in [Path(p).name for p, _ in child["identity_stills"]["CHAR_A"]]
+
+
+def test_shot_base_and_candidates_from_the_manifest():
+    assert [fi.shot_base(x) for x in ("S510b", "S510", "S014__dp_listener1", "S052b")] == ["S510", "S510", "S014", "S052"]
+    shots = [{"shot_id": "S1", "characters_present": ["CHAR_A"], "first_frame_path": "kf1.png"},
+             {"shot_id": "S2", "characters_present": ["CHAR_A", "CHAR_B"], "first_frame_path": "kf2.png",
+              "chain": {"prev_shot_id": "S1", "decision": "CHAIN"}},
+             {"shot_id": "S3", "characters_present": ["CHAR_A"], "first_frame_path": "kf3.png",
+              "chain": {"prev_shot_id": "S2", "decision": "NONE"}}]
+    assert fi.still_candidates_from_shots(shots) == {"CHAR_A": [["kf1.png", "S1", None], ["kf2.png", "S2", "S1"],
+                                                                ["kf3.png", "S3", None]],
+                                                     "CHAR_B": [["kf2.png", "S2", "S1"]]}
+
+
+def test_signed_still_shas_reads_signed_still_rows_only(tmp_path):
+    run = tmp_path / "films" / "f1" / "_autopilot" / "r1"
+    run.mkdir(parents=True)
+    rows = [{"kind": "still", "sha256": "a" * 64, "signed": "agent:tech-lead (x)"},
+            {"kind": "still", "sha256": "b" * 64, "signed": ""},
+            {"kind": "take", "sha256": "c" * 64, "signed": "agent:tech-lead"},
+            {"kind": "still", "sha256": None, "signed": "agent:autopilot"}]
+    (run / "approvals.jsonl").write_text("\n".join(json.dumps(r) for r in rows) + "\nnot json\n", encoding="utf-8")
+    assert fi.signed_still_shas(tmp_path / "films") == frozenset({"a" * 64})
+    proj = tmp_path / "projects" / "p1"
+    proj.mkdir(parents=True)
+    assert fi.signed_stills_for_project(proj) == frozenset({"a" * 64})
+    assert fi.signed_still_shas(tmp_path / "nope") == frozenset()
+
+
+def _still_ctx(tmp_path):
+    still = tmp_path / "KF_S2.png"
+    still.write_bytes(b"s2")
     shot = {"shot_id": "S1", "characters_present": ["CHAR_A"]}
     chars = [{"id": "CHAR_A", "anchor_image": "a.png"}]
     (tmp_path / "a.png").write_bytes(b"anchor")
-    ctx = fi.build_context(shot, chars, tmp_path, lead="CHAR_A", identity_v1=True,
-                           still_candidates={"CHAR_A": [str(good), str(off), str(chained), str(tmp_path / "gone.png")]})
-    assert [Path(p).name for p, _ in ctx["identity_stills"]["CHAR_A"]] == ["KF_S1.png", "KF_S2.png"]
-    # a frame at 0.40 to the portrait (a REJECT against the portrait alone) that matches the approved still (0.97)
-    f = {"hr": 0.3, "score": 0.9, "emb": vec(0.40), "box": (50.0, 50.0, 30.0), "yaw": 0.0, "sharpness": 50.0}
+    return fi.build_context(shot, chars, tmp_path, lead="CHAR_A", identity_v1=True,
+                            still_candidates={"CHAR_A": [[str(still), "S2", None]]}, signed_stills={_sha256(still)})
+
+
+@pytest.mark.parametrize("sim", [0.40, 0.30])
+def test_portrait_floor_stills_never_lift_a_take(tmp_path, sim):
+    """Rule 2: a frame under FACE_ID_MIN to the portrait that matches a signed still (0.97) stays REJECT; the still
+    is recorded as confidence only."""
+    ctx = _still_ctx(tmp_path)
+    f = {"hr": 0.3, "score": 0.9, "emb": vec(sim), "box": (50.0, 50.0, 30.0), "yaw": 0.0, "sharpness": 50.0}
     kw = dict(frames_fn=lambda c, st: [(0.25 + 0.5 * i, f) for i in range(6)], faces_fn=lambda fr: [fr],
               refs={"CHAR_A": [ANCHOR]})
     assert fi.run_gate(Path("fake.mp4"), {"lead": "CHAR_A"}, **kw)["status"] == "REJECT"
-    r = fi.run_gate(Path("fake.mp4"), ctx, still_faces_fn=lambda path, sha: by_name[Path(path).name], **kw)
-    log = r["identity_refs"]["CHAR_A"]
-    assert [n for n, _ in log["stills_accepted"]] == ["KF_S1.png"]
-    assert [(n, why) for n, why, _ in log["stills_rejected"]] == [("KF_S2.png", "LOW_COS")]
-    assert r["status"] == "PASS" and r["characters"]["CHAR_A"]["median"] > 0.9
+    r = fi.run_gate(Path("fake.mp4"), ctx, still_faces_fn=lambda path, sha: [face(0.6)], **kw)   # still 0.6 to portrait
+    ch = r["characters"]["CHAR_A"]
+    assert [n for n, _ in r["identity_refs"]["CHAR_A"]["stills_accepted"]] == ["KF_S2.png"]
+    assert ch["still_median"] > 0.9                        # the frame matches the signed still closely
+    assert r["status"] == "REJECT" and ch["median"] == pytest.approx(sim, abs=1e-3)
+
+
+def test_still_is_measured_but_never_names_or_scores(tmp_path):
+    ctx = _still_ctx(tmp_path)
+    kw = dict(frames_fn=lambda c, st: frames([0.7] * 6), faces_fn=lambda fr: [face(fr)], refs={"CHAR_A": [ANCHOR]})
+    plain = fi.run_gate(Path("fake.mp4"), on_ctx(), **kw)
+    r = fi.run_gate(Path("fake.mp4"), ctx, still_faces_fn=lambda path, sha: [face(0.9)], **kw)
+    assert r["status"] == plain["status"] == "PASS"
+    ch, pl = r["characters"]["CHAR_A"], plain["characters"]["CHAR_A"]
+    assert ch["median"] == pl["median"] and ch["quality_samples"] == pl["quality_samples"] == 6
+    assert ch["still_median"] is not None and pl["still_median"] is None
+    assert [n for n, _ in r["identity_refs"]["CHAR_A"]["stills_accepted"]] == ["KF_S2.png"]
+
+
+# ---- rule 3: the old run rule is a floor on the quality samples ---------------------------------------------------------
+S510_LIKE = [0.6, 0.6, 0.6, 0.6, 0.38, 0.38, 0.38, 0.6, 0.6, 0.6, 0.6, 0.6]   # median 0.6 >= 0.45, a 1.0 s low run
+
+
+def test_old_run_rule_rejects_when_the_run_is_in_quality_samples():
+    old = gate(S510_LIKE, {"lead": "CHAR_A"})
+    assert old["status"] == "REJECT" and old["characters"]["CHAR_A"]["reason"] == "run_below_min"
+    new = gate(S510_LIKE, on_ctx())
+    assert new["status"] == "REJECT" and new["characters"]["CHAR_A"]["reason"] == "quality_run_below_min"
+
+
+def test_old_reject_from_low_quality_samples_only_may_pass():
+    """The one allowed REJECT -> PASS: the low run sits on blurred faces, >= 3 quality samples clean."""
+    blurred = {4, 5, 6}
+    it = iter(range(100))
+    r = gate(S510_LIKE, on_ctx(), faces=lambda s: face(s, sharp=5.0 if next(it) in blurred else 50.0))
+    assert gate(S510_LIKE, {"lead": "CHAR_A"})["status"] == "REJECT"
+    ch = r["characters"]["CHAR_A"]
+    assert r["status"] == "PASS" and ch["reason"] == "OLD_EVIDENCE_LOW_QUALITY_ONLY" and ch["old_status"] == "REJECT"
+    assert ch["quality_samples"] == 9
+
+
+def test_old_small_face_hold_is_never_promoted_to_pass():
+    sims = [0.7, 0.7, 0.7, 0.7, 0.3, 0.3, 0.3, 0.3]
+    hrs = [0.3] * 4 + [0.05] * 4                           # the drift is on tiny faces only
+    samples = [(0.25 + 0.5 * i, s, None) for i, s in enumerate(sims)]
+    heights = [[t, h] for (t, _, _), h in zip(samples, hrs)]
+    quality = [[t, 0.9, h, 50.0, 0.0, 0] for (t, _, _), h in zip(samples, hrs)]
+    old = fi.judge_face_track(samples, heights=heights, kf_anchor_cos=0.99)
+    assert old["status"] == "INCONCLUSIVE_SMALL_FACE"
+    new = fi.judge_identity_track(samples, quality, heights=heights, kf_anchor_cos=0.99)
+    assert new["status"] == "IDENTITY_INCONCLUSIVE" and new["reason"] == "old_inconclusive_small_face"
+    assert new["quality_samples"] == 4 and new["old_status"] == "INCONCLUSIVE_SMALL_FACE"
+
+
+# ---- rule 5: PASS set within old PASS + {old REJECT with clean quality evidence} ---------------------------------------
+def test_pass_set_is_a_subset_by_construction():
+    """Seeded random takes (quality and low-quality frames drawn from separate similarity levels): every new PASS is
+    an old PASS, or an old REJECT whose quality samples (>= 3) are clean under the old median and run rules."""
+    import random
+    rng = random.Random(20261130)
+    spec = {"ok": {}, "blur": dict(sharp=5.0), "small": dict(hr=0.10), "yaw": dict(yaw=0.8),
+            "lowscore": dict(score=0.7), "tiny": dict(hr=0.05)}
+    seen = {"old_pass": 0, "moved": 0, "held": 0, "reject_kept": 0}
+    for _ in range(400):
+        n = rng.randint(3, 14)
+        good, bad = rng.choice([0.38, 0.47, 0.55, 0.7]), rng.choice([0.25, 0.4, 0.6])
+        kinds = [rng.choice(["ok", "ok", "blur", "small", "yaw", "lowscore", "tiny"]) for _ in range(n)]
+        sims = [None if rng.random() < 0.08 else
+                round(min(0.99, max(0.0, rng.gauss(good if k == "ok" else bad, 0.08))), 3) for k in kinds]
+        needed = rng.choice([None, None, 2.0, 4.0])
+        frs = [(0.25 + 0.5 * i, (0.25 + 0.5 * i, x)) for i, x in enumerate(sims)]
+        kmap = {t: k for (t, _), k in zip(frs, kinds)}
+
+        def faces_fn(fr, kmap=kmap):
+            return [] if fr[1] is None else [face(fr[1], **spec[kmap[fr[0]]])]
+        kw = dict(frames_fn=lambda c, st, frs=frs: frs, faces_fn=faces_fn, refs={"CHAR_A": [ANCHOR]}, needed_s=needed)
+        old = fi.run_gate(Path("f"), {"lead": "CHAR_A"}, **kw)
+        new = fi.run_gate(Path("f"), on_ctx(), **kw)
+        if new["status"] != "PASS":
+            seen["held" if new["status"] == "IDENTITY_INCONCLUSIVE" else "reject_kept"] += 1
+            continue
+        if old["status"] == "PASS":
+            seen["old_pass"] += 1
+            continue
+        seen["moved"] += 1
+        ch = new["characters"]["CHAR_A"]
+        assert old["status"] == "REJECT", (sims, kinds, old["status"])
+        assert ch["quality_samples"] >= fi.QUALITY_MIN_SAMPLES and ch["quality_median"] >= fi.FACE_ID_MIN
+        q = [(t, x, None) for (t, (_, x)), k in zip(frs, kinds) if x is not None and k == "ok"]
+        assert fi.judge_face_track(q, needed_s=needed)["status"] != "REJECT", (sims, kinds)
+        run = fi._quality_run(q, fi.FACE_ID_MIN)
+        assert run is None or (needed is not None and run >= needed), (sims, kinds)
+    assert all(v > 0 for v in seen.values()), seen      # every branch of the property was exercised
 
 
 def test_gate_version_carries_the_suffix_and_a_ref_set_hash_only_when_on(tmp_path, legacy):
     shot = {"shot_id": "S1", "characters_present": ["CHAR_A"]}
     chars = [{"id": "CHAR_A", "anchor_image": "a.png"}]
     (tmp_path / "a.png").write_bytes(b"anchor")
-    still = tmp_path / "KF_S1.png"
+    still = tmp_path / "KF_S2.png"
     still.write_bytes(b"one")
     off = fi.build_context(shot, chars, tmp_path, lead="CHAR_A")
     assert blob(off) == blob(legacy.build_context(shot, chars, tmp_path, lead="CHAR_A"))
-    on = fi.build_context(shot, chars, tmp_path, lead="CHAR_A", identity_v1=True, still_candidates={"CHAR_A": [str(still)]})
-    assert on["gate"].startswith(off["gate"] + fi.IDV1_SUFFIX + "+refs:")
-    still.write_bytes(b"two")                              # a changed still re-audits
-    on2 = fi.build_context(shot, chars, tmp_path, lead="CHAR_A", identity_v1=True, still_candidates={"CHAR_A": [str(still)]})
-    assert on2["gate"] != on["gate"]
+    cands = {"CHAR_A": [[str(still), "S2", None]]}
+    on = fi.build_context(shot, chars, tmp_path, lead="CHAR_A", identity_v1=True, still_candidates=cands,
+                          signed_stills={_sha256(still)})
+    assert on["gate"].startswith(off["gate"] + fi.IDV1_SUFFIX + "+refs:") and on["identity_stills"]["CHAR_A"]
+    still.write_bytes(b"two")                              # a changed (re-signed) still re-audits
+    on2 = fi.build_context(shot, chars, tmp_path, lead="CHAR_A", identity_v1=True, still_candidates=cands,
+                           signed_stills={_sha256(still)})
+    assert on2["identity_stills"]["CHAR_A"] and on2["gate"] != on["gate"]
 
 
 # ---- invariant: flag OFF byte-identical to the base ---------------------------------------------------------------------
@@ -220,10 +381,13 @@ def test_qc_shot_record_is_byte_identical_when_off_or_off_route(tmp_path, monkey
     pdir = tmp_path / "proj"
     (pdir / "assets" / "anchors").mkdir(parents=True)
     (pdir / "assets" / "anchors" / "a.png").write_bytes(b"anchor")
-    kf = pdir / "assets" / "KF_S1.png"
+    kf, kf2 = pdir / "assets" / "KF_S1.png", pdir / "assets" / "KF_S2.png"
     kf.write_bytes(b"kf")
+    kf2.write_bytes(b"kf2")
     shot = {"shot_id": "S1", "characters_present": ["CHAR_A"], "first_frame_path": str(kf)}
-    (pdir / "shots_manifest.json").write_text(json.dumps({"shots": [shot]}), encoding="utf-8")
+    other = {"shot_id": "S2", "characters_present": ["CHAR_A"], "first_frame_path": str(kf2)}
+    (pdir / "shots_manifest.json").write_text(json.dumps({"shots": [shot, other]}), encoding="utf-8")
+    monkeypatch.setattr(fi, "signed_stills_for_project", lambda d: frozenset({_sha256(kf), _sha256(kf2)}))
     chars = [{"id": "CHAR_A", "anchor_image": "a.png"}]
     bible = {"world_rules": rules, "characters": chars}
     rec = cli._qc_eval_shot(shot, pdir, bible, chars, "CHAR_A", None, None, False)
@@ -231,7 +395,7 @@ def test_qc_shot_record_is_byte_identical_when_off_or_off_route(tmp_path, monkey
     base_ctx = legacy.build_context(shot, chars, fi.anchors_dir_for(shot, pdir), lead="CHAR_A")
     assert "face_gate" in rec and blob(rec["face_gate"]) == blob(base_ctx)
     assert on["face_gate"]["identity_verdict_v1"] is True and on["face_gate"]["gate"] != rec["face_gate"]["gate"]
-    assert [Path(p).name for p, _ in on["face_gate"]["identity_stills"]["CHAR_A"]] == ["KF_S1.png"]
+    assert [Path(p).name for p, _ in on["face_gate"]["identity_stills"]["CHAR_A"]] == ["KF_S2.png"]   # never own KF
 
 
 # ---- engine: IDENTITY_INCONCLUSIVE is a defect (never a PASS) ----------------------------------------------------------
