@@ -3159,8 +3159,23 @@ def cmd_lane_design(args) -> int:
                     bad = "--corrections must hold a JSON object {id: text}"
             except (OSError, ValueError) as exc:
                 bad = f"--corrections unreadable: {type(exc).__name__}: {exc}"[:300]
+        stale: List[str] = []
+        if not missing and not bad and getattr(args, "handoff_pin", None):
+            # WP SO1 (inrun_handoff_v1): the design each shot was checked with at dispatch must still be the live one
+            try:
+                pin = json.loads(Path(args.handoff_pin).read_text(encoding="utf-8"))
+                if not isinstance(pin, dict):
+                    raise ValueError("not a JSON object")
+                try:
+                    from .core.shot_design import handoff_pin_check
+                except ImportError:  # pragma: no cover
+                    from core.shot_design import handoff_pin_check
+                stale = handoff_pin_check(project, [i.strip() for i in args.ids.split(",")], pin)
+            except (OSError, ValueError) as exc:
+                bad = f"--handoff-pin unreadable: {type(exc).__name__}: {exc}"[:300]
         out = ({"ok": False, "code": "USAGE", "reason": f"spec needs --{', --'.join(m.replace('_', '-') for m in missing)}"}
-               if missing else {"ok": False, "code": "USAGE", "reason": bad} if bad else main_json(
+               if missing else {"ok": False, "code": "USAGE", "reason": bad} if bad else
+               {"ok": False, "code": "HANDOFF_PIN_STALE", "reason": "; ".join(stale)[:900]} if stale else main_json(
                    "spec", project, kind=args.kind, ids=[i.strip() for i in args.ids.split(",")],
                    film_root=Path(args.film_root), wave_id=args.wave_id, account_id=args.account_id,
                    lease_key=args.lease_key, epoch=args.epoch, muse_tag=args.muse_tag, quality=args.quality,
@@ -3634,6 +3649,8 @@ def build_parser() -> argparse.ArgumentParser:
                            "different accounts (each its own --take-index); without it a second send of a shot version "
                            "is refused while the first is unresolved")
     p_ld.add_argument("--corrections", help="spec: JSON object {id: sentence} appended to that id's prompt (a retry's correction)")
+    p_ld.add_argument("--handoff-pin", help="spec: JSON {id: pin} the autopilot wrote at dispatch (inrun_handoff_v1); "
+                      "a shot whose live design is not the pinned one is refused")
     p_ld.add_argument("--out", help="spec: write the prepare spec JSON here")
     p_ld.add_argument("--allow-staging", action="store_true",
                       help="plan: plan scene keyframes despite HARD kf_staging findings (recorded in the result)")

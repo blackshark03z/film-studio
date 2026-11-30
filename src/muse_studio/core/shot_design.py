@@ -21,6 +21,7 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
+import os
 import re
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -303,10 +304,23 @@ def describe_openings(project_dir: Any, manifest: Mapping[str, Any], bible: Mapp
         return sid, frame, sha, tc.clean_opening(text)
 
     done, failed = [], []
+    handoff = handoff_enabled(bible)
+    loaded = copy.deepcopy(rows) if handoff else {}
 
     def save():
-        path.write_text(json.dumps({"version": VERSION, "shots": rows}, indent=1, ensure_ascii=False),
-                        encoding="utf-8")
+        if not handoff:
+            path.write_text(json.dumps({"version": VERSION, "shots": rows}, indent=1, ensure_ascii=False),
+                            encoding="utf-8")
+            return
+        # inrun_handoff_v1: an in-run hand-off may have merged keys since this run loaded the cache. Re-read and merge
+        # under the film lock; a key whose live row is no longer the one loaded (a newer frame was handed off) is kept.
+        with _film_lock(project):
+            live = _load_json(path, {})
+            merged = dict(live.get("shots")) if isinstance(live, dict) and isinstance(live.get("shots"), dict) else {}
+            for sid in done:
+                if merged.get(sid) == loaded.get(sid):
+                    merged[sid] = rows[sid]
+            _atomic_write(path, json.dumps({"version": VERSION, "shots": merged}, indent=1, ensure_ascii=False))
 
     with ThreadPoolExecutor(max_workers=max(1, workers)) as pool:
         for sid, frame, sha, text in pool.map(run, jobs):
@@ -317,6 +331,14 @@ def describe_openings(project_dir: Any, manifest: Mapping[str, Any], bible: Mapp
             else:
                 failed.append(sid)
     return {"described": done, "failed": failed, "cached": len(rows)}
+
+
+def _film_lock(project: Path) -> Any:
+    try:
+        from muse_studio.core.film_ledger_lock import film_ledger_lock
+    except ImportError:  # pragma: no cover
+        from core.film_ledger_lock import film_ledger_lock
+    return film_ledger_lock(project)
 
 
 def _apply_opening(prompt: str, text: str) -> Tuple[str, bool]:
@@ -673,3 +695,287 @@ def report(project_dir: Any, bible: Mapping[str, Any], manifest: Mapping[str, An
            "contradictions_total": sum(len(v) for v in found.values()), "contradictions": found}
     _write_if_changed(Path(project_dir) / REPORT_FILE, json.dumps(doc, indent=1, ensure_ascii=False))
     return doc
+
+
+# ================================================================================================= in-run hand-off (SO1)
+# ``inrun_handoff_v1`` (world_rules, only with shot_design_v1): the lane autopilot binds ONE shot as soon as its still is
+# promoted. ``handoff_describe`` (read-only, model) writes the opening from the frame, ``handoff_apply`` (the one writer,
+# under the film lock) merges that one openings key and patches that one manifest shot as ``apply`` would at a
+# recompile, ``handoff_pin_check`` re-checks at spec what the autopilot pinned at dispatch. Flag missing = never called.
+HANDOFF_FLAG = "inrun_handoff_v1"
+
+
+def handoff_enabled(bible: Any) -> bool:
+    rules = bible.get("world_rules") if isinstance(bible, Mapping) else None
+    return enabled(bible) and isinstance(rules, Mapping) and rules.get(HANDOFF_FLAG) is True
+
+
+def _tc() -> Any:
+    try:
+        from muse_studio.core import take_chaining as tc
+    except ImportError:  # pragma: no cover
+        from core import take_chaining as tc
+    return tc
+
+
+def _manifest_shot(project: Path, sid: str) -> Tuple[Optional[Dict[str, Any]], int, Optional[Dict[str, Any]]]:
+    """(manifest doc, index, shot) as on disk now; (None, -1, None) when unreadable, (doc, -1, None) when unknown."""
+    try:
+        doc = json.loads((project / "shots_manifest.json").read_text(encoding="utf-8"))
+        shots = doc["shots"]
+    except (OSError, ValueError, KeyError, TypeError):
+        return None, -1, None
+    for i, s in enumerate(shots if isinstance(shots, list) else []):
+        if isinstance(s, dict) and str(s.get("shot_id")) == sid:
+            return doc, i, s
+    return doc, -1, None
+
+
+def _base_frame(project: Path, shot: Mapping[str, Any], tc: Any) -> Optional[Path]:
+    """The shot's own first frame (a first-frame chain ref stripped): the promoted still the opening is written from."""
+    return _resolve(project, tc._strip_chain(shot).get("first_frame_path"))
+
+
+def handoff_describe(project_dir: Any, sid: str, expect_sha: str, *,
+                     describer: Optional[Callable[..., Optional[str]]] = None) -> Dict[str, Any]:
+    """Read-only. The opening of ``sid`` written from its base first frame, which must have sha256 ``expect_sha``.
+    A cached row of that sha is returned without a model call; a shot without characters needs none (NO_OPENING)."""
+    tc = _tc()
+    project = Path(project_dir)
+    _, _, shot = _manifest_shot(project, sid)
+    if shot is None:
+        return {"ok": False, "code": "SHOT_UNKNOWN", "shot_id": sid}
+    frame = _base_frame(project, shot, tc)
+    if frame is None:
+        return {"ok": False, "code": "FIRST_FRAME_MISSING", "shot_id": sid}
+    sha = _sha256(frame)
+    if sha != expect_sha:
+        return {"ok": False, "code": "SHA_MISMATCH", "shot_id": sid, "sha": sha}
+    base = tc._strip_chain(shot)
+    if not tc._characters(base):
+        return {"ok": True, "code": "NO_OPENING", "shot_id": sid, "sha": sha, "text": None, "source": "none"}
+    cache = _load_json(project / OPENINGS_FILE, {})
+    rows = cache.get("shots") if isinstance(cache, dict) and isinstance(cache.get("shots"), dict) else {}
+    row = rows.get(sid) or {}
+    cached = tc.clean_opening(row.get("text")) if row.get("frame_sha256") == sha else None
+    if cached:
+        return {"ok": True, "code": "DESCRIBED", "shot_id": sid, "sha": sha, "text": cached, "source": "cache"}
+    names = tc._names(_load_json(project / "story_bible.json", {}) or {}, base)
+    if describer is None:
+        def describer(frame, shot, names):  # noqa: E306 - one read-only Codex exec (never Gemini / agy)
+            return tc.codex_opening_describer(frame, shot, names, prompt=_OPEN_PROMPT)
+    try:
+        text = tc.clean_opening(describer(frame, base, names))
+    except Exception as exc:  # noqa: BLE001 - a describer failure is a result; the caller retries / flags
+        return {"ok": False, "code": "DESCRIBE_FAILED", "shot_id": sid, "sha": sha,
+                "reason": f"{type(exc).__name__}: {exc}"[:200]}
+    if not text:
+        return {"ok": False, "code": "DESCRIBE_FAILED", "shot_id": sid, "sha": sha, "reason": "unusable text"}
+    return {"ok": True, "code": "DESCRIBED", "shot_id": sid, "sha": sha, "text": text, "source": "model"}
+
+
+def _atomic_write(path: Path, text: str) -> bool:
+    """tmp + os.replace; False (nothing written) when the bytes are already these."""
+    try:
+        if path.read_text(encoding="utf-8") == text:
+            return False
+    except OSError:
+        pass
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    tmp.write_text(text, encoding="utf-8")
+    os.replace(tmp, path)
+    return True
+
+
+def _reapply_chain(tc: Any, new: Dict[str, Any], applied: Mapping[str, Any]) -> Optional[str]:
+    """Put the recorded chain block back on the stripped, re-opened ``new`` (what refresh does with the same frame)."""
+    if applied.get("mode") == "first_frame":
+        blk = tc._apply_first_frame(new, applied["ref"], applied.get("frame_s"), applied.get("clip_sha256"),
+                                    applied.get("frame_source"), applied.get("frame_sha256"),
+                                    applied.get("opening_text"), applied.get("opening_source") or "neutral")
+    else:
+        blk, why = tc._apply_ref(new, applied["ref"], applied.get("frame_s"), applied.get("clip_sha256"),
+                                 applied.get("frame_source") or "raw_last")
+        if blk is None:
+            return why or "chain ref could not be re-applied"
+    new["chain"]["applied"] = blk
+    return None
+
+
+def handoff_apply(project_dir: Any, sid: str, expect_sha: str, text: Optional[str]) -> Dict[str, Any]:
+    """The one writer of a hand-off, under the film lock: merge the openings key of ``sid`` (``text`` None = no
+    characters, no key) and patch that one manifest shot as ``apply`` would at a recompile. Idempotent."""
+    tc = _tc()
+    project = Path(project_dir)
+    cm = _film_lock(project)
+    try:
+        cm.__enter__()
+    except (TimeoutError, OSError) as exc:
+        return {"ok": False, "code": "LOCK_BUSY", "shot_id": sid, "reason": f"{type(exc).__name__}: {exc}"[:200]}
+    try:
+        return _handoff_apply_locked(tc, project, sid, expect_sha, text)
+    finally:
+        cm.__exit__(None, None, None)
+
+
+def _handoff_patch(tc: Any, shot: Mapping[str, Any], sha: str, text: Optional[str],
+                   old: Mapping[str, Any]) -> Tuple[Dict[str, Any], Dict[str, Any], str]:
+    """(patched shot, shot_design record, refusal) for one shot, in compile order: ``tc._base`` (chain block and
+    continuity sentence out = the prompt as ``apply`` left it at compile), the opening, the continuity sentence back
+    where ``annotate`` puts it, the recorded chain block back."""
+    new = tc._base(shot)
+    prompt = new.get("compiled_prompt") or ""
+    old_text = tc.clean_opening(old.get("opening_text")) if old.get("opening_source") == "model" else None
+    if old_text:
+        # a previous hand-off INSERTED its opening (no anchor in the prompt); with no timeline after it the anchor rule
+        # does not match it again, so it is taken out first and the new one stands in its place, never beside it
+        sentence = f"Hold the exact opening state of image 1: {old_text}."
+        m = tc._OPENING_RX.search(prompt)
+        if sentence in prompt and not (m and m.group(0) == sentence):
+            prompt = tc._remove_piece(prompt, sentence)
+        elif not text and not (m and old_text in m.group(0)):
+            return new, {}, "the previous opening cannot be located in the prompt"
+    if old_text and not text:
+        return new, {}, "the shot had a model opening and now has no characters: recompile"
+    rec: Dict[str, Any] = {"version": VERSION, "opening_source": "planned"}
+    if old.get("merged_from"):
+        rec["merged_from"] = old["merged_from"]
+    rec["frame_sha256"] = sha
+    if text:
+        prompt, ok = _apply_opening(prompt, text)
+        if not ok:
+            return new, {}, "the opening could not be written into the prompt"
+        rec.update(opening_source="model", frame_sha256=sha, opening_text=text)
+    cont = new.get("continuity") if isinstance(new.get("continuity"), dict) else {}
+    if cont.get("sentence"):
+        prompt = tc._insert_sentence(prompt, cont["sentence"])
+    new["compiled_prompt"] = prompt
+    new["shot_design"] = rec
+    chain = shot.get("chain") if isinstance(shot.get("chain"), dict) else {}
+    applied = chain.get("applied")
+    if isinstance(applied, dict) and applied.get("ref"):
+        why = _reapply_chain(tc, new, applied)
+        if why:
+            return new, {}, f"chain block: {why}"
+    return new, rec, ""
+
+
+def _handoff_apply_locked(tc: Any, project: Path, sid: str, expect_sha: str, text: Optional[str]) -> Dict[str, Any]:
+    doc, index, shot = _manifest_shot(project, sid)
+    if shot is None:
+        return {"ok": False, "code": "SHOT_UNKNOWN" if doc is not None else "NO_MANIFEST", "shot_id": sid}
+    if sid in tc._in_flight(project):
+        return {"ok": False, "code": "IN_FLIGHT", "shot_id": sid}
+    frame = _base_frame(project, shot, tc)
+    sha = _sha256(frame) if frame is not None else None
+    if sha is None or sha != expect_sha:
+        return {"ok": False, "code": "SHA_MISMATCH", "shot_id": sid, "sha": sha}
+    chars = bool(tc._characters(tc._strip_chain(shot)))
+    text = tc.clean_opening(text) if chars and text is not None else None
+    if chars and not text:
+        return {"ok": False, "code": "NO_TEXT", "shot_id": sid, "sha": sha}
+    old = shot.get("shot_design") if isinstance(shot.get("shot_design"), dict) else {}
+    # _held_openings: a take of this design exists / is coming -> its opening does not move while image 1 is unchanged
+    if old.get("frame_sha256") in (None, sha) and \
+            (sid in tc._accepted(project, [shot]) or sid in tc._sent_designs(project, [shot])):
+        return {"ok": True, "code": "HELD", "shot_id": sid, "sha": sha, "written": False}
+    new, rec, why = _handoff_patch(tc, shot, sha, text, old)
+    if why:
+        return {"ok": False, "code": "PATCH_REFUSED", "shot_id": sid, "sha": sha, "reason": why[:200]}
+    code = "BOUND" if rec["opening_source"] == "model" else "NO_OPENING"
+    changed = new != shot
+    if changed:
+        try:
+            from muse_studio.core.design_check import outstanding_wave_conflicts, resolve_paths
+        except ImportError:  # pragma: no cover
+            from core.design_check import outstanding_wave_conflicts, resolve_paths
+        if outstanding_wave_conflicts(project, {sid: resolve_paths(project, new)}):
+            return {"ok": False, "code": "OUTSTANDING", "shot_id": sid, "sha": sha}
+    # every refusal is above: from here both files are written, openings first (a manifest bound to a model opening
+    # always has its cache row; a kill between the two leaves the row, and the next call finishes the manifest)
+    written = False
+    if text:
+        path = project / OPENINGS_FILE
+        cache = _load_json(path, {})
+        rows = dict(cache.get("shots")) if isinstance(cache, dict) and isinstance(cache.get("shots"), dict) else {}
+        row = {"frame": str(frame), "frame_sha256": sha, "text": text, "source": "model"}
+        if rows.get(sid) != row:
+            rows[sid] = row
+            written = _atomic_write(path, json.dumps({"version": VERSION, "shots": rows}, indent=1,
+                                                     ensure_ascii=False))
+    if changed:
+        doc["shots"][index] = new
+        written = _atomic_write(project / "shots_manifest.json", json.dumps(doc, indent=2, ensure_ascii=False)) \
+            or written
+    return {"ok": True, "code": code, "shot_id": sid, "sha": sha, "written": written}
+
+
+PIN_STALE = "HANDOFF_PIN_STALE"
+
+
+def handoff_pin_check(project_dir: Any, ids: Sequence[str], pin: Mapping[str, Any]) -> List[str]:
+    """Spec-time re-check of an in-run hand-off (``lane-design spec --handoff-pin``): the autopilot pinned, at dispatch
+    and after the chain refresh, the render fingerprint each shot was checked with (and the predecessor take a chain
+    frame came from). Returns one ``"<id>: HANDOFF_PIN_STALE ..."`` per shot whose live design is not that one."""
+    tc = _tc()
+    try:
+        from muse_studio.core.design_check import render_fingerprint, resolve_paths
+    except ImportError:  # pragma: no cover
+        from core.design_check import render_fingerprint, resolve_paths
+    project = Path(project_dir)
+    doc = tc._load_manifest(project)
+    shots = [s for s in (doc or {}).get("shots") or [] if isinstance(s, dict)]
+    by_id = {str(s.get("shot_id")): s for s in shots}
+    passed: Optional[Dict[str, str]] = None
+    bad: List[str] = []
+    for sid in ids:
+        want = pin.get(sid)
+        if not isinstance(want, Mapping):
+            continue
+        shot = by_id.get(sid)
+        if shot is None:
+            bad.append(f"{sid}: {PIN_STALE} the shot is no longer in the manifest")
+            continue
+        if render_fingerprint(resolve_paths(project, shot), False) != want.get("render_fingerprint"):
+            bad.append(f"{sid}: {PIN_STALE} the design changed after dispatch (prompt or image bytes)")
+            continue
+        clip_want = want.get("chain_clip_sha256")
+        if clip_want:
+            passed = tc._accepted(project, shots) if passed is None else passed
+            chain = shot.get("chain") if isinstance(shot.get("chain"), dict) else {}
+            clip = passed.get(str(chain.get("prev_shot_id") or ""))
+            path = _resolve(project, clip) if clip else None
+            if path is None or _sha256(path) != clip_want:
+                bad.append(f"{sid}: {PIN_STALE} the predecessor take the chain frame came from changed")
+    return bad
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    import argparse
+    import sys
+    parser = argparse.ArgumentParser(prog="shot_design", description="In-run hand-off (inrun_handoff_v1)")
+    parser.add_argument("command", choices=("handoff-describe", "handoff-apply"))
+    parser.add_argument("project")
+    parser.add_argument("--shot-id", action="append", default=[])
+    parser.add_argument("--expect-sha", default="")
+    parser.add_argument("--text-file", default=None, help="UTF-8 file with the opening text (handoff-apply)")
+    parser.add_argument("--json", action="store_true")
+    args = parser.parse_args(argv)
+    project = Path(args.project)
+    if not project.is_dir() or not args.shot_id:
+        sys.stdout.write(json.dumps({"ok": False, "code": "USAGE"}) + "\n")
+        return 2
+    if not handoff_enabled(_load_json(project / "story_bible.json", {}) or {}):
+        sys.stdout.write(json.dumps({"ok": False, "code": "FLAG_OFF"}) + "\n")
+        return 2
+    if args.command == "handoff-describe":
+        res = handoff_describe(project, args.shot_id[0], args.expect_sha)
+    else:
+        text = Path(args.text_file).read_text(encoding="utf-8") if args.text_file else None
+        res = handoff_apply(project, args.shot_id[0], args.expect_sha, text)
+    sys.stdout.write(json.dumps(res, ensure_ascii=False) + "\n")
+    return 0 if res.get("ok") else 3
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

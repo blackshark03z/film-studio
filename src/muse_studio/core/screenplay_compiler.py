@@ -2411,6 +2411,14 @@ class ScreenplayCompiler:
         except ImportError:  # pragma: no cover - legacy flat import path
             from core import take_chaining
         sd_openings: Dict[str, Any] = {}
+        # WP SO1 (inrun_handoff_v1 only): an in-run hand-off may patch the manifest while this compile runs; the bytes
+        # it started from are compared under the lock below, so a hand-off is never overwritten by an older compile
+        handoff_seen: Optional[bytes] = None
+        if sd_on and _shot_design.handoff_enabled(bible):
+            try:
+                handoff_seen = (project_dir / "shots_manifest.json").read_bytes()
+            except OSError:
+                handoff_seen = b""
         if sd_on:
             sd_openings = _shot_design.apply(project_dir, bible, manifest, sd_merge)
         if take_chaining.enabled(bible):
@@ -2428,6 +2436,14 @@ class ScreenplayCompiler:
         manifest_text = json.dumps(manifest, indent=2, ensure_ascii=False)
         # the design write: under the film-ledger lock (lane contract §10 #6), innermost, only the write itself
         with film_ledger_lock(project_dir):
+            if handoff_seen is not None:
+                try:
+                    now_bytes = (project_dir / "shots_manifest.json").read_bytes()
+                except OSError:
+                    now_bytes = b""
+                if now_bytes != handoff_seen:
+                    raise RuntimeError("MANIFEST_CHANGED: an in-run hand-off (inrun_handoff_v1) wrote the manifest "
+                                       "while this compile ran; compile again")
             if not allow_wave_conflict:
                 conflicts = outstanding_wave_conflicts(
                     project_dir, {s["shot_id"]: resolve_paths(project_dir, s) for s in manifest["shots"]},
