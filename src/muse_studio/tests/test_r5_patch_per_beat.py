@@ -487,6 +487,61 @@ def test_auto_flag_off_rejects_the_whole_answer_as_today(tmp_path, no_fact_audit
     assert not pd.kept_path(P, 1).is_file()
 
 
+# b5pb2 B012: the lens retry fixed the axis and brought the rejected phone back, because the gate rewrites the
+# task on every run and only the latest rejection was shown
+PHONE = 'findings[0]: patch rejected: it would leave B001 RED: hands on small object (action: "holds his phone")'
+AXIS = "findings[0]: patch rejected: B001 AXIS_MISMATCH"
+
+
+def _lens_rejected_twice(monkeypatch):
+    real, seen = pd.R.review_gate, []
+
+    def gate(project_dir, **kw):
+        code, rep = real(project_dir, **kw)
+        name = "review_continuity_CH01.json"
+        if len(seen) < 2 and (rv.review_dir(project_dir) / "review_state.json").is_file():
+            # the real gate rewrites the task on every run: the earlier feedback is gone from it
+            task = rv.review_dir(project_dir) / name.replace(".json", "_task.md")
+            text = task.read_text(encoding="utf-8")
+            task.write_text(text.split("\n## Previous answer REJECTED", 1)[0].split("\nYour previous answer", 1)[0],
+                            encoding="utf-8")
+            errs = [(PHONE, AXIS)[len(seen)]]
+            seen.append(errs)
+            rep.setdefault("lens_answers", {})["rejected"] = {name: errs}
+            return rv.EXIT_REVIEW_REJECTED, rep
+        return code, rep
+    monkeypatch.setattr(pd.R, "review_gate", gate)
+
+
+@pytest.mark.parametrize("flag", [True, None])
+def test_lens_retry_keeps_every_earlier_rejection_binding(tmp_path, no_fact_audit, monkeypatch, flag):
+    P, segs, man = _prepared(tmp_path)
+    _lens_rejected_twice(monkeypatch)
+    prompts = []
+    call = _flagged(_fake_model(P, segs, man), flag)
+
+    def model(prompt):
+        if "review_continuity_CH01.json" in prompt:
+            prompts.append(prompt)
+        return call(prompt)
+    lines = []
+    real_wait = pd._wait
+
+    def wait(info, stage, tasks, note=""):
+        lines.extend(pd.wait_lines({"stage": stage, "tasks": tasks}))
+        return real_wait(info, stage, tasks, note)
+    monkeypatch.setattr(pd, "_wait", wait)
+    pd.auto_run(P, model)
+    third = prompts[2]
+    if flag:
+        assert "Earlier answers REJECTED" in third and PHONE in third and AXIS in third
+        assert any(line.strip() == f"rejected earlier (do not bring back): {PHONE}" for line in lines)
+    else:   # flag off: only the latest rejection, as today
+        assert "Earlier answers REJECTED" not in third and PHONE not in third and AXIS in third
+        assert not any("rejected earlier" in line for line in lines)
+        assert "lens_reject_hist" not in _load(P, "preprod/director/auto_state.json")
+
+
 # ------------------------------------------------------------------------------- b5 bed (the real answers)
 def _b5_reduce(n):
     from muse_studio.core import preprod_director as D

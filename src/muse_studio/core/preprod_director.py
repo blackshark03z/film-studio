@@ -2229,6 +2229,7 @@ def auto_step(project_dir: Path, srt: Optional[Path] = None, force: bool = False
                         _log_answer(st, "lens", Path(t["task"]), Path(t["answer"]), rej0.get(name) or [], times)
             if code == R.EXIT_REVIEW_REJECTED:
                 rej = (rep.get("lens_answers") or {}).get("rejected") or {}
+                per_beat = P.patch_per_beat_enabled(P._read_json(project_dir / "story_bible.json"))
                 tasks = []
                 for t in P._read_json(R.review_dir(project_dir) / "review_state.json")["lens_tasks"]:
                     if Path(t["answer"]).name in rej:
@@ -2244,14 +2245,29 @@ def auto_step(project_dir: Path, srt: Optional[Path] = None, force: bool = False
                         # the gate wrote every error under its own mark: add any it did not, and where the copy is
                         text = Path(t["task"]).read_text(encoding="utf-8")
                         extra = [e for e in rej[Path(t["answer"]).name] if f"- {e}" not in text]
+                        # R5: the gate rewrites the task on every run, so an earlier rejection of this answer is
+                        # gone from it; a retry then brings that defect back (b5pb2 B012: phone -> axis -> phone).
+                        # Keep the history and show every earlier error as a do-not-repeat list.
+                        earlier: List[str] = []
+                        if per_beat:
+                            hist = st.setdefault("lens_reject_hist", {}).setdefault(rk, [])
+                            now = rej[Path(t["answer"]).name]
+                            earlier = [e for e in hist if e not in now]
+                            hist.extend(e for e in now if e not in hist)
                         with open(t["task"], "a", encoding="utf-8") as fh:
                             if extra:
                                 fh.write("\n## Previous answer REJECTED\n" + "\n".join(f"- {e}" for e in extra) + "\n")
+                            if earlier:
+                                fh.write("\n## Earlier answers REJECTED (still binding: do not bring any of these "
+                                         "back while fixing the errors above)\n"
+                                         + "\n".join(f"- {e}" for e in earlier) + "\n")
                             fh.write(f"\nYour previous answer is kept at {kept}: start from it, keep every finding "
                                      "that is not named above and fix only the ones named.\n")
                         # WP P round 4: the WAIT line lists every error of the answer, never only the first
                         tasks.append({"task": t["task"], "answer": t["answer"],
                                       "rejected": list(rej[Path(t["answer"]).name]), "previous": str(kept)})
+                        if earlier:
+                            tasks[-1]["earlier"] = earlier
                 _save_state(project_dir, st)
                 return _wait(info, f"review r{st['round']:02d} (rejected answers)", tasks)
             if code == R.EXIT_REVIEW_WAITING:  # stale or missing lens answers (D30): the gate rewrote the tasks
@@ -2396,6 +2412,8 @@ def wait_lines(info: Mapping[str, Any]) -> List[str]:
         out.append(f"    task{model}: {t['task']}")
         for e in t.get("rejected") or []:   # WP P round 4: every error of the rejected answer, never only the first
             out.append(f"      rejected: {e}")
+        for e in t.get("earlier") or []:   # R5: earlier rejections of this answer, still binding
+            out.append(f"      rejected earlier (do not bring back): {e}")
         if t.get("previous"):
             out.append(f"      previous answer: {t['previous']} (start from it; fix only what is rejected)")
         out.append(f"      subagent prompt: Read the task file {t['task']} and do exactly what it says. "
