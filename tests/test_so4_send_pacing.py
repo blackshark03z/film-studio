@@ -444,6 +444,76 @@ def test_upload_probe_evidence_never_carries_query_headers_or_cookies():
     assert "SECRET" not in blob and "sig" not in blob and "cookie" not in blob.lower() and "frag" not in blob
 
 
+def test_upload_probe_receipt_masks_path_segments_that_may_be_credentials():
+    import json
+    page, probe, _ = _sized_probe(10)
+    up = _SizedReq("https://muse.example/upload/session/MOCK_TOKEN;jsessionid=MOCK_SESSION/v2/a1b2c3d4e5f6?x=1", body=50)
+    _run(page, probe, ("request", up), ("requestfinished", up))
+    ev = probe.evidence()
+    assert ev["matched"]["path"] == "/upload/session/<id>/v2/<id>"
+    assert "MOCK" not in json.dumps(ev) and "jsessionid" not in json.dumps(ev)
+    small = _SizedReq("https://muse.example/ping/ABCDEF1234", body=1)
+    _run(page, probe, ("request", small), ("requestfinished", small))
+    assert probe.evidence()["ignored"][0]["path"] == "/ping/<id>"
+
+
+class _Resp:
+    def __init__(self, req, status: int) -> None:
+        self.request, self.status = req, status
+
+
+def test_upload_probe_http_error_response_is_a_failed_upload_not_evidence():
+    for status in (413, 503):
+        page, probe, _ = _sized_probe(10)
+        up = _SizedReq("https://muse.example/api/upload", method="PUT", body=50)
+        page.handlers["request"](up)
+        page.handlers["response"](_Resp(up, status))
+        page.handlers["requestfinished"](up)          # Playwright emits requestfinished for HTTP errors too
+        assert asyncio.run(probe()) is False and probe.evidence()["matched"] is None
+    page, probe, detach = _sized_probe(10)            # a 2xx response is still evidence
+    up = _SizedReq("https://muse.example/api/upload", method="PUT", body=50)
+    page.handlers["request"](up)
+    page.handlers["response"](_Resp(up, 200))
+    page.handlers["requestfinished"](up)
+    assert asyncio.run(probe()) is True
+    detach()
+    assert not page.handlers
+
+
+def test_upload_probe_preflight_and_head_are_not_evidence_when_a_size_is_required():
+    page, probe, _ = _sized_probe(1_000_000)
+    pre = _SizedReq("https://muse.example/api/upload", method="OPTIONS", body=0)
+    post = _SizedReq("https://muse.example/api/upload", method="POST", body=2_000_000)
+    page.handlers["request"](post)
+    page.handlers["request"](pre)
+    page.handlers["requestfinished"](pre)
+    page.handlers["requestfinished"](post)
+    assert asyncio.run(probe()) is True
+    assert probe.evidence()["matched"] == {"path": "/api/upload", "method": "POST", "body_bytes": 2_000_000}
+    assert probe.evidence()["ignored"] == []
+
+
+def test_upload_probe_endpoint_is_compared_on_the_full_path_not_the_truncated_receipt_path():
+    page, probe, _ = _sized_probe(1_000_000)
+    long = "/" + "a" * 300
+    big = _SizedReq("https://muse.example" + long + "/A", body=2_000_000)
+    page.handlers["request"](big)
+    other = _SizedReq("https://muse.example" + long + "/B", body=5)       # same first 200 chars, other endpoint
+    page.handlers["request"](other)
+    page.handlers["requestfinished"](other)
+    page.handlers["requestfinished"](big)
+    assert asyncio.run(probe()) is True
+    assert probe.evidence()["matched"]["body_bytes"] == 2_000_000
+    assert probe.evidence()["ignored"][0]["body_bytes"] == 5
+
+
+def test_upload_probe_content_length_beats_a_partial_post_data_buffer():
+    page, probe, _ = _sized_probe(1_000_000)
+    up = _SizedReq("https://muse.example/api/upload", body=4, headers={"content-length": "1048776"})
+    assert _run(page, probe, ("request", up), ("requestfinished", up)) is True
+    assert probe.evidence()["matched"]["body_bytes"] == 1_048_776
+
+
 def test_upload_probe_without_a_min_body_keeps_the_old_any_write_rule():
     HM = _hm()
     page = _Page({"chip": True, "busy": False})

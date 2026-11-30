@@ -12,6 +12,7 @@ import asyncio
 import contextlib
 import json
 import os
+import re
 import time
 import zipfile
 from pathlib import Path
@@ -150,27 +151,44 @@ _UPLOAD_PROBE_JS = """(name) => {
 
 
 def _req_path(req: Any) -> str:
-    """URL path only: no scheme, host, query or fragment (they can carry signatures)."""
+    """The full URL path only (no scheme, host, query, fragment or ``;params``). Internal: compared, never recorded."""
     try:
-        return urlsplit(str(getattr(req, "url", "") or "")).path[:200]
+        return urlsplit(str(getattr(req, "url", "") or "")).path
     except Exception:   # noqa: BLE001
         return ""
 
 
+_SAFE_SEGMENT = re.compile(r"^(?:v\d{1,2}|[a-z][a-z_-]{0,24})$")
+
+
+def _mask_path(path: str) -> str:
+    """The receipt form of a URL path: only plain lowercase words and ``vN`` segments survive, anything else (an id, a
+    session token, mixed-case or digit-bearing text) becomes ``<id>``; ``;params`` are dropped; capped at 200 chars."""
+    out = []
+    for seg in str(path or "").split("/"):
+        seg = seg.split(";", 1)[0]
+        out.append(seg if not seg or _SAFE_SEGMENT.match(seg) else "<id>")
+    return "/".join(out)[:200]
+
+
 def _req_body_bytes(req: Any) -> Optional[int]:
-    """Request body size in bytes, or None when unknown. Playwright: ``post_data_buffer``; else Content-Length (read,
-    never logged). Headers/cookies are not kept anywhere."""
+    """Request body size in bytes, or None when unknown: the larger of Playwright's ``post_data_buffer`` (it can omit
+    file bytes of a multipart body) and the Content-Length header (read, never logged)."""
+    sizes = []
     try:
         buf = getattr(req, "post_data_buffer", None)
         if buf is not None:
-            return len(buf)
+            sizes.append(len(buf))
     except Exception:   # noqa: BLE001
         pass
     try:
-        cl = (getattr(req, "headers", None) or {}).get("content-length")
-        return int(cl) if cl is not None and str(cl).isdigit() else None
+        headers = getattr(req, "headers", None) or {}
+        cl = next((v for k, v in headers.items() if str(k).lower() == "content-length"), None)
+        if cl is not None and str(cl).strip().isdigit():
+            sizes.append(int(str(cl).strip()))
     except Exception:   # noqa: BLE001
-        return None
+        pass
+    return max(sizes) if sizes else None
 
 
 UPLOAD_EVIDENCE_IGNORED_MAX = 12
@@ -190,17 +208,19 @@ def make_upload_probe(page: Any, file_name: str, min_body_bytes: Optional[int] =
     # Positive evidence needs an upload request that STARTED after the attach and FINISHED ok (requestfinished). A failed
     # write request poisons the probe (cap fallback); another request finishing never counts for the upload's own.
     state: Dict[str, Any] = {"pending": set(), "seen": 0, "finished": 0, "failed": 0, "meta": {}, "qual": set(),
-                             "endpoint": None, "matched": None, "ignored": []}
+                             "endpoint": None, "matched": None, "ignored": [], "bad": set()}
 
     def _is_write(req: Any) -> bool:
-        return str(getattr(req, "method", "GET")).upper() != "GET"
+        method = str(getattr(req, "method", "GET")).upper()
+        # a size-gated probe looks at bodies only: OPTIONS / HEAD preflights carry none and are never the upload
+        return method in ("POST", "PUT", "PATCH") if min_body_bytes is not None else method != "GET"
 
     def on_req(req: Any) -> None:
         if _is_write(req):
             state["pending"].add(id(req))
             state["seen"] += 1
             path, size = _req_path(req), _req_body_bytes(req)
-            state["meta"][id(req)] = {"path": path, "method": str(getattr(req, "method", "")).upper(),
+            state["meta"][id(req)] = {"path": _mask_path(path), "method": str(getattr(req, "method", "")).upper(),
                                       "body_bytes": size}
             if min_body_bytes is None:
                 state["qual"].add(id(req))
@@ -210,7 +230,19 @@ def make_upload_probe(page: Any, file_name: str, min_body_bytes: Optional[int] =
             elif path and path == state["endpoint"]:
                 state["qual"].add(id(req))
 
+    def on_response(resp: Any) -> None:
+        # Playwright emits requestfinished for HTTP errors too (413, 503...): such an upload did not succeed
+        try:
+            req, status = resp.request, int(resp.status)
+        except Exception:   # noqa: BLE001
+            return
+        if status >= 400 and id(req) in state["pending"]:
+            state["bad"].add(id(req))
+
     def on_finished(req: Any) -> None:
+        if id(req) in state["bad"]:
+            on_failed(req)
+            return
         if _is_write(req) and id(req) in state["pending"]:
             state["pending"].discard(id(req))
             meta = state["meta"].pop(id(req), None) or {}
@@ -226,11 +258,13 @@ def make_upload_probe(page: Any, file_name: str, min_body_bytes: Optional[int] =
             state["pending"].discard(id(req))
             state["meta"].pop(id(req), None)
             state["qual"].discard(id(req))
+            state["bad"].discard(id(req))
             state["failed"] += 1
 
     page.on("request", on_req)
     page.on("requestfinished", on_finished)
     page.on("requestfailed", on_failed)
+    page.on("response", on_response)
 
     async def probe() -> bool:
         if state["failed"] or state["pending"] or state["finished"] < 1:
@@ -243,7 +277,8 @@ def make_upload_probe(page: Any, file_name: str, min_body_bytes: Optional[int] =
                 "ignored": [dict(m) for m in state["ignored"]]}
 
     def detach() -> None:
-        for ev, fn in (("request", on_req), ("requestfinished", on_finished), ("requestfailed", on_failed)):
+        for ev, fn in (("request", on_req), ("requestfinished", on_finished), ("requestfailed", on_failed),
+                    ("response", on_response)):
             with contextlib.suppress(Exception):
                 page.remove_listener(ev, fn)
 
