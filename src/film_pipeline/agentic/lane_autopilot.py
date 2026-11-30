@@ -2703,15 +2703,42 @@ class Ctx:
         if self._probe_age is None:
             return
         after = float(self.base.get("reprobe_after_s", 18000))
+        stale: List[Tuple[str, float]] = []
         for acct in self.base["accounts"]:
             try:
                 age = self._probe_age(acct)
             except Exception:   # noqa: BLE001 - unknown age: the runner's own refusal path handles a stale probe
                 age = None
             if age is not None and age >= after:
-                res = self._do_reprobe(acct, f"probe is {int(age)} s old")
-                if res == "halt":
-                    self.stop("STOP_HALTED", f"re-probe login of {acct} was blocked")
+                if not _pacing_reprobe_on():
+                    res = self._do_reprobe(acct, f"probe is {int(age)} s old")
+                    if res == "halt":
+                        self.stop("STOP_HALTED", f"re-probe login of {acct} was blocked")
+                else:
+                    stale.append((acct, age))
+        if stale:   # WP SO4c: AFP_PACING_REPROBE_V1 on: every stale account at once, same verdicts as the serial loop
+            self._reprobe_stale_parallel(stale)
+
+    def _reprobe_stale_parallel(self, stale: Sequence[Tuple[str, float]]) -> None:
+        """Re-probe the stale accounts at once. Strict like ``LaneRunner.reprobe_many``: a failed login is ``retire:``
+        (never ``ok``; the probe is not recorded, so the broker keeps refusing it), a ``halt`` - or a machine-wide
+        halt seen before an account starts (``skipped:halt``) - stops the autopilot before any wave is sent."""
+        accts = [a for a, _ in stale]
+        age = max(s for _, s in stale)
+        why = f"probe is {int(age)} s old"
+        if self._reprobe is not None:   # an injected re-prober (tests, a custom driver): same fan-out, same halt rule
+            res = LR.reprobe_accounts_parallel(lambda a: str(self._reprobe(a, why) or ""), accts,   # type: ignore[misc]
+                                               stop_event=threading.Event(), max_workers=len(accts))
+        else:
+            logs = self.D / "reprobe"
+            logs.mkdir(parents=True, exist_ok=True)
+            plan = LR.load_plan({**self.base, "logs_dir": str(logs), "reprobe_parallel": True,
+                                 "waves": [{"wave_id": "reprobe", "kind": "video", "ids": ["x"]}]})
+            res = LR.LaneRunner(plan).reprobe_many(accts, why)
+        for acct in accts:
+            if res.get(acct) in ("halt", "skipped:halt"):
+                self.stop("STOP_HALTED", f"re-probe login of {acct} was blocked")
+                return
 
     def _do_reprobe(self, acct: str, why: str) -> str:
         if self._reprobe is not None:
@@ -3072,16 +3099,30 @@ def _default_probe_age(db: Optional[str]) -> Callable[[str], Optional[float]]:
     return age
 
 
+def _pacing_reprobe_on() -> bool:
+    from film_pipeline.agentic import send_pacing
+    return send_pacing.reprobe_enabled()
+
+
+def _pacing_cooldown_on() -> bool:
+    from film_pipeline.agentic import send_pacing
+    return send_pacing.cooldown_enabled()
+
+
 def _default_free_check(db: Optional[str]) -> Callable[[List[str]], List[str]]:
     """Item 5a: the accounts the broker would lease a muse request on now: read-only ``Broker.availability`` (no lease,
     no write), looked at one cooldown ahead (an account that just released is idle, not refused)."""
     def scan(accts: List[str], strict: bool) -> List[str]:
         from film_pipeline.agentic.broker_api import _broker
         b = _broker(db)
-        ahead = time.time() + float(getattr(b, "cooldown_s", 0.0) or 0.0) + 1.0
+        glob_cd = float(getattr(b, "cooldown_s", 0.0) or 0.0)
+        ahead = time.time() + glob_cd + 1.0
+        scoped = _pacing_cooldown_on()   # WP SO4c: look one SCOPED cooldown ahead per account (flag off: the global one)
         out = []
         for a in accts:
             try:
+                if scoped:
+                    ahead = time.time() + float(b.cooldown_for("muse", a)) + 1.0
                 ok, _ = b.availability(account_id=a, provider="muse", unit="muse_requests", cost_credits=1.0, now=ahead)
             except Exception:   # noqa: BLE001 - unknown counts as free (packing); strict (SPEC_TAKES_V1 spares): not free
                 ok = not strict
