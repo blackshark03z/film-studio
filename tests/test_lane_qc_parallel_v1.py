@@ -60,6 +60,13 @@ def _bible(plan_tmp: Path, on: bool) -> None:
     (muse / "story_bible.json").write_text(json.dumps({"world_rules": {"qc_parallel_v1": on}}), encoding="utf-8")
 
 
+@pytest.fixture(autouse=True)
+def _reprobe_off(monkeypatch):
+    """These tests pin the plan dict of the flag-OFF shape; the parallel re-probe (default ON since slice2 fixes) adds
+    ``world_rules.send_pacing_v1`` to it, which is not what they test."""
+    monkeypatch.setenv("AFP_PACING_REPROBE_V1", "0")
+
+
 # ---- plan --------------------------------------------------------------------------------------------------------------
 def test_flag_off_leaves_the_plan_dict_unchanged(tmp_path):
     base = make_plan(tmp_path, [wave("v1")], qc_async=True)

@@ -12,9 +12,11 @@ import asyncio
 import contextlib
 import json
 import os
+import re
 import time
 import zipfile
 from pathlib import Path
+from urllib.parse import urlsplit
 from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 from playwright.async_api import async_playwright, BrowserContext, Page
 
@@ -94,6 +96,20 @@ async def wait_for_upload(probe: Callable[[], Any], cap_s: float, *, shadow: boo
     else counts as "not done". Done = ``stable`` consecutive True polls and at least ``min_s`` elapsed. ``shadow``
     records the poll's verdict but still waits the whole cap. Returns ``{mode: poll|cap|shadow, waited_s, cap_s,
     poll_done_s, errors}``; a failed or never-positive probe ends at the cap, i.e. today's blind sleep."""
+    out = await _wait_for_upload(probe, cap_s, shadow=shadow, poll_s=poll_s, stable=stable, min_s=min_s,
+                                 sleep=sleep, now=now)
+    ev_fn = getattr(probe, "evidence", None)   # WP slice2 fixes: which request satisfied the probe (path/method/size only)
+    if callable(ev_fn):
+        try:
+            out["evidence"] = ev_fn()
+        except Exception:   # noqa: BLE001 - evidence is diagnostics, never a reason to fail a send
+            pass
+    return out
+
+
+async def _wait_for_upload(probe: Callable[[], Any], cap_s: float, *, shadow: bool, poll_s: float, stable: int,
+                           min_s: float, sleep: Optional[Callable[[float], Any]],
+                           now: Optional[Callable[[], float]]) -> Dict[str, Any]:
     sleep = sleep or asyncio.sleep
     clock = now or time.monotonic
     t0 = clock()
@@ -134,35 +150,125 @@ _UPLOAD_PROBE_JS = """(name) => {
 }"""
 
 
-def make_upload_probe(page: Any, file_name: str) -> Tuple[Callable[[], Any], Callable[[], None]]:
-    """(probe, detach) for ``wait_for_upload`` on a Playwright page: True when a non-GET request seen since the attach
-    finished ok (none failed or pending) and the composer shows ``file_name`` with no progress indicator. Selectors are NOT verified against
-    live Muse; without positive evidence the wait simply runs to the cap."""
-    # Positive evidence needs a non-GET request that STARTED after the attach and FINISHED ok (requestfinished). A failed
-    # upload request poisons the probe (cap fallback); another request finishing never counts for the upload's own.
-    state: Dict[str, Any] = {"pending": set(), "seen": 0, "finished": 0, "failed": 0}
+def _req_path(req: Any) -> str:
+    """The full URL path only (no scheme, host, query, fragment or ``;params``). Internal: compared, never recorded."""
+    try:
+        return urlsplit(str(getattr(req, "url", "") or "")).path
+    except Exception:   # noqa: BLE001
+        return ""
+
+
+_SAFE_SEGMENTS = frozenset({"api", "upload", "uploads", "file", "files", "part", "parts", "chunk", "chunks", "attachment",
+                            "attachments", "session", "sessions", "ping", "poll", "status", "health", "chat", "chats",
+                            "message", "messages", "media", "assets", "asset", "blob", "blobs", "multipart", "complete",
+                            "init", "start", "finish", "events", "event", "track", "log", "logs", "analytics"})
+_SAFE_SEGMENT = re.compile(r"^v\d{1,2}$")
+
+
+def _mask_path(path: str) -> str:
+    """The receipt form of a URL path: only a small allowlist of generic route words and ``vN`` segments survive,
+    anything else (an id, a session token, any other word) becomes ``<id>``; ``;params`` are dropped; capped at 200."""
+    out = []
+    for seg in str(path or "").split("/"):
+        seg = seg.split(";", 1)[0]
+        out.append(seg if not seg or seg in _SAFE_SEGMENTS or _SAFE_SEGMENT.match(seg) else "<id>")
+    return "/".join(out)[:200]
+
+
+def _req_body_bytes(req: Any) -> Optional[int]:
+    """Request body size in bytes, or None when unknown: the larger of Playwright's ``post_data_buffer`` (it can omit
+    file bytes of a multipart body) and the Content-Length header (read, never logged)."""
+    sizes = []
+    try:
+        buf = getattr(req, "post_data_buffer", None)
+        if buf is not None:
+            sizes.append(len(buf))
+    except Exception:   # noqa: BLE001
+        pass
+    try:
+        headers = getattr(req, "headers", None) or {}
+        cl = next((v for k, v in headers.items() if str(k).lower() == "content-length"), None)
+        if cl is not None and str(cl).strip().isdigit():
+            sizes.append(int(str(cl).strip()))
+    except Exception:   # noqa: BLE001
+        pass
+    return max(sizes) if sizes else None
+
+
+UPLOAD_EVIDENCE_IGNORED_MAX = 12
+
+
+def make_upload_probe(page: Any, file_name: str, min_body_bytes: Optional[int] = None
+                      ) -> Tuple[Callable[[], Any], Callable[[], None]]:
+    """(probe, detach) for ``wait_for_upload`` on a Playwright page: True when an upload request seen since the attach
+    finished ok (none failed or pending) and the composer shows ``file_name`` with no progress indicator. Selectors are
+    NOT verified against live Muse; without positive evidence the wait simply runs to the cap.
+
+    WP slice2 fixes: with ``min_body_bytes`` (the attached zip's size) only a non-GET request whose body is at least
+    that big, or whose URL path equals the path of an earlier such request (the upload endpoint, once seen), counts; a
+    smaller or unknown-size POST (a periodic call) is no evidence. ``min_body_bytes=None`` keeps the old rule (any
+    non-GET). ``probe.evidence()`` returns ``{matched, ignored}``: URL path, method and body size only (no query string,
+    header or cookie)."""
+    # Positive evidence needs an upload request that STARTED after the attach and FINISHED ok (requestfinished). A failed
+    # write request poisons the probe (cap fallback); another request finishing never counts for the upload's own.
+    state: Dict[str, Any] = {"pending": set(), "seen": 0, "finished": 0, "failed": 0, "meta": {}, "qual": set(),
+                             "endpoint": None, "matched": None, "ignored": [], "bad": set()}
 
     def _is_write(req: Any) -> bool:
-        return str(getattr(req, "method", "GET")).upper() != "GET"
+        method = str(getattr(req, "method", "GET")).upper()
+        # a size-gated probe looks at bodies only: OPTIONS / HEAD preflights carry none and are never the upload
+        return method in ("POST", "PUT", "PATCH") if min_body_bytes is not None else method != "GET"
 
     def on_req(req: Any) -> None:
         if _is_write(req):
             state["pending"].add(id(req))
             state["seen"] += 1
+            path, size = _req_path(req), _req_body_bytes(req)
+            state["meta"][id(req)] = {"path": _mask_path(path), "method": str(getattr(req, "method", "")).upper(),
+                                      "body_bytes": size}
+            if min_body_bytes is None:
+                state["qual"].add(id(req))
+            elif size is not None and size >= min_body_bytes:
+                state["qual"].add(id(req))
+                state["endpoint"] = state["endpoint"] or path
+            elif path and path == state["endpoint"]:
+                state["qual"].add(id(req))
+
+    def on_response(resp: Any) -> None:
+        # Playwright emits requestfinished for HTTP errors too (413, 503...) and a 3xx is not an upload that succeeded
+        try:
+            req, status = resp.request, int(resp.status)
+        except Exception:   # noqa: BLE001
+            return
+        if status >= 300 and id(req) in state["pending"]:   # an error, or a redirect (e.g. to a login page)
+            state["bad"].add(id(req))
 
     def on_finished(req: Any) -> None:
+        if id(req) in state["bad"]:
+            on_failed(req)
+            return
         if _is_write(req) and id(req) in state["pending"]:
             state["pending"].discard(id(req))
-            state["finished"] += 1
+            meta = state["meta"].pop(id(req), None) or {}
+            if id(req) in state["qual"]:
+                state["qual"].discard(id(req))
+                state["finished"] += 1
+                state["matched"] = state["matched"] or meta
+            elif len(state["ignored"]) < UPLOAD_EVIDENCE_IGNORED_MAX:
+                state["ignored"].append(meta)
 
     def on_failed(req: Any) -> None:
         if _is_write(req) and id(req) in state["pending"]:
             state["pending"].discard(id(req))
+            state["meta"].pop(id(req), None)
+            state["qual"].discard(id(req))
+            state["bad"].discard(id(req))
             state["failed"] += 1
 
     page.on("request", on_req)
     page.on("requestfinished", on_finished)
     page.on("requestfailed", on_failed)
+    page.on("response", on_response)
 
     async def probe() -> bool:
         if state["failed"] or state["pending"] or state["finished"] < 1:
@@ -170,11 +276,17 @@ def make_upload_probe(page: Any, file_name: str) -> Tuple[Callable[[], Any], Cal
         res = await page.evaluate(_UPLOAD_PROBE_JS, file_name)
         return bool(res and res.get("chip") and not res.get("busy")) and not state["pending"] and not state["failed"]
 
+    def evidence() -> Dict[str, Any]:
+        return {"matched": dict(state["matched"]) if state["matched"] else None,
+                "ignored": [dict(m) for m in state["ignored"]]}
+
     def detach() -> None:
-        for ev, fn in (("request", on_req), ("requestfinished", on_finished), ("requestfailed", on_failed)):
+        for ev, fn in (("request", on_req), ("requestfinished", on_finished), ("requestfailed", on_failed),
+                    ("response", on_response)):
             with contextlib.suppress(Exception):
                 page.remove_listener(ev, fn)
 
+    probe.evidence = evidence   # type: ignore[attr-defined]
     return probe, detach
 
 
@@ -1014,7 +1126,8 @@ class HeadlessMuseClient:
                 # 1. Đính kèm file handoff ZIP
                 file_input = page.locator('input[type="file"]').first
                 _poll_mode = upload_poll_mode()
-                _probe, _detach = (make_upload_probe(page, handoff_zip.name) if _poll_mode != "off"
+                _probe, _detach = (make_upload_probe(page, handoff_zip.name, min_body_bytes=handoff_zip.stat().st_size)
+                                   if _poll_mode != "off"
                                    else (None, lambda: None))
                 await file_input.set_input_files(str(handoff_zip.resolve()))
                 if _probe is None:

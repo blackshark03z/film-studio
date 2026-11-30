@@ -13,7 +13,12 @@ The judge only returns a PROPOSAL bound to what it saw (item id, take SHA-256, t
 the ordered shot ids, SHAs and trims). The lock-holding autopilot applies it after re-checking that binding; the Muse
 writers (``promote-take --judge-proposal``, ``scene-review record --judge-proposal``) check it again. A Codex error, a
 timeout or output that is not the strict JSON gives NO verdict: the item stays FLAGGED / INCONCLUSIVE. A PASS needs
-every check ``ok``; anything ``fail`` or ``unclear`` is a REJECT. Codex only (never Gemini / agy), read-only sandbox.
+every check ``ok``; anything ``fail`` or ``unclear`` is a REJECT, with ONE exception (WP slice2 fixes, so2.2): for a
+``still`` or ``identity`` item whose only non-ok check is ``identity`` = ``unclear`` (the face is too small, turned or
+blurred to compare; wardrobe / look, stability and content are ok) the verdict is INCONCLUSIVE: recorded, never applied,
+the item stays FLAGGED for the agent / Owner. A visible face that differs is ``fail`` = REJECT. A still is judged as the
+FIRST FRAME of its shot (opening state), not against the action peak of the card. Codex only (never Gemini / agy),
+read-only sandbox.
 """
 from __future__ import annotations
 
@@ -28,9 +33,10 @@ from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 FLAG = "inrun_judge_v1"
 NEEDS_FLAG = "inrun_handoff_v1"
 VERSION = 1
-PROMPT_VERSION = "so2.1"
+PROMPT_VERSION = "so2.2"
 KINDS = ("still", "identity", "dialogue", "row")
-VERDICTS = ("PASS", "REJECT")
+VERDICTS = ("PASS", "REJECT", "INCONCLUSIVE")   # INCONCLUSIVE is derived from the checks (see parse)
+INCONCLUSIVE_KINDS = ("still", "identity")
 CHECK_VALUES = ("ok", "fail", "unclear")
 SIGNED = "agent:tech-lead (delegated by owner-khoikk03, OWNER_POLICY.md)"
 REVIEWER = "agent:tech-lead"          # the one-token reviewer field of SCENE_REVIEW.json
@@ -66,8 +72,15 @@ Shot card: {card}
 checks:
 - identity: every cast member visible in STILL is the same person as their ANCHOR (face, age, build, skin, hair).
 - look: wardrobe and props agree with the anchors and the shot card.
-- content: the staging matches the shot card (who is in frame, where they are, what they do).
-- artifacts: no extra or missing limbs, melted faces, readable invented text, watermarks or duplicated people.""",
+- content: the staging matches the shot card's OPENING state (see below).
+- artifacts: no extra or missing limbs, melted faces, readable invented text, watermarks or duplicated people.
+STILL is the FIRST FRAME of a video shot: the action the card describes has NOT happened yet. Judge "content" against the
+OPENING state (who is in frame, where they stand, what they hold, which way they face, what is about to start), not
+against the action peak or the end of the card: a fist not yet raised, a walk or entrance not yet begun is "ok". It is
+"fail" only when who / where / props / screen side contradict the opening, or the action has already finished.
+For "identity": "unclear" = a face too small, turned away or blurred to compare with its ANCHOR; "fail" = a face you can
+see clearly that is a different person. When identity is "unclear" still judge look, content and artifacts honestly:
+if identity is the ONLY check that is not "ok", the verdict is INCONCLUSIVE (handed to the agent), never PASS.""",
     "identity": """Item: video take of shot {item}; only its KEPT window {trim} s is judged.
 Tiles: "ANCHOR <name>" = approved look of each cast member; "KF" = the take's first-frame still; "t=<s>" tiles are
 frames of the kept window; "face t=<s>" tiles are face crops of those frames. The face gate flagged: {why}.
@@ -76,7 +89,11 @@ checks:
 - identity: the person on screen in EVERY kept-window frame is the same person as the ANCHOR (not a look-alike,
   not another age or build). A face too small, turned or blurred to tell is "unclear", not "ok".
 - stable: the face does not morph or change into someone else inside the window.
-- look: wardrobe, hair and props stay those of the anchor / KF.""",
+- look: wardrobe, hair and props stay those of the anchor / KF.
+"unclear" identity = a face too small, turned away or blurred to compare; "fail" = a face you can see clearly that is
+a different person or morphs. When identity is "unclear" but the wardrobe, hair and props match the anchor / KF and
+"stable" and "look" are "ok", the verdict is INCONCLUSIVE (handed to the agent), never PASS. If identity is the only
+check that is not "ok", use that verdict; any other "fail" or "unclear" is a REJECT.""",
     "dialogue": """Item: dialogue take of shot {item}; only its KEPT window {trim} s is used in the film.
 Expected spoken line (stage directions removed): {expected}
 Full script field (may hold stage directions that are NOT spoken): {script}
@@ -330,9 +347,20 @@ def prompt_sha(prompt: str) -> str:
     return hashlib.sha256(prompt.encode("utf-8")).hexdigest()
 
 
+def _no_duplicate_keys(pairs: List[Any]) -> Dict[str, Any]:
+    """``json.loads`` hook: a repeated key is an ambiguous answer (the last one would silently win): no verdict."""
+    out: Dict[str, Any] = {}
+    for k, v in pairs:
+        if k in out:
+            raise ValueError(f"duplicate key {k!r}")
+        out[k] = v
+    return out
+
+
 def parse(text: Optional[str], kind: str) -> Optional[Dict[str, Any]]:
     """The strict verdict object, or None (no verdict) for anything else. A PASS with a check that is not ``ok`` is
-    turned into a REJECT (the rule in the prompt), never kept as a PASS."""
+    turned into a REJECT (the rule in the prompt), never kept as a PASS. The verdict follows the checks: a still / identity
+    item whose only non-ok check is an ``unclear`` identity is INCONCLUSIVE whatever the model wrote."""
     if not isinstance(text, str) or not text.strip():
         return None
     s = text.strip()
@@ -341,7 +369,7 @@ def parse(text: Optional[str], kind: str) -> Optional[Dict[str, Any]]:
     if not (s.startswith("{") and s.endswith("}")):
         return None
     try:
-        obj = json.loads(s)
+        obj = json.loads(s, object_pairs_hook=_no_duplicate_keys)
     except ValueError:
         return None
     if not isinstance(obj, dict):
@@ -355,9 +383,16 @@ def parse(text: Optional[str], kind: str) -> Optional[Dict[str, Any]]:
     norm = {c: str(checks.get(c) or "").strip().lower() for c in want}
     if any(v not in CHECK_VALUES for v in norm.values()):
         return None
-    forced = verdict == "PASS" and any(v != "ok" for v in norm.values())
-    return {"verdict": "REJECT" if forced else verdict, "checks": norm, "evidence": evidence[:600],
-            **({"forced_reject": True} if forced else {})}
+    not_ok = [c for c, v in norm.items() if v != "ok"]
+    # a check the rubric does not name is still a statement of the model: anything but ok (a problem it saw) blocks a PASS
+    not_ok += [str(c) for c, v in checks.items() if c not in norm and str(v or "").strip().lower() != "ok"]
+    if kind in INCONCLUSIVE_KINDS and not_ok == ["identity"] and norm["identity"] == "unclear":
+        # an unreadable face with look / content / stability ok: not a wrong person, not a pass. Never applied.
+        return {"verdict": "INCONCLUSIVE", "checks": norm, "evidence": evidence[:600]}
+    if verdict == "PASS" and not not_ok:
+        return {"verdict": "PASS", "checks": norm, "evidence": evidence[:600]}
+    forced = verdict != "REJECT"   # a PASS / INCONCLUSIVE that the checks do not support is turned into a REJECT
+    return {"verdict": "REJECT", "checks": norm, "evidence": evidence[:600], **({"forced_reject": True} if forced else {})}
 
 
 def _now() -> str:
@@ -514,9 +549,10 @@ def cast_anchors(project: Path, shot: Mapping[str, Any]) -> Dict[str, Path]:
 
 
 def shot_card(shot: Mapping[str, Any]) -> str:
+    opening = str(shot.get("opening_state") or "").strip()[:200]   # so2.2: a still is judged against the OPENING state
     return (f"{shot.get('framing')}; cast {_list(shot.get('characters_present'))}; action: "
             f"{str(shot.get('action_summary') or '')[:260]}; wardrobe: {str(shot.get('wardrobe_resolved') or '')[:140]}; "
-            f"light: {shot.get('lighting_mood')}")
+            f"light: {shot.get('lighting_mood')}" + (f"; opening: {opening}" if opening else ""))
 
 
 def take_record(audit: Mapping[str, Any], sid: str, clip: Optional[Path] = None) -> Dict[str, Any]:
