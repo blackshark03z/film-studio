@@ -256,12 +256,16 @@ def judge_identity_track(samples: list[Sample], quality: list[list[Any]] | None,
                still_median=round(float(median(still)), 3) if still else None)
     if len(used_q) < QUALITY_MIN_SAMPLES:
         return {**out, "status": IDENTITY_INCONCLUSIVE, "reason": "too_few_quality_samples"}
-    # the old rules on the quality samples only (samples before from_s seed "matched" as today; no small-face downgrade)
-    qj = judge_face_track(q_all, needed_s=needed_s, from_s=from_s, min_sim=min_sim)
+    # the old rules on the quality samples: a LOW sample that is not a quality sample is masked (it breaks a run, as a
+    # frame without a face does); a matched sample of any quality still seeds "matched" (stricter, never laxer). No
+    # small-face downgrade.
+    masked = [s if s[1] is None or float(s[1]) >= min_sim or quality_ok(qby.get(s[0]), yaw_free) else (s[0], None, s[2])
+              for s in samples]
+    qj = judge_face_track(masked, needed_s=needed_s, from_s=from_s, min_sim=min_sim)
     qrun = _quality_run(win_q, min_sim)
     if qj["status"] == REJECT:
         return {**out, "status": REJECT, "reason": f"quality_{qj['reason']}", "drift_start_s": qj.get("drift_start_s")}
-    if qs["median"] is not None and float(qs["median"]) < min_sim:
+    if float(median([float(s[1]) for s in used_q])) < min_sim:   # unrounded: 0.4498 is under 0.45
         return {**out, "status": REJECT, "reason": "quality_median_below_min", "drift_start_s": None}
     if qrun is not None and (needed_s is None or qrun < needed_s - 1e-9):
         return {**out, "status": REJECT, "reason": "quality_run_below_min", "drift_start_s": round(qrun, 2)}
@@ -362,6 +366,21 @@ def judge_take(tracks: dict[str, list[Sample]], *, needed_s: float | None = None
                                          yaw_free=bool((yaw_free or {}).get(cid)), heights=(heights or {}).get(cid),
                                          kf_anchor_cos=(kf_cos or {}).get(cid))
                for cid, s in tracks.items()}
+        if gap_g4_v1 is True:   # both ON: the G4 verdict is the old verdict; identity_v1 never lifts it to PASS
+            for cid, s in tracks.items():
+                g4 = judge_profile_track(s, needed_s=needed_s, from_s=from_s,
+                                         min_sim=FACE_ID_MIN if lead is None or cid == lead else OTHER_ID_MIN,
+                                         heights=(heights or {}).get(cid), kf_anchor_cos=(kf_cos or {}).get(cid),
+                                         profiles=(profiles or {}).get(cid, []))
+                r = per[cid]
+                r["g4_status"] = g4["status"]
+                if r["status"] == PASS and g4["status"] == REJECT:
+                    r["status"], r["reason"] = REJECT, f"g4_{g4.get('reason') or 'reject'}"
+                    r["drift_start_s"] = g4.get("drift_start_s")
+                    r.pop("suggested_trim_out_s", None)
+                elif r["status"] == PASS and g4["status"] not in (PASS, NOT_RUN):
+                    r["status"], r["reason"] = IDENTITY_INCONCLUSIVE, f"old_g4_{str(g4['status']).lower()}"
+                    r.pop("suggested_trim_out_s", None)
     elif gap_g4_v1 is True:
         per = {cid: judge_profile_track(s, needed_s=needed_s, from_s=from_s,
                                        min_sim=FACE_ID_MIN if lead is None or cid == lead else OTHER_ID_MIN,
@@ -450,6 +469,16 @@ def rejudge(result: dict[str, Any], *, needed_s: float | None, from_s: float | N
                      identity_v1=result.get("identity_v1") is True,
                      quality={cid: r.get("quality") or [] for cid, r in chars.items()},
                      yaw_free={cid: r.get("yaw_free") is True for cid, r in chars.items()})
+    if result.get("identity_v1") is True and result.get("identity_version") != IDV1_VERSION and out["status"] != REJECT:
+        # its samples may hold scores of another reference set (v1.1 scored against stills): held, never a PASS
+        held = sorted(out.get("characters") or {})
+        for cid in held:
+            r = out["characters"][cid]
+            if r.get("status") != REJECT:
+                r["judged_status"], r["status"], r["reason"] = r.get("status"), IDENTITY_INCONCLUSIVE, "stale_identity_version"
+        out.update(status=IDENTITY_INCONCLUSIVE, reason="STALE_IDENTITY_VERSION", identity_inconclusive_characters=held,
+                   stale_identity_version=result.get("identity_version"))
+        out.pop("suggested_trim_out_s", None)
     out["from_s"] = None if from_s is None else round(float(from_s), 2)
     out["needed_s"] = None if needed_s is None else round(float(needed_s), 2)
     return out
@@ -847,6 +876,7 @@ def build_context(shot: dict[str, Any], chars: list[dict[str, Any]], anchors_dir
         stills: dict[str, list[list[str]]] = {}
         lineage = _lineage(shot, still_candidates)
         signed = frozenset(signed_stills or ())
+        own_kf = (_file_sha256(ffp), ffp.resolve()) if ffp is not None and ffp.is_file() else ("", None)
         for cid in anchors:
             seen: list[Path] = []
             cands = sorted({(str(c[0]), c[1], c[2]) for c in (still_candidates or {}).get(cid) or []
@@ -858,8 +888,9 @@ def build_context(shot: dict[str, Any], chars: list[dict[str, Any]], anchors_dir
                     continue   # a chained first frame is cut from a take: never an identity reference
                 if not sid or shot_base(sid) in lineage or (parent is not None and shot_base(parent) in lineage):
                     continue   # the take's own keyframe / its lineage can never vouch for the take
-                if (ffp is not None and sp == ffp) or _sha256(str(sp), sp.stat().st_mtime_ns) not in signed:
-                    continue   # unsigned first_frame_path: not an approved still
+                sha = _file_sha256(sp)
+                if sha not in signed or sha == own_kf[0] or sp.resolve() == own_kf[1]:
+                    continue   # unsigned first_frame_path, or the take's own keyframe under another path
                 seen.append(sp)
             stills[cid] = [[str(f), _sha(f)] for f in seen]
         ctx["identity_verdict_v1"] = True
@@ -885,16 +916,24 @@ def _chain_parent(shot: dict[str, Any]) -> str | None:
 
 
 def _lineage(shot: dict[str, Any], cands: dict[str, list[list[Any]]] | None) -> set[str]:
-    """Base ids of the shot's lineage: its own, its chain parent's and its chain children's."""
+    """Base ids of the shot's lineage: its own and every shot chained to it, directly or through other shots (the
+    connected chain component: ancestors, descendants and their branches)."""
+    edges: set[tuple[str, str]] = set()
     own = shot_base(shot.get("shot_id") or "")
-    out = {own}
     parent = _chain_parent(shot)
     if parent:
-        out.add(shot_base(parent))
+        edges.add((own, shot_base(parent)))
     for lst in (cands or {}).values():
         for c in lst or []:
-            if isinstance(c, (list, tuple)) and len(c) >= 3 and c[1] and c[2] is not None and shot_base(c[2]) == own:
-                out.add(shot_base(c[1]))
+            if isinstance(c, (list, tuple)) and len(c) >= 3 and c[1] and c[2] is not None:
+                edges.add((shot_base(c[1]), shot_base(c[2])))
+    out, grew = {own}, True
+    while grew:
+        grew = False
+        for a, b in edges:
+            if (a in out) != (b in out):
+                out |= {a, b}
+                grew = True
     return out
 
 
@@ -939,17 +978,25 @@ def still_candidates_for_project(muse_film: Path) -> dict[str, list[list[Any]]]:
 
 
 @lru_cache(maxsize=4096)
-def _sha256(path: str, mtime_ns: int) -> str:
+def _sha256(path: str, mtime_ns: int, size: int) -> str:
     try:
         return hashlib.sha256(Path(path).read_bytes()).hexdigest()
     except OSError:
         return ""
 
 
+def _file_sha256(path: Path) -> str:
+    try:
+        st = Path(path).stat()
+    except OSError:
+        return ""
+    return _sha256(str(Path(path).resolve()), st.st_mtime_ns, st.st_size)
+
+
 @lru_cache(maxsize=16)
-def _signed_shas(files: tuple[tuple[str, int], ...]) -> frozenset[str]:
+def _signed_shas(files: tuple[tuple[str, int, int], ...]) -> frozenset[str]:
     out: set[str] = set()
-    for path, _mtime in files:
+    for path, _mtime, _size in files:
         try:
             lines = Path(path).read_text(encoding="utf-8").splitlines()
         except OSError:
@@ -973,7 +1020,8 @@ def signed_still_shas(films_root: Path | None) -> frozenset[str]:
     files = []
     for f in sorted(Path(films_root).glob("*/_autopilot/*/approvals.jsonl")):
         try:
-            files.append((str(f), f.stat().st_mtime_ns))
+            st = f.stat()
+            files.append((str(f), st.st_mtime_ns, st.st_size))
         except OSError:
             continue
     return _signed_shas(tuple(files))

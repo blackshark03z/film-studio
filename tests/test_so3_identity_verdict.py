@@ -303,10 +303,84 @@ def test_pass_set_is_a_subset_by_construction():
         assert old["status"] == "REJECT", (sims, kinds, old["status"])
         assert ch["quality_samples"] >= fi.QUALITY_MIN_SAMPLES and ch["quality_median"] >= fi.FACE_ID_MIN
         q = [(t, x, None) for (t, (_, x)), k in zip(frs, kinds) if x is not None and k == "ok"]
-        assert fi.judge_face_track(q, needed_s=needed)["status"] != "REJECT", (sims, kinds)
+        # the old rules on the full sequence with every low NON-quality sample removed must not reject
+        masked = [(t, x if x is None or x >= fi.FACE_ID_MIN or k == "ok" else None, None)
+                  for (t, (_, x)), k in zip(frs, kinds)]
+        assert fi.judge_face_track(masked, needed_s=needed)["status"] != "REJECT", (sims, kinds)
         run = fi._quality_run(q, fi.FACE_ID_MIN)
         assert run is None or (needed is not None and run >= needed), (sims, kinds)
     assert all(v > 0 for v in seen.values()), seen      # every branch of the property was exercised
+
+
+# ---- astra round 1 regressions ------------------------------------------------------------------------------------------
+def test_a_low_quality_match_still_seeds_the_run_rule():
+    sims = [0.70, 0.30, 0.30, 0.70, 0.70, 0.70]           # only the first (matched) sample is blurred
+    it = iter(range(100))
+    faces = lambda s: face(s, sharp=5.0 if next(it) == 0 else 50.0)   # noqa: E731
+    assert gate(sims, {"lead": "CHAR_A"}, faces=faces)["status"] == "REJECT"
+    it = iter(range(100))
+    r = fi.run_gate(Path("f"), on_ctx(), frames_fn=lambda c, st: [(t, t) for t, _ in frames(sims)],
+                    faces_fn=lambda t: [face(dict(frames(sims))[t], sharp=5.0 if t == 0.25 else 50.0)],
+                    refs={"CHAR_A": [ANCHOR]}, needed_s=None)
+    assert r["status"] == "REJECT", r["characters"]["CHAR_A"]["reason"]
+
+
+def test_g4_and_identity_v1_never_lift_a_g4_reject():
+    sims = [0.30, 0.30, 0.70, 0.70, 0.70]                   # a 1 s wrong face at the head of the take
+    g4 = gate(sims, {"lead": "CHAR_A", "gap_g4_v1": True})
+    both = gate(sims, on_ctx(gap_g4_v1=True))
+    assert g4["status"] == "REJECT"
+    assert both["status"] == "REJECT" and both["characters"]["CHAR_A"]["g4_status"] == "REJECT"
+
+
+def test_rejudge_never_passes_a_stored_result_of_another_identity_version():
+    r = gate([0.9] * 6, on_ctx())
+    assert r["status"] == "PASS" and fi.rejudge(r, needed_s=None)["status"] == "PASS"
+    old = {**r, "identity_version": "identity_v1.1"}       # v1.1 samples were max(portrait, still) scores
+    got = fi.rejudge(old, needed_s=None)
+    assert got["status"] == "IDENTITY_INCONCLUSIVE" and got["reason"] == "STALE_IDENTITY_VERSION"
+    assert got["characters"]["CHAR_A"]["status"] == "IDENTITY_INCONCLUSIVE"
+    bad = {**gate([0.3] * 6, on_ctx()), "identity_version": "identity_v1.1"}
+    assert fi.rejudge(bad, needed_s=None)["status"] == "REJECT"
+
+
+def test_median_floor_uses_the_unrounded_median():
+    samples = [(0.25 + 0.5 * i, x, None) for i, x in enumerate([0.4498, 0.70, 0.4498, 0.70, 0.70])]
+    quality = [[t, 0.9, 0.3, 50.0, 0.0, 0] for t, _, _ in samples]
+    r = fi.judge_identity_track(samples, quality, needed_s=1.5)
+    assert r["status"] == "REJECT"
+
+
+def test_absent_second_character_keeps_the_old_not_run_handling(legacy):
+    """No face at all for B (NOT_RUN) is the old gate's behaviour, not a new PASS: identity_v1 matches the base."""
+    tracks = {"CHAR_A": [(0.25 + 0.5 * i, 0.7, None) for i in range(6)],
+              "CHAR_B": [(0.25 + 0.5 * i, None, None) for i in range(6)]}
+    quality = {"CHAR_A": [[0.25 + 0.5 * i, 0.9, 0.3, 50.0, 0.0, 0] for i in range(6)], "CHAR_B": []}
+    base = legacy.judge_take(tracks, needed_s=None, lead="CHAR_A")
+    new = fi.judge_take(tracks, needed_s=None, lead="CHAR_A", identity_v1=True, quality=quality)
+    assert base["status"] == new["status"] == "PASS" and new["characters"]["CHAR_B"]["status"] == "NOT_RUN"
+
+
+def test_own_keyframe_under_another_path_and_multi_step_chains_are_excluded(tmp_path):
+    (tmp_path / "assets").mkdir()
+    kf = tmp_path / "assets" / "kf.png"
+    kf.write_bytes(b"own")
+    s1 = tmp_path / "assets" / "KF_S1.png"
+    s1.write_bytes(b"s1")
+    s9 = tmp_path / "assets" / "KF_S9.png"
+    s9.write_bytes(b"s9")
+    signed = {_sha256(kf), _sha256(s1), _sha256(s9)}
+    chars = [{"id": "CHAR_A", "anchor_image": "a.png"}]
+    (tmp_path / "a.png").write_bytes(b"anchor")
+    shot = {"shot_id": "S3", "characters_present": ["CHAR_A"], "first_frame_path": str(kf),
+            "chain": {"prev_shot_id": "S2", "decision": "CHAIN"}}
+    cands = {"CHAR_A": [[str(tmp_path / "assets" / ".." / "assets" / "kf.png"), "S8", None],   # own KF, other path
+                        [str(s1), "S1", None],                                              # S3 <- S2 <- S1
+                        [str(tmp_path / "assets" / "KF_S2.png"), "S2", "S1"],
+                        [str(s9), "S9", None]]}
+    ctx = fi.build_context(shot, chars, tmp_path, lead="CHAR_A", identity_v1=True, still_candidates=cands,
+                           signed_stills=signed)
+    assert [Path(p).name for p, _ in ctx["identity_stills"]["CHAR_A"]] == ["KF_S9.png"]
 
 
 def test_gate_version_carries_the_suffix_and_a_ref_set_hash_only_when_on(tmp_path, legacy):
