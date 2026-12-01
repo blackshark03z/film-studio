@@ -206,3 +206,45 @@ def test_cli_verb_accepts_dry_run(tmp_path, capsys):
     assert code == 0 and out["ok"] and out["dry_run"] and not root.exists()
     code = C.main(["lane", "onboard", "--muse-film", str(muse), "--root", str(root), "--cap", "1", "--dry-run"])
     assert code == 2 and "--dry-run" in json.loads(capsys.readouterr().out)["reason"]
+
+
+def test_a_binding_the_plan_rewrites_is_restored_before_the_compile(tmp_path):
+    # Codex r2 #4: the index is snapshotted before lane-design plan; a pre-existing binding the plan moved is put back.
+    muse, root, template = make_film(tmp_path)
+    kf = muse / "assets" / "keyframes"
+    kf.mkdir(parents=True)
+    existing = {"S2": target(muse, "S1")}
+    (kf / "keyframes_index.json").write_text(json.dumps(existing), encoding="utf-8")
+    fake = FakeMuse(muse)
+    plain = fake.__call__
+
+    def plan_moves_s2(argv):
+        out = plain(argv)
+        if argv[3] == "lane-design":
+            (kf / "keyframes_index.json").write_text(json.dumps({"S2": str(kf / "moved.png")}), encoding="utf-8")
+        return out
+    out, code = run(muse, root, template, plan_moves_s2)
+    assert code == 0 and out["index_restored"] == ["S2"], out
+    assert index_of(muse)["S2"] == target(muse, "S1")
+
+
+def test_a_kf_item_of_another_key_fails_needs_mismatch_and_writes_no_spec(tmp_path):
+    # Codex r2 #5: KF_S1 exists but its kf_id is not S1's keyframe_key: derive_needs gave S1/S2 no needs and the spec
+    # passed them as "no scene still".
+    muse, root, template = make_film(tmp_path)
+    fake = FakeMuse(muse)
+    plain = fake.__call__
+
+    def plan_wrong_key(argv):
+        out = plain(argv)
+        if argv[3] == "lane-design":
+            p = muse / "design_stills.json"
+            doc = json.loads(p.read_text(encoding="utf-8"))
+            for it in doc["items"]:
+                if it["shot_id"] == "KF_S1":
+                    it["kf_id"] = "K9"
+            p.write_text(json.dumps(doc), encoding="utf-8")
+        return out
+    out, code = run(muse, root, template, plan_wrong_key)
+    assert code == 3 and out["code"] == "NEEDS_MISMATCH" and out["shots"] == ["S1", "S2"], out
+    assert not (root / "farm" / "_autopilot").exists()

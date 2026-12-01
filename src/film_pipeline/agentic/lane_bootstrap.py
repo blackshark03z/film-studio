@@ -74,6 +74,22 @@ def derive_needs(shots: Sequence[Mapping[str, Any]], items: Mapping[str, Mapping
     return out
 
 
+def needs_mismatch(shots: Sequence[Mapping[str, Any]], items: Mapping[str, Mapping[str, Any]]) -> List[str]:
+    """Shots whose keyframe_key names a ``KF_<first shot>`` item that is not that key's scene plate (another
+    ``kf_id`` or kind). ``derive_needs`` gives such a shot no needs, which would read as "no scene still" and pass."""
+    first: Dict[str, str] = {}
+    for s in shots:
+        if s.get("keyframe_key"):
+            first.setdefault(str(s["keyframe_key"]), str(s["shot_id"]))
+    out: List[str] = []
+    for s in shots:
+        key = s.get("keyframe_key")
+        item = items.get("KF_" + first[str(key)]) if key else None
+        if item is not None and not (item.get("design_kind") == "plate" and item.get("kf_id") == key):
+            out.append(str(s["shot_id"]))
+    return out
+
+
 def _target(muse: Path, items: Mapping[str, Mapping[str, Any]], design_id: str) -> Path:
     return muse / items[design_id]["design_target"]
 
@@ -218,6 +234,7 @@ def bootstrap(muse_film: Any, *, onboard: Callable[..., Dict[str, Any]], cap: Op
                 "note": "entries are an estimate from design_stills.json and the manifest as they are now; "
                         "plan and compile run later and may change them"}, 0
 
+    before = _read_json(index_path) if index_path.is_file() else {}   # Codex r2 #4: plan must not move a binding
     rc, text = run(plan_argv)
     res = AP._json_out(text)
     if rc != 0 or res.get("ok") is not True:
@@ -233,10 +250,12 @@ def bootstrap(muse_film: Any, *, onboard: Callable[..., Dict[str, Any]], cap: Op
     index = _read_json(index_path) if index_path.is_file() else {}
     if not isinstance(index, dict):   # never replace what cannot be read: it may hold bindings
         return _no("index", "INDEX_INVALID", f"{index_path} is not a JSON object; fix or remove it")
+    restored = {k: v for k, v in before.items() if index.get(k) != v} if isinstance(before, dict) else {}
+    index = {**index, **restored}   # an existing binding the plan rewrote or dropped is put back
     added = index_additions(shots, derive_needs(shots, items), items, index, muse)
-    if added:
+    if added or restored:
         _write_atomic(index_path, _dump({**index, **added}))
-    steps.append({"step": "index", "added": sorted(added), "kept": len(index)})
+    steps.append({"step": "index", "added": sorted(added), "kept": len(index), "restored": sorted(restored)})
 
     rc, text = run(compile_argv)
     if rc != 0:   # exit 6 = stale-locked beats (files written, but the film is not ready); 1 = refused
@@ -249,6 +268,11 @@ def bootstrap(muse_film: Any, *, onboard: Callable[..., Dict[str, Any]], cap: Op
         return _no("verify", "DESIGN_STILLS_INVALID", f"{type(exc).__name__}: {exc}")
     shots = _manifest_shots(muse)   # re-read: the compile moved first_frame_path and may have moved keys
     needs = derive_needs(shots, items)
+    odd = needs_mismatch(shots, items)
+    if odd:
+        return _no("verify", "NEEDS_MISMATCH",
+                   f"{len(odd)} shot(s) whose KF_<first shot> design item is not the scene plate of their keyframe_key "
+                   f"(kf_id or kind differs; re-run lane-design plan): {', '.join(odd[:8])}", shots=odd)
     bad = unbound_shots(shots, needs, items, muse)
     if bad:
         return _no("verify", "FIRST_FRAME_UNBOUND",
@@ -270,5 +294,6 @@ def bootstrap(muse_film: Any, *, onboard: Callable[..., Dict[str, Any]], cap: Op
     no_scene = [str(s["shot_id"]) for s in shots if str(s["shot_id"]) not in needs]
     return {"ok": True, "step": "done", "code": "OK", "film_id": fid, "film_root": str(film_root), "muse_film": str(muse),
             "spec_path": str(spec_path.resolve()), "spec_written": not same, "index_added": sorted(added),
+            "index_restored": sorted(restored),
             "stills": len(items), "video": len(shots), "shots_without_scene_still": len(no_scene),
             "finish_args_source": fa_src, "steps": steps}, 0
