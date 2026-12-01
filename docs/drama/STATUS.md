@@ -9,7 +9,8 @@ Rules for this file:
 Updated: 2026-12-02, ship run 1 stopped at video (provider-wide Muse 403, Owner confirmed), criterion 1 failed
 (D1-D15); fixes merged 244816f0 (lane-stability), runtime -51 ready for ship run 2.
 2026-11-30: Owner suspended the <= 10 wall min/fm target: ship = stable + Owner-approved quality; speed parked.
-2026-12-01: Owner allowed agy (Gemini 4 Neon) as a code worker under the new Antigravity terms (OWNER_POLICY item 5).
+2026-12-01: Owner allowed agy (Gemini 4 Neon) as a code worker under the new Antigravity terms (OWNER_POLICY item 5);
+2026-12-02 also as a read-only design consultant (neon-xhigh).
 
 ## Goal and finish line
 - Ship = `docs/production/SHIP_STOP_LINE.md` criteria 1+2 on one fresh farmer sample run end to end: (1) stable with
@@ -38,6 +39,10 @@ Updated: 2026-12-02, ship run 1 stopped at video (provider-wide Muse 403, Owner 
    acc_993cd6c0, acc_bcad6f3c, acc_c336dd85.
 2. farmer25_s3 master v2 review (`projects/farmer25_s3/MASTER_OUTPUT/final_master_1080p.mp4`, 253.2 s, 65/69 shots).
 3. s4 story bible states a Deborah-Andre relation the source does not.
+4. Content Studio (CS) plan, `D:/Content Studio/docs/FILMSTUDIO_HANDOFF_V2.md` §8 (CS 615e2ff):
+   - Story approval of the CS pilot story (N2), when it is written.
+   - Business call, not decided by the agent: keep publishing SRT-route films (re-made from YouTube videos; YPP
+     inauthentic-content risk) once CS films exist?
 
 ## Flag decisions from slice 2 (all flags OFF on main by default)
 - `AFP_PACING_REPROBE_V1`: default ON since the s2-fixes merge (22 s parallel vs 121 s serial, correct results).
@@ -77,8 +82,10 @@ Updated: 2026-12-02, ship run 1 stopped at video (provider-wide Muse 403, Owner 
   leases untouched. Runtime `studio-rt-20261202-51` (244816f0) for ship run 2.
 - Running: `ship-run` local_6c463cfa (see blocker 1), idle at STOP_OUTAGE. SO1 `inrun_handoff_v1` + `still_face_precheck_v1` get their
   first real use there.
-- agy: code worker only (gemini-4-neon-high; -medium for mechanical edits), own worktree, one at a time, no judging,
-  Opus merges (OWNER_POLICY item 5). Not assigned yet.
+- agy: code worker (gemini-4-neon-high; -medium for mechanical edits), own worktree, one at a time, no judging,
+  Opus merges; read-only design consultant (neon-xhigh) (OWNER_POLICY item 5). Not assigned as a worker yet.
+- CS + FS: decided 2026-12-02 (CS doc §8): contract import (a), re-sequenced. Now, CS-only, while Muse video is down:
+  N1 `fs_constraints/1` doc, N2 English us_human_drama pilot story (Owner approves). FS code (A1-A6) only after ship.
 - Auto-resume: scheduled task `filmstudio-resume-after-limit` (every 30 min) resumes sessions stopped on a usage limit.
 - Next: Muse back -> ship1e master -> coordinator creative review -> Owner; ship run 2 (fresh project, runtime -51,
   `lane_stability_v1` ON, `lane bootstrap`) for criterion 1 once video works.

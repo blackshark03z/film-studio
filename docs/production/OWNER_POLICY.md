@@ -82,6 +82,11 @@ The safety rules at the end of this file were NOT removed.
      (`film_pipeline/gemini_semantic.py`, `qc_media.gemini_advisory`) and the Gemini API stay unused.
    - Opus reviews and merges every agy diff (same as a Codex sol worker). A suspension or warning: stop agy, tell the
      Owner.
+   - Design consultation (Owner, 2026-12-02: "Gọi AGY neon extra high, bàn xem ... content studio nên kết hợp với hệ
+     thống đang làm thế nào"): agy `gemini-4-neon-xhigh` may also advise on system/pipeline design, read-only, with
+     `--sandbox`, a `--settings` allow-list of read-only commands, and a copied context folder of docs only. It never
+     sees film media, takes, stills, preprod answers or story drafts, and never judges them. The prompt carries no
+     Owner identifiers. Its output is advice: Opus decides, and every agy number without a source is labelled as such.
 
 ## Delegated to the agent (Tech Lead and film brain sessions, AFP and Muse)
 
