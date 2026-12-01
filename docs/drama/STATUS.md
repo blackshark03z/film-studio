@@ -34,18 +34,20 @@ Updated: 2026-12-02, ship run 1 paused at video (Muse 403 region; Owner allowed 
 ## Waiting on the Owner
 0. Outage route (Owner 2026-12-02): Muse video 403 `video_not_available` (account country/region) -> Owner allowed a
    proxy for all Muse accounts (OWNER_POLICY Video provider item 6; proxy only in the account store, never printed).
-   Owner logged in 10 new accounts (proxy set), registered in the lease pool (FREE). Probe 3 via proxy
-   (acc_af885766, S003, batch e1b72ebe98d5): no 403, Muse task "Setup failed" (package verified OK, custody
-   AMBIGUOUS until reconcile). Probe 4 on new acc_b51146c4 running. Renders -> proxy on the 12 old accounts, new
-   accounts into the ship1e spec, resume ship1e to a master. Setup failed again -> report to the Owner.
+   Owner logged in 10 new accounts (proxy set), registered in the lease pool (FREE). Probes 3+5 via proxy failed
+   before generate_video (handoff zip "not attached" / `missing_handoff`); attach tests: composer drops the zip via
+   this proxy (chip 2/11) vs direct 4/4 -> the 403 bypass is NOT proven. Lane defect: no attachment-chip check
+   before Enter (D17). Now: direct send on new acc_4c93b2b7 (proxy removed) = is the block per account country or
+   per request IP. Owner's agy also probes via proxy on acc_1894ead4 (`_probe_us_proxy_20261202`, leave it).
+   Fallback the Owner named: one account on a free VPN (Owner installs/signs in; whole-machine IP change).
 1. Re-login of NEEDS_LOGIN accounts (not required now, 10 new accounts): acc_1dd1bc12, acc_2d9dce62, acc_55398715,
    acc_993cd6c0, acc_bcad6f3c, acc_c336dd85.
 2. farmer25_s3 master v2 review (`projects/farmer25_s3/MASTER_OUTPUT/final_master_1080p.mp4`, 253.2 s, 65/69 shots).
 3. s4 story bible states a Deborah-Andre relation the source does not.
 4. Content Studio (CS) plan, `D:/Content Studio/docs/FILMSTUDIO_HANDOFF_V2.md` §8 (CS 615e2ff):
-   - Story approval of the CS pilot story N2 "Witness Mark" (CS 3f847ae `docs/pilots/N2_st_645573c5a6.md`): rev 4
-     NOT READY under the stop rule (blind 47/70, causal_hole_flag: B040-B041 bolt-size proof). Owner: accept,
-     allow one targeted fix round, or drop.
+   - CS pilot story N2 "Witness Mark" (CS 3f847ae `docs/pilots/N2_st_645573c5a6.md`): rev 4 NOT READY (blind
+     47/70, causal_hole_flag B040-B041). Owner 2026-12-02 "check N2 rồi tiếp tục": one targeted fix round (rev 5,
+     measurement beat for the bolt claim) running in `cs-n2-story`, then stop; result goes to the Owner.
    - Business call, not decided by the agent: keep publishing SRT-route films (re-made from YouTube videos; YPP
      inauthentic-content risk) once CS films exist?
 
