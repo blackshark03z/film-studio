@@ -303,10 +303,21 @@ def lane_onboard(muse_film: str | Path, *, cap: str | None, film_id: str | None 
             "manifest_shots": len(manifest["shots"])}
 
 
+def lane_bootstrap(muse_film: str | Path, *, cap: str | None = None, film_id: str | None = None,
+                   root: Path = DEFAULT_FILMS_DIR, title: str | None = None, from_spec: Path | None = None,
+                   spec_out: Path | None = None, dry_run: bool = False, muse_cmd=None) -> tuple[dict, int]:
+    """``lane bootstrap`` (WP LANE_STABILITY_SHIP1 S4): onboard -> lane-design plan -> keyframes_index -> compile ->
+    first-frame check -> autopilot spec, idempotent, stops at the first failing step. ``muse_cmd`` runs the Muse CLI
+    (argv -> (rc, stdout)); tests inject a fake. Returns (summary, exit code)."""
+    from film_pipeline.agentic import lane_bootstrap as LB
+    return LB.bootstrap(muse_film, onboard=lane_onboard, cap=cap, film_id=film_id, root=root, title=title,
+                        from_spec=from_spec, spec_out=spec_out, dry_run=dry_run, muse_cmd=muse_cmd)
+
+
 def _lane(args: argparse.Namespace) -> int:
     """``afp-film lane``: S2-lite jobs and intake, synchronous. Exit 0 ok, 1 needs attention, 2 usage, 3 refused/error."""
     stray = [flag for flag, used in (("--reconcile-stale", args.reconcile_stale), ("--operator", args.operator),
-                                     ("--dry-run", args.dry_run)) if used]
+                                     ("--dry-run", args.dry_run and args.verb != "bootstrap")) if used]
     if stray and args.verb != "intake":   # a silently ignored --dry-run would turn a rehearsal into a real run
         _emit({"ok": False, "code": "USAGE", "reason": f"{', '.join(stray)} applies to 'lane intake' only"})
         return 2
@@ -344,6 +355,11 @@ def _lane(args: argparse.Namespace) -> int:
             out = lane_onboard(args.muse_film, cap=args.cap, film_id=args.film_id, root=args.root, title=args.title)
         _emit(out)
         return 0 if out.get("ok") else (2 if out.get("code") == "USAGE" else 3)
+    if args.verb == "bootstrap":   # onboard + plan + index + compile + spec in one idempotent step; no job store, no send
+        out, code = lane_bootstrap(args.muse_film, cap=args.cap, film_id=args.film_id, root=args.root, title=args.title,
+                                   from_spec=args.from_spec, spec_out=args.spec_out, dry_run=args.dry_run)
+        _emit(out)
+        return code
     cleanup = contextlib.ExitStack()
     try:
         # a --dry-run reads a copy: building a JobStore on the real DB would create or migrate it
@@ -867,6 +883,11 @@ def main(argv: list[str] | None = None) -> int:
                     "onboard --muse-film DIR [--cap N|unlimited] [--film-id ID] [--root DIR]: create or refresh the "
                     "lane-only film package of an existing Muse project (film.json with a muse_requests cap, "
                     "04_shots.json {\"generations\": []}); idempotent, never rewrites a non-empty 04_shots.json.\n"
+                    "bootstrap --muse-film DIR --from-spec TEMPLATE [--spec-out FILE] [--cap ..] [--dry-run]: onboard, "
+                    "`lane-design plan`, bind each shot's first-need design still in assets/keyframes/keyframes_index.json "
+                    "(missing shots only, never overwrites), `muse compile` with preprod_report finish_args, check every "
+                    "first frame is its design target, write the autopilot spec; idempotent, stops at the first failing "
+                    "step (summary JSON {ok, step, code}).\n"
                     "record-attempt (JSON payload on stdin, no token): the lane's one locked check-and-record of a whole "
                     "batch in the film ledger before Enter (contract section 5), all slots or none; refuses with "
                     "FILM_LEDGER_UNREADABLE, BLOCKED_BY_FILM_LEDGER, TAKE_IDENTITY_EXISTS or REBIND_REFUSED (exit 3).\n"
@@ -882,12 +903,17 @@ def main(argv: list[str] | None = None) -> int:
                     "upstream fix (exit 3 while running, with a round in flight or for a held slot). "
                     "autopilot --spec FILE --approve ID=PATH [--approve ...] --why TEXT: agent review PASS of flagged "
                     "stills (lane-design promote) / takes (promote-take --allow-qc-reject), signed in approvals.jsonl.")
-    ln.add_argument("verb", choices=["prepare", "intake", "status", "record-attempt", "onboard", "run", "autopilot"])
-    ln.add_argument("--muse-film", type=Path, help="onboard: the Muse project directory")
-    ln.add_argument("--cap", help="onboard: the film's muse_requests cap (a number or 'unlimited'; required on create)")
-    ln.add_argument("--film-id", help="onboard: film id (default: the bible's film_id, else the Muse dir name)")
-    ln.add_argument("--root", type=Path, default=DEFAULT_FILMS_DIR, help="onboard: directory holding film packages")
-    ln.add_argument("--title", help="onboard: film title on create (default: the bible's project_title)")
+    ln.add_argument("verb", choices=["prepare", "intake", "status", "record-attempt", "onboard", "bootstrap", "run",
+                                     "autopilot"])
+    ln.add_argument("--muse-film", type=Path, help="onboard/bootstrap: the Muse project directory")
+    ln.add_argument("--cap", help="onboard/bootstrap: the film's muse_requests cap (a number or 'unlimited'; required on create)")
+    ln.add_argument("--film-id", help="onboard/bootstrap: film id (default: the bible's film_id, else the Muse dir name)")
+    ln.add_argument("--root", type=Path, default=DEFAULT_FILMS_DIR, help="onboard/bootstrap: directory holding film packages")
+    ln.add_argument("--title", help="onboard/bootstrap: film title on create (default: the bible's project_title)")
+    ln.add_argument("--from-spec", type=Path, help="bootstrap: template autopilot spec (accounts, muse_tag, python and the "
+                    "runtime keys are copied; stills / video / needs are derived; film_root / muse_film are this film's)")
+    ln.add_argument("--spec-out", type=Path, help="bootstrap: where the autopilot spec is written "
+                    "(default <film_root>/_autopilot/spec_bootstrap.json)")
     ln.add_argument("--spec", type=Path, help="prepare/autopilot: the batch / autopilot spec (JSON)")
     ln.add_argument("--requeue", default="", help="autopilot: comma-separated still / shot ids to put back to PENDING "
                     "(stills re-key from attempts 0; a PASS shot is re-made; refused while the autopilot runs)")
@@ -960,7 +986,8 @@ def main(argv: list[str] | None = None) -> int:
                          "reconcile flags; the live close is disabled until its review has no High finding")
     ln.add_argument("--operator", default="", help="intake --reconcile-stale: who closes (id, never an e-mail address)")
     ln.add_argument("--dry-run", action="store_true",
-                    help="intake --reconcile-stale: run the gates and decisions on a copy of the jobs DB, change nothing")
+                    help="intake --reconcile-stale: run the gates and decisions on a copy of the jobs DB, change nothing; "
+                    "bootstrap: print the plan and the keyframes_index entries it would write, run and write nothing")
     ht =actions.add_parser("halt", help="machine-wide production halt (any Flow account warning stops ALL sending): "
                                           "status | set --reason | clear --by human:ID|agent:ID --reason [--include-pending]")
     ht.add_argument("verb", choices=["status", "set", "clear"])
