@@ -124,6 +124,28 @@ def test_s8_an_orphan_wave_the_ledger_shows_sent_is_flagged_never_resent(tmp_pat
     assert w.state()["stills"]["S1"]["reason"] == "ORPHAN_WAVE_SENT"
 
 
+def test_s8_an_orphan_stills_wave_is_matched_by_its_physical_take(tmp_path, monkeypatch):
+    # Codex r2 #7: a stills wave's meta always says take 1; S1 went out as --take-index 3 and the ledger has it, but
+    # the take-1 match missed it and the orphan was refunded and sent again.
+    w = World(tmp_path, stills=("S1",), video=(), needs={})
+    _kill_at_start_round(monkeypatch, save_first=True)
+    with pytest.raises(Killed):
+        w.go()
+    monkeypatch.undo()
+    monkeypatch.setenv("AFP_AUTOPILOT_NO_PROBE_CHECK", "1")
+    monkeypatch.setenv("AFP_MIN_FREE_GB", "1")
+    sp = w.film / "_autopilot" / "r1" / "autopilot_state.json"
+    st = json.loads(sp.read_text(encoding="utf-8"))
+    st["stills"]["S1"]["take_index"] = 3
+    sp.write_text(json.dumps(st), encoding="utf-8")
+    led = {"entries": [{"take_identity": {"shot_id": "S1", "shot_version": 1, "take_index": 3},
+                        "attempts": [{"status": "PENDING_SEND", "shot_id": "S1", "take_index": 3,
+                                      "batch_id": "other", "wave_id": "ap0_stills_0"}]}]}
+    monkeypatch.setattr(lane_ledger, "read_ledger", lambda muse: led)
+    w.go()
+    assert len(w.sent) == 0 and w.state()["stills"]["S1"]["reason"] == "ORPHAN_WAVE_SENT"
+
+
 # -- S6 (D13): per-kind breaker; a 403 video_not_available is refunded, never resent; one video probe a process --
 import json  # noqa: E402
 
@@ -519,6 +541,22 @@ def test_s2_scene_keyframes_wait_for_the_design_stills_and_one_replan(tmp_path, 
         assert sorted(waves[0]) == ["ANCHOR_A", "KF_S1", "KF_S2", "LOC_SHED__wide"] and calls == []
 
 
+def test_s2_an_anchor_named_kf_is_a_design_still_not_a_scene(tmp_path):
+    # Codex r2 #8: anchors take their id from the anchor_image stem, so KF_ALMA is possible; the KF_ prefix alone made
+    # it a scene and KF_S1 went out beside it with no reference.
+    w = World(tmp_path, stills=("KF_ALMA", "KF_S1"), video=(), needs={}, wave_size=8)
+    _flag_on(w)
+    p = w.muse / "design_stills.json"
+    doc = json.loads(p.read_text(encoding="utf-8"))
+    for it in doc["items"]:
+        if it["shot_id"] == "KF_ALMA":
+            it["design_kind"] = "anchor"
+    p.write_text(json.dumps(doc), encoding="utf-8")
+    _plan_log(w)
+    w.go()
+    assert _still_waves(w)[:2] == [["KF_ALMA"], ["KF_S1"]]
+
+
 def test_s2_items_the_replan_adds_join_the_run_before_the_keyframes(tmp_path):
     # ship1 (D7): the re-plan after the anchors emitted 5 new turnaround items
     w = World(tmp_path, stills=("ANCHOR_A", "KF_S1"), video=(), needs={}, wave_size=8)
@@ -537,6 +575,22 @@ def test_s2_items_the_replan_adds_join_the_run_before_the_keyframes(tmp_path):
     assert _still_waves(w) == [["ANCHOR_A"], ["ANCHOR_A__turn"], ["KF_S1"]] and out["code"] == "DONE"
     assert st["planned_added"] == ["ANCHOR_A__turn"] and st["stills"]["ANCHOR_A__turn"]["status"] == "PASS"
     assert len(calls) == 2 and not (st.get("parked") or {}).get("stills")
+
+
+def test_s2_a_design_still_the_render_cap_takes_does_not_strand_the_keyframes(tmp_path, monkeypatch):
+    # Codex r2 #6: the design phase held KF_S1 back for ANCHOR_A, then the render cap capped ANCHOR_A in the same
+    # pick: nothing was picked and the run ended with KF_S1 never sent.
+    w = World(tmp_path, stills=("ANCHOR_A", "KF_S1"), video=(), needs={}, wave_size=8, max_attempts_per_shot=2)
+    _flag_on(w)
+    _plan_log(w)
+    paid = lambda b: {"shot_id": "ANCHOR_A", "take_index": 1, "batch_id": b, "status": "RESOLVED",  # noqa: E731
+                      "reason": "RESULT_RECEIVED"}
+    led = {"entries": [{"take_identity": {"shot_id": "ANCHOR_A", "shot_version": 1},
+                        "attempts": [paid("b1"), paid("b2")]}]}
+    monkeypatch.setattr(lane_ledger, "read_ledger", lambda muse: led)
+    w.go()
+    st = w.state()
+    assert st["stills"]["ANCHOR_A"]["status"] == "CAPPED" and _stills_sent(w, "KF_S1")
 
 
 def test_s2_a_failing_replan_stops_after_three_tries_and_sends_no_keyframe(tmp_path):

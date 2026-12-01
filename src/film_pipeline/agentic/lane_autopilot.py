@@ -1691,6 +1691,8 @@ class Ctx:
                 elif all(self.stills[d]["status"] == "PASS" for d in sdeps.get(i, ())):
                     ready.append(i)
             s = ready
+        if self.ls_on and s:   # S1 cap first (Codex r2 #6): a design still capped here settles the design phase now
+            s = self._render_cap(s, [])[0]
         if self.ls_on and s:   # S2 (D2/D7): scene keyframes wait for the design stills and one re-plan after them
             s = self._design_phase(s)
         v: List[str] = []
@@ -1711,8 +1713,8 @@ class Ctx:
                 self.set_status("video", sid, "CAPPED", it["reason"] or "ATTEMPTS")
             elif all(self.stills[n]["status"] == "PASS" for n in need) and not self._chain_wait(sid, deps):
                 v.append(sid)
-        if self.ls_on and (s or v):
-            s, v = self._render_cap(s, v)
+        if self.ls_on and v:
+            v = self._render_cap([], v)[1]
         if self.handoff_on and v and (single or both or not s):
             cand, v = v, self._handoff_gate(v)   # WP SO1: only shots bound to their promoted still go out
             if not v and any(self.video[x]["status"] != "PENDING" for x in cand):
@@ -2272,8 +2274,14 @@ class Ctx:
     def _scene_kf_ids(self) -> Set[str]:
         """S2: this run's scene keyframes, by the planner's own naming (``lane_plan._planned`` "scenes": always
         ``KF_<first manifest shot of a keyframe_key>`` or ``KF_<kf_id>``); never by design_kind (scenes are "plate"
-        too, like location plates)."""
-        return {i for i in self.stills if i.startswith("KF_")}
+        too, like location plates). An item design_stills.json lists with another kind (an anchor whose image stem is
+        ``KF_*``) is not a scene (Codex r2 #8); an unreadable file falls back to the name rule."""
+        try:
+            items = _load_design_items(self.muse)
+        except (OSError, ValueError):
+            items = {}
+        return {i for i in self.stills
+                if i.startswith("KF_") and (items.get(i) or {}).get("design_kind", "plate") == "plate"}
 
     def _design_phase(self, s: List[str]) -> List[str]:
         """S2 (D2/D7): while any other still of the run (anchor, turnaround, plate, prop) is PENDING, scene keyframes
@@ -3602,8 +3610,12 @@ class Ctx:
         for kind, i, wid in orphans:
             it, meta = st[kind][i], st["wmeta"].get(wid) or {}
             take = _item_take(meta, i)
+            phys = take   # Codex r2 #7: a stills wave's meta says take 1; its --take-index is the chunk's max take_index
+            if kind == "stills":
+                phys = max([int(st["stills"][x].get("take_index") or 1) for x in meta.get("ids") or [i]
+                            if x in st["stills"]] or [take])
             sent = bool(why) or any(
-                a.get("_shot") == i and int(a.get("take_index") or 0) == take
+                a.get("_shot") == i and int(a.get("take_index") or 0) == phys
                 and (kind == "stills" or int(a.get("_version") or 0) == int(meta.get("shot_version") or 0))
                 for a in attempts)
             it["pending"].remove(wid)
