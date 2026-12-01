@@ -94,8 +94,10 @@ Updated: 2026-12-02, ship run 1 stopped at video (provider-wide Muse 403, Owner 
 - Muse accounts ACTIVE: acc_39d43480, acc_524d3622, acc_731af8bd, acc_7b96073f, acc_7e5b5970, acc_aecf92e2,
   acc_af885766; 3 s2 leases still held (acc_39d43480, acc_7b96073f, acc_aecf92e2). Slice 2 used acc_524d3622 +
   acc_731af8bd (weekly 32/35 % before; after not re-probed).
-- Runtime: `studio-rt-20261201-50` (ship1, f46d7e66); `studio-rt-20261202-51` (244816f0, ship run 2); -49 pruned. Disk D: 5.9 GB free. Temp to delete by hand: D:\_so6_bench\run2,
-  D:\_so1_tmp, D:\_so1_tmp_main, D:\_coord_tmp (plain dirs).
+- Runtime: `studio-rt-20261201-50` (ship1, f46d7e66); `studio-rt-20261202-51` (244816f0, ship run 2); -49 pruned. Disk 2026-12-02: D: 8.0 GB, C: 9.1 GB free
+  after removing 9 merged worktrees. Waiting on the Owner's OK (bulk rm was denied): film-work pytest/dry/tmp dirs,
+  -32 venv, _wt_codex_next9, D:\_so*/_coord_tmp/_mar_testtmp, old `_build_*` (ap1/s2/slice1/slice2), bench media in
+  C:\Temp\s1_asm and speedlane. No junctions in any of them.
 - Known: `test_gate_sync::test_deliver_syncs_film_json_gates_and_reuses_archive` hangs on main; test_assemble_fast
   golden needs PYTHONPATH=src; C: < 5 GB -> LOW_DISK if TEMP is on C:.
 
