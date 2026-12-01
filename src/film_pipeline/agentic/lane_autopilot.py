@@ -1197,6 +1197,10 @@ class Ctx:
                 continue
             mine = [r for r in results if (r.get("shot_id") or r.get("slot_id")) == i]
             passes = [r for r in mine if str(r.get("verdict") or "").upper() == "PASS"]
+            if self.ls_on and mine:   # S3 (D3): a take the provider returned off 16:9 is redone, not judged
+                off = [self._take_aspect(r) for r in mine]
+                if all(off) and self._aspect_redo(i, off[-1]):
+                    continue
             if passes:
                 self._promote(i, passes[-1])
             elif kf is not None and (str(kf.get("status") or "").upper() == "NOT_RUN"
@@ -1211,6 +1215,27 @@ class Ctx:
                 self._judge_candidate(i, mine)
             else:
                 self._retry_or_cap("stills", i, self._drift_redraw(i, mine) or "KF_CHECK_UNRESOLVED")
+
+    def _take_aspect(self, krow: Mapping[str, Any]) -> str:
+        p = Path(str(krow.get("path") or ""))
+        if not str(krow.get("path") or ""):
+            return ""
+        return _off_aspect(p if p.is_absolute() else self.muse / p)
+
+    def _aspect_redo(self, ident: str, why: str) -> bool:
+        """S3 (D3): the provider sometimes returns 3:2 for a 16:9 ask; the same request comes back right later (GLOVES
+        t4). Up to ASPECT_REDO_MAX times the attempt is given back and the still is sent again at the next take
+        number; the render still counts for the ledger cap, whose ceiling grows by the same redo. False = no redo left
+        (the miss is then a quality attempt)."""
+        it = self.stills[ident]
+        n = int(it.get("aspect_redos") or 0)
+        if n >= ASPECT_REDO_MAX:
+            return False
+        _refund(it)
+        it["aspect_redos"] = n + 1
+        it["take_index"] = int(it["take_index"]) + 1
+        it["reason"] = f"ASPECT_REDO: {why}"[:200]
+        return True
 
     def _drift_redraw(self, ident: str, rows: Sequence[Mapping[str, Any]]) -> str:
         """take_drift_gate_v1: a keyframe that FAILED for size / light drift is redrawn through the same attempt-capped retry
@@ -1303,6 +1328,9 @@ class Ctx:
                                 + (["--expect-sha256", str(judge.get("take_sha256") or "")] if judge is not None else []))
         res = _json_out(out)
         code = str(res.get("code") or "")
+        if code == "TAKE_REJECTED" and self.ls_on and "BAD_ASPECT_RATIO" in str(res.get("reason") or "") \
+                and self._aspect_redo(ident, str(res.get("reason") or "")):
+            return   # S3: the same technical redo as an off-aspect take caught at intake
         if code in ("TAKE_REJECTED", "KF_LEAD_FACE_WEAK"):
             # AP1: the take failed the image check (e.g. Muse returned 3:2 for a 16:9 ask): a provider miss, not a
             # design fault, so the still is sent again under the attempt cap instead of being flagged. Slice 2 fixes:
@@ -4088,6 +4116,22 @@ def _item_take(meta: Mapping[str, Any], ident: str) -> int:
     if isinstance(tmap, Mapping) and ident in tmap:
         return int(tmap[ident])
     return int(meta.get("take") or 1)
+
+
+ASPECT_TARGET, ASPECT_TOL = 16.0 / 9.0, 0.08   # the promote check's own rule (keyframe_composer BAD_ASPECT_RATIO)
+ASPECT_REDO_MAX = 1   # S3: technical redos of an off-aspect still on top of the quality cap
+
+
+def _off_aspect(path: Path) -> str:
+    """S3: ``"<w>x<h>"`` when the image at ``path`` is off 16:9 by more than the promote tolerance; "" when it is
+    within it or cannot be read (an unreadable take goes to the usual check)."""
+    try:
+        from PIL import Image   # lazy: only a flag-on run reads pixels here
+        with Image.open(path) as im:
+            w, h = im.size
+    except Exception:   # noqa: BLE001 - missing file, not an image, no PIL
+        return ""
+    return f"{w}x{h}" if abs(w / max(1, h) - ASPECT_TARGET) > ASPECT_TOL else ""
 
 
 def _refund(it: Dict[str, Any]) -> None:

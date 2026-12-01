@@ -323,3 +323,68 @@ def test_s1_a_still_never_reuses_a_take_number_the_ledger_already_holds(tmp_path
     monkeypatch.setattr(lane_ledger, "read_ledger", lambda muse: led)
     w.go()
     assert [_take(x) for x in _stills_sent(w, "S1")] == [4] and w.state()["stills"]["S1"]["status"] == "PASS"
+
+
+# -- S3 (D3): an off-aspect still is a technical redo, never a quality attempt, bounded by ASPECT_REDO_MAX --
+def test_s3_off_aspect_check_reads_pixels(tmp_path):
+    from PIL import Image
+    Image.new("RGB", (192, 128)).save(tmp_path / "a.png")
+    Image.new("RGB", (192, 108)).save(tmp_path / "b.png")
+    assert AP._off_aspect(tmp_path / "a.png") == "192x128" and AP._off_aspect(tmp_path / "b.png") == ""
+    assert AP._off_aspect(tmp_path / "none.png") == ""
+
+
+def _bad_takes(monkeypatch, n):
+    """The first ``n`` takes the fake provider returns are 3:2."""
+    seen = []
+
+    def off(p):
+        if str(p) not in seen:
+            seen.append(str(p))
+        return "1920x1280" if seen.index(str(p)) < n else ""
+    monkeypatch.setattr(AP, "_off_aspect", off)
+
+
+@pytest.mark.parametrize("flag", [True, False])
+def test_s3_one_off_aspect_take_is_redone_without_using_a_quality_attempt(tmp_path, monkeypatch, flag):
+    # ship1 GLOVES/BELT: a 3:2 take burned an attempt; with cap 2 a 2nd quality miss then CAPPED the still
+    w = World(tmp_path, stills=("S1",), video=(), needs={}, max_attempts_per_shot=2)
+    if flag:
+        _flag_on(w)
+    _bad_takes(monkeypatch, 1)
+    w.still_script["S1"] = ["PASS", "FAIL", "PASS"]   # t1 3:2 (promote would reject it), t2 a real miss, t3 good
+    w.promote_code["S1"] = "OK"
+    w.go()
+    it = w.state()["stills"]["S1"]
+    takes = [_take(x) for x in _stills_sent(w, "S1")]
+    if flag:
+        assert takes == [1, 2, 3] and it["status"] == "PASS" and it["aspect_redos"] == 1 and it["attempts"] == 2
+    else:   # old: the 3:2 take was judged as any other (here the fake promote accepts it) and no redo is counted
+        assert takes == [1] and "aspect_redos" not in it
+
+
+def test_s3_a_second_off_aspect_take_counts_as_a_quality_attempt(tmp_path, monkeypatch):
+    w = World(tmp_path, stills=("S1",), video=(), needs={}, max_attempts_per_shot=2)
+    _flag_on(w)
+    _bad_takes(monkeypatch, 9)   # every take 3:2 (GLOVES t1-t3)
+    w.still_script["S1"] = ["FAIL"] * 5
+    w.go()
+    it = w.state()["stills"]["S1"]
+    assert len(_stills_sent(w, "S1")) == 3 and it["status"] == "CAPPED" and it["aspect_redos"] == 1
+
+
+def test_s3_promote_bad_aspect_goes_through_the_same_redo(tmp_path):
+    w = World(tmp_path, stills=("S1",), video=(), needs={}, max_attempts_per_shot=1)
+    _flag_on(w)
+    orig, n = w.muse_cmd, []
+
+    def muse(argv):
+        if argv[3] == "lane-design" and argv[5] == "promote" and not n:
+            n.append(1)
+            w.muse_calls.append(list(argv))
+            return 3, json.dumps({"ok": False, "code": "TAKE_REJECTED", "reason": "BAD_ASPECT_RATIO: 1920x1280"})
+        return orig(argv)
+    w.muse_cmd = muse
+    w.go()
+    it = w.state()["stills"]["S1"]
+    assert len(_stills_sent(w, "S1")) == 2 and it["status"] == "PASS" and it["aspect_redos"] == 1
