@@ -53,3 +53,72 @@ def test_d14_open_attempts_that_are_this_jobs_still_block(tmp_path, att):
     ctx = _custody_ctx(tmp_path, [att])
     ok, why = AP.Ctx._custody_default(ctx, "newjob", {"wave": "ap0_stills_12", "slots": ["KF_S007"]})
     assert (ok, why) == (False, "LEDGER_BLOCKING")
+
+
+# -- S8 (Codex r1 #8): a kill between build() and start_round() --
+from film_pipeline.agentic import lane_ledger  # noqa: E402
+from test_s1_autopilot import World  # noqa: E402
+
+
+@pytest.fixture(autouse=True)
+def _no_real_probe_db(monkeypatch):
+    monkeypatch.setenv("AFP_AUTOPILOT_NO_PROBE_CHECK", "1")
+    monkeypatch.setenv("AFP_MIN_FREE_GB", "1")
+
+
+class Killed(BaseException):
+    pass
+
+
+def _kill_at_start_round(monkeypatch, save_first: bool):
+    def start_round(self, waves, kind):
+        if save_first:   # what a pre-S8 build left on disk: pending + attempts + sends, no current round
+            self.save(force=True)
+        raise Killed()
+    monkeypatch.setattr(AP.Ctx, "start_round", start_round)
+
+
+def test_s8_a_kill_between_build_and_start_round_commits_nothing_and_the_resume_sends_once(tmp_path, monkeypatch):
+    w = World(tmp_path, stills=("S1",), video=(), needs={})
+    _kill_at_start_round(monkeypatch, save_first=False)
+    with pytest.raises(Killed):
+        w.go()
+    st = w.state()
+    assert st["stills"]["S1"]["pending"] == [] and st["stills"]["S1"]["attempts"] == 0 and st["sends"] == 0
+    monkeypatch.undo()
+    monkeypatch.setenv("AFP_AUTOPILOT_NO_PROBE_CHECK", "1")
+    monkeypatch.setenv("AFP_MIN_FREE_GB", "1")
+    out, rc = w.go()
+    assert rc == 0 and out["code"] == "DONE" and len(w.sent) == 1
+
+
+def test_s8_an_orphan_pending_wave_of_an_old_state_is_refunded_and_sent(tmp_path, monkeypatch):
+    w = World(tmp_path, stills=("S1",), video=(), needs={})
+    _kill_at_start_round(monkeypatch, save_first=True)
+    with pytest.raises(Killed):
+        w.go()
+    st = w.state()
+    assert st["stills"]["S1"]["pending"] and st["current"] is None   # the stuck shape ship1 runs could leave
+    monkeypatch.undo()
+    monkeypatch.setenv("AFP_AUTOPILOT_NO_PROBE_CHECK", "1")
+    monkeypatch.setenv("AFP_MIN_FREE_GB", "1")
+    out, rc = w.go()
+    assert rc == 0 and out["code"] == "DONE" and len(w.sent) == 1
+    assert w.state()["stills"]["S1"]["attempts"] == 1
+
+
+def test_s8_an_orphan_wave_the_ledger_shows_sent_is_flagged_never_resent(tmp_path, monkeypatch):
+    w = World(tmp_path, stills=("S1",), video=(), needs={})
+    _kill_at_start_round(monkeypatch, save_first=True)
+    with pytest.raises(Killed):
+        w.go()
+    monkeypatch.undo()
+    monkeypatch.setenv("AFP_AUTOPILOT_NO_PROBE_CHECK", "1")
+    monkeypatch.setenv("AFP_MIN_FREE_GB", "1")
+    led = {"entries": [{"take_identity": {"shot_id": "S1", "shot_version": 1, "take_index": 1},
+                        "attempts": [{"status": "RESOLVED", "reason": "RESULT_RECEIVED", "shot_id": "S1",
+                                      "take_index": 1, "batch_id": "other", "wave_id": "ap0_stills_0"}]}]}
+    monkeypatch.setattr(lane_ledger, "read_ledger", lambda muse: led)
+    out, rc = w.go()
+    assert len(w.sent) == 0 and w.state()["stills"]["S1"]["status"] == "FLAGGED"
+    assert w.state()["stills"]["S1"]["reason"] == "ORPHAN_WAVE_SENT"

@@ -24,31 +24,38 @@ is tests and dry/bench paths only.
 ## 2. Plan (7 steps)
 
 Flag: `world_rules.lane_stability_v1` (story_bible), default OFF, read like `_g5_on`. S7 is a pure bug fix (unflagged).
-Order: S7 -> S6 -> S1 -> S3 -> S4 -> S2 -> S5 (S5 riskiest; first to drop to "open" if the cap runs out).
+Order: S7 -> S8 -> S6 -> S1 -> S3 -> S4 -> S2 -> S5 (S5 first to drop to "open" if the cap runs out).
 
-**S1 Per-film memory across run_ids (D4/D6/D9/D15) + cross-run render cap.**
-- Seed: when a run_id has no state yet and the flag is on, copy the newest prior `_autopilot/*/autopilot_state.json`
-  of the film (lock is per film, so no live writer) into the new run dir, record `seeded_from`; the existing
-  resume/merge path then re-intakes its in-flight rounds (no resend: same pending waves, same sent_fingerprint).
-  Items absent from the newest state but present in older ones: import status/take_index/attempts only (never older
-  pending waves). Every load (flag on): `take_index = max(take_index, max(_made_takes)+1)` (disk floor; kills
-  TAKE_REUSED). Wave ids must stay unique per film: the seed keeps `round`/`seq`; when the seeded state has no round in
-  flight, `round` starts past the highest round of every prior state of the film (no `ap0_stills_12` twice).
-- Render cap, one source for stills and video: `film_send_ledger.json` per `(shot_id, shot_version)`. Paid render =
-  attempt with reason RESULT_RECEIVED or a BLOCKING status (PENDING_SEND/UNCONFIRMED/EXPIRED/RESULT_CORRUPT/AMBIGUOUS:
-  counted as spent until proven otherwise); not counted = settled NOT_SENT, FAILED_TERMINAL (provider refused; bounded
-  by S6). Counted per distinct `wave_id` (a variant wave = one attempt). Aspect misses = this item's takes on disk whose
-  size is off 16:9 by > 0.08 (S3). Build refuses an item when `paid - aspect_misses >= max_attempts_per_shot` or
-  `paid >= max_attempts_per_shot + ASPECT_REDO_MAX` -> CAPPED `RENDER_CAP_REACHED` (no send). Unreadable ledger ->
-  refuse the send (fail closed), FLAGGED `LEDGER_UNREADABLE`.
-- Item with a BLOCKING ledger attempt from another run -> not picked, held `PRIOR_ATTEMPT_OPEN` (custody path), never
-  resent.
+**S1 Per-film memory across run_ids (D4/D6/D9/D15) + ledger render backstop.** (revised after Codex r1 #2-#4)
+- Adopt, do not seed: flag on and the requested run_id has no state yet -> the run continues in the newest prior
+  `_autopilot/<rid>/` of the film (state, round plans, runner_state, custody journals, approvals.jsonl all stay
+  where they are; `run_id` becomes a label, recorded as `adopted_as`). Spec items missing from the adopted state are
+  added PENDING (existing merge). Items in the state but not in this spec are parked in `st["parked"]` (not picked,
+  not judged for DONE) unless they have a wave in flight or a hold; a later spec that names them restores them.
+- Wave-id floor: with no round in flight, `st["round"] = max(st["round"], 1 + highest round of every other
+  `_autopilot/*/` state of the film)` (older runs still own their `ap0_stills_12` job keys).
+- Take floor (stills): `take_index = max(take_index, 1 + max take_index of the shot in the ledger, 1 + max take on
+  disk)`. Residual: a lease child the broker recorded with no ledger attempt (lane died between lease and
+  PENDING_SEND) is not seen; adoption keeps the state's own take_index, so this matters only for a state lost.
+- Ledger backstop (one source for stills and video): per `shot_id` across versions, paid renders = attempts in a
+  BLOCKING status or RESOLVED with RESULT_RECEIVED / INELIGIBLE_SPENT / NO_RESULT_ABANDONED, counted per distinct
+  `(batch_id or wave_id, take_index)` (one physical slot each). Not counted: NOT_SENT, FAILED_TERMINAL. Ceiling per
+  item = `max_attempts_per_shot x slots per attempt` (stills 1; video 2 when variants or takes policy, else 1) plus
+  `aspect_redos` (S3, stills only). pick drops an item when `paid + slots per attempt > ceiling` -> CAPPED
+  `RENDER_CAP_REACHED`. Unreadable ledger -> no send (the existing STOP_HELD for video; stills FLAGGED
+  `LEDGER_UNREADABLE`).
+
+**S8 Crash between build and start_round (Codex r1 #8), unflagged bug fix.** The run loop defers the build's save so
+the item `pending`/attempts/sends and `st["current"]` are one commit (start_round's save). Recovery for a state saved
+before the fix: on load with no round in flight, a pending wave id of an item that no round names is dropped; if the
+ledger holds no attempt of that item at that take (`shot_id`, `take_index`, video also `shot_version`) the attempt
+is refunded, else the item is FLAGGED `ORPHAN_WAVE_SENT` (never resent; a person reads the ledger).
 
 **S3 Aspect check at intake (D3).** In `_proc_stills`, before the verdict, read the take's pixel size; target = item
 `aspect_ratio` (default 16:9), tolerance 0.08 (same as `keyframe_composer.py:264`). Miss: undo this wave's attempt
 increment, `aspect_redos += 1`, `take_index += 1`, stay PENDING (redo is the same request: the provider's choice is
 random, GLOVES t4 came back 16:9 from the same prompt sha). `ASPECT_REDO_MAX = 1`: a 2nd miss counts as a quality
-attempt (`_retry_or_cap`). Hard ceiling stays S1's ledger cap (max 3 paid renders for max_attempts 2). Promote
+attempt (`_retry_or_cap`). Hard ceiling: quality cap + `ASPECT_REDO_MAX` technical redos (Codex r1 #5: with cap 2 a still may get 3 physical renders when one came back off-aspect; the coordinator classed the GLOVES aspect redo as technical, not quality, `defects.md` D3/D4 note). The aspect-redo count is reported per item. Promote
 TAKE_REJECTED with BAD_ASPECT_RATIO goes through the same handler.
 
 **S4 `afp-film lane bootstrap` (D1).** One idempotent verb: `lane_onboard` -> `muse lane-design plan` -> write
@@ -58,40 +65,54 @@ spec (stills = design ids, video = manifest shots, needs from keyframe_key, base
 spec given by `--from-spec` or flags). `--dry-run` prints the plan only. Exit code non-zero with the first failing step.
 
 **S2 Design phase before KF stills + auto re-plan (D2/D7), flag on.**
-- Pick: a scene/KF still (design_kind "scene" / not anchor|plate|turnaround|sheet) is not picked while any non-scene
-  design item it may reference is PENDING (in flight or queued). Deadlock guard: FLAGGED/CAPPED design items do not
-  block; they are listed in attention `DESIGN_INCOMPLETE` and the KF still goes with the refs that exist (planner
-  behaviour).
+- Pick: a scene keyframe (id `KF_<first shot of a keyframe_key>` in the compiled manifest, the planner's own rule,
+  `lane_plan.py:99-109,128-143`; never by design_kind, scenes are "plate" too) is not picked while any other design
+  item of the spec is PENDING. Deadlock guard: FLAGGED/CAPPED design items do not block; they are listed in attention
+  `DESIGN_INCOMPLETE` and the KF still goes with the refs that exist (planner behaviour).
 - After a design round promotes anything: run `lane-design plan` (all groups) once, at round end only (no KF wave in
   flight, so `lane_plan.plan()` WAVE_IN_FLIGHT cannot fire; if it does: retry next round, max 3 passes then
   STOP_DESIGN_REPLAN). New planned items (turnarounds) are added PENDING. Signature = sha of the promoted target set;
   KF phase opens when the signature is unchanged after a re-plan.
 - SPEC_FAILED DESIGN_STALE: refund + one re-plan per item (bounded 1) instead of FLAGGED.
 
-**S5 `lane intake --reconcile-dead-run` (D8/D10/D12), flag on, dry-run default (`--apply` to act), audit row.**
-Job-wide preconditions (all, fail closed): lease UNCERTAIN/ACTIVE; holder host == this host and holder pid dead; batch
-lock not held; no live autopilot lock for the film; lease age >= NO_RESULT_MIN_AGE_S (2 h); named operator.
-Per child, provider-side evidence is required (a dead local pid alone proves nothing about Muse):
-(a) the batch result zip exists in the job dir (provider finished) -> settle spent, takes not imported (late-result
-path stays the way to import); (b) the slot's receipt says failed (terminal, e.g. 403) -> settle FAILED_TERMINAL.
-Anything else (LANE_RESULT_MISSING, no zip, no terminal receipt) stays held (needs the existing stale-check route).
-Audit file written before any broker change, like `_write_stale_audit`.
+**S5 Dead-run lease release (D8/D10/D12), narrowed after Codex r1 #1.** No new settle rule and no zip-presence
+release. Only the existing stale-reconcile route (`lane intake --reconcile-stale`, `_stale_problem` per-child
+evidence, audit first) gets a shorter age gate, flag on: `STALE_MIN_LEASE_AGE_S` (48 h) drops to 2 h when the lease
+holder's host is this host and its pid is dead, the batch lock is free and no autopilot lock is live for the film.
+Every per-child evidence check stays as is; children it cannot settle (e.g. SLOT_INELIGIBLE_DESIGN_CHANGED with no
+result) stay held and are listed as open.
 
-**S6 Per-kind breaker + video outage class (D13), flag on.**
-- `st["breaker"]` becomes `{"stills": {...}, "video": {...}}` (old global dict migrates to both). An open video breaker
-  drops video from the build only; stills continue.
-- A receipt/lane_result with `403` + `video_not_available` opens the video breaker at once (no `breaker_n` wait),
-  refunds the attempt (not a quality attempt, not a paid render: FAILED_TERMINAL), and records
-  `st["outage"]["video"] = {"since", "last_probe_at", "probes"}`.
-- Probe: reuse the existing canary build (`probe=True`, one take); class `video_not_available` allows ONE canary per
-  `probe_interval_max_s` (persisted; S1 carries it across run_ids so restart loops do not re-probe). When stills are
-  done and video is still out -> stop `STOP_OUTAGE_VIDEO` (not STOP_RUNNER).
+**S6 Per-kind breaker + video unavailable class (D13), flag on.** (revised after Codex r1 #7)
+- `st["breaker"]` is the stills breaker when the flag is on; video waves feed `st["vbreaker"]` (same dead-wave
+  counting). An open video breaker removes video from pick; stills go on.
+- A failed receipt with `video_not_available` (403 region block) opens the video breaker at once (class
+  `VIDEO_UNAVAILABLE`, `next_probe_at = now + probe_interval_max_s`, persisted) and refunds the shot (FAILED_TERMINAL,
+  not a paid render). Runner plan key `video_unavailable_hold` (set by the autopilot, flag on): the first such receipt
+  marks every still-PENDING video wave of the round NOT_RUN (refunded), so queued waves do not go out.
+- Probe: at most one per process and only after `next_probe_at`: one shot, one take (probe forces no variants / no
+  take 2). Probe fails -> `next_probe_at` moves on. Nothing else to send while video is out -> `STOP_OUTAGE_VIDEO`
+  (the next resume is the next cheap probe; no in-process wait loop).
 
 **S7 Custody check by job, not by wave id (D14), unflagged bug fix.** `_custody_default` matches a ledger attempt to the
 job by `batch_id == jd` (the ledger's batch id is the job dir name) or by a shot of the job (`_shot in shots`, kept:
 an open attempt of the same shot still closes it); `wave_id` is used only for an attempt with no `batch_id`. The DONE
-output and attention line carry each not-clear job's reason (`custody_open: [[jd, why]]`). Wave-id uniqueness across
+output keeps `custody_open` (list of job dirs) and adds `custody_why` {jd: reason}; the attention line names it. Wave-id uniqueness across
 run_ids is S1 (round/seq carried over by the seed; a fresh film has no prior jobs).
+
+### Codex round 1 (plan) dispositions
+
+| # | Sev | Finding | Disposition |
+|---|---|---|---|
+| 1 | High | S5 zip presence would settle a child whose own result is missing | Accepted: S5 narrowed to the existing per-child stale route with a shorter age gate for a proven-dead holder |
+| 2 | High | Seeding a copy loses round plan / runner_state / approvals of the old run dir | Accepted: S1 adopts the prior run dir instead of copying |
+| 3 | High | Cap per (shot, version) and per wave undercounts video | Accepted: per shot across versions, per physical slot, slots of the next build included |
+| 4 | High | INELIGIBLE_SPENT / NO_RESULT_ABANDONED not counted; take floor from disk only | Accepted: both counted; take floor also from ledger (broker-only child = residual, noted) |
+| 5 | High | Aspect redo allows a 3rd physical render | Accepted as designed (brief: aspect redo is not a quality attempt); ceiling stated, count reported |
+| 6 | High | S2 scene KF detection by design_kind wrong (scenes are "plate") | Accepted: S2 uses the planner's own scene id rule (`KF_<first shot of a keyframe_key>`, `lane_plan.py:99-109`) |
+| 7 | High | Queued video waves of the round still go after the first 403; probe can carry variants | Accepted: runner `video_unavailable_hold`; probe forced to one take |
+| 8 | High | Kill between build save and start_round leaves orphan pending | Accepted: new S8 (unflagged) |
+| 9 | Medium | Bootstrap may pass while autopilot still finds shots unbound | Accepted: S4 checks the compiled manifest with `_unbound_at_start`'s rule; a stale binding fails with a shot list |
+| 10 | Medium | `custody_open` shape change | Already as implemented: `custody_open` unchanged (list of job dirs), new key `custody_why`; `test_s1_autopilot -k custody` 5 passed |
 
 ## 3. Invariant checklist (every step)
 

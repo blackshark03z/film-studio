@@ -3361,11 +3361,49 @@ class Ctx:
         path.unlink(missing_ok=True)
         return True
 
+    def _recover_orphans(self) -> None:
+        """WP LANE_STABILITY_SHIP1 S8: a state saved by a build whose round never started (killed between the two saves,
+        before S8 made them one commit) has pending waves that no round names, so pick() skips the item for good. With
+        no round in flight, such a wave never reached the runner unless the ledger says so: matched by take identity
+        (shot id + take index, video also shot version), never by wave id (wave ids repeat across run ids, D14). No
+        attempt -> the wave is dropped and its attempt refunded; an attempt (or an unreadable ledger) -> FLAGGED, never
+        resent."""
+        st = self.st
+        orphans = [(kind, i, wid) for kind in ("stills", "video") for i, it in st[kind].items()
+                   for wid in list(it.get("pending") or [])]
+        if not orphans:
+            return
+        attempts, why = self._ledger_attempts()
+        refunded = 0
+        for kind, i, wid in orphans:
+            it, meta = st[kind][i], st["wmeta"].get(wid) or {}
+            take = _item_take(meta, i)
+            sent = bool(why) or any(
+                a.get("_shot") == i and int(a.get("take_index") or 0) == take
+                and (kind == "stills" or int(a.get("_version") or 0) == int(meta.get("shot_version") or 0))
+                for a in attempts)
+            it["pending"].remove(wid)
+            if sent:
+                self.set_status(kind, i, "FLAGGED", "ORPHAN_WAVE_LEDGER_UNREADABLE" if why else "ORPHAN_WAVE_SENT")
+                continue
+            if take == 1:
+                _refund(it)
+            it["reason"] = f"NOT_SENT: orphan wave {wid} (no round started it)"[:200]
+            refunded += 1
+        if refunded and refunded == len(orphans):
+            st["sends"] = max(0, st["sends"] - int(st.pop("_cost", 0) or 0))
+        self.attention("ORPHAN_WAVES", sorted({i for _k, i, _w in orphans}),
+                       f"{len(orphans)} pending wave(s) with no round in flight: {refunded} refunded (no ledger "
+                       "attempt), the rest FLAGGED")
+        self.save()
+
     def run(self) -> None:
         st, cfg = self.st, self.cfg
         if st["stop"] == "STOP_PAUSED":
             st["stop_reason"] = ""
         st["stop"] = ""
+        if not st["current"]:
+            self._recover_orphans()
         self._round_start = st["round"] + (1 if st["current"] else 0)
         why = _runtime_mismatch(self.py)
         if why:   # before any child CLI (re-intake, promote, qc-audit) runs on the wrong interpreter
@@ -3440,9 +3478,16 @@ class Ctx:
             if st["stop"]:
                 return
             before = st["sends"]
-            waves, rstop = self.build(s, v, trim=cfg["streaming"], probe=probing,
-                                      free=self.free_count(self._plan_accounts()) if self.pull_mode else None)
+            # WP LANE_STABILITY_SHIP1 S8 (Codex r1 #8): the build's pending / attempts / sends and start_round's
+            # ``current`` are one state commit; a kill in between used to leave pending waves no round would replay
+            self._defer += 1
+            try:
+                waves, rstop = self.build(s, v, trim=cfg["streaming"], probe=probing,
+                                          free=self.free_count(self._plan_accounts()) if self.pull_mode else None)
+            finally:
+                self._defer -= 1
             if st["stop"]:
+                self.save()
                 return
             if self.spec_on and waves and not rstop:   # SPEC_TAKES_V1: accounts this round start leaves idle
                 self._defer += 1   # F1: the spares are committed by start_round's save, with current + their waves
@@ -3452,6 +3497,7 @@ class Ctx:
                     self._defer -= 1
                 waves = waves + spares
             if not waves:
+                self.save()
                 continue
             st["_cost"] = st["sends"] - before
             self.start_round(waves, "+".join(k for k, ids in (("stills", s), ("video", v)) if ids))
