@@ -30,6 +30,9 @@ Updated: 2026-12-01, preprod converged (r5u3 WARN, S1 0; merged 2402d37b); SHIP 
    reviews them), S049 age drift, sound not assessed by the agent.
 
 ## Waiting on the Owner
+0. BLOCKER 2026-12-01: Muse video returns 403 `video_not_available` ("not available for this account in its country
+   or region") on acc_731af8bd and acc_af885766; stills still work; no proxy on this machine. Ship run stopped at video
+   (45/65 KF stills PASS, defects D1-D15 in `D:/film-work/ship1/defects.md`). Owner: check Muse Studio / account region.
 1. Re-login of NEEDS_LOGIN accounts (speeds the ship run, not required): acc_1dd1bc12, acc_2d9dce62, acc_55398715,
    acc_993cd6c0, acc_bcad6f3c, acc_c336dd85.
 2. farmer25_s3 master v2 review (`projects/farmer25_s3/MASTER_OUTPUT/final_master_1080p.mp4`, 253.2 s, 65/69 shots).
