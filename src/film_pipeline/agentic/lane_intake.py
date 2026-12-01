@@ -103,6 +103,7 @@ STALE_LIVE_CLOSE_ENABLED = False   # a live close releases a lease for good: on 
 STALE_RECORD_NAME = "stale_check.json"          # Muse ``pool_runner recover-result --stale-check``
 STALE_AUDIT_NAME = "stale_close_audit.json"
 STALE_MIN_LEASE_AGE_S = 48 * 3600.0
+STALE_DEAD_HOLDER_MIN_AGE_S = 2 * 3600.0   # S5 (lane_stability_v1): the holder is a dead process of this host
 STALE_RECORD_MAX_AGE_S = 2 * 3600.0            # an older check says nothing about today's Activity list
 STALE_COVERAGE_MARGIN_S = 3600.0                # Activity times are the page's local clock, to the minute
 STALE_SEND_SLACK_S = 180.0   # Activity times have minute precision: a task this close before the send may be its own
@@ -173,6 +174,42 @@ def qc_parallel_on(project: Path) -> bool:
         return False
     rules = bible.get("world_rules") if isinstance(bible, dict) else None
     return isinstance(rules, dict) and rules.get("qc_parallel_v1") is True
+
+
+def lane_stability_on(project: Path) -> bool:
+    """WP LANE_STABILITY_SHIP1: ``story_bible.json`` world_rules.lane_stability_v1 is JSON ``true``; unreadable = off."""
+    try:
+        bible = json.loads((Path(project) / "story_bible.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    rules = bible.get("world_rules") if isinstance(bible, dict) else None
+    return isinstance(rules, dict) and rules.get("lane_stability_v1") is True
+
+
+def _dead_holder_problem(db: Path, lease_key: str, film_root: Path) -> str:
+    """S5 (D8/D10/D12): ``""`` when the lease's holder is a process of THIS host that is no longer running and no
+    autopilot of the film is live (its OS lock is free), so a killed run's lease may take the shorter stale age gate;
+    otherwise why not. Read-only on the broker; every other stale-close check still applies."""
+    import socket
+    from film_pipeline.agentic.lane_runner import _pid_alive   # lazy: lane_runner imports this module
+    from film_pipeline.agentic import lane_autopilot as _ap   # lazy: same
+    try:
+        with closing(sqlite3.connect(f"file:{Path(db).as_posix()}?mode=ro", uri=True, timeout=30.0)) as conn:
+            row = conn.execute("SELECT holder FROM leases WHERE lease_key = ?", (lease_key,)).fetchone()
+    except sqlite3.Error:
+        return "the lease holder cannot be read"
+    parts = str((row or [""])[0] or "").split(":")
+    if len(parts) < 3 or not parts[1].isdigit():
+        return "the lease holder is not a host:pid:id of a process"
+    if parts[0] != socket.gethostname():
+        return "the lease holder is on another host"
+    if _pid_alive(int(parts[1])):
+        return "the lease holder process is still running"
+    fd, refusal = _ap._take_lock(Path(film_root) / "_autopilot" / "autopilot.lock", {}, probe=True)
+    _ap._drop_lock(fd)
+    if refusal is not None:
+        return "an autopilot of the film is running"
+    return ""
 
 
 def _qc_engine_version() -> str:
@@ -1597,7 +1634,8 @@ def _stale_media_problem(job_dir: Path) -> str:
 
 def _stale_problem(job_dir: Path, request: dict[str, Any], lane: Any, batch_dir: Path, *, broker_db: Path,
                    lease_key: str, operator: str, now: float | None = None,
-                   holding_batch_lock: bool = False) -> tuple[str, dict[str, Any]]:
+                   holding_batch_lock: bool = False, dead_holder_film: Path | None = None
+                   ) -> tuple[str, dict[str, Any]]:
     """WP S job-wide gate of ``--reconcile-stale``: ``(why not, evidence)``; ``why`` is ``""`` when the operator may
     abandon the send. ALL must hold (fail closed): a named operator; the broker lease is still held and at least 48 h old;
     no live producer holds the batch lock; the run is real; nothing was delivered or recovered (no result zip anywhere
@@ -1615,9 +1653,12 @@ def _stale_problem(job_dir: Path, request: dict[str, Any], lane: Any, batch_dir:
     if lease.get("state") not in STALE_LEASE_STATES:
         return f"the broker lease is {lease.get('state')}, not held: nothing to close", {}
     leased_at = _positive_epoch(lease.get("leased_at"))
-    if leased_at is None or now_ts - leased_at < STALE_MIN_LEASE_AGE_S:
+    min_age = STALE_MIN_LEASE_AGE_S   # S5: ``dead_holder_film`` (flag on) = a killed run of this host: 2 h
+    if dead_holder_film is not None and not _dead_holder_problem(broker_db, lease_key, dead_holder_film):
+        min_age = STALE_DEAD_HOLDER_MIN_AGE_S
+    if leased_at is None or now_ts - leased_at < min_age:
         age_h = int((now_ts - leased_at) / 3600) if leased_at is not None else -1
-        return f"the lease is only {age_h} h old (a stale close needs >= {int(STALE_MIN_LEASE_AGE_S / 3600)} h)", {}
+        return f"the lease is only {age_h} h old (a stale close needs >= {int(min_age / 3600)} h)", {}
     account = lease.get("account_id")
     if not isinstance(account, str) or not account:
         return "the lease has no account", {}
@@ -2464,7 +2505,8 @@ def intake_job(ref: str, *, store: JobStore | None = None, broker_db: Path | str
     if reconcile_stale:   # WP S: its own evidence gate
         why, no_result_ev = _stale_problem(job_dir, request, lane, job_dir / "BATCHES_V2" / request["batch_id"],
                                            broker_db=broker_db, lease_key=job["lease_key"], operator=stale_operator,
-                                           now=now)
+                                           now=now, dead_holder_film=(Path(job["film_root"]) if lane_stability_on(
+                                               Path(job["muse_film"])) else None))
         if why:
             return {"ok": False, "code": "RECONCILE_NOT_APPLICABLE", "job_key": job["job_key"], "state": job["state"],
                     "changed": False, "reason": "a stale close is refused: " + why}
@@ -2795,7 +2837,8 @@ def _recheck_no_result(job: dict[str, Any], request: dict[str, Any], ctx: Contex
     if ctx.reconcile_stale:   # WP S: the same re-proof with the stale gate (lease, lock, record bytes, nothing delivered)
         why, fresh_ev = _stale_problem(job_dir, request, lane, batch_dir, broker_db=ctx.broker_db,
                                        lease_key=job["lease_key"], operator=ctx.stale_operator, now=ctx.no_result_now,
-                                       holding_batch_lock=True)
+                                       holding_batch_lock=True, dead_holder_film=(Path(job["film_root"]) if
+                                           lane_stability_on(Path(job["muse_film"])) else None))
         if not why and fresh_ev.get("record_sha256") != ctx.no_result_evidence.get("record_sha256"):
             why = f"{STALE_RECORD_NAME} changed during the intake"
     else:

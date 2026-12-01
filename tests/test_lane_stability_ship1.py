@@ -388,3 +388,52 @@ def test_s3_promote_bad_aspect_goes_through_the_same_redo(tmp_path):
     w.go()
     it = w.state()["stills"]["S1"]
     assert len(_stills_sent(w, "S1")) == 2 and it["status"] == "PASS" and it["aspect_redos"] == 1
+
+
+# -- S5 (D8/D10/D12): a killed run's lease takes the stale close after 2 h, not 48 h; every other check stays --
+def _s5_world(tmp_path, monkeypatch, *, flag, holder_pid, age_h=4.0):
+    import socket
+    import subprocess
+    from film_pipeline.agentic import lane_intake as LI
+    from test_wp_s_stale_close import _stale_world
+    monkeypatch.setattr(LI, "STALE_LIVE_CLOSE_ENABLED", True, raising=False)
+    w, now = _stale_world(tmp_path, age_h=age_h)
+    job = w.store.find_job(w.job["job_key"])
+    if flag:
+        (Path(job["muse_film"]) / "story_bible.json").write_text(
+            json.dumps({"world_rules": {"lane_stability_v1": True}}), encoding="utf-8")
+    if holder_pid == "dead":
+        p = subprocess.Popen([sys.executable, "-c", "pass"])
+        p.wait()
+        holder_pid = p.pid
+    with sqlite3.connect(w.broker.db_path) as conn:
+        conn.execute("UPDATE leases SET holder = ? WHERE lease_key = ?",
+                     (f"{socket.gethostname()}:{holder_pid}:abc123", w.lease_key))
+    return w, now, job
+
+
+def test_s5_a_dead_local_holder_closes_after_two_hours_with_the_flag(tmp_path, monkeypatch):
+    from test_wp_s_stale_close import _stale, _lease_state
+    w, now, _job = _s5_world(tmp_path, monkeypatch, flag=True, holder_pid="dead")
+    out = _stale(w, now)
+    assert out["ok"], out.get("reason")
+    assert _lease_state(w) == "RELEASED"
+
+
+@pytest.mark.parametrize("flag,pid", [(False, "dead"), (True, "self")])
+def test_s5_without_the_flag_or_with_a_live_holder_the_48_hour_gate_stays(tmp_path, monkeypatch, flag, pid):
+    import os
+    from test_wp_s_stale_close import _refused
+    w, now, _job = _s5_world(tmp_path, monkeypatch, flag=flag, holder_pid=os.getpid() if pid == "self" else pid)
+    _refused(w, now, "48")
+
+
+def test_s5_a_live_autopilot_of_the_film_keeps_the_48_hour_gate(tmp_path, monkeypatch):
+    from test_wp_s_stale_close import _refused
+    w, now, job = _s5_world(tmp_path, monkeypatch, flag=True, holder_pid="dead")
+    fd, refusal = AP._take_lock(Path(job["film_root"]) / "_autopilot" / "autopilot.lock", {"pid": 1})
+    try:
+        assert refusal is None
+        _refused(w, now, "48")
+    finally:
+        AP._drop_lock(fd)
