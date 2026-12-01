@@ -34,7 +34,7 @@ try:
     from . import addressee as _addr
     from . import director_wiring as _dw, stale_lock as _stale
     from .film_ledger_lock import film_ledger_lock
-    from .preprod_axis import beat_axis_findings
+    from .preprod_axis import axis_block, beat_axis_findings
     from . import kf_staging
     from . import causal_state as _causal
     from . import location_graph as _lgraph
@@ -49,7 +49,7 @@ except ImportError:  # pragma: no cover - legacy flat import path
     from core import addressee as _addr
     from core import director_wiring as _dw, stale_lock as _stale
     from core.film_ledger_lock import film_ledger_lock
-    from core.preprod_axis import beat_axis_findings
+    from core.preprod_axis import axis_block, beat_axis_findings
     from core import kf_staging
     from core import causal_state as _causal
     from core import location_graph as _lgraph
@@ -999,6 +999,27 @@ _LENS_FOCUS = {
         "without changing the story."),
 }
 
+# R5 (r5u1, 2026-12-01): all 6 lens r00 answers were rejected on attempt 1 for gate rules the task never stated (RED
+# hands on a small prop x4, OPENING_STATE_UNLISTED_CHAR x2, PRESENCE_CUT_HIDDEN, AXIS_MISMATCH). With
+# world_rules.preprod_patch_per_beat_v1 on, a patching lens task states the gate's binding rules before the first answer;
+# the gate itself (_patch_rejections) is unchanged. Off: the task is byte-identical.
+_PATCH_GATE_RULES = """\
+- Patch gate (binding): code checks every patch on the beat and the film it leaves, before it applies, and REJECTS one
+  that breaks any rule below. Write every patch to keep them; when no patch can, set patch null.
+  - RED staging (action_summary and opening_state): no hand, finger, palm or grip on a small object (phone, cash,
+    bills, coins, keys, card, cup, glass, pen, letter, fruit ...); no hand resting on a story prop from the props list;
+    no pouring; no counting money; no readable text (a sign, label, screen, note or headline someone reads); no
+    dropped, released, thrown or falling small object; no mechanism stopped part way; no body squeezing or crawling
+    through a gap. Keep the action by showing the prop at rest with the hands out of view, or the face reacting.
+  - Cast in the opening state: opening_state names (full or first name) only characters in characters_present.
+  - Partner presence: a medium or close single must not leave out a character who stands in frame with the subject
+    in a beat within 2 cuts of the same scene (the cut makes the partner pop in and out). Before you narrow a beat to
+    a single, or widen one to a two-shot, check both neighbours on each side: a two-shot next to a single that drops
+    the partner fails the single.
+  - Screen axis: every side (screen-left / screen-right) and gaze you write follows the SCREEN AXIS table below.
+"""
+
+
 _REVIEW_RULES = """\
 Rules:
 - Work only from this chapter view. Do not open other files unless a beat id needs the story bible check below.
@@ -1162,6 +1183,8 @@ def review_prepare(project_dir: Path) -> Dict[str, Any]:
                 + _REVIEW_RULES.format(fields=", ".join(PATCH_FIELDS), framings=", ".join(P.FRAMINGS),
                                        lens=lens, ch=ch)
                 + (_S1_RULE if s1 else "")
+                + (_PATCH_GATE_RULES + "\n" + axis_block(bible) + "\n"
+                   if P.patch_per_beat_enabled(bible) and lens in (LENSES if s1 else PATCHING_LENSES) else "")
                 + f"\nAnswer file (write only this): {ans}\n")
             task.write_text(body, encoding="utf-8")
             plan.append({"lens": lens, "chapter_id": ch, "task": str(task), "answer": str(ans),
