@@ -41,7 +41,9 @@ Updated: 2026-12-02, ship run 1 stopped at video (provider-wide Muse 403, Owner 
 2. farmer25_s3 master v2 review (`projects/farmer25_s3/MASTER_OUTPUT/final_master_1080p.mp4`, 253.2 s, 65/69 shots).
 3. s4 story bible states a Deborah-Andre relation the source does not.
 4. Content Studio (CS) plan, `D:/Content Studio/docs/FILMSTUDIO_HANDOFF_V2.md` §8 (CS 615e2ff):
-   - Story approval of the CS pilot story (N2), when it is written.
+   - Story approval of the CS pilot story N2 "Witness Mark" (CS 3f847ae `docs/pilots/N2_st_645573c5a6.md`): rev 4
+     NOT READY under the stop rule (blind 47/70, causal_hole_flag: B040-B041 bolt-size proof). Owner: accept,
+     allow one targeted fix round, or drop.
    - Business call, not decided by the agent: keep publishing SRT-route films (re-made from YouTube videos; YPP
      inauthentic-content risk) once CS films exist?
 
@@ -86,8 +88,9 @@ Updated: 2026-12-02, ship run 1 stopped at video (provider-wide Muse 403, Owner 
 - agy: code worker (gemini-4-neon-high; -medium for mechanical edits), own worktree, one at a time, no judging,
   Opus merges; read-only design consultant (neon-xhigh) (OWNER_POLICY item 5). Not assigned as a worker yet.
 - CS + FS: decided 2026-12-02 (CS doc §8): contract import (a), re-sequenced. Now, CS-only, while Muse video is down:
-  N1 done (CS b1d5ce3 `docs/FS_CONSTRAINTS_V1.md`); N2 running: `cs-n2-story` local_23e26caf (Sonnet, drives agy
-  neon-xhigh as writer), English us_human_drama pilot story -> Opus review -> Owner. FS code (A1-A6) only after ship.
+  N1 done (CS b1d5ce3 `docs/FS_CONSTRAINTS_V1.md`); N2 done NOT READY (CS 3f847ae, waits for Owner, item 4). Open:
+  blind-audit 400 fix only in fork D:\cs_wt_n2 (main needs it); CS pacing counts 10 s/beat (620 s vs 270 s target),
+  real FS ratio unmeasured. FS code (A1-A6) only after ship.
 - Auto-resume: scheduled task `filmstudio-resume-after-limit` (every 30 min) resumes sessions stopped on a usage limit.
 - Next: Muse back -> ship1e master -> coordinator creative review -> Owner; ship run 2 (fresh project, runtime -51,
   `lane_stability_v1` ON, `lane bootstrap`) for criterion 1 once video works.
