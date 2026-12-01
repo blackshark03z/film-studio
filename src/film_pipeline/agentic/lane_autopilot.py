@@ -640,6 +640,8 @@ class Ctx:
     """State + spec + paths + injected callables of one autopilot run (also the home of ``_process_wave``)."""
     handoff_on = False   # WP SO1 flag; class default for a Ctx built without __init__ (tests)
     judge_on = False     # WP SO2 flag; same
+    ls_on = False        # lane_stability_v1 flag; same
+    _vprobed = _vprobe_now = False   # S6 video probe of this process; same
     _probe_excluded: Set[str] = frozenset()   # type: ignore[assignment]  # WP SO4c: failed re-probe this round (flag on only)
 
     def __init__(self, cfg: Dict[str, Any], base: Dict[str, Any], run_dir: Path, st: Dict[str, Any], *,
@@ -1670,6 +1672,8 @@ class Ctx:
                 self.set_status("video", sid, "CAPPED", it["reason"] or "ATTEMPTS")
             elif all(self.stills[n]["status"] == "PASS" for n in need) and not self._chain_wait(sid, deps):
                 v.append(sid)
+        if self.ls_on and (s or v):
+            s, v = self._render_cap(s, v)
         if self.handoff_on and v and (single or both or not s):
             cand, v = v, self._handoff_gate(v)   # WP SO1: only shots bound to their promoted still go out
             if not v and any(self.video[x]["status"] != "PENDING" for x in cand):
@@ -1683,6 +1687,28 @@ class Ctx:
         if both:
             return s, v
         return (s, []) if s else ([], v)
+
+    def _render_cap(self, s: List[str], v: List[str]) -> Tuple[List[str], List[str]]:
+        """S1 ledger backstop (D4/D15): whatever the state says, no item gets a render past its cap, counted from the
+        film ledger over every run and shot version. Stills: max_attempts_per_shot + its technical aspect redos (S3);
+        video: max_attempts_per_shot x the takes one attempt may carry."""
+        attempts, why = self._ledger_attempts()
+        if why:
+            self.stop("STOP_HELD", f"render cap: the film ledger is unreadable ({why})", s + v)
+            return [], []
+        vslots = 2 if (self.cfg["variants"] or self.cfg["retry_variants"] or self.takes_on or self.spec_on) else 1
+        keep: Tuple[List[str], List[str]] = ([], [])
+        for kind, ids, out in (("stills", s, keep[0]), ("video", v, keep[1])):
+            for i in ids:
+                it = self.st[kind][i]
+                slots = 1 if kind == "stills" else vslots
+                ceiling = self.max_attempts * slots + (int(it.get("aspect_redos") or 0) if kind == "stills" else 0)
+                paid = _paid_renders(attempts, i)
+                if paid + slots > ceiling:
+                    self.set_status(kind, i, "CAPPED", f"RENDER_CAP_REACHED: {paid} paid renders, cap {ceiling}")
+                else:
+                    out.append(i)
+        return keep
 
     def _vbreaker_pick(self, v: List[str]) -> List[str]:
         """S6: while the video breaker is open no video goes out, except one probe a process after ``next_probe_at``."""
@@ -2386,6 +2412,12 @@ class Ctx:
         rnd = st["round"]
         rdir = self.D / f"round_{rnd}"
         rdir.mkdir(parents=True, exist_ok=True)
+        if self.ls_on:   # S1 (D9): never a take number the ledger or the disk already used for this still
+            for i in stills:
+                it = self.stills[i]
+                used = [int(a.get("take_index") or 0) for a in attempts if a.get("_shot") == i]
+                used += _made_takes({"film_root": str(self.film_root)}, i, it.get("promoted") or "")
+                it["take_index"] = max([int(it["take_index"])] + [u + 1 for u in used])
         for i in stills:
             self._move_aside(i)
         self._replan([i for i in stills if self.stills[i].get("redo")])
@@ -3969,6 +4001,70 @@ def _made_takes(raw: Mapping[str, Any], ident: str, promoted: str = "") -> List[
     return [int(m.group(1)) for n in names for m in [_TAKE_NO.search(n or "")] if m]
 
 
+# -- WP LANE_STABILITY_SHIP1 S1 (world_rules.lane_stability_v1): one memory per film across run_ids --
+PAID_RESOLVED = ("RESULT_RECEIVED", "INELIGIBLE_SPENT", "NO_RESULT_ABANDONED")   # resolved attempts Muse charged
+
+
+def _ls_flag(base: Mapping[str, Any]) -> bool:
+    """lane_stability_v1 from the film's story_bible (read before a Ctx exists: it decides the run dir)."""
+    bible = _read_json(Path(str(base.get("muse_film") or "")) / "story_bible.json", {})
+    rules = bible.get("world_rules") if isinstance(bible, Mapping) else None
+    return isinstance(rules, Mapping) and rules.get("lane_stability_v1") is True
+
+
+def _run_states(root: Path, skip: Path) -> List[Tuple[float, Path, Dict[str, Any]]]:
+    """(mtime, run dir, state) of every other readable autopilot state of the film."""
+    out = []
+    for f in sorted(root.glob("*/autopilot_state.json")):
+        if f.parent == skip:
+            continue
+        doc = _read_json(f, None)
+        if isinstance(doc, dict) and doc.get("schema") == SCHEMA:
+            try:
+                out.append((f.stat().st_mtime, f.parent, doc))
+            except OSError:
+                continue
+    return out
+
+
+def _round_floor(root: Path, skip: Path, own: Optional[Mapping[str, Any]] = None) -> int:
+    """S1: the first round whose wave ids no run of the film used (``ap<round>_<kind>_<k>``), ``own`` included
+    (``round`` is the next round to build: it is raised when a round ends)."""
+    top = -1
+    for doc in [d for _m, _d, d in _run_states(root, skip)] + ([own] if own else []):
+        top = max([top, int(doc.get("round") or 0)]
+                  + [int(m.group(1)) for w in (doc.get("wmeta") or {}) for m in [re.match(r"ap(\d+)_", str(w))] if m])
+    return top + 1
+
+
+def _park(st: Dict[str, Any], fresh: Mapping[str, Any]) -> None:
+    """S1: items of an adopted state that this spec does not name wait in ``parked`` (never picked, never judged for
+    DONE) unless a wave of theirs is in flight or held; a later spec that names one brings it back as it was."""
+    parked = st.setdefault("parked", {"stills": {}, "video": {}})
+    held = {str(h.get("sid") or k) for k, h in (st.get("held") or {}).items() if isinstance(h, Mapping)} | set(
+        k for k in (st.get("held") or {}))
+    for kind in ("stills", "video"):
+        for i in list(parked[kind]):
+            if i in fresh[kind]:
+                st[kind][i] = parked[kind].pop(i)
+        for i in list(st[kind]):
+            if i not in fresh[kind] and not st[kind][i].get("pending") and i not in held:
+                parked[kind][i] = st[kind].pop(i)
+
+
+def _paid_renders(attempts: Sequence[Mapping[str, Any]], ident: str) -> int:
+    """S1 ledger backstop: Muse renders charged to ``ident`` over every run and shot version, one per physical slot
+    (batch, take). NOT_SENT and FAILED_TERMINAL (e.g. a 403) are no render."""
+    slots = set()
+    for a in attempts:
+        if a.get("_shot") != ident:
+            continue
+        st, why = str(a.get("status") or ""), str(a.get("reason") or "")
+        if st in lane_ledger.BLOCKING_STATUSES or (st == "RESOLVED" and why in PAID_RESOLVED):
+            slots.add((str(a.get("batch_id") or a.get("wave_id") or ""), int(a.get("take_index") or 0)))
+    return len(slots)
+
+
 def _spec_why(row: Mapping[str, Any]) -> str:
     why = str(row.get("spec_dropped_reason") or "")
     return why if why.startswith("SPEC_FAILED") else ("SPEC_FAILED: " + why)[:420]
@@ -4225,8 +4321,15 @@ def run_autopilot(spec_path: Any, *, run_round: Optional[Callable[..., Tuple[Dic
                                                  "started_at": datetime.now(timezone.utc).isoformat()})
     if refused is not None:
         return refused, 3
+    D = root / rid
+    if _ls_flag(base) and not (D / "autopilot_state.json").exists():
+        # S1 (D6/D9/D15): a new run_id continues the film's newest run where it lives (state, round plans, runner
+        # state, custody journals, approvals); the new id is only a label (``adopted_as``)
+        prior = _run_states(root, D)
+        if prior:
+            D = max(prior, key=lambda r: r[0])[1]
     try:
-        return _run(cfg, base, raw, rid, root / rid, run_round, muse_cmd or _default_cmd, lane_cmd or _default_cmd,
+        return _run(cfg, base, raw, rid, D, run_round, muse_cmd or _default_cmd, lane_cmd or _default_cmd,
                     sleep, clock, free_bytes, custody_check, probe_age, reprobe, job_children, started_at)
     finally:
         _drop_lock(lock_fd)
@@ -4269,6 +4372,10 @@ def _run(cfg, base, raw, rid, D, run_round, muse_cmd, lane_cmd, sleep, clock, fr
                 st[kind].setdefault(i, it)
         for k, v in fresh.items():
             st.setdefault(k, v)
+        if _ls_flag(base):   # S1: this spec's items only; the rest of an adopted state waits, as it was
+            _park(st, fresh)
+            if D.name != rid and rid not in st.setdefault("adopted_as", []):
+                st["adopted_as"].append(rid)
         if predates:
             st["state_rev"] = 0   # stays refused on every rerun until a person moves the state aside
         for k, h in list(st["held"].items()):   # F3: migrate holds saved before F4 (key = shot id, no sid/kind)
@@ -4286,6 +4393,8 @@ def _run(cfg, base, raw, rid, D, run_round, muse_cmd, lane_cmd, sleep, clock, fr
             return shutil.disk_usage(q).free
     if run_round is None:
         run_round = lambda p, feed=None, pull=None: LR.run_plan(p, feed=feed, pull=pull)   # noqa: E731
+    if _ls_flag(base) and not st["current"]:   # S1: never a wave id another run of the film used
+        st["round"] = max(int(st["round"]), _round_floor(D.parent, D, st))
     if probe_age is None and not os.environ.get("AFP_AUTOPILOT_NO_PROBE_CHECK"):
         probe_age = _default_probe_age(cfg["broker_db"])
     ctx = Ctx(cfg, base, D, st, run_round=run_round, muse_cmd=muse_cmd, lane_cmd=lane_cmd, sleep=sleep, clock=clock,
@@ -4341,6 +4450,7 @@ def _run(cfg, base, raw, rid, D, run_round, muse_cmd, lane_cmd, sleep, clock, fr
     ctx.save()
     out = {"ok": code == "DONE", "code": code, "run_id": rid, "state_path": str(D / "autopilot_state.json"),
            "rounds": st["round"], "sends": st["sends"], "items": items, "final_audit_rc": fa.get("rc"),
-           "final_audit": fa or None, "held": sorted(ctx._held_ids()), "custody_open": not_clear, "custody_why": why_open,
+           "final_audit": fa or None, "held": sorted(ctx._held_ids()), "custody_open": not_clear,
+           **({"custody_why": why_open} if why_open else {}),   # S7: only when custody is open (output unchanged otherwise)
            "stop_reason": st.get("stop_reason", ""), "attention": str(ctx.attn_path)}
     return out, 0 if code == "DONE" else 1

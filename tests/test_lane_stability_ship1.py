@@ -238,3 +238,88 @@ def test_s6_runner_hold_drops_the_pending_video_after_a_region_403_and_runs_the_
         assert out["waves"]["v2"]["reason"].startswith("VIDEO_UNAVAILABLE") and out["waves"]["v1"]["video_unavailable"]
     else:   # the key is off by default: the runner behaves as before (each video wave goes into the same 403)
         assert sent == ["v1", "k1", "v2"] and "video_unavailable" not in out["waves"]["v1"]
+
+
+# -- S1 (D4/D6/D9/D15): one memory per film across run_ids + the ledger render backstop --
+def _stills_sent(w, i):
+    return [s["wave"] for s in w.sent if s["wave"]["kind"] == "stills" and i in s["wave"]["ids"]]
+
+
+def _take(wd):
+    a = wd["spec_args"]
+    return int(a[a.index("--take-index") + 1])
+
+
+@pytest.mark.parametrize("flag", [True, False])
+def test_s1_a_new_run_id_continues_the_films_run_no_third_render_no_reused_take(tmp_path, flag):
+    # ship1k (D15): a fresh run_id rebuilt an all-PENDING state and re-sent items at the next take number (3 renders)
+    w = World(tmp_path, stills=("S1",), video=(), needs={}, max_sends=1, max_attempts_per_shot=2)
+    if flag:
+        _flag_on(w)
+    w.still_script["S1"] = ["FAIL", "FAIL", "FAIL"]
+    assert w.go()[0]["code"] == "STOP_BUDGET"
+    w.spec["max_sends"] = 40
+    out, rc = w.go(run_id="r2")
+    takes = [_take(x) for x in _stills_sent(w, "S1")]
+    if flag:
+        assert takes == [1, 2] and w.state()["stills"]["S1"]["status"] == "CAPPED"
+        assert w.state()["adopted_as"] == ["r2"] and not (w.film / "_autopilot" / "r2").exists()
+    else:   # the old behaviour: a fresh state, take 1 again (TAKE_REUSED at the broker), the cap counted again
+        assert takes[:2] == [1, 1] and (w.film / "_autopilot" / "r2" / "autopilot_state.json").exists()
+
+
+def test_s1_the_ledger_caps_an_item_the_state_has_forgotten(tmp_path, monkeypatch):
+    w = World(tmp_path, stills=("S1", "S2"), video=(), needs={}, max_attempts_per_shot=2)
+    _flag_on(w)
+    paid = lambda b, t, st="RESOLVED", why="RESULT_RECEIVED": {"shot_id": "S1", "take_index": t, "batch_id": b,
+                                                                "status": st, "reason": why}
+    led = {"entries": [{"take_identity": {"shot_id": "S1", "shot_version": 1}, "attempts": [
+        paid("b1", 1), paid("b1", 1),                      # one physical slot, read twice
+        paid("b2", 2, why="INELIGIBLE_SPENT"),             # charged though the design moved on
+        paid("b3", 3, "FAILED_TERMINAL", "RECEIPT_EXPLICIT_FAILURE")]}]}   # a 403: no render
+    monkeypatch.setattr(lane_ledger, "read_ledger", lambda muse: led)
+    out, rc = w.go()
+    st = w.state()
+    assert st["stills"]["S1"]["status"] == "CAPPED" and st["stills"]["S1"]["reason"].startswith("RENDER_CAP_REACHED")
+    assert _stills_sent(w, "S1") == [] and _stills_sent(w, "S2")
+
+
+def test_s1_items_the_new_spec_does_not_name_are_parked_not_judged(tmp_path):
+    w = World(tmp_path, stills=("S1", "S2"), video=("V1",), needs={"V1": ["S1"]}, max_sends=2, wave_size=4)
+    _flag_on(w)
+    assert w.go()[0]["code"] == "STOP_BUDGET"   # S1, S2 PASS; V1 left PENDING
+    w.spec.update(stills=["S2"], video=[], needs={}, max_sends=40)
+    out, rc = w.go(run_id="r2")
+    st = w.state()
+    assert "V1" in st["parked"]["video"] and "S1" in st["parked"]["stills"] and out["code"] == "DONE"
+    w.spec.update(stills=["S1", "S2"], video=["V1"], needs={"V1": ["S1"]})
+    out, rc = w.go(run_id="r3")
+    assert out["code"] == "DONE" and w.state()["video"]["V1"]["status"] == "PASS" and not w.state()["parked"]["video"]
+
+
+def test_s1_wave_ids_start_past_every_other_run_of_the_film(tmp_path):
+    w = World(tmp_path, stills=("S1",), video=(), needs={})
+    _flag_on(w)
+    old = w.film / "_autopilot" / "old"
+    old.mkdir(parents=True)
+    (old / "autopilot_state.json").write_text(json.dumps({"schema": AP.SCHEMA, "round": 2, "stills": {}, "video": {},
+                                                          "wmeta": {"ap6_video_0": {}}}), encoding="utf-8")
+    import os
+    os.utime(old / "autopilot_state.json", (1, 1))
+    w.go()   # run_id r1: adopts "old" (the only prior run) ...
+    assert all(s["wave"]["wave_id"].startswith("ap") for s in w.sent)
+    st = json.loads((old / "autopilot_state.json").read_text(encoding="utf-8"))
+    assert st.get("adopted_as") == ["r1"] and st["round"] >= 7 and all(
+        int(s["wave"]["wave_id"].split("_")[0][2:]) >= 7 for s in w.sent)
+
+
+def test_s1_a_still_never_reuses_a_take_number_the_ledger_already_holds(tmp_path, monkeypatch):
+    # D9: TAKE_REUSED spin; a 403 at t3 is no render (cap untouched) but its take id is spent at the broker
+    w = World(tmp_path, stills=("S1",), video=(), needs={}, max_attempts_per_shot=2)
+    _flag_on(w)
+    led = {"entries": [{"take_identity": {"shot_id": "S1", "shot_version": 1}, "attempts": [
+        {"shot_id": "S1", "take_index": 3, "batch_id": "b3", "status": "FAILED_TERMINAL",
+         "reason": "RECEIPT_EXPLICIT_FAILURE"}]}]}
+    monkeypatch.setattr(lane_ledger, "read_ledger", lambda muse: led)
+    w.go()
+    assert [_take(x) for x in _stills_sent(w, "S1")] == [4] and w.state()["stills"]["S1"]["status"] == "PASS"
