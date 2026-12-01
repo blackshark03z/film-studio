@@ -67,10 +67,21 @@ The safety rules at the end of this file were NOT removed.
    `--clear-halt`. Real-send pilots and drills are allowed and preferred over simulate-only proof when they finish
    the merge faster. A CAPTCHA, verification or unusual-activity halt is never cleared this way (see below). When
    quota or usable accounts run out, tell the Owner so they can add more.
-5. **Never call Gemini or agy (Antigravity) from this project** (Owner, 2026-11-25: "Tuyệt đối không gọi gemini/
-   agy từ đây nhé, ban account đó"). No Gemini API, Gemini CLI or agy call from any session, script, child session
-   or QC/judge path; the Gemini code paths (`film_pipeline/gemini_semantic.py`, `qc_media.gemini_advisory`) stay
-   unused. Spare model quota goes to Codex only.
+5. **agy (Antigravity CLI) as a code worker only, under the Antigravity terms of 2026-12-01** (Owner, 2026-12-01:
+   "Google vừa cập nhật ToS. Đọc xong xem xét gọi agy model 4 neon effort phù hợp làm worker nhé, tuân thủ ToS mới";
+   replaces the 2026-11-25 ban). The terms (https://antigravity.google/terms, clause 6) allow headless CLI use and
+   calling agy as a tool/subagent from another harness through the unmodified CLI. A violation suspends only the
+   Antigravity access (appeal path), not the Google account. Rules:
+   - Only the official `agy` CLI, unmodified: `agy -p ... --model gemini-4-neon-high --disable-slash-commands
+     --sandbox` (`gemini-4-neon-medium` for mechanical edits). Never read, copy or reuse its OAuth tokens or
+     entitlements, never use it as a raw model proxy or inference backend, never share the account.
+   - One agy worker at a time, on implementation work with a decided plan, run in its own git worktree (tracked files
+     only: no films/, projects/, cookies, leases, accounts, .env). Never run it in the main checkout. Interactions go to
+     Google (clause 5, even with telemetry off).
+   - Not a judge: no QC, take judging, preprod answers or story review on agy. The Gemini code paths
+     (`film_pipeline/gemini_semantic.py`, `qc_media.gemini_advisory`) and the Gemini API stay unused.
+   - Opus reviews and merges every agy diff (same as a Codex sol worker). A suspension or warning: stop agy, tell the
+     Owner.
 
 ## Delegated to the agent (Tech Lead and film brain sessions, AFP and Muse)
 
