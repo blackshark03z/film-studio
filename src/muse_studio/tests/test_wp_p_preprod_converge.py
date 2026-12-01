@@ -230,16 +230,16 @@ def test_cli_auto_passes_max_rounds_and_fresh(tmp_path, monkeypatch):
 
 
 def test_explicit_cap_survives_a_plain_resume(tmp_path, no_fact_audit):
-    """Codex r1 M9: `--max-rounds 2` then a plain `preprod auto` resume keeps the cap of 2."""
+    """Codex r1 M9: `--max-rounds 3` then a plain `preprod auto` resume keeps the cap of 3 (not the default 2)."""
     P, segs, man = _prepared(tmp_path)
-    code, _ = pd.auto_step(P, max_rounds=2)
+    code, _ = pd.auto_step(P, max_rounds=3)
     assert code == pd.EXIT_WAIT
     pd.auto_run(P, _fake_model(P, segs, man, director=_lazy))
     rep = _load(P, "preprod/director/MODEL_FIRST_REPORT.json")
     # the lazy director stops on "no progress" after r01, not on a cap of 1
-    assert "round 1 of 2" in pd.director_task(P, 1).read_text(encoding="utf-8")
+    assert "round 1 of 3" in pd.director_task(P, 1).read_text(encoding="utf-8")
     assert "director rounds done" not in rep["reason"] and "no progress" in rep["reason"]
-    assert _load(P, "preprod/director/auto_state.json")["max_rounds"] == 2
+    assert _load(P, "preprod/director/auto_state.json")["max_rounds"] == 3
 
 
 def test_fresh_archives_before_a_chunk_wait_and_auto_run_archives_once(tmp_path, no_fact_audit):

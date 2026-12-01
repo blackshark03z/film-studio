@@ -605,3 +605,18 @@ def test_director_retry_keeps_every_earlier_rejection_binding(tmp_path, no_fact_
         assert "Earlier answers REJECTED" not in tries[2]
         assert not any("rejected earlier" in line for line in lines)
         assert "director_reject_hist" not in _load(P, "preprod/director/auto_state.json")
+
+
+@pytest.mark.parametrize("flag", [True, None])
+def test_director_rejections_stay_in_their_round(tmp_path, no_fact_audit, flag):
+    """Default cap 2: r01's rejections (2 rejects, accepted at attempt 3) never reach the r02 task, and r02's reject
+    count starts at 0 (both are keyed by the round's answer file)."""
+    P, segs, man = _prepared(tmp_path)
+    director, tries = _director_alternating()
+    pd.auto_run(P, _flagged(_fake_model(P, segs, man, director=director), flag))
+    assert len(tries) == 4 and tries[3].startswith("# Pre-production director, round 2 of 2")
+    for head in ("## Your previous answer was REJECTED", "## Earlier answers REJECTED", "PROP_NEW"):
+        assert head not in tries[3]
+    st = _load(P, "preprod/director/auto_state.json")
+    assert set(st["rejects"]) == {"director_patch_r01.json"} and st["rejects"]["director_patch_r01.json"] == 2
+    assert set(st.get("director_reject_hist") or {}) <= {"director_patch_r01.json"}
