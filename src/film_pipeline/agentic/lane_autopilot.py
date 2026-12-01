@@ -3610,7 +3610,10 @@ class Ctx:
         for kind, i, wid in orphans:
             it, meta = st[kind][i], st["wmeta"].get(wid) or {}
             take = _item_take(meta, i)
-            phys = take   # Codex r2 #7: a stills wave's meta says take 1; its --take-index is the chunk's max take_index
+            # Codex r2 #7: match the ledger by the physical --take-index: a stills wave's meta says take 1 (its index is
+            # the chunk's max take_index); a mixed video wave (SO5b) keeps the logical take in "takes", the physical in
+            # "take". The refund below still follows the logical take.
+            phys = int(meta.get("take") or 1) if kind == "video" else take
             if kind == "stills":
                 phys = max([int(st["stills"][x].get("take_index") or 1) for x in meta.get("ids") or [i]
                             if x in st["stills"]] or [take])

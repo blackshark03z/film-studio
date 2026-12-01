@@ -146,6 +146,30 @@ def test_s8_an_orphan_stills_wave_is_matched_by_its_physical_take(tmp_path, monk
     assert len(w.sent) == 0 and w.state()["stills"]["S1"]["reason"] == "ORPHAN_WAVE_SENT"
 
 
+def test_s8_an_orphan_mixed_video_wave_is_matched_by_its_physical_take(tmp_path, monkeypatch):
+    # same bug as Codex r2 #7 for video: a mixed (SO5b) wave holds V1 as logical take 1 at --take-index 2; the ledger
+    # records the physical index
+    w = World(tmp_path, stills=(), video=("V1",), needs={})
+    _kill_at_start_round(monkeypatch, save_first=True)
+    with pytest.raises(Killed):
+        w.go()
+    monkeypatch.undo()
+    monkeypatch.setenv("AFP_AUTOPILOT_NO_PROBE_CHECK", "1")
+    monkeypatch.setenv("AFP_MIN_FREE_GB", "1")
+    sp = w.film / "_autopilot" / "r1" / "autopilot_state.json"
+    st = json.loads(sp.read_text(encoding="utf-8"))
+    (wid,) = st["video"]["V1"]["pending"]
+    st["wmeta"][wid].update(take=2, takes={"V1": 1})
+    ver = int(st["wmeta"][wid].get("shot_version") or 0)
+    sp.write_text(json.dumps(st), encoding="utf-8")
+    led = {"entries": [{"take_identity": {"shot_id": "V1", "shot_version": ver, "take_index": 2},
+                        "attempts": [{"status": "PENDING_SEND", "shot_id": "V1", "shot_version": ver, "take_index": 2,
+                                      "batch_id": "other", "wave_id": wid}]}]}
+    monkeypatch.setattr(lane_ledger, "read_ledger", lambda muse: led)
+    w.go()
+    assert len(w.sent) == 0 and w.state()["video"]["V1"]["reason"] == "ORPHAN_WAVE_SENT"
+
+
 # -- S6 (D13): per-kind breaker; a 403 video_not_available is refunded, never resent; one video probe a process --
 import json  # noqa: E402
 

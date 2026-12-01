@@ -159,7 +159,7 @@ d2383236 kill/resume simulation, 83fb5621 S4, a027d2d5 / b77567a8 / 90cf985e Cod
 - `src/film_pipeline/agentic/lane_intake.py`: S5 `STALE_DEAD_HOLDER_MIN_AGE_S` :106, flag reader :180.
 - `src/film_pipeline/agentic/lane_bootstrap.py` (new): `bootstrap` :177, `needs_mismatch` :77, index restore :253.
 - `src/film_pipeline/cli.py`: `lane_bootstrap` :306, verb `lane bootstrap --from-spec/--spec-out/--dry-run`.
-- Tests: `tests/test_lane_stability_ship1.py` (42), `tests/test_lane_bootstrap.py` (12).
+- Tests: `tests/test_lane_stability_ship1.py` (43), `tests/test_lane_bootstrap.py` (12).
 
 ### Decisions and deviations from §2
 - S1: an unreadable ledger stops the run `STOP_HELD` for stills too (not FLAGGED `LEDGER_UNREADABLE`): one rule,
@@ -182,7 +182,8 @@ d2383236 kill/resume simulation, 83fb5621 S4, a027d2d5 / b77567a8 / 90cf985e Cod
   runner has no `video_unavailable_hold`; the runner side is tested with the runner's own fake.
 - S7: `custody_open` keeps its shape (list of job dirs); `custody_why` {jd: reason} is added only when there is one.
 - S8: orphan stills waves are matched by the physical take (`--take-index` = max take_index of the chunk), the refund
-  still follows the logical take 1 (Codex r2 #7). Video keeps the meta take.
+  still follows the logical take 1 (Codex r2 #7). A mixed (SO5b) video wave is matched by its physical `take`; the
+  refund follows the logical take in `takes`.
 
 ### Codex round 2 (diff) dispositions (final round, no round 3)
 
@@ -202,7 +203,11 @@ Each new test was run against the code without its fix and failed there.
 ### Open defects / residuals
 - S1: a lease child the broker recorded with no ledger attempt (lane died between lease and PENDING_SEND) is not
   seen by the take floor (residual from §2).
-- S8: orphan video waves of a mixed (SO5b) wave still match by the meta take; not reported, not changed.
+- S6, kill after the runner wrote the 403 row but before the autopilot read it: covered by code path, no test.
+  `_write_plan` (lane_autopilot :2862) always resumes with `**self.base` (carries `video_unavailable_hold`), so the
+  runner keeps the hold (Codex r2 #2 test); the replayed NOT_RUN / `VIDEO_UNAVAILABLE` row makes
+  `_video_unavailable` (:1132) re-open the video breaker, and that path refunds nothing twice. The test World's fake
+  runner cannot stop between the row and the autopilot's read.
 - S4 against real Muse: unverified (plan/compile idempotency, `BLOCKING_STILL_PREDATES` noise).
 - The live held leases of farmer25_ship1 (D12) are untouched; S5 does not release anything while
   `STALE_LIVE_CLOSE_ENABLED` is off.
@@ -211,7 +216,7 @@ Each new test was run against the code without its fix and failed there.
 ### Test commands
 - `python -m pytest -q -p no:cacheprovider tests/test_lane_stability_ship1.py tests/test_lane_bootstrap.py
   tests/test_s1_autopilot.py tests/test_ap1_autopilot_fixes.py tests/test_so5_takes_policy.py tests/test_lane_runner.py`
-  -> 576 passed.
+  -> 577 passed.
 - Full lane/autopilot/broker regression (32 files + bootstrap + stale-close + onboard, deselect
   `test_gate_sync::test_deliver_syncs_film_json_gates_and_reuses_archive`): see the coordinator report for the last
   count; known failures at base: 2 in `test_m3_import_boundary`; `test_so3_identity_verdict::test_gate_version_...`
