@@ -2819,8 +2819,15 @@ class Ctx:
         if why:
             return False, "LEDGER_UNREADABLE"
         shots, wid = set(info.get("slots") or []), info.get("wave")
-        if any(a.get("status") in lane_ledger.BLOCKING_STATUSES and (a.get("wave_id") == wid or a["_shot"] in shots)
-               for a in attempts):
+
+        def mine(a: Mapping[str, Any]) -> bool:
+            # WP LANE_STABILITY_SHIP1 S7 (D14): wave ids restart per run_id (three runs each had ap0_stills_12), so an
+            # attempt belongs to this job by its batch id (= the job dir name); the wave id only for an attempt that
+            # carries no batch id. An open attempt of one of the job's shots still blocks, whatever job it is in.
+            bid = a.get("batch_id")
+            return (bid == jd if bid else a.get("wave_id") == wid) or a["_shot"] in shots
+
+        if any(a.get("status") in lane_ledger.BLOCKING_STATUSES and mine(a) for a in attempts):
             return False, "LEDGER_BLOCKING"
         try:
             from film_pipeline.agentic import lane_jobs, broker
@@ -4189,11 +4196,13 @@ def _run(cfg, base, raw, rid, D, run_round, muse_cmd, lane_cmd, sleep, clock, fr
              "video": {s: it["status"] for s, it in st["video"].items()}}
     fa = st.get("final_audit") or {}
     not_clear: List[str] = []
+    why_open: Dict[str, str] = {}   # S7 (D14): the reason each job is not clear, so CUSTODY_OPEN names its cause
     if not st["stop"]:
         for jd, info in st["jobs"].items():
-            ok, _ = ctx.custody_clear(jd, info)
+            ok, why = ctx.custody_clear(jd, info)
             if not ok:
                 not_clear.append(jd)
+                why_open[jd] = why
     all_pass = all(v == "PASS" for k in items.values() for v in k.values())
     audit_ok = (fa.get("rc") == 0 and not fa.get("scoped") and not fa.get("regressed")) or not st["video"] \
         or not any(v == "PASS" for v in items["video"].values())
@@ -4204,12 +4213,14 @@ def _run(cfg, base, raw, rid, D, run_round, muse_cmd, lane_cmd, sleep, clock, fr
         code = "CUSTODY_OPEN" if not_clear or st["held"] else ("APPROVAL_MISSING" if unsigned else (
             "FINAL_AUDIT_FAILED" if all_pass else "ITEMS_FLAGGED"))
         ctx.attention(code, [i for k in items.values() for i, v in k.items() if v != "PASS"] or not_clear,
-                      "not every item is PASS with a clean audit and clear custody; see autopilot_state.json")
+                      "not every item is PASS with a clean audit and clear custody; see autopilot_state.json"
+                      + (f" (custody: {', '.join(f'{j} {w}' for j, w in list(why_open.items())[:6])})"
+                         if why_open else ""))
     elif code == "DONE":
         ctx.attention("DONE", [], f"{sum(len(k) for k in items.values())} items PASS; final audit rc {fa.get('rc')}")
     ctx.save()
     out = {"ok": code == "DONE", "code": code, "run_id": rid, "state_path": str(D / "autopilot_state.json"),
            "rounds": st["round"], "sends": st["sends"], "items": items, "final_audit_rc": fa.get("rc"),
-           "final_audit": fa or None, "held": sorted(ctx._held_ids()), "custody_open": not_clear,
+           "final_audit": fa or None, "held": sorted(ctx._held_ids()), "custody_open": not_clear, "custody_why": why_open,
            "stop_reason": st.get("stop_reason", ""), "attention": str(ctx.attn_path)}
     return out, 0 if code == "DONE" else 1
