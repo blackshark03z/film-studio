@@ -224,6 +224,43 @@ Setup (written before the first answer):
   - Wall time includes the time the answerer agents take.
 - **Cap rule: an answer gets at most 2 attempts.** The code allows more: a director answer gets 3, and per-beat partial accept happens only at the 3rd reject; a lens answer gets 4. When a WAIT asks for attempt 3 of any answer, no attempt 3 is sent. That answer counts as NOT CONVERGED, and the run stops there, because no code path moves on without an answer. A round the run cannot reach counts as not reached.
 
+Result (9 `preprod auto` steps, 20 answers, 0 Muse sends): **stopped at the cap in director r01, r02 not reached.**
+
+| measure | r01 | r02 |
+|---|---|---|
+| converged | **no**: director attempt 2 rejected (3 errors), attempt 3 not sent (cap rule) | not reached |
+| open S1 / S2 | **16 / 22** (r00 review; no r01 patch was accepted, so nothing closed) | - |
+| must_show lost | **0** of 7 (film-wide cover before and after the lens patches; no director patch applied) | - |
+| preprod wall | **1049 s = 5.9 min/fm** to the stop (2.97 fm planned trim; r00 prepare -> director WAIT 492 s, director r01 557 s; a 3.4 h usage-limit pause excluded) | - |
+| attempts per answer | bible 1, chunk_01 1, chunk_02 1; lens r00: 6 answers x 2 (all 6 rejected on attempt 1, all accepted on attempt 2); director r01: 2, both rejected | - |
+| oscillation | none (no A -> B -> A); **cascade** B040 -> B028 and B045 stuck (below) | - |
+
+- Director r01 attempt 1 (opus, 39 ops, 451 s): 5 errors, per-beat accept kept 35.
+  - B040 PRESENCE_CUT_HIDDEN, a new error.
+  - B003 AXIS_MISMATCH, also new.
+  - B003 and B045 PRESENCE_CUT_HIDDEN, still open.
+- Director r01 attempt 2 (5 ops, 65 s): the B003 op was kept (36 kept in all).
+  - The B040 two-shot made its neighbour B028 drop Andre out of frame. That is a new HARD PRESENCE_CUT_HIDDEN, the same neighbour-pop cascade as b5pb2 B015/B032/B057.
+  - B045 "stays open" in both attempts: its two-shot op was dropped each time. The cause was not traced.
+  - The earlier-rejection list from `dfe66f22` showed up on the WAIT line ("rejected earlier (do not bring back)"), and neither of attempt 1's two new errors (B040, B003 AXIS_MISMATCH) came back.
+- **Stability defect: all 6 lens r00 answers were rejected on their first attempt** (8 gate errors in all):
+  - 4 RED-left "hands on small object / hand on pinned prop" (B009 phone, B035 cash twice, B031 tomato);
+  - 2 HARD OPENING_STATE_UNLISTED_CHAR (B012, the same patch from two lenses);
+  - 1 HARD PRESENCE_CUT_HIDDEN (B040);
+  - 1 HARD AXIS_MISMATCH (B046).
+
+  Every class is a rule the gate enforces, but the lens task does not state it up front. The answerer learns it only from the rejection. Fix (R5 step 2 candidate): state the RED staging rules, the unlisted-character rule and the partner-presence rule in the lens task before the first answer.
+- Quality cost of the accepted lens patches: generability CH02 attempt 2 dropped three story actions to pass the RED rules.
+  - B031: the tomato toss.
+  - B035: the cash slap. It is now already lying on the tomatoes.
+  - B046: the walk-off.
+
+  The director's r01 answer kept B031 and B035 without the toss and the slap, and gave B046 its walk-off back. must_show still passes, because the cover rule (half the words) is satisfied, but the source beats are gone from the picture.
+- Minor: the director WAIT prints an error twice when two ops cause it (B040 in attempt 1, B028 in attempt 2).
+- Run notes:
+  - The usage limit hit during lens attempt 2. Two answers were already written (valid JSON, different from attempt 1) and were kept. The third was re-sent with the same verbatim prompt and still counts as attempt 2.
+  - Per-stage snapshots are in `r5u1_snap/`, labelled epochs in `r5u1_marks.txt`, and step logs in `r5u1_run1..9.log`.
+
 ### Tests
 
 ```
