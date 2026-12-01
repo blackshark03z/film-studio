@@ -60,7 +60,8 @@ stable + Owner-approved quality; speed work parked. Slice 2 measured 30.0 min/fm
 - MERGED 2026-12-01: 21bedf7a director retry history + `MAX_ROUNDS = 2`; 1263e15e lens task states the gate rules;
   a44f88a0 same-field lens merge task + lens must_show gate (`MUST_SHOW_DROPPED`). All flag-gated. 911 passed.
 - Running: `r5-patch` local_941f8fef: director task states presence rules + neighbour table, B009 scope, defect 8,
-  then fresh run r5u3 (driver steps only on a 60 s stable answer). Opus subagent re-checks the r2 High fixes.
+  then fresh run r5u3 (running). Opus mutation check of a73860ae: new High (merge narrowing characters_present never
+  written, row reads fixed, `_apply_merges` :1916); H1-H4/H6/M8 untested. Fix + tests briefed. Flag OFF is safe.
 - Auto-resume: scheduled task `filmstudio-resume-after-limit` (every 30 min) resumes sessions stopped on a usage limit.
 - Next: unattended dry preprod (above) -> ship run end to end (production flags that
   passed slice 2 + SO1 in-run hand-offs tried on a slice first) -> creative review -> Owner reviews the master.
