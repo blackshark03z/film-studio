@@ -1138,7 +1138,7 @@ class Ctx:
         return bool(jd) and any(LR.VIDEO_UNAVAILABLE_TEXT in t
                                 for _s, t in LR.LaneRunner._failed_texts(str(self.muse / "jobs" / jd)))
 
-    def _breaker(self, row: Mapping[str, Any], kind: str = "stills") -> None:
+    def _breaker(self, row: Mapping[str, Any], kind: str = "stills", probe: bool = False) -> None:
         if not row.get("job_dir"):
             return
         b = self._vbreaker() if self.ls_on and kind == "video" else self.st["breaker"]
@@ -1146,6 +1146,8 @@ class Ctx:
         if row.get("lane_refused") == LANE_REFUSED:
             return   # WP S (i): a batch the lane refused before any send says nothing about Muse being up or down
         if any(c[1] in REGISTERED for c in children):
+            if b is self.st.get("vbreaker") and b["open"] and b.get("cls") == "VIDEO_UNAVAILABLE" and not probe:
+                return   # S6 (Codex r2 #3): only the probe closes a 403 hold, not a wave queued before the 403
             b.update(dead=0, open=False, probes=0, attn=False)
             self.st["quota"]["probe"] = False
             return
@@ -1475,7 +1477,7 @@ class Ctx:
         if jd:
             self.st["jobs"][jd] = {"wave": wid, "slots": ids}
             if not held:
-                self._breaker(row, "video")
+                self._breaker(row, "video", bool(meta.get("vprobe")))
         # S6 (lane_stability_v1): a 403 video_not_available is a provider block, not a render: refund, no resend loop
         vu = self.ls_on and self._video_unavailable(row_in)
         if vu:
@@ -2524,6 +2526,9 @@ class Ctx:
         takes: Dict[str, int] = {}   # WP SO5: shot -> takes this build (empty = flag OFF)
         if self.takes_on and videos and not probe and not vprobe:   # WP SO5: the breaker / quota canary build is one take
             takes = self._takes_for(videos, min(cfg["variant_daily_cap"] - self._variants_today(attempts), left - n))
+            if self.ls_on:   # S1 (Codex r2 #1): the takes policy never sends past the ledger render cap
+                for x in takes:
+                    takes[x] = max(1, min(takes[x], self.max_attempts * 2 - _paid_renders(attempts, x)))
             variants = [x for x in videos if takes[x] > 1]
         extra = sum(takes.values()) - len(takes) if takes else len(variants)   # sends beyond one per id
         rnd = st["round"]
@@ -2618,6 +2623,8 @@ class Ctx:
                           "shot_version": ver}
             if tmap is not None:   # SO5b: per-id logical take (the wave's --take-index is only the physical one)
                 metas[wid]["takes"] = dict(tmap)
+            if vprobe:
+                metas[wid]["vprobe"] = True   # S6: the breaker's probe wave (only it closes a 403 hold)
             if self.takes_on:
                 metas[wid]["so5"] = True   # WP SO5: twin rules follow the stored wave, never the flag at resume
         try:   # validate before anything is committed

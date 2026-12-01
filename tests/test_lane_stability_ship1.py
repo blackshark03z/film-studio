@@ -215,6 +215,22 @@ def test_s6_one_probe_per_process_after_the_interval_and_a_good_probe_closes_it(
     assert all(w.state()["video"][v]["attempts"] == 1 for v in ("V1", "V2"))
 
 
+def test_s6_a_registered_wave_of_the_same_round_does_not_close_the_403_hold(tmp_path):
+    # Codex r2 #3: V2 was queued before V1's 403 came back and registered; that row closed the hold, so the next
+    # build sent video again with no probe. Only the probe wave closes a VIDEO_UNAVAILABLE breaker.
+    w = World(tmp_path, stills=("S1",), video=("V1", "V2"), needs={"V1": ["S1"], "V2": ["S1"]}, wave_size=1)
+    _flag_on(w)
+    calls = {"n": 0}
+
+    def ok_after():
+        calls["n"] += 1
+        return calls["n"] > 1   # the first video wave hits the 403, the second one renders
+    _region_block(w, ok_after=ok_after)
+    w.go()
+    vb = w.state()["vbreaker"]
+    assert vb["open"] and vb["cls"] == "VIDEO_UNAVAILABLE"
+
+
 def test_s6_runner_drops_pending_video_on_a_region_403_only_with_the_plan_key(tmp_path):
     jd = tmp_path / "job"
     jd.mkdir()
@@ -238,6 +254,20 @@ def test_s6_runner_hold_drops_the_pending_video_after_a_region_403_and_runs_the_
         assert out["waves"]["v2"]["reason"].startswith("VIDEO_UNAVAILABLE") and out["waves"]["v1"]["video_unavailable"]
     else:   # the key is off by default: the runner behaves as before (each video wave goes into the same 403)
         assert sent == ["v1", "k1", "v2"] and "video_unavailable" not in out["waves"]["v1"]
+
+
+def test_s6_a_resumed_round_keeps_the_403_hold_and_does_not_send_the_dropped_video(tmp_path):
+    # Codex r2 #2: the hold lived only in the runner's memory; a killed round resumed by the autopilot rebuilt v2 as
+    # PENDING and sent it into the same region block.
+    from test_lane_runner import OutageFake, make_plan, run, spec_ids, states_of, vwave, wave
+    waves = [vwave("v1"), wave("k1", "stills"), vwave("v2", 2)]
+    first = run(make_plan(tmp_path, waves, accounts=("A",), outage_canary=False, video_unavailable_hold=True),
+                OutageFake(tmp_path, lambda w, s: "" if w == "k1" else REGION_403))
+    assert states_of(first)["v2"] == "NOT_RUN"
+    fake = OutageFake(tmp_path, lambda w, s: "" if w == "k1" else REGION_403)
+    out = run(make_plan(tmp_path, waves, accounts=("A",), outage_canary=False, video_unavailable_hold=True,
+                        resume=True), fake)
+    assert [w for w, _ in spec_ids(fake)] == [] and states_of(out)["v2"] == "NOT_RUN"   # v1 not resent either
 
 
 # -- S1 (D4/D6/D9/D15): one memory per film across run_ids + the ledger render backstop --
@@ -266,6 +296,18 @@ def test_s1_a_new_run_id_continues_the_films_run_no_third_render_no_reused_take(
         assert w.state()["adopted_as"] == ["r2"] and not (w.film / "_autopilot" / "r2").exists()
     else:   # the old behaviour: a fresh state, take 1 again (TAKE_REUSED at the broker), the cap counted again
         assert takes[:2] == [1, 1] and (w.film / "_autopilot" / "r2" / "autopilot_state.json").exists()
+
+
+def test_s1_the_takes_policy_never_sends_past_the_ledger_render_cap(tmp_path):
+    # Codex r2 #1: _render_cap checks two slots, but an UNKNOWN shot wants three takes; with max_attempts_per_shot=1
+    # (cap 2 renders) the build sent three.
+    import so5_scenario as S
+    w = World(tmp_path, stills=(), video=("V3",), needs={}, wave_size=3, max_attempts_per_shot=1)
+    S.rate(w, {"V3": ("UNKNOWN", 3, "")})
+    S.rules(w, {"takes_policy_v1": True, "lane_stability_v1": True})
+    S.logical_verdicts(w)
+    w.go()
+    assert sum(1 for x in S.video_sends(w) if "V3" in x["ids"]) == 2
 
 
 def test_s1_the_ledger_caps_an_item_the_state_has_forgotten(tmp_path, monkeypatch):

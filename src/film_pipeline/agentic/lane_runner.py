@@ -1281,6 +1281,11 @@ class LaneRunner:
         self._resuming = True
         self.resumed = report
         prior = self._read_prior_state() if self.plan["resume"] else {}
+        if self.plan.get("video_unavailable_hold") and any(   # S6: a resumed round keeps the 403 hold
+                isinstance(v, Mapping) and (v.get("video_unavailable") is True
+                                            or str(v.get("reason") or "").startswith("VIDEO_UNAVAILABLE"))
+                for v in (prior.get("waves") or {}).values()):
+            self.video_unavailable = True
         if self.speed_t:
             # WP G5 (High A, r2-H1): restore BEFORE any step that can save the state (journal take-over, a start-up
             # intake's qc-deferred save, the publish save below): every save of this start-up then carries the previous
