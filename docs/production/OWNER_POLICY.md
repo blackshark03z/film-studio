@@ -91,6 +91,16 @@ The safety rules at the end of this file were NOT removed.
      `gemini-4-neon-xhigh` may write CS stories (StoryIR drafts and patches) through CS's own tools. It writes and
      does not judge: blind review runs on CS's Claude/Codex brain (`cs_run_blind_audit`), and the Owner approves the
      story. It never edits skill packs or code in the main CS checkout.
+6. **Muse accounts may run through a proxy (Owner, 2026-12-02: "gắn thử proxy cho toàn bộ muse studio nhé").** This
+   replaces the earlier "no proxy/VPN" rule for Muse, after Muse video answered 403 `video_not_available` (account
+   country/region). Rules:
+   - The proxy is set per account in the Muse Studio account store (`accounts.json` field `proxy`, outside the repo)
+     and used only by the Muse lane's browser. It is a credential: never print, log, commit or put it in docs,
+     prompts or messages to other sessions.
+   - New Muse accounts are logged in by the Owner (or by agy run by the Owner); the agent does not enter login or
+     verification codes. The agent registers them in the lease pool and the account store.
+   - A CAPTCHA, verification or unusual-activity notice through the proxy: stop, quarantine the account, tell the
+     Owner (same as without a proxy). No rotating proxies or other bot-detection evasion.
 
 ## Delegated to the agent (Tech Lead and film brain sessions, AFP and Muse)
 
