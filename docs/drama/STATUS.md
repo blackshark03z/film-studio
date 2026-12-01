@@ -34,7 +34,8 @@ Updated: 2026-12-02, ship run 1 stopped at video (provider-wide Muse 403, Owner 
 ## Waiting on the Owner
 0. None on the outage: Muse video 403 `video_not_available` is a general provider-side Muse error (Owner confirmed
    2026-12-01). No account action, no proxy/VPN, no resend loop. ship-run waits idle (one hourly single-shot probe at
-   most) and resumes run_id `ship1e` to a master when video is back.
+   most) and resumes run_id `ship1e` to a master when video is back. Probe 2026-12-01 19:06Z (acc_af885766, S002):
+   still 403, text "not available for this account in its country or region" (FAILED_TERMINAL); not resumed.
 1. Re-login of NEEDS_LOGIN accounts (speeds the ship run, not required): acc_1dd1bc12, acc_2d9dce62, acc_55398715,
    acc_993cd6c0, acc_bcad6f3c, acc_c336dd85.
 2. farmer25_s3 master v2 review (`projects/farmer25_s3/MASTER_OUTPUT/final_master_1080p.mp4`, 253.2 s, 65/69 shots).
