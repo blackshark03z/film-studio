@@ -240,13 +240,16 @@ Result (16 `preprod auto` steps, 35 answers, 0 Muse sends): **BLOCKED after 2 di
 
 - Whole run: 492 s (r00: prepare -> director WAIT) + 827 s + 263 s = **1582 s = 8.9 min/fm** (2.97 fm). Excluded: the 3.4 h usage-limit pause and the 1063 s brief stop. Attempts before r01: bible 1, chunk_01 1, chunk_02 1, lens r00 6 x 2 (all 6 rejected on attempt 1).
 - The 4 S1 left (B009 PROP_CUSTODY + PROP_STATE, B037 PROP_CUSTODY, B040 OPENING_STATE_NOT_STILL) were all raised by the r02 review.
-  - B009 and B037: the same lenses also wrote the fix, and it landed in beats.json. The verdict still counts them open because no review runs after the last lens round. This is a loop-structure cost: the final review's own patches are never re-judged.
+  - All 4 are findings whose own patch lost a same-field collision (next bullet). A finding whose patch applied did not stay open: B020 got a continuity opening_state patch and a generability action_summary patch, and both closed.
   - The 2 S2 left: B032 PROP_HOLDER_NO_HANDOVER (code) and B011 HANDS_SMALL_PROP_CLOSEUP (generability; no patch, the agent judged the beat already safe).
-- **New defect: cross-lens overwrite (B040).**
-  - In r02, generability CH02 patched B040 opening_state to remove "fingers flexing" (OPENING_STATE_NOT_STILL). story_flow CH02 patched the same field of the same beat for cash custody, and its text kept "fingers flexing".
-  - The later patch won, so beats.json undoes generability's fix and the finding stays open. Nothing merges or flags two lens patches on one field.
+- **New defect: same-field lens collision (B009, B037, B040), traced in `lens_patch_r02.json`.**
+  - The harvest keeps one patch per (beat, field), in lens order: continuity, then story_flow, then generability. The loser's whole patch is dropped, and its finding stays open.
+  - B009: continuity won opening_state. The story_flow and generability patches, both custody/state fixes on the phone, were dropped. Generability's patch also carried an action_summary, and that was dropped with it.
+  - B037: continuity won. Its text already holds the cash stack, so story_flow's custody finding stays open although beats.json covers it.
+  - B040: story_flow won with a cash custody patch that kept "fingers flexing". Generability's fix for OPENING_STATE_NOT_STILL was dropped, so the defect is still in beats.json.
+  - Nothing merges two patches, flags the collision, or closes a finding the winning text covers.
 - **New defect: the lens gate does not check must_show** (the r01 B022 loss above). `_patch_rejections` checks HARD findings and RED, but a lens patch can drop a must_show item's words. Only the next director task shows the loss (S2 MUST_SHOW_VOICE_ONLY). The same gap exists for the lens hint (open defect 7).
-- B009 phone across rounds: in r00, lens attempt 1 put the phone in Bryce's hand (RED hands on a small object), and attempt 2 took it out. In r02 two lenses put it back ("held low in one hand at his side"), the gate accepted it, and the r02 review raised custody S1 on it. This is a flip between rounds, not a retry loop. The phone is a story prop the source needs.
+- B009 phone across rounds: in r00, lens attempt 1 put the phone in Bryce's hand (RED hands on a small object), and attempt 2 took it out. The r02 review raised custody S1 because the phone was missing from the opening state, and the same review's continuity patch put it back ("held low in one hand at his side"); the gate accepted that patch. This is a flip between rounds, not a retry loop. The phone is a story prop the source needs.
 - B045 (stuck in r01 attempts 1-2) was not traced: attempt 3 cleared it, so it does not change the result.
 
 First pass (to the brief stop at director r01 attempt 2):
@@ -300,5 +303,6 @@ PYTHONPATH=src python -m pytest -q -p no:cacheprovider src/muse_studio/tests/ -k
    `test_auto_default_cap_still_stops_on_no_progress`; the R5 within-round retry tests pin `max_rounds=1`.
 7. Done (lens stability, task text only): the lens task states the patch gate rules up front (see r5u1 stability
    defect). Measure it on the next unattended run: lens r00 attempt-1 rejections (r5u1: 6 of 6).
-8. Open from r5u1 r02: cross-lens overwrite of one beat field (B040), and the lens gate's missing must_show check
-   (B022). The final review's own patches are never re-judged, so the S1 it raises and fixes still count as open.
+8. Open from r5u1 r02: the same-field lens collision (B009, B037, B040). Fix candidates: merge the patches into one
+   task or answer, or flag the collision and give the losing lens a retry. A re-review after the last round would not fix it.
+   Also open: the lens gate's missing must_show check (B022).
