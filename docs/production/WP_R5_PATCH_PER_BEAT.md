@@ -119,7 +119,9 @@ Branch `claude/wp-r5-patch-per-beat-80d186` (merged origin/main, no rebase). Not
   `merge_kept`, `kept_path`, `_per_beat_step` (called from `auto_step` only with the flag), director-task must_show
   section and kept note; lens retry keeps every earlier rejection binding (`lens_reject_hist`, the "Earlier answers
   REJECTED" task section, the "rejected earlier" WAIT line), flag on only.
-- `src/muse_studio/tests/test_r5_patch_per_beat.py`: 59 tests (b5 texts, the three b5 answers, flag off, crash /
+- `src/muse_studio/core/preprod_review.py`: `_PATCH_GATE_RULES` + the SCREEN AXIS block in the patching lens task
+  (flag on; r5u1 lens stability defect).
+- `src/muse_studio/tests/test_r5_patch_per_beat.py`: 65 tests (b5 texts, the three b5 answers, flag off, crash /
   resume, reduction search).
 
 ### Decisions (and why)
@@ -222,18 +224,35 @@ Setup (written before the first answer):
 - Every answer comes from a `preprod-answerer` subagent. Each subagent gets the `subagent prompt:` line that `wait_lines` prints, taken verbatim from the run log, and runs on opus where the task says `[model opus]`. Nobody adds hints or edits an answer.
   - A wave's tasks go out in parallel.
   - Wall time includes the time the answerer agents take.
-- **Cap rule: an answer gets at most 2 attempts.** The code allows more: a director answer gets 3, and per-beat partial accept happens only at the 3rd reject; a lens answer gets 4. When a WAIT asks for attempt 3 of any answer, no attempt 3 is sent. That answer counts as NOT CONVERGED, and the run stops there, because no code path moves on without an answer. A round the run cannot reach counts as not reached.
+- Limits: the code's own, nothing added. A director answer gets `MAX_REJECTS` = 3 attempts, and the 3rd reject is a per-beat partial accept. A lens answer gets 4. `--max-rounds 2` applies, and the no-progress stop still applies.
+- **Correction (coordinator, 2026-12-01): the first pass stopped at director r01 attempt 2 because of a brief error, not a code limit.** The brief set a cap of 2 attempts per answer. That cap belongs to Muse renders (still/take, SHIP_STOP_LINE), not to preprod answers. The run resumed at director r01 attempt 3, on the same bed and the same snapshot, and ran to the final verdict under the code's limits. The 1063 s between the stop and the resume are excluded from wall, like the usage-limit pause.
 
-Result (9 `preprod auto` steps, 20 answers, 0 Muse sends): **stopped at the cap in director r01, r02 not reached.**
+Result (16 `preprod auto` steps, 35 answers, 0 Muse sends): **BLOCKED after 2 director rounds (exit 8), not converged.** Open findings per review: r00 38 -> r01 10 -> r02 6.
 
-| measure | r01 | r02 |
+| measure | r01 (director r01 + review r01) | r02 (director r02 + review r02) |
 |---|---|---|
-| converged | **no**: director attempt 2 rejected (3 errors), attempt 3 not sent (cap rule) | not reached |
-| open S1 / S2 | **16 / 22** (r00 review; no r01 patch was accepted, so nothing closed) | - |
-| must_show lost | **0** of 7 (film-wide cover before and after the lens patches; no director patch applied) | - |
-| preprod wall | **1049 s = 5.9 min/fm** to the stop (2.97 fm planned trim; r00 prepare -> director WAIT 492 s, director r01 557 s; a 3.4 h usage-limit pause excluded) | - |
-| attempts per answer | bible 1, chunk_01 1, chunk_02 1; lens r00: 6 answers x 2 (all 6 rejected on attempt 1, all accepted on attempt 2); director r01: 2, both rejected | - |
-| oscillation | none (no A -> B -> A); **cascade** B040 -> B028 and B045 stuck (below) | - |
+| converged | **no**: director accepted on attempt 3 (0 errors, a full accept, not a partial one); review r01 left 10 open | **no**: director accepted on attempt 1 (17 ops, no waive); review r02 left 6 open; the cap of 2 rounds was reached, so the verdict is BLOCKED |
+| open S1 / S2 after the round's review | **4 / 6** (was 16 / 22 after r00) | **4 / 2** |
+| must_show lost | **1** of 7: generability CH02 lens patch on B022 (HANDS_ON_SMALL_PROPS) rewrote action_summary without the stand's produce; code raised S2 MUST_SHOW_VOICE_ONLY | **0** of 7: director r02 put it back (cover script: 7 items, 0 uncovered) |
+| preprod wall | director 707 s (557 s before the brief stop + 150 s attempt 3) + review 120 s = **827 s = 4.6 min/fm** | director 126 s + review 137 s = **263 s = 1.5 min/fm** |
+| attempts per answer | director 3 (rejected, rejected, accepted); lens 6 x 1 | director 1; lens 5 x 1, generability CH02 x 2 (attempt 1: HARD AXIS_MISMATCH B043) |
+| oscillation | none within an answer (no A -> B -> A); cascade B040 -> B028 in attempts 1-2 (below) | none within an answer; across rounds and lenses, see B009 and B040 below |
+
+- Whole run: 492 s (r00: prepare -> director WAIT) + 827 s + 263 s = **1582 s = 8.9 min/fm** (2.97 fm). Excluded: the 3.4 h usage-limit pause and the 1063 s brief stop. Attempts before r01: bible 1, chunk_01 1, chunk_02 1, lens r00 6 x 2 (all 6 rejected on attempt 1).
+- The 4 S1 left (B009 PROP_CUSTODY + PROP_STATE, B037 PROP_CUSTODY, B040 OPENING_STATE_NOT_STILL) were all raised by the r02 review.
+  - All 4 are findings whose own patch lost a same-field collision (next bullet). A finding whose patch applied did not stay open: B020 got a continuity opening_state patch and a generability action_summary patch, and both closed.
+  - The 2 S2 left: B032 PROP_HOLDER_NO_HANDOVER (code) and B011 HANDS_SMALL_PROP_CLOSEUP (generability; no patch, the agent judged the beat already safe).
+- **New defect: same-field lens collision (B009, B037, B040), traced in `lens_patch_r02.json`.**
+  - The harvest keeps one patch per (beat, field), in lens order: continuity, then story_flow, then generability. The loser's whole patch is dropped, and its finding stays open.
+  - B009: continuity won opening_state. The story_flow and generability patches, both custody/state fixes on the phone, were dropped. Generability's patch also carried an action_summary, and that was dropped with it.
+  - B037: continuity won. Its text already holds the cash stack, so story_flow's custody finding stays open although beats.json covers it.
+  - B040: story_flow won with a cash custody patch that kept "fingers flexing". Generability's fix for OPENING_STATE_NOT_STILL was dropped, so the defect is still in beats.json.
+  - Nothing merges two patches, flags the collision, or closes a finding the winning text covers.
+- **New defect: the lens gate does not check must_show** (the r01 B022 loss above). `_patch_rejections` checks HARD findings and RED, but a lens patch can drop a must_show item's words. Only the next director task shows the loss (S2 MUST_SHOW_VOICE_ONLY). The same gap exists for the lens hint (open defect 7).
+- B009 phone across rounds: in r00, lens attempt 1 put the phone in Bryce's hand (RED hands on a small object), and attempt 2 took it out. The r02 review raised custody S1 because the phone was missing from the opening state, and the same review's continuity patch put it back ("held low in one hand at his side"); the gate accepted that patch. This is a flip between rounds, not a retry loop. The phone is a story prop the source needs.
+- B045 (stuck in r01 attempts 1-2) was not traced: attempt 3 cleared it, so it does not change the result.
+
+First pass (to the brief stop at director r01 attempt 2):
 
 - Director r01 attempt 1 (opus, 39 ops, 451 s): 5 errors, per-beat accept kept 35.
   - B040 PRESENCE_CUT_HIDDEN, a new error.
@@ -249,7 +268,7 @@ Result (9 `preprod auto` steps, 20 answers, 0 Muse sends): **stopped at the cap 
   - 1 HARD PRESENCE_CUT_HIDDEN (B040);
   - 1 HARD AXIS_MISMATCH (B046).
 
-  Every class is a rule the gate enforces, but the lens task does not state it up front. The answerer learns it only from the rejection. Fix (R5 step 2 candidate): state the RED staging rules, the unlisted-character rule and the partner-presence rule in the lens task before the first answer.
+  Every class is a rule the gate enforces, but the lens task does not state it up front. The answerer learns it only from the rejection. Fix (done on this branch, after the run, so r5u1 does not measure it): with the flag on, a patching lens task now states the gate's binding rules before the answer-file line. These are the RED staging families, cast in the opening state, partner presence, and the SCREEN AXIS table (`preprod_review._PATCH_GATE_RULES` + `preprod_axis.axis_block`). The gate is unchanged. Flag off: the task is byte-identical (test `test_lens_task_states_the_patch_gate_rules_up_front`). The r02 generability CH02 reject (AXIS_MISMATCH B043) is another case this text targets.
 - Quality cost of the accepted lens patches: generability CH02 attempt 2 dropped three story actions to pass the RED rules.
   - B031: the tomato toss.
   - B035: the cash slap. It is now already lying on the tomatoes.
@@ -259,7 +278,7 @@ Result (9 `preprod auto` steps, 20 answers, 0 Muse sends): **stopped at the cap 
 - Minor: the director WAIT prints an error twice when two ops cause it (B040 in attempt 1, B028 in attempt 2).
 - Run notes:
   - The usage limit hit during lens attempt 2. Two answers were already written (valid JSON, different from attempt 1) and were kept. The third was re-sent with the same verbatim prompt and still counts as attempt 2.
-  - Per-stage snapshots are in `r5u1_snap/`, labelled epochs in `r5u1_marks.txt`, and step logs in `r5u1_run1..9.log`.
+  - Per-stage snapshots are in `r5u1_snap/`, labelled epochs in `r5u1_marks.txt`, and step logs in `r5u1_run1..16.log`; final snapshot `r5u1_snap/r02_final`.
 
 ### Tests
 
@@ -282,3 +301,8 @@ PYTHONPATH=src python -m pytest -q -p no:cacheprovider src/muse_studio/tests/ -k
 6. Done (coordinator decision 2026-12-01): `preprod_director.MAX_ROUNDS = 2` (was 1), no third round; the
    no-progress stop still ends a run early. Tests: `test_auto_default_cap_is_two_director_rounds`,
    `test_auto_default_cap_still_stops_on_no_progress`; the R5 within-round retry tests pin `max_rounds=1`.
+7. Done (lens stability, task text only): the lens task states the patch gate rules up front (see r5u1 stability
+   defect). Measure it on the next unattended run: lens r00 attempt-1 rejections (r5u1: 6 of 6).
+8. Open from r5u1 r02: the same-field lens collision (B009, B037, B040). Fix candidates: merge the patches into one
+   task or answer, or flag the collision and give the losing lens a retry. A re-review after the last round would not fix it.
+   Also open: the lens gate's missing must_show check (B022).

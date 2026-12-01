@@ -620,3 +620,34 @@ def test_director_rejections_stay_in_their_round(tmp_path, no_fact_audit, flag):
     st = _load(P, "preprod/director/auto_state.json")
     assert set(st["rejects"]) == {"director_patch_r01.json"} and st["rejects"]["director_patch_r01.json"] == 2
     assert set(st.get("director_reject_hist") or {}) <= {"director_patch_r01.json"}
+
+
+@pytest.mark.parametrize("s1", [False, True])
+def test_lens_task_states_the_patch_gate_rules_up_front(tmp_path, s1):
+    """r5u1: all 6 lens r00 answers were rejected on attempt 1 for gate rules the task never stated. Flag on: every
+    patching lens task carries the gate rules (RED staging, opening-state cast, partner presence, screen axis) and the
+    bible's SCREEN AXIS table before the answer file line; report-only story_flow (S1 off) gets none. Flag off: the
+    tasks are byte-identical to today's."""
+    P, _, _ = _finished(tmp_path)
+    bp = P / "story_bible.json"
+    bible = _load(P, "story_bible.json")
+    rules = bible.setdefault("world_rules", {})
+    rules[rv.S1_FLAG] = s1   # the fixture bible may carry it on
+    bp.write_text(json.dumps(bible), encoding="utf-8")
+    off = {Path(t["task"]).name: Path(t["task"]).read_text(encoding="utf-8") for t in rv.review_prepare(P)["plan"]}
+    assert not any("Patch gate (binding)" in v for v in off.values())
+    rules[FLAG] = True
+    bp.write_text(json.dumps(bible), encoding="utf-8")
+    on = {Path(t["task"]).name: Path(t["task"]).read_text(encoding="utf-8") for t in rv.review_prepare(P)["plan"]}
+    assert set(on) == set(off)
+    for name, text in on.items():
+        patching = s1 or "story_flow" not in name
+        assert ("Patch gate (binding)" in text) is patching, name
+        if not patching:
+            assert text == off[name]
+            continue
+        for words in ("RED staging", "Cast in the opening state", "Partner presence", "SCREEN AXIS"):
+            assert words in text, (name, words)
+        assert text.index("Patch gate (binding)") < text.index("Answer file (write only this)")
+        start, end = text.index("- Patch gate (binding)"), text.index("\nAnswer file (write only this)")
+        assert text[:start] + text[end:] == off[name]   # the block is the only change
