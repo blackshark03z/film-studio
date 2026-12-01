@@ -87,6 +87,10 @@ The safety rules at the end of this file were NOT removed.
      `--sandbox`, a `--settings` allow-list of read-only commands, and a copied context folder of docs only. It never
      sees film media, takes, stills, preprod answers or story drafts, and never judges them. The prompt carries no
      Owner identifiers. Its output is advice: Opus decides, and every agy number without a source is labelled as such.
+   - Content Studio story worker (Owner, 2026-12-02: "Worker dùng neon nhé, effort bạn tự chọn"): agy
+     `gemini-4-neon-xhigh` may write CS stories (StoryIR drafts and patches) through CS's own tools. It writes and
+     does not judge: blind review runs on CS's Claude/Codex brain (`cs_run_blind_audit`), and the Owner approves the
+     story. It never edits skill packs or code in the main CS checkout.
 
 ## Delegated to the agent (Tech Lead and film brain sessions, AFP and Muse)
 
