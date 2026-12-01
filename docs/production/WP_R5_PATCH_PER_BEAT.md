@@ -473,6 +473,63 @@ Wall time. It counts from the prepare start to the BLOCKED verdict, answerer age
      rejected before the merge runs, which can reach MAX_REJECTS and then director EXIT_REJECTED. Fix only if a run
      hits it (r5u3: see below).
 
+### Unattended run r5u3 (flag ON, tip `84f78580`)
+
+Setup: the same as r5u2, with these differences.
+- Bed `D:/film-work/wp_p_arms/r5u3` is a new copy of the same farmer window (cues 38-67, 2 chapters, 47 shots,
+  flags `arm_flags["b"]` + `preprod_patch_per_beat_v1: true`); snapshot `D:/film-work/_rt/r5u-84f78580/src` (Step 9,
+  without the Step 10 M8 follow-up).
+- Driver race fixed: `r5u3_next.sh` steps only when every answer file exists and the newest one has been unchanged
+  for >= 60 s.
+- `--max-rounds 2`, code limits only, 0 Muse sends, answers from `preprod-answerer` on the verbatim prompts (opus
+  where the task says so); nobody edits an answer or adds a hint.
+
+Result (20 `preprod auto` steps, 0 Muse sends): **WARN after 2 director rounds (exit 7): open S1 0, S2 1, waived 2,
+Owner questions 0.** Open findings per review: r00 31 -> r01 7 -> r02 1. r5u2 ended BLOCKED (S1 1).
+
+| measure | r00 | r01 | r02 |
+|---|---|---|---|
+| lens first-attempt rejects | 1 / 6 (continuity CH02, B043) | 2 / 6 (continuity CH02: empty `characters_present`; generability CH02: `MUST_SHOW_DROPPED` B043) | 0 / 6 |
+| lens attempts beyond the first | 2 (continuity CH02; attempt 3 set B043 to `patch: null`) | 2 (1 each, both passed) | 0 |
+| same-field collisions = merges | 4: B007, B021, B032, B034 | 2: B009, B021 | 1: B040 |
+| merge rejects | 0 | 0 | 0 |
+| merge members left open on purpose | B007 F1, B034 F2 | B021 F3 | 0 |
+| open S1 / S2 after the review | 12 / 19 | 2 / 5 | **0 / 1** |
+| must_show lost (of 7) | 0 | 0 | 0 |
+| director attempts | - | 2 (rejected 5 errors, accepted) | 2 (rejected 1 error, accepted) |
+| director PRESENCE_CUT_HIDDEN error lines | - | 3 of 5 | 0 of 1 |
+
+- Director cascade (item 1): PRESENCE_CUT_HIDDEN error lines fell from 11 of 15 (r5u2) to 3 of 6, and director
+  attempts from 3 + 3 to 2 + 2, with no partial accept. The 3 lines are one cascade: B043's two-shot against the Andre
+  singles B037 / B038 (same scene; B039-B042 sit between them in the neighbour table). Attempt 2 (3 ops) closed it.
+- The same B043 cascade cost the r00 continuity lens 2 retries: the lens task has the gate rules up front but no
+  neighbour table. A lens neighbour table is the next candidate, task text only.
+- `MUST_SHOW_DROPPED` fired for the first time in a real run (r01 generability B043) and the retry kept the item.
+- Cast-narrowing check (verifier request): no merge value in r5u3 sets `characters_present` (all 7 merge answers write
+  `action_summary` or `opening_state` only), and no beat's cast shrank across any merge step (beats.json diffed before
+  and after each merge). No "fixed" row is suspect, so no re-run.
+- The Medium items did not occur: S1 was on (H6 ran), and no serial lens-gate reject reached `MAX_REJECTS`.
+- New gap seen: a lens patch with `characters_present: []` (a shot with nobody in frame) is rejected as "must be bible
+  character ids". The lens dropped the field; B021 still lists Bryce. Not fixed (no S1 left from it).
+- The S2 left: `TWO_PEOPLE_TOUCHING B041` (the shove is must_show). Waived by the director r02: `CROWD_OVER_THREE`
+  B002 and B005 (six students is a source fact and must_show[0]).
+
+Wall time from the prepare start to the verdict, answerers included. Film minutes 3.04 fm (sum of shot
+`target_trim_duration_s`, 47 shots; r5u2 used 2.91).
+
+| segment | wall | min/fm |
+|---|---|---|
+| r00: prepare -> director WAIT (bible, chunk, 6 lenses + 2 retries, 4 merges) | 920 s | 5.0 |
+| r01: director 763 s (attempt 1 alone 557 s) + review, 2 lens retries, merges 385 s | 1148 s | 6.3 |
+| r02: director 331 s + review and merge 260 s | 591 s | 3.2 |
+| **whole run** | **2659 s = 44.3 min** | **14.6** (r5u2: 8.8) |
+
+- The wall is not comparable to r5u2. The 60 s settle rule runs before each of the 17 steps after the first lens
+  WAIT, so up to about 17 min of the 44 min is driver wait, not pipeline or answerer time. Without it the run is about
+  27 min, near 9 min/fm. The r00 lens retries (about 3 min) are the other difference.
+- Snapshots `r5u3_snap/` (beats before and after each merge, final), marks `r5u3_marks.txt`, step logs
+  `r5u3_run1..20.log`.
+
 ### Tests
 
 ```
@@ -488,7 +545,7 @@ PYTHONPATH=src python -m pytest -q -p no:cacheprovider src/muse_studio/tests/ -k
 3. Convergence is still not one round: the S1 left come from the r01 review (new findings on the patched beats).
    R5 step 2 should let the director round fix the r01 review's findings, or run the review before the director
    accepts (judge the patched beats in the same round).
-4. Before the flag goes on: defect 8 (insert keyframe reuse), defect 4 (restage re-rank).
+4. Before the flag goes on: defect 4 (restage re-rank; r5u3 did not hit it). Defect 8 is closed (Step 9).
 5. Done in `dfe66f22`: the flag-on director retry lost its earlier rejections too; it now keeps every earlier
    rejection binding (r5u1 attempt 2 brought none back).
 6. Done (coordinator decision 2026-12-01): `preprod_director.MAX_ROUNDS = 2` (was 1), no third round; the
@@ -500,7 +557,9 @@ PYTHONPATH=src python -m pytest -q -p no:cacheprovider src/muse_studio/tests/ -k
    checks must_show (`MUST_SHOW_DROPPED`). r5u2: 7 collisions, all merged on attempt 1, 0 lens findings left open by
    a collision, 0 must_show lost, lens first-attempt rejects 0 / 6 in each review. The flag stays default OFF: Codex
    r2 found 6 High; they are fixed and tested, but no Codex round checked the fixes (cap of 2 reached).
-9. Open: the director's PRESENCE_CUT_HIDDEN neighbour cascade is now the main cost. In r5u2 it appeared in all 5
+9. Mostly done (Step 9, r5u3): the director cascade fell to 3 of 6 error lines, 2 + 2 attempts, final WARN with
+   S1 0. Left: the lens task has no neighbour table (r00 continuity lens 2 retries on the same cascade); the empty
+   `characters_present` lens patch is rejected. History: the director's PRESENCE_CUT_HIDDEN neighbour cascade was the main cost. In r5u2 it appeared in all 5
    rejected director attempts, as 11 of 15 printed error lines, and r02's director took 687 s. The r5u2 S1 left (LOOK_TOKEN_DRIFT on the B009 phone-photo insert) belongs to the
    insert-shot work (defect 8).
 10. Open, minor: M7 (`code_only` rebuilds lens rows from the original patches) and the rest of H2 (Step 8 known limits).
