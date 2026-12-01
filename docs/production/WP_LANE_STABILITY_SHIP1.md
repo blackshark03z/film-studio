@@ -218,9 +218,14 @@ Each new test was run against the code without its fix and failed there.
   tests/test_s1_autopilot.py tests/test_ap1_autopilot_fixes.py tests/test_so5_takes_policy.py tests/test_lane_runner.py`
   -> 577 passed.
 - Full lane/autopilot/broker regression (32 files + bootstrap + stale-close + onboard, deselect
-  `test_gate_sync::test_deliver_syncs_film_json_gates_and_reuses_archive`): see the coordinator report for the last
-  count; known failures at base: 2 in `test_m3_import_boundary`; `test_so3_identity_verdict::test_gate_version_...`
-  failed once inside the full run and passes alone (69 passed), order-dependent, not touched by this WP.
+  `test_gate_sync::test_deliver_syncs_film_json_gates_and_reuses_archive`), run at 90cf985e+: 3 failed, 1466 passed,
+  1 skipped in 472 s. Failures: the 2 known `test_m3_import_boundary` failures (base), and
+  `test_so3_identity_verdict::test_gate_version_carries_the_suffix_and_a_ref_set_hash_only_when_on`, a timing flake:
+  the same 3-file run (`test_lane_stability_ship1 test_lane_bootstrap test_so3_identity_verdict`) failed once
+  (1 failed, 123 passed) and passed the next time (124 passed); each file alone with so3 passes (112 / 81 passed).
+  Cause: `face_identity._sha256` (src/studio_face/face_identity.py:1023/:1036) caches by (path, mtime_ns, size); the
+  test rewrites `b"one"` -> `b"two"` (same size) and gets the stale hash when mtime does not move. This WP touches
+  neither file (`git diff 74995bf8 HEAD -- src/studio_face tests/test_so3_identity_verdict.py` is empty).
 
 ### Next step
 Turn `lane_stability_v1` on for one fresh film only: `afp-film lane bootstrap <muse_film> --from-spec <template>
