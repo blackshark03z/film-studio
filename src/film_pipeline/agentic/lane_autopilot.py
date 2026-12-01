@@ -685,6 +685,13 @@ class Ctx:
         # takes get one read-only Codex verdict each; this process (the lock holder) re-checks and applies a PASS
         self.judge_on = (isinstance(_rules, Mapping) and _rules.get("inrun_judge_v1") is True
                          and _rules.get("inrun_handoff_v1") is True)
+        # WP LANE_STABILITY_SHIP1 (world_rules.lane_stability_v1; OFF = nothing changes): S6 per-kind breaker (a video
+        # outage never stops stills), a 403 video_not_available is refunded and never resent, one video probe a process
+        self.ls_on = isinstance(_rules, Mapping) and _rules.get("lane_stability_v1") is True
+        self._vprobed = False      # S6: this process picked its one video probe
+        self._vprobe_now = False   # S6: the next build is that probe (one shot, one take, no variant, no spare)
+        if self.ls_on:
+            self.base["video_unavailable_hold"] = True   # S6: the runner drops its pending video on that 403
         self._late_checked: Set[str] = set()   # held keys looked at by a check that began past held_max_wait_s
         self._audited = False   # a full qc-audit ran in this process (WAVE_SCHEDULER_V1: one even on a stop)
         if self.ws_on:
@@ -1099,10 +1106,33 @@ class Ctx:
     def _held_ids(self) -> Set[str]:
         return {str(h.get("sid") or k) for k, h in self.st["held"].items()}
 
-    def _breaker(self, row: Mapping[str, Any]) -> None:
+    def _vbreaker(self) -> Dict[str, Any]:
+        """S6 (lane_stability_v1): the video breaker (``st["breaker"]`` is then the stills one)."""
+        return self.st.setdefault("vbreaker", {"dead": 0, "open": False, "probes": 0, "next_probe_at": 0,
+                                               "opened_at": 0, "cls": "", "attn": False})
+
+    def _vb_open(self, cls: str, wait_s: float) -> None:
+        """S6: open (or keep open) the video breaker; no video send before ``next_probe_at``."""
+        b, now = self._vbreaker(), self.now()
+        if not b["open"]:
+            b.update(open=True, opened_at=now, attn=False)
+            self.attention("OUTAGE_VIDEO", [], f"video breaker open ({cls}); stills go on, one video probe after "
+                                               f"{int(wait_s)} s")
+        b["cls"], b["next_probe_at"] = cls, now + wait_s
+
+    def _video_unavailable(self, row: Mapping[str, Any]) -> bool:
+        """S6: Muse refused video for the region / account (403 video_not_available): the runner marked the row, or a
+        failed receipt of its job says so."""
+        if row.get("video_unavailable") or str(row.get("reason") or "").startswith("VIDEO_UNAVAILABLE"):
+            return True
+        jd = str(row.get("job_dir") or "")
+        return bool(jd) and any(LR.VIDEO_UNAVAILABLE_TEXT in t
+                                for _s, t in LR.LaneRunner._failed_texts(str(self.muse / "jobs" / jd)))
+
+    def _breaker(self, row: Mapping[str, Any], kind: str = "stills") -> None:
         if not row.get("job_dir"):
             return
-        b = self.st["breaker"]
+        b = self._vbreaker() if self.ls_on and kind == "video" else self.st["breaker"]
         children = [c for c in (row.get("children") or []) if isinstance(c, (list, tuple)) and len(c) > 1]
         if row.get("lane_refused") == LANE_REFUSED:
             return   # WP S (i): a batch the lane refused before any send says nothing about Muse being up or down
@@ -1114,6 +1144,13 @@ class Ctx:
         b["dead"] += 1
         if was_open:
             b["probes"] += 1
+        if b is self.st.get("vbreaker"):   # S6: no video until the next probe time; a failed probe backs off
+            if was_open:
+                b["next_probe_at"] = self.now() + min(self.cfg["probe_interval_s"] * 2 ** b["probes"],
+                                                      self.cfg["probe_interval_max_s"])
+            elif b["dead"] >= self.cfg["breaker_n"]:
+                self._vb_open("NO_VIDEO", self.cfg["probe_interval_s"])
+            return
         if b["dead"] >= self.cfg["breaker_n"] and not was_open:
             b.update(open=True, opened_at=self.now(), attn=False)
 
@@ -1401,7 +1438,11 @@ class Ctx:
         if jd:
             self.st["jobs"][jd] = {"wave": wid, "slots": ids}
             if not held:
-                self._breaker(row)
+                self._breaker(row, "video")
+        # S6 (lane_stability_v1): a 403 video_not_available is a provider block, not a render: refund, no resend loop
+        vu = self.ls_on and self._video_unavailable(row_in)
+        if vu:
+            self._vb_open("VIDEO_UNAVAILABLE", self.cfg["probe_interval_max_s"])
         report = _read_json(self.muse / "qc_audit_report.json", {}) if jd or gone else {}
         rows = {sid: self._spare_take1_row(sid) for sid in gone if not (so5 and self.video[sid]["pending"])}
         for sid in all_ids:
@@ -1428,6 +1469,9 @@ class Ctx:
                 self.set_status("video", sid, "FLAGGED", "DONE_WITHOUT_JOB_EVIDENCE")
             elif not it["sent_any"]:
                 self._unsent("video", sid, row, row.get("wave_ids", ids) if sid in rows else ids)
+            elif not it["reg_any"] and vu and not no_ev:
+                _refund(it)   # S6: nothing was rendered; the shot waits for the video breaker's probe
+                it["reason"] = "VIDEO_UNAVAILABLE: 403 video_not_available, refunded"
             elif not it["reg_any"]:
                 if no_ev:
                     self.set_status("video", sid, "FLAGGED", "DONE_WITHOUT_JOB_EVIDENCE")
@@ -1632,11 +1676,30 @@ class Ctx:
                 # every candidate was flagged: a chained successor it held back may be free now. Bounded: each repeat
                 # follows at least one more FLAGGED shot
                 return self.pick(single, both)
+        if self.ls_on and v and (single or both or not s):   # only when the video is what goes out
+            v = self._vbreaker_pick(v)
         if single:
             return ([], v[:1]) if v else (s[:1], [])
         if both:
             return s, v
         return (s, []) if s else ([], v)
+
+    def _vbreaker_pick(self, v: List[str]) -> List[str]:
+        """S6: while the video breaker is open no video goes out, except one probe a process after ``next_probe_at``."""
+        b = self.st.get("vbreaker")
+        if not b or not b["open"]:
+            return v
+        if self._vprobed or self.now() < b["next_probe_at"]:
+            return []
+        self._vprobed = self._vprobe_now = True
+        return v[:1]
+
+    def _video_outage_left(self) -> List[str]:
+        """S6: video shots that only the open video breaker keeps from going out."""
+        b = self.st.get("vbreaker")
+        if not (self.ls_on and b and b["open"]):
+            return []
+        return [x for x, it in self.video.items() if it["status"] == "PENDING" and not it["pending"]]
 
     # -- WP SO2 in-run judge (world_rules.inrun_judge_v1 + inrun_handoff_v1; OFF = none of this runs) --
     def _judge_candidate(self, ident: str, rows: Sequence[Mapping[str, Any]]) -> None:
@@ -2312,8 +2375,11 @@ class Ctx:
             keep = (stills + videos)[:left]
             stills, videos = [i for i in stills if i in keep], [i for i in videos if i in keep]
             n = len(keep)
+        vprobe, self._vprobe_now = self._vprobe_now and bool(videos), False
+        if vprobe:   # S6: the video breaker's probe is one shot, one take, in every configuration
+            variants = []
         takes: Dict[str, int] = {}   # WP SO5: shot -> takes this build (empty = flag OFF)
-        if self.takes_on and videos and not probe:   # WP SO5: the breaker / quota canary build is one take
+        if self.takes_on and videos and not probe and not vprobe:   # WP SO5: the breaker / quota canary build is one take
             takes = self._takes_for(videos, min(cfg["variant_daily_cap"] - self._variants_today(attempts), left - n))
             variants = [x for x in videos if takes[x] > 1]
         extra = sum(takes.values()) - len(takes) if takes else len(variants)   # sends beyond one per id
@@ -2485,6 +2551,8 @@ class Ctx:
         st, cfg = self.st, self.cfg
         if extra <= 0 or st["stop"] or st["breaker"]["open"] or st["quota"]["probe"] or self._disk_low():
             return []
+        if self.ls_on and (st.get("vbreaker") or {}).get("open"):
+            return []   # S6: no spare take while video is out (a probe is one take)
         attempts, why = self._ledger_attempts()
         if why:
             return []
@@ -3461,6 +3529,12 @@ class Ctx:
                     continue
                 if self.final_audit():
                     continue
+                left = self._video_outage_left()
+                if left:   # S6: stills are done; video waits for the provider, never a resend loop in this process
+                    b = st["vbreaker"]
+                    self.stop("STOP_OUTAGE_VIDEO", f"video breaker open ({b['cls']}): {len(left)} shot(s) wait; "
+                              f"one probe on a resume after {int(b['next_probe_at'])}", left)
+                    return
                 if self.judge_on:
                     self._judge_takes()   # WP SO2: FLAGGED / INCONCLUSIVE takes, after the one full audit
                 return
