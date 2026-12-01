@@ -1266,7 +1266,7 @@ _FEEDBACK_MARK = "## Gate feedback: answer rejected, every error listed (answer 
 def _patch_rejections(data: Dict[str, Any], lens: str, beats: List[Dict[str, Any]], idx: Dict[str, int],
                       work: Dict[str, Dict[str, Any]], bible: Dict[str, Any], applied: set, patching: Sequence[str],
                       waivers: Optional[Dict[str, str]], audio_mode: str = "native_drama",
-                      cinematic_cutaways: bool = False) -> List[str]:
+                      cinematic_cutaways: bool = False, merged: Optional[set] = None) -> List[str]:
     """D31: run the deterministic beat checks (axis, opening_state cast, location, staging ...) on the beat as the patch
     would leave it, before the patch is ever applied. A patch that adds a HARD finding the beat did not have is
     rejected; `work` carries the patches accepted so far, so two patches on one beat are judged together.
@@ -1275,6 +1275,8 @@ def _patch_rejections(data: Dict[str, Any], lens: str, beats: List[Dict[str, Any
     out: List[str] = []
     if lens not in patching:
         return out
+    # R5 (r5u1 r01 B022): flag on, a patch that leaves a covered must_show item uncovered film-wide is rejected
+    ms_check = P.patch_per_beat_enabled(bible) and bool(bible.get("must_show"))
     now: Optional[Tuple[Dict[str, set], Dict[Tuple[str, str, str], str], Optional[str]]] = None   # accepted so far
     for i, f in enumerate(data.get("findings") or []):
         if not f.get("patch"):
@@ -1283,6 +1285,10 @@ def _patch_rejections(data: Dict[str, Any], lens: str, beats: List[Dict[str, Any
             continue   # a waived finding's patch is never applied
         if _patch_key(lens, f) in applied:
             continue   # applied by an earlier review: the gate never writes it again
+        if merged is not None and "refused:" + _patch_key(lens, f) in applied:
+            continue   # R5 (Codex r2 H3): a refused patch is never written, so the film is not judged with it
+        if merged and _patch_key(lens, f) in merged:
+            continue   # R5: resolved by a same-field merge this round; the beat carries the merged value
         bid = f["beat_id"]
         cur = work.get(bid, beats[idx[bid]])
         values = {k: _patch_value(k, v) for k, v in f["patch"].items()}
@@ -1295,6 +1301,7 @@ def _patch_rejections(data: Dict[str, Any], lens: str, beats: List[Dict[str, Any
         then = _film_hard([new if b["beat_id"] == bid else b for b in base], bible, audio_mode, cinematic_cutaways)
         added = _added_hard(now, then, bid)
         red = _patch_red(new, values, bible)
+        lost = _must_show_dropped(base, new, bid, bible) if ms_check and not added and not red else []
         if added:
             out.append(f"findings[{i}]: {_PATCH_REJECTED}: it would add HARD " + "; ".join(added)
                        + ". Give a patch that keeps the bible (axis_gaze, characters_present, location) and the "
@@ -1303,10 +1310,25 @@ def _patch_rejections(data: Dict[str, Any], lens: str, beats: List[Dict[str, Any
             out.append(f"findings[{i}]: {_PATCH_REJECTED}: it would leave {bid} RED: {'; '.join(red)}. Code never "
                        "restages a beat a patch wrote, so rewrite that field without it (the hands and the prop out "
                        "of view, no readable text, no moving small object), or patch null")
+        elif lost:
+            out.append(f"findings[{i}]: {_PATCH_REJECTED}: {MUST_SHOW_DROPPED} on {bid}: " + "; ".join(lost)
+                       + ". Keep the item's words in a picture field (action_summary or opening_state), or patch null")
         else:
             work[bid] = new
             now = then   # the accepted patch is part of the film the next patch is judged on
     return out
+
+
+MUST_SHOW_DROPPED = "MUST_SHOW_DROPPED"
+
+
+def _must_show_dropped(base: List[Dict[str, Any]], new: Dict[str, Any], bid: str, bible: Dict[str, Any]) -> List[str]:
+    """R5: the must_show items the film covered before this beat change and no beat covers after it (the director
+    gate's per-item check, preprod_director must_show [i] ... was covered by)."""
+    c0 = _must_show_cover(base, bible)
+    c1 = _must_show_cover([new if b["beat_id"] == bid else b for b in base], bible)
+    return [f"must_show [{k}] {a['what'][:120]!r} was covered by {', '.join(c[0] for c in a['covers'])} and no beat "
+            "covers it after this patch" for k, (a, b) in enumerate(zip(c0, c1)) if a["covers"] and not b["covers"]]
 
 
 def _film_hard(beats: List[Dict[str, Any]], bible: Dict[str, Any], audio_mode: str, cinematic_cutaways: bool
@@ -1370,6 +1392,7 @@ def validate_review_answers(project_dir: Path, beats: List[Dict[str, Any]], bibl
     patching = LENSES if s1 else PATCHING_LENSES
     waivers = _load_waivers(project_dir)[0] if s1 else None
     applied = _load_applied(project_dir)
+    merged = _merged_keys(project_dir, beats) if P.patch_per_beat_enabled(bible) else None   # R5
     missing: List[str] = []
     rejected: Dict[str, List[str]] = {}
     ok: List[Dict[str, Any]] = []
@@ -1419,7 +1442,7 @@ def validate_review_answers(project_dir: Path, beats: List[Dict[str, Any]], bibl
                     f.update({"class": "COVERAGE_ELSEWHERE", "severity": "WARN", "patch": None,
                               "finding": f"{why} (the lens saw one chapter): {str(f['finding']).strip()[:160]}"})
             errs.extend(_patch_rejections(data, t["lens"], beats, idx, work, bible, applied, patching, waivers,
-                                          audio_mode, cinematic_cutaways))
+                                          audio_mode, cinematic_cutaways, merged))
         # WP P round 4: the retry task lists every error of the answer (schema errors too), never only the first six
         _task_feedback(t.get("task"), errs)
         if errs:
@@ -1428,7 +1451,10 @@ def validate_review_answers(project_dir: Path, beats: List[Dict[str, Any]], bibl
             work.update(snap)   # a rejected answer's patches are not applied: the next answer is judged without them
         else:
             ok.append(data)
-    return {"ok": ok, "missing": missing, "rejected": rejected}
+    out = {"ok": ok, "missing": missing, "rejected": rejected}
+    if merged is not None:
+        out["work"] = work   # R5: the film the gate accepted, the reference of the same-field merge gate
+    return out
 
 
 APPLIED_FILE = "applied_patches.json"
@@ -1555,6 +1581,362 @@ def _reopen_restaged(rows: List[Dict[str, Any]], by_id: Dict[str, Dict[str, Any]
         r.pop("no_change", None)
         r.update(status="open" if r["severity"] == "HARD" else "noted", note=_CLASH_NOTE)
     return bool(lost)
+
+
+# ------------------------------------------------------------------------------------------------ R5 same-field merge
+# r5u1 (2026-12-01): all 4 open S1 came from two lenses patching the same field of one beat. S1 on, the first patch won
+# and the other stayed open; S1 off, the later one overwrote the first and both read fixed. With
+# world_rules.preprod_patch_per_beat_v1 on, every such beat gets one merge task: the model writes one value per collided
+# field and lists the findings that value fixes; the value goes through the same patch gate; a finding closes only when
+# the gate passes the merge and the answer lists it. Flag off: none of this runs.
+MERGE_STATE = "merge_state.json"
+MERGE_MAX_REJECTS = 3   # = preprod_director.MAX_REJECTS; at the cap the first patch that passes the gate is applied
+_MERGE_ANSWER = "review_merge_{bid}_{digest}.json"   # answers/review_*.json: preprod_director archives it per round
+
+
+def _merge_todo(answers: List[Dict[str, Any]], s1: bool) -> List[Tuple[str, Dict[str, Any]]]:
+    """= the order _apply_patches walks the findings in (S1: blocking classes first)."""
+    todo = [(ans["lens"], f) for ans in answers for f in ans.get("findings") or []]
+    if s1:
+        todo.sort(key=lambda t: not is_s1_class(t[1]["class"]))
+    return todo
+
+
+def _merge_eligible(lens: str, f: Dict[str, Any], patching: Sequence[str], waivers: Optional[Dict[str, str]],
+                    applied: set) -> bool:
+    """A patch this review would write: a patching lens, not waived, not applied or refused by an earlier review."""
+    if not isinstance(f.get("patch"), dict) or not f["patch"] or lens not in patching:
+        return False
+    if waivers is not None and _s1_judge(_lens_row(lens, f), waivers):
+        return False
+    key = _patch_key(lens, f)
+    return key not in applied and "refused:" + key not in applied
+
+
+def _merge_groups(answers: List[Dict[str, Any]], beats: List[Dict[str, Any]], waivers: Optional[Dict[str, str]],
+                  applied: set) -> List[Dict[str, Any]]:
+    """Beats where two eligible patches set one field to different values: {beat_id, fields, members [(label, lens,
+    finding)]}, members in apply order, beats in film order. Every eligible patch that writes a collided field joins."""
+    s1 = waivers is not None
+    patching = LENSES if s1 else PATCHING_LENSES
+    todo = [(lens, f) for lens, f in _merge_todo(answers, s1) if _merge_eligible(lens, f, patching, waivers, applied)]
+    vals: Dict[Tuple[str, str], List[str]] = {}
+    for _, f in todo:
+        for k, v in f["patch"].items():
+            vals.setdefault((f["beat_id"], k), []).append(json.dumps(_patch_value(k, v), ensure_ascii=False))
+    hit: Dict[str, set] = {}
+    for (bid, k), vs in vals.items():
+        if len(set(vs)) > 1:
+            hit.setdefault(bid, set()).add(k)
+    out: List[Dict[str, Any]] = []
+    for b in beats:
+        fields = hit.get(b["beat_id"])
+        if not fields:
+            continue
+        members = [(lens, f) for lens, f in todo if f["beat_id"] == b["beat_id"] and set(f["patch"]) & fields]
+        out.append({"beat_id": b["beat_id"], "fields": sorted(fields),
+                    "members": [(f"F{i}", lens, f) for i, (lens, f) in enumerate(members, 1)]})
+    return out
+
+
+_MERGE_SHOW = ("framing", "characters_present", "location", "action_summary", "opening_state", "speaker", "narration")
+
+
+def _merge_task_body(g: Dict[str, Any], beats: List[Dict[str, Any]], bible: Dict[str, Any]) -> str:
+    bid, fields = g["beat_id"], g["fields"]
+    i = next(n for n, b in enumerate(beats) if b["beat_id"] == bid)
+    beat = beats[i]
+    lines = [f"# Same-field merge: beat {bid}, field(s) {', '.join(fields)}", "",
+             "Two or more review findings patch the same field of this beat with different values, and a beat field "
+             "holds one value. Write ONE value for each field below that fixes as many of the findings as it can, and "
+             "list exactly the findings your value fixes. A finding you do not list stays open: it is never closed by "
+             "a value it did not ask for. Do not list a finding your value does not fix.", "",
+             f"## Beat {bid} now"]
+    lines += [f"- {k}: {json.dumps(beat.get(k), ensure_ascii=False)}" for k in _MERGE_SHOW if beat.get(k) is not None]
+    near = [b for b in beats[max(0, i - 2):i + 3] if b["beat_id"] != bid and b.get("chapter_id") == beat.get("chapter_id")]
+    if near:
+        lines += ["", "## Neighbours (2 each side, same chapter)"]
+        lines += [f"- {b['beat_id']}: {b.get('framing')}; cast {b.get('characters_present')}; "
+                  f"action {json.dumps(b.get('action_summary'), ensure_ascii=False)}" for b in near]
+    lines += ["", "## Findings and their patches"]
+    for label, lens, f in g["members"]:
+        lines.append(f"- {label}: {lens} {str(f['class']).strip().upper()} ({f['severity']}) on {bid}: "
+                     f"{str(f['finding']).strip()}")
+        lines.append(f"  patch: {json.dumps({k: _patch_value(k, v) for k, v in f['patch'].items()}, ensure_ascii=False)}")
+    items = [c for c in (_must_show_cover(beats, bible) if bible.get("must_show") else [])
+             if any(x[0] == bid for x in c["covers"])]
+    if items:
+        lines += ["", "## must_show items this beat shows (keep their words in the picture fields)"]
+        lines += [f"- {c['what']}" for c in items]
+    lines += ["", "## Rules",
+              f"- values: exactly the field(s) {', '.join(fields)}, each a non-empty string (characters_present: a list "
+              "of bible character ids; framing: one of the listed framings). It must change the beat: a value equal "
+              "to the beat as it is now fixes nothing.",
+              "- fixes: the labels (F1, F2 ...) of the findings your values fix; at least one. The other fields of a "
+              "listed finding's patch are written with it; an unlisted finding's patch is not written at all.",
+              _PATCH_GATE_RULES.rstrip("\n"), axis_block(bible), "",
+              "## Answer (JSON only)",
+              json.dumps({"beat_id": bid, "values": {k: "..." for k in fields}, "fixes": ["F1", "F2"]}), ""]
+    return "\n".join(lines)
+
+
+def _merge_answer_errors(data: Any, g: Dict[str, Any], beat: Dict[str, Any], char_ids: set) -> List[str]:
+    """Schema of a merge answer (the per-field checks of a lens patch, with a type guard)."""
+    if not isinstance(data, dict) or data.get("beat_id") != g["beat_id"]:
+        return [f"the answer must be an object with beat_id {g['beat_id']}"]
+    errs: List[str] = []
+    values, fixes = data.get("values"), data.get("fixes")
+    if not isinstance(values, dict) or sorted(values) != g["fields"]:
+        errs.append(f"values must set exactly {', '.join(g['fields'])}")
+    else:
+        for k, v in values.items():
+            if k == "characters_present":
+                if not (isinstance(v, list) and v and all(isinstance(x, str) and x in char_ids for x in v)):
+                    errs.append("values: characters_present must be bible character ids")
+            elif k == "framing":
+                if not (isinstance(v, str) and v.strip().lower() in P._FRAMING_BY_KEY):
+                    errs.append("values: framing must be one of the listed framings")
+            elif not (isinstance(v, str) and v.strip()):
+                errs.append(f"values: {k} must be a non-empty string")
+    labels = [m[0] for m in g["members"]]
+    if not (isinstance(fixes, list) and fixes and all(isinstance(x, str) and x in labels for x in fixes)):
+        errs.append(f"fixes must list at least one of {', '.join(labels)}")
+    if errs:
+        return errs
+    vals = {k: _patch_value(k, v) for k, v in values.items()}
+    own = [{k: _patch_value(k, v) for k, v in f["patch"].items() if k in vals} for _, _, f in g["members"]]
+    if all(beat.get(k) == v for k, v in vals.items()) and vals not in own:
+        errs.append(f"values equal {g['beat_id']} as it is now: a merge must write the value that fixes the findings")
+    return errs
+
+
+def _carries(beat: Dict[str, Any], cand: Dict[str, Any]) -> bool:
+    """The beat still holds the merged value (the speaker auto-fix may add a cast id after the merge: Codex r2 M8)."""
+    return all(set(v) <= set(beat.get(k) or []) if k == "characters_present" else beat.get(k) == v
+               for k, v in cand.items())
+
+
+def _merge_gate(bid: str, cand: Dict[str, Any], base: Dict[str, Dict[str, Any]], film: Dict[str, Dict[str, Any]],
+                beats: List[Dict[str, Any]], bible: Dict[str, Any], audio_mode: str, cinematic_cutaways: bool
+                ) -> List[str]:
+    """The lens patch gate on the merged beat. `film` is the film the lens gate accepted (every accepted lens patch,
+    the colliding ones overwriting each other) with the merges resolved so far: the merged beat (the other lens
+    patches of this beat + the merge) may add no HARD finding and lose no must_show item that film has, and may not be
+    RED (Codex r2 H1/H2: a non-group patch may rely on a value of the group). Accepted: `film` carries the merged beat."""
+    new = {**base.get(bid, beats[[b["beat_id"] for b in beats].index(bid)]), **cand}
+    cur = [film.get(b["beat_id"], b) for b in beats]
+    then_film = [new if b["beat_id"] == bid else b for b in cur]
+    added = _added_hard(_film_hard(cur, bible, audio_mode, cinematic_cutaways),
+                        _film_hard(then_film, bible, audio_mode, cinematic_cutaways), bid)
+    if added:
+        return [f"{_PATCH_REJECTED}: it would add HARD " + "; ".join(added) + ". Keep the bible (axis_gaze, "
+                "characters_present, location) and the partner in frame"]
+    red = _patch_red(new, cand, bible)
+    if red:
+        return [f"{_PATCH_REJECTED}: it would leave {bid} RED: {'; '.join(red)}. Write the value without it (the hands "
+                "and the prop out of view, no readable text, no moving small object)"]
+    lost = _must_show_dropped(cur, new, bid, bible) if bible.get("must_show") else []
+    if lost:
+        return [f"{_PATCH_REJECTED}: {MUST_SHOW_DROPPED} on {bid}: " + "; ".join(lost)
+                + ". Keep the item's words in the merged value"]
+    film[bid] = new
+    return []
+
+
+def _merge_records(project_dir: Path) -> Dict[str, Any]:
+    try:
+        st = json.loads((review_dir(project_dir) / MERGE_STATE).read_text(encoding="utf-8"))
+        return st["beats"] if isinstance(st.get("beats"), dict) else {}
+    except (OSError, ValueError, AttributeError, KeyError, TypeError):
+        return {}
+
+
+def _merged_keys(project_dir: Path, beats: List[Dict[str, Any]]) -> set:
+    """Patch keys of the merge groups this round already wrote (the beat still carries the merged value): the lens gate
+    does not judge them again on the merged beat (a rerun of the gate in the same round)."""
+    by_id = {b["beat_id"]: b for b in beats}
+    out: set = set()
+    for bid, rec in _merge_records(project_dir).items():
+        acc = (rec or {}).get("accepted") if isinstance(rec, dict) else None
+        if acc and bid in by_id and _carries(by_id[bid], acc.get("candidate") or {}):
+            out.update(acc.get("keys") or [])
+    return out
+
+
+def _drop_merge_records(project_dir: Path, bids: Sequence[str]) -> None:
+    recs = _merge_records(project_dir)
+    for bid in bids:
+        recs.pop(bid, None)
+    P._write_json(review_dir(project_dir) / MERGE_STATE, {"beats": recs})
+
+
+def _stale_merges(project_dir: Path, beats: List[Dict[str, Any]], answers: List[Dict[str, Any]], applied: set,
+                  waivers: Optional[Dict[str, str]]) -> List[str]:
+    """Codex r2 H4: beats whose merge record the lens gate trusted (_merged_keys skipped its patches) though the lens
+    answers no longer form that group (a member waived or changed). The record is dropped and the answers validated
+    again, so every patch the gate writes was judged."""
+    by_id = {b["beat_id"]: b for b in beats}
+    groups = {g["beat_id"]: sorted(_patch_key(lens, f) for _, lens, f in g["members"])
+              for g in _merge_groups(answers, beats, waivers, applied)}
+    return sorted(bid for bid, rec in _merge_records(project_dir).items()
+                  if isinstance(rec, dict) and isinstance(rec.get("accepted"), dict) and bid in by_id
+                  and _carries(by_id[bid], rec["accepted"].get("candidate") or {})
+                  and groups.get(bid) != rec["accepted"].get("keys"))
+
+
+def _resolve_merges(project_dir: Path, beats: List[Dict[str, Any]], bible: Dict[str, Any],
+                    answers: List[Dict[str, Any]], applied: set, waivers: Optional[Dict[str, str]],
+                    audio_mode: str, cinematic_cutaways: bool, ref: Optional[Dict[str, Dict[str, Any]]] = None
+                    ) -> Dict[str, Any]:
+    """{"tasks": merge tasks still to answer (the gate waits), "groups": resolved groups, "answers": a copy of the lens
+    answers whose group findings carry no patch (the merge writes them)}. `ref` = the film the lens gate accepted
+    (validate_review_answers "work")."""
+    groups = _merge_groups(answers, beats, waivers, applied)
+    by_id = {b["beat_id"]: b for b in beats}
+    recs = _merge_records(project_dir)
+    out: Dict[str, Any] = {"tasks": [], "groups": [], "answers": answers}
+    if groups:
+        s1 = waivers is not None
+        patching = LENSES if s1 else PATCHING_LENSES
+        rdir, adir = review_dir(project_dir), P.preprod_dir(project_dir) / "answers"
+        adir.mkdir(parents=True, exist_ok=True)
+        rdir.mkdir(parents=True, exist_ok=True)
+        idx = {b["beat_id"]: i for i, b in enumerate(beats)}
+        char_ids = {c["id"] for c in bible.get("characters") or []}
+        gids = {id(f) for g in groups for _, _, f in g["members"]}
+        base: Dict[str, Dict[str, Any]] = {}
+        for lens, f in _merge_todo(answers, s1):   # the beat as every other lens patch of this review leaves it
+            if id(f) not in gids and _merge_eligible(lens, f, patching, waivers, applied):
+                bid = f["beat_id"]
+                base[bid] = {**base.get(bid, beats[idx[bid]]),
+                             **{k: _patch_value(k, v) for k, v in f["patch"].items()}}
+        film = dict(ref or {})
+
+        def keys_of(g: Dict[str, Any], labels: Sequence[str]) -> List[str]:
+            return sorted({_patch_key(lens, f) for label, lens, f in g["members"] if label in labels})
+
+        def fallback(g: Dict[str, Any]) -> Dict[str, Any]:
+            for label, _, f in g["members"]:
+                cand = {k: _patch_value(k, v) for k, v in f["patch"].items()}
+                if not _merge_gate(g["beat_id"], cand, base, film, beats, bible, audio_mode, cinematic_cutaways):
+                    return {"source": "fallback", "candidate": cand, "fixes": [label], "fixed_keys": keys_of(g, [label])}
+            return {"source": "fallback", "candidate": {}, "fixes": [], "fixed_keys": []}   # nothing written, all open
+
+        for g in groups:
+            bid = g["beat_id"]
+            keys = sorted(_patch_key(lens, f) for _, lens, f in g["members"])
+            rec = recs.get(bid) if isinstance(recs.get(bid), dict) else {}
+            acc = rec.get("accepted")
+            if acc and acc.get("keys") == keys and _carries(by_id[bid], acc["candidate"]):
+                g["resolved"] = acc   # written by an earlier run of this round: the same decision, never judged again
+                film[bid] = by_id[bid]
+                out["groups"].append(g)
+                continue
+            body = _merge_task_body(g, beats, bible)
+            digest = hashlib.sha1(body.encode("utf-8")).hexdigest()[:10]
+            task = rdir / f"review_merge_{bid}_task.md"
+            ans = adir / _MERGE_ANSWER.format(bid=bid, digest=digest)
+            full = body + f"\nAnswer file (write only this): {ans}\n"
+            if rec.get("digest") != digest:
+                rec = {"digest": digest, "rejects": 0}   # a new question: a late answer to the old one lands elsewhere
+                recs[bid] = rec
+            try:
+                head = task.read_text(encoding="utf-8").split(_FEEDBACK_MARK)[0].rstrip("\n") + "\n"
+            except OSError:
+                head = None
+            if head != full:
+                task.write_text(full, encoding="utf-8")
+            res: Optional[Dict[str, Any]] = None
+            if rec.get("rejects", 0) >= MERGE_MAX_REJECTS:
+                res = fallback(g)
+            elif ans.is_file():
+                data, err = P._load_answer(ans)
+                errs = [err] if err else _merge_answer_errors(data, g, by_id[bid], char_ids)
+                cand: Dict[str, Any] = {}
+                if not errs:
+                    for label, _, f in g["members"]:
+                        if label in data["fixes"]:
+                            cand.update({k: _patch_value(k, v) for k, v in f["patch"].items() if k not in g["fields"]})
+                    cand.update({k: _patch_value(k, v) for k, v in data["values"].items()})
+                    errs = _merge_gate(bid, cand, base, film, beats, bible, audio_mode, cinematic_cutaways)
+                if errs:
+                    rec["rejects"] = n = int(rec.get("rejects", 0)) + 1
+                    kept = ans.with_name(f"{ans.stem}.rejected{n}.json")
+                    ans.replace(kept)
+                    _task_feedback(task, errs + [f"your previous answer is kept at {kept}: start from it and fix only "
+                                                 "the errors named above"])
+                    if n >= MERGE_MAX_REJECTS:
+                        res = fallback(g)
+                    else:
+                        out["tasks"].append({"task": str(task), "answer": str(ans), "rejected": errs,
+                                             "previous": str(kept)})
+                else:
+                    _task_feedback(task, [])
+                    res = {"source": "merge", "candidate": cand, "fixes": sorted(set(data["fixes"])),
+                           "fixed_keys": keys_of(g, data["fixes"]), "answer": ans.name}
+            else:
+                out["tasks"].append({"task": str(task), "answer": str(ans)})
+            if res is not None:
+                res.update(keys=keys, fields=g["fields"])
+                g["resolved"] = res
+                out["groups"].append(g)
+        P._write_json(rdir / MERGE_STATE, {"beats": recs})
+    if out["tasks"] or not groups:
+        return out
+    copies = copy.deepcopy(answers)
+    for ai, ans_ in enumerate(answers):
+        for fi, f in enumerate(ans_.get("findings") or []):
+            if id(f) in gids:
+                copies[ai]["findings"][fi]["patch"] = None   # the merge writes these
+    out["answers"] = copies
+    return out
+
+
+def _apply_merges(project_dir: Path, beats: List[Dict[str, Any]], answers: List[Dict[str, Any]], merge: Dict[str, Any],
+                  rows: List[Dict[str, Any]], pre_lens: Dict[str, Dict[str, Any]], s1: bool) -> None:
+    """Write each resolved merge into its beat and set its findings' rows: listed -> fixed with the merged patch (the
+    harvest replays it, the restage keeps it); unlisted -> open (WARN: noted). Then an S1 row closed on a merged beat
+    counts only while the beat still carries its patch. The record makes a rerun the same decision."""
+    if not merge.get("groups"):
+        return
+    by_id = {b["beat_id"]: b for b in beats}
+    order = _merge_todo([{**a, "findings": [dict(f, _pos=(ai, fi)) for fi, f in enumerate(a.get("findings") or [])]}
+                         for ai, a in enumerate(answers)], s1)
+    assert len(order) == len(rows), "merge rows out of step with the lens answers"
+    row_at = {f["_pos"]: rows[n] for n, (_, f) in enumerate(order)}
+    loc = {id(f): (ai, fi) for ai, ans in enumerate(answers) for fi, f in enumerate(ans.get("findings") or [])}
+    st_path = review_dir(project_dir) / MERGE_STATE
+    st = json.loads(st_path.read_text(encoding="utf-8"))
+    for g in merge["groups"]:
+        bid, res = g["beat_id"], g["resolved"]
+        beat = by_id[bid]
+        if "no_change" not in res:
+            res["no_change"] = all(pre_lens[bid].get(k) == v for k, v in res["candidate"].items())
+        for k, v in res["candidate"].items():
+            if beat.get(k) != v and not (k == "characters_present" and _carries(beat, {k: v})):
+                beat[k] = copy.deepcopy(v)
+        where = (f"same-field merge on {', '.join(g['fields'])} "
+                 f"({res.get('answer') or 'capped: the first patch that passes the gate'})")
+        mine = set()
+        for label, lens, f in g["members"]:
+            row = row_at[loc[id(f)]]
+            mine.add(id(row))
+            row["patch"] = f["patch"]
+            if _patch_key(lens, f) in res["fixed_keys"]:
+                row.update(status="fixed", patch=dict(res["candidate"]), no_change=res["no_change"],
+                           note=f"{where}: fixes this finding")
+            else:
+                row.pop("no_change", None)
+                row.update(status="noted" if row["severity"] == "WARN" else "open",
+                           note=f"{where} did not list this finding: its patch is not written")
+        st["beats"].setdefault(bid, {})["accepted"] = res
+        if s1:   # Codex r2 H6: any other row closed on this beat (an earlier review, a matched refused patch)
+            for row in rows:
+                if (id(row) not in mine and row.get("beat_id") == bid and row.get("status") == "fixed"
+                        and row.get("patch") and not _patch_in_beat(row, beat)):
+                    row.pop("no_change", None)
+                    row.update(status="noted" if row["severity"] == "WARN" else "open", note=_LOST_NOTE)
+    P._write_json(st_path, st)
 
 
 # ------------------------------------------------------------------------------------------------ gate
@@ -1737,6 +2119,11 @@ def review_gate(project_dir: Path, audio_mode: str = "native_drama", cinematic_c
         if not (review_dir(project_dir) / "review_state.json").is_file():
             review_prepare(project_dir)
         val = validate_review_answers(project_dir, beats, bible, audio_mode, cinematic_cutaways)
+        if P.patch_per_beat_enabled(bible) and not (val["missing"] or val["rejected"]):
+            stale = _stale_merges(project_dir, beats, val["ok"], _load_applied(project_dir), waivers)
+            if stale:   # R5 (Codex r2 H4): the gate skipped patches on a merge record that no longer holds
+                _drop_merge_records(project_dir, stale)
+                val = validate_review_answers(project_dir, beats, bible, audio_mode, cinematic_cutaways)
         report["lens_answers"] = {"ok": len(val["ok"]), "missing": val["missing"], "rejected": val["rejected"]}
         if s1 and (val["missing"] or val["rejected"]):   # the answers that did arrive already block
             carried = _merge_lens_rows(
@@ -1753,8 +2140,19 @@ def review_gate(project_dir: Path, audio_mode: str = "native_drama", cinematic_c
         if val["rejected"] or val["missing"]:
             return save(EXIT_REVIEW_REJECTED)
         applied = _load_applied(project_dir)
+        merge = (_resolve_merges(project_dir, beats, bible, val["ok"], applied, waivers, audio_mode, cinematic_cutaways,
+                                 val.get("work")) if P.patch_per_beat_enabled(bible) else None)   # R5: same-field lens collisions
+        if merge and merge["tasks"]:   # nothing is written until every merge is answered and passes the gate
+            report["merge"] = {"tasks": merge["tasks"]}
+            report["keyframes_blocked"] = report["lens_pending"] = True
+            if s1:
+                carried = _merge_lens_rows(carried, _lens_rows_unapplied(val["ok"], beats, applied, waivers))
+                report["summary"] = _summary(carried, s1)
+            return save(EXIT_REVIEW_WAITING)
         pre_lens = {b["beat_id"]: copy.deepcopy(b) for b in beats}
-        lens_rows = _apply_patches(beats, val["ok"], applied, waivers)
+        lens_rows = _apply_patches(beats, merge["answers"] if merge else val["ok"], applied, waivers)
+        if merge:
+            _apply_merges(project_dir, beats, val["ok"], merge, lens_rows, pre_lens, s1)
         lens_changed = {b["beat_id"] for b in beats if b["beat_id"] in pre_lens and any(
             b.get(k) != pre_lens[b["beat_id"]].get(k) for k in P.RESTAGE_FIELDS)}   # = preprod_director.changed_beat_ids
     else:

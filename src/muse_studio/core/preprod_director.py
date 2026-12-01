@@ -2020,6 +2020,9 @@ def _archive_review(project_dir: Path, rnd: int) -> None:
     st = R.review_dir(project_dir) / "review_state.json"
     if moved or st.is_file():
         st.unlink(missing_ok=True)
+    ms = R.review_dir(project_dir) / R.MERGE_STATE
+    if ms.is_file() and P.patch_per_beat_enabled(P._read_json(Path(project_dir) / "story_bible.json")):
+        ms.unlink()   # R5: merge decisions hold for one round (flag off: the file is left as it was)
 
 
 def _counts(findings: Sequence[Mapping[str, Any]]) -> Dict[str, Any]:
@@ -2283,6 +2286,10 @@ def auto_step(project_dir: Path, srt: Optional[Path] = None, force: bool = False
                             tasks[-1]["earlier"] = earlier
                 _save_state(project_dir, st)
                 return _wait(info, f"review r{st['round']:02d} (rejected answers)", tasks)
+            if code == R.EXIT_REVIEW_WAITING and (rep.get("merge") or {}).get("tasks"):
+                # R5: same-field lens collisions wait on their merge tasks; the gate counts and caps their rejects
+                _save_state(project_dir, st)
+                return _wait(info, f"review r{st['round']:02d} (merge)", rep["merge"]["tasks"])
             if code == R.EXIT_REVIEW_WAITING:  # stale or missing lens answers (D30): the gate rewrote the tasks
                 cpr = P.plan_waves(project_dir, "review", wave_size)
                 if cpr["next_wave"]:
