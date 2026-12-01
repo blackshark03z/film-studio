@@ -57,7 +57,7 @@ def test_d14_open_attempts_that_are_this_jobs_still_block(tmp_path, att):
 
 # -- S8 (Codex r1 #8): a kill between build() and start_round() --
 from film_pipeline.agentic import lane_ledger  # noqa: E402
-from test_s1_autopilot import World  # noqa: E402
+from test_s1_autopilot import World, _lock_free  # noqa: E402
 
 
 @pytest.fixture(autouse=True)
@@ -527,3 +527,52 @@ def test_s2_design_stale_is_refunded_and_replanned_once_then_flagged(tmp_path):
     assert st["KF_S1"]["status"] == "PASS" and st["KF_S1"]["stale_replans"] == 1 and st["KF_S1"]["attempts"] == 1
     assert st["KF_S2"]["status"] == "FLAGGED" and "DESIGN_STALE" in st["KF_S2"]["reason"]
     assert len(calls) == 1 and "--group" not in calls[0][1]
+
+
+# -- kill / resume simulation: a run killed mid-round, resumed under the same or a new run_id --
+def _resuming_runner(w, kill_after):
+    """The fake round runner with the real runner's resume: a wave whose row is in ``<logs_dir>/runner_state.json`` is
+    not run again. The process is killed right after the ``kill_after``-th wave send of this process."""
+    plain, n = w.run_round, []
+
+    def run_round(plan_path, feed=None):
+        plan = json.loads(Path(plan_path).read_text(encoding="utf-8"))
+        rs = Path(plan["logs_dir"]) / "runner_state.json"
+        done = json.loads(rs.read_text(encoding="utf-8")) if rs.exists() else {}
+        plain_exec = w.exec_wave
+
+        def exec_wave(wd, prefix="j-"):
+            if wd["wave_id"] in done:
+                return done[wd["wave_id"]]
+            row = plain_exec(wd, prefix)
+            done[wd["wave_id"]] = row
+            rs.parent.mkdir(parents=True, exist_ok=True)
+            rs.write_text(json.dumps(done), encoding="utf-8")
+            n.append(1)
+            if kill_after and len(n) == kill_after:
+                raise Killed()
+            return row
+        w.exec_wave = exec_wave
+        try:
+            return plain(plan_path, feed)
+        finally:
+            w.exec_wave = plain_exec
+    return run_round
+
+
+@pytest.mark.parametrize("run_id", ["r1", "r2"])
+def test_kill_mid_round_then_resume_sends_nothing_twice(tmp_path, run_id):
+    w = World(tmp_path, stills=("ANCHOR_A", "LOC_SHED__wide", "KF_S1"), video=("V1",), needs={"V1": ["KF_S1"]},
+              wave_size=1, max_attempts_per_shot=2)
+    _flag_on(w)
+    _plan_log(w)
+    with pytest.raises(Killed):
+        w.go(run_round=_resuming_runner(w, kill_after=1))
+    assert len(w.sent) == 1
+    out, rc = w.go(run_id=run_id, run_round=_resuming_runner(w, kill_after=0))
+    ids = [i for s in w.sent for i in s["wave"]["ids"]]
+    assert out["code"] == "DONE" and sorted(ids) == ["ANCHOR_A", "KF_S1", "LOC_SHED__wide", "V1"]   # one send each
+    st = w.state()
+    assert all(st["stills"][i]["attempts"] == 1 for i in st["stills"]) and st["video"]["V1"]["attempts"] == 1
+    assert not (w.film / "_autopilot" / "r2").exists()   # a new run_id continues the film's one state
+    assert _lock_free(w.film / "_autopilot" / "autopilot.lock")
