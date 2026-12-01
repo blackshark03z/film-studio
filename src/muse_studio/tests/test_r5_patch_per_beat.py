@@ -651,3 +651,298 @@ def test_lens_task_states_the_patch_gate_rules_up_front(tmp_path, s1):
         assert text.index("Patch gate (binding)") < text.index("Answer file (write only this)")
         start, end = text.index("- Patch gate (binding)"), text.index("\nAnswer file (write only this)")
         assert text[:start] + text[end:] == off[name]   # the block is the only change
+
+
+# ------------------------------------------------------------- R5 step 8: same-field lens collision + lens must_show
+from muse_studio.tests import test_preprod_review as _tpr  # noqa: E402
+
+BASE_OS = "Andre screen-left, Bryce screen-right, hands empty, mouths closed."
+JAW = BASE_OS[:-1] + ", Andre's jaw set."
+EYES = BASE_OS[:-1] + ", Bryce's eyes narrowed."
+BOTH = BASE_OS[:-1] + ", Andre's jaw set, Bryce's eyes narrowed."
+
+
+def _review_project(tmp_path, flag=True, s1=False):
+    P = _tpr._finished(tmp_path)
+    bible = _load(P, "story_bible.json")
+    bible.setdefault("world_rules", {}).update({rv.S1_FLAG: s1, **({FLAG: True} if flag else {})})
+    (P / "story_bible.json").write_text(json.dumps(bible), encoding="utf-8")
+    rv.review_prepare(P)
+    return P
+
+
+def _collide(P, one=JAW, two=EYES):
+    """r5u1 B009/B040: continuity and generability both patch B001 opening_state, with different values."""
+    ch = _load(P, "beats.json")[0]["chapter_id"]
+
+    def row(text, value):
+        return {"beat_id": "B001", "severity": "HARD", "class": "ACTION_OPENING_STATE_MISMATCH", "finding": text,
+                "patch": {"opening_state": value}}
+    return _tpr._write_lens_answers(P, {("continuity", ch): [row("the jaw is not set", one)],
+                                        ("generability", ch): [row("the eyes read blank", two)]})
+
+
+def _rows(rep):
+    return {f["source"]: f for f in rep["findings"] if f.get("source") in rv.LENSES}
+
+
+def _merge_task(rep):
+    tasks = (rep.get("merge") or {}).get("tasks") or []
+    assert len(tasks) == 1, rep.get("merge")
+    text = Path(tasks[0]["task"]).read_text(encoding="utf-8")
+    labels = {lens: next(ln.split(":")[0].strip("- ").strip() for ln in text.splitlines()
+                         if ln.startswith("- F") and f" {lens} " in ln) for lens in ("continuity", "generability")}
+    return tasks[0], text, labels
+
+
+def _answer_merge(task, values, fixes):
+    Path(task["answer"]).write_text(json.dumps({"beat_id": "B001", "values": values, "fixes": fixes}), encoding="utf-8")
+
+
+@pytest.mark.parametrize("s1", [False, True])
+def test_same_field_collision_waits_for_one_merge_task(tmp_path, s1):
+    """Flag on: two lens patches on one beat field are never resolved silently. The gate writes nothing and waits on
+    one merge task that shows both findings and both values and names its own answer file."""
+    P = _review_project(tmp_path, s1=s1)
+    _collide(P)
+    before = (P / "beats.json").read_text(encoding="utf-8")
+    code, rep = rv.review_gate(P)
+    assert code == rv.EXIT_REVIEW_WAITING and rep["keyframes_blocked"]
+    task, text, labels = _merge_task(rep)
+    assert (P / "beats.json").read_text(encoding="utf-8") == before
+    for words in (JAW, EYES, "the jaw is not set", "the eyes read blank", task["answer"], "opening_state",
+                  "Patch gate (binding)"):
+        assert words in text, words
+    assert set(labels.values()) == {"F1", "F2"}
+
+
+@pytest.mark.parametrize("s1", [False, True])
+def test_b040_the_finding_a_merge_does_not_list_stays_open(tmp_path, s1):
+    """r5u1 B040: the losing patch's finding must stay open, never read fixed over a value it did not write."""
+    P = _review_project(tmp_path, s1=s1)
+    _collide(P)
+    task, _, labels = _merge_task(rv.review_gate(P)[1])
+    _answer_merge(task, {"opening_state": JAW}, [labels["continuity"]])
+    code, rep = rv.review_gate(P)
+    assert code == rv.EXIT_REVIEW_OPEN, rep["summary"]
+    assert _load(P, "beats.json")[0]["opening_state"] == JAW
+    rows = _rows(rep)
+    assert rows["continuity"]["status"] == "fixed"
+    assert rows["generability"]["status"] == "open" and "merge" in rows["generability"]["note"]
+
+
+@pytest.mark.parametrize("s1", [False, True])
+def test_b009_a_merge_that_lists_both_closes_both_and_a_rerun_keeps_it(tmp_path, s1):
+    """r5u1 B009/B037: one merged value that fixes both findings closes both; the row carries the merged value (the
+    harvest replays it) and a rerun of the gate in the same round changes nothing (no lens reject, same beat, same
+    statuses)."""
+    P = _review_project(tmp_path, s1=s1)
+    _collide(P)
+    task, _, labels = _merge_task(rv.review_gate(P)[1])
+    _answer_merge(task, {"opening_state": BOTH}, sorted(labels.values()))
+    code, rep = rv.review_gate(P)
+    assert code == 0, rep["summary"]
+    assert _load(P, "beats.json")[0]["opening_state"] == BOTH
+    assert {k: r["status"] for k, r in _rows(rep).items()} == {"continuity": "fixed", "generability": "fixed"}
+    assert all(r["patch"] == {"opening_state": BOTH} for r in _rows(rep).values())
+    beats = (P / "beats.json").read_text(encoding="utf-8")
+    code2, rep2 = rv.review_gate(P)
+    assert code2 == 0 and not rep2["lens_answers"]["rejected"]
+    assert (P / "beats.json").read_text(encoding="utf-8") == beats
+    assert {k: r["status"] for k, r in _rows(rep2).items()} == {"continuity": "fixed", "generability": "fixed"}
+
+
+def test_a_merge_rejected_up_to_the_cap_falls_back_to_the_first_patch(tmp_path):
+    """Code limits only: a merge answer the gate keeps rejecting never fails the run. After MERGE_MAX_REJECTS the first
+    patch (task order) is applied and the other finding stays open."""
+    P = _review_project(tmp_path)
+    _collide(P)
+    task, _, labels = _merge_task(rv.review_gate(P)[1])
+    for n in range(1, rv.MERGE_MAX_REJECTS + 1):
+        _answer_merge(task, {"action_summary": "Andre waits."}, [labels["continuity"]])   # wrong field
+        code, rep = rv.review_gate(P)
+        if n < rv.MERGE_MAX_REJECTS:
+            assert code == rv.EXIT_REVIEW_WAITING
+            t = rep["merge"]["tasks"][0]
+            assert t["rejected"] and Path(t["previous"]).is_file()
+    assert code == rv.EXIT_REVIEW_OPEN, rep["summary"]
+    assert _load(P, "beats.json")[0]["opening_state"] == JAW
+    rows = _rows(rep)
+    assert rows["continuity"]["status"] == "fixed" and rows["generability"]["status"] == "open"
+
+
+@pytest.mark.parametrize("s1", [False, True])
+def test_flag_off_collision_is_resolved_as_today(tmp_path, s1):
+    """Flag off: no merge task, today's resolution (S1 off: the later patch wins and both read fixed; S1 on: the first
+    wins and the other is refused)."""
+    P = _review_project(tmp_path, flag=False, s1=s1)
+    _collide(P)
+    code, rep = rv.review_gate(P)
+    assert "merge" not in rep and not list(rv.review_dir(P).glob("review_merge_*"))
+    rows = _rows(rep)
+    if s1:
+        assert code == rv.EXIT_REVIEW_OPEN and _load(P, "beats.json")[0]["opening_state"] == JAW
+        assert rows["generability"]["status"] == "open" and "patch refused" in rows["generability"]["note"]
+    else:
+        assert code == 0 and _load(P, "beats.json")[0]["opening_state"] == EYES
+        assert rows["continuity"]["status"] == rows["generability"]["status"] == "fixed"
+
+
+TOWEL = "a red towel hangs over the corner post"
+
+
+@pytest.mark.parametrize("flag", [True, False])
+def test_b022_a_lens_patch_that_drops_a_must_show_item_is_rejected(tmp_path, flag):
+    """r5u1 r01 B022: a lens patch removed the only words that showed a must_show item. Flag on: the lens gate rejects
+    it with its own error class, as the director gate does. Flag off: accepted as today."""
+    P = _tpr._finished(tmp_path)
+    beats = _load(P, "beats.json")
+    beats[0]["opening_state"] = BASE_OS + " Behind them " + TOWEL + "."
+    (P / "beats.json").write_text(json.dumps(beats), encoding="utf-8")
+    bible = _load(P, "story_bible.json")
+    bible.setdefault("world_rules", {}).update({FLAG: True} if flag else {})
+    bible["must_show"] = [{"what": TOWEL, "chapter_id": "CH01"}]
+    (P / "story_bible.json").write_text(json.dumps(bible), encoding="utf-8")
+    rv.review_prepare(P)
+    ch = beats[0]["chapter_id"]
+    _tpr._write_lens_answers(P, {("continuity", ch): [
+        {"beat_id": "B001", "severity": "HARD", "class": "OPENING_STATE_CLUTTER", "finding": "too much in frame",
+         "patch": {"opening_state": BASE_OS}}]})
+    code, rep = rv.review_gate(P)
+    errs = [e for v in rep["lens_answers"]["rejected"].values() for e in v]
+    if flag:
+        assert code == rv.EXIT_REVIEW_REJECTED
+        assert any("MUST_SHOW_DROPPED" in e and "B001" in e for e in errs), errs
+    else:
+        assert not errs and _load(P, "beats.json")[0]["opening_state"] == BASE_OS
+
+
+def test_a_code_only_run_stays_blocked_while_a_merge_waits(tmp_path):
+    """Codex r1 H6: a merge WAIT marks the lens review pending, so a code-only rerun never lifts the block."""
+    P = _review_project(tmp_path)
+    _collide(P)
+    assert rv.review_gate(P)[0] == rv.EXIT_REVIEW_WAITING
+    code, rep = rv.review_gate(P, code_only=True)
+    assert rep["keyframes_blocked"] and rep.get("lens_pending"), rep.get("summary")
+
+
+def test_a_merge_that_drops_a_must_show_item_is_rejected(tmp_path):
+    """Codex r1 H1: the merged value goes through the must_show check too (both lens values kept the item)."""
+    P = _review_project(tmp_path)
+    beats = _load(P, "beats.json")
+    beats[0]["opening_state"] = BASE_OS + " Behind them " + TOWEL + "."
+    (P / "beats.json").write_text(json.dumps(beats), encoding="utf-8")
+    bible = _load(P, "story_bible.json")
+    bible["must_show"] = [{"what": TOWEL, "chapter_id": "CH01"}]
+    (P / "story_bible.json").write_text(json.dumps(bible), encoding="utf-8")
+    rv.review_prepare(P)
+    _collide(P, JAW + " Behind them " + TOWEL + ".", EYES + " Behind them " + TOWEL + ".")
+    code, rep = rv.review_gate(P)
+    assert code == rv.EXIT_REVIEW_WAITING, rep.get("lens_answers")
+    task, text, labels = _merge_task(rep)
+    assert TOWEL in text
+    _answer_merge(task, {"opening_state": BOTH}, sorted(labels.values()))
+    code, rep = rv.review_gate(P)
+    assert code == rv.EXIT_REVIEW_WAITING
+    assert any("MUST_SHOW_DROPPED" in e for e in rep["merge"]["tasks"][0]["rejected"])
+    assert _load(P, "beats.json")[0]["opening_state"].endswith(TOWEL + ".")
+
+
+def test_a_rerun_after_the_round_is_archived_drops_the_merge_record(tmp_path):
+    P = _review_project(tmp_path)
+    _collide(P)
+    task, _, labels = _merge_task(rv.review_gate(P)[1])
+    _answer_merge(task, {"opening_state": BOTH}, sorted(labels.values()))
+    assert rv.review_gate(P)[0] == 0 and (rv.review_dir(P) / rv.MERGE_STATE).is_file()
+    pd._archive_review(P, 1)
+    assert not (rv.review_dir(P) / rv.MERGE_STATE).is_file()
+    assert not list((pp.preprod_dir(P) / "answers").glob("review_merge_*"))
+
+
+def _collide_lens(P, lens, chapter):
+    """Round 1 only: continuity and generability patch the opening_state of the chapter's first beat, two values."""
+    beats = [b for b in _load(P, "beats.json") if b.get("chapter_id") == chapter]
+    first = beats[0]
+    os0 = (first.get("opening_state") or "").rstrip(".")
+    rows = []
+    if lens in ("continuity", "generability") and "quiet" not in (first.get("opening_state") or ""):
+        add = {"continuity": "the room is quiet", "generability": "the light is low"}[lens]
+        rows.append({"beat_id": first["beat_id"], "severity": "HARD", "class": "ACTION_OPENING_STATE_MISMATCH",
+                     "finding": f"{lens}: the opening lacks {add}", "patch": {"opening_state": f"{os0}, {add}."}})
+    return rows
+
+
+def test_auto_waits_on_the_merge_task_and_writes_the_merged_value(tmp_path, no_fact_audit, monkeypatch):
+    """The auto loop: a merge WAIT is its own stage (never `review exit 2`), the answer lands, the run goes on."""
+    P, segs, man = _prepared(tmp_path)
+    call = _flagged(_fake_model(P, segs, man, lens=_collide_lens), True)
+    merges = []
+
+    def model(prompt):
+        if prompt.startswith("# Same-field merge"):
+            merges.append(prompt)
+            bid = prompt.split("beat ", 1)[1].split(",", 1)[0]
+            cur = next(b for b in _load(P, "beats.json") if b["beat_id"] == bid)
+            os0 = (cur.get("opening_state") or "").rstrip(".")
+            labels = sorted({ln.split(":")[0].strip("- ").strip() for ln in prompt.splitlines() if ln.startswith("- F")})
+            return json.dumps({"beat_id": bid, "values": {"opening_state": f"{os0}, the room is quiet, the light is low."},
+                               "fixes": labels})
+        return call(prompt)
+    stages = []
+    real_wait = pd._wait
+
+    def wait(info, stage, tasks, note=""):
+        stages.append((stage, note))
+        return real_wait(info, stage, tasks, note)
+    monkeypatch.setattr(pd, "_wait", wait)
+    code, info = pd.auto_run(P, model, max_rounds=1)
+    assert merges and any(s.endswith("(merge)") for s, _ in stages), stages
+    assert not any("review exit" in n for _, n in stages), stages
+    assert any("the room is quiet, the light is low" in str(b.get("opening_state")) for b in _load(P, "beats.json"))
+
+
+def _two_in_one_lens(P, reverse=False):
+    ch = _load(P, "beats.json")[0]["chapter_id"]
+    rows = [{"beat_id": "B001", "severity": "HARD", "class": "ACTION_OPENING_STATE_MISMATCH", "finding": text,
+             "patch": {"opening_state": value}} for text, value in (("the jaw is not set", JAW),
+                                                                     ("the eyes read blank", EYES))]
+    return _tpr._write_lens_answers(P, {("continuity", ch): rows[::-1] if reverse else rows})
+
+
+@pytest.mark.parametrize("s1", [False, True])
+def test_a_merge_record_follows_the_finding_not_its_position(tmp_path, s1):
+    """Codex r2 H5: the findings of one lens come back in another order on a rerun; the finding the merge listed stays
+    the fixed one (the record keeps patch keys, not F labels)."""
+    P = _review_project(tmp_path, s1=s1)
+    _two_in_one_lens(P)
+    task = rv.review_gate(P)[1]["merge"]["tasks"][0]
+    text = Path(task["task"]).read_text(encoding="utf-8")
+    jaw = next(ln.split(":")[0].strip("- ").strip() for ln in text.splitlines()
+               if ln.startswith("- F") and "jaw" in ln)
+    _answer_merge(task, {"opening_state": JAW}, [jaw])
+    code, rep = rv.review_gate(P)
+    by_text = {r["finding"]: r["status"] for r in rep["findings"] if r.get("source") == "continuity"}
+    assert by_text == {"the jaw is not set": "fixed", "the eyes read blank": "open"}, by_text
+    _two_in_one_lens(P, reverse=True)
+    code2, rep2 = rv.review_gate(P)
+    assert not rep2["lens_answers"]["rejected"] and "merge" not in rep2
+    by_text2 = {r["finding"]: r["status"] for r in rep2["findings"] if r.get("source") == "continuity"}
+    assert by_text2 == by_text and _load(P, "beats.json")[0]["opening_state"] == JAW
+
+
+def test_flag_off_archive_leaves_a_merge_record_as_it_was(tmp_path):
+    """Codex r2 M9: flag off, _archive_review does not touch merge_state.json (a project that had the flag once)."""
+    P = _review_project(tmp_path, flag=False)
+    _tpr._write_lens_answers(P)
+    assert rv.review_gate(P)[0] == 0
+    ms = rv.review_dir(P) / rv.MERGE_STATE
+    ms.write_text('{"beats": {}}', encoding="utf-8")
+    pd._archive_review(P, 1)
+    assert ms.read_text(encoding="utf-8") == '{"beats": {}}'
+
+
+def test_flag_off_validate_returns_no_reference_film(tmp_path):
+    P = _review_project(tmp_path, flag=False)
+    _collide(P)
+    bible, beats = _load(P, "story_bible.json"), _load(P, "beats.json")
+    assert "work" not in rv.validate_review_answers(P, beats, bible)
