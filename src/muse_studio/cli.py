@@ -3597,7 +3597,7 @@ def build_parser() -> argparse.ArgumentParser:
                             help="Set world_rules.model_first_preprod_v1 and run the director loop (default on); "
                                  "--no-director stops after the first review")
     p_pre_auto.add_argument("--max-rounds", type=int, default=None,
-                            help="Director rounds before the verdict (default: the cap this run recorded, else preprod_director.MAX_ROUNDS = 1)")
+                            help="Director rounds before the verdict (default: the cap this run recorded, else preprod_director.MAX_ROUNDS = 2)")
     p_pre_auto.add_argument("--fresh", action="store_true",
                             help="First call of a new run: move the previous run's director/patch/review files to "
                                  "preprod/director_runs/run_<UTC>/ so it starts at round 1 (never on a resume call)")

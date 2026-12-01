@@ -277,5 +277,8 @@ PYTHONPATH=src python -m pytest -q -p no:cacheprovider src/muse_studio/tests/ -k
    R5 step 2 should let the director round fix the r01 review's findings, or run the review before the director
    accepts (judge the patched beats in the same round).
 4. Before the flag goes on: defect 8 (insert keyframe reuse), defect 4 (restage re-rank).
-5. Not checked: whether the flag-on director retry loses its earlier rejections the same way (defect 9 was a lens
-   retry; the director task is rewritten each attempt too).
+5. Done in `dfe66f22`: the flag-on director retry lost its earlier rejections too; it now keeps every earlier
+   rejection binding (r5u1 attempt 2 brought none back).
+6. Done (coordinator decision 2026-12-01): `preprod_director.MAX_ROUNDS = 2` (was 1), no third round; the
+   no-progress stop still ends a run early. Tests: `test_auto_default_cap_is_two_director_rounds`,
+   `test_auto_default_cap_still_stops_on_no_progress`; the R5 within-round retry tests pin `max_rounds=1`.

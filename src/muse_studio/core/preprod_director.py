@@ -82,9 +82,10 @@ DIRECTING_FLAGS = (
     "character_state_v1", "treatment_v1", "location_graph_v1", "scene_turn_v1", "chain_fill_v1", "prop_holder_v1",
     "payoff_v1", "scene_axis_v1", "cut_review_v1", "addressee_v1", "persona_v1", "shot_grammar_v1",
     "take_drift_gate_v1", "review_s1_v1")
-# WP P: one director round, then a re-review. farmer25_s4 ran 3 rounds (52 wall min, 13 S1 still open, new findings
-# each round); `preprod auto --max-rounds N` raises the cap for a project that needs it.
-MAX_ROUNDS = 1
+# WP P: farmer25_s4 ran 3 rounds (52 wall min, 13 S1 still open, new findings each round), so the cap was 1. R5
+# (2026-12-01, coordinator decision): two director rounds, each followed by a re-review; the no-progress stop still
+# ends a run early. `preprod auto --max-rounds N` sets another cap for a project that needs it.
+MAX_ROUNDS = 2
 MAX_REJECTS = 3
 SCHEMA = "preprod-director/1"
 

@@ -400,7 +400,7 @@ def _director(always_bad):
 def test_auto_flag_on_keeps_the_good_ops_across_the_retry(tmp_path, no_fact_audit):
     P, segs, man = _prepared(tmp_path)
     director, tries = _director(always_bad=False)
-    code, info = pd.auto_run(P, _flagged(_fake_model(P, segs, man, director=director), True))
+    code, info = pd.auto_run(P, _flagged(_fake_model(P, segs, man, director=director), True), max_rounds=1)
     assert len(tries) == 2, info.get("summary")
     assert "ops passed and are kept" in tries[1] and "still RED" in tries[1] and "ops[" in tries[1]
     assert not pd.kept_path(P, 1).is_file()
@@ -413,7 +413,7 @@ def test_auto_flag_on_keeps_the_good_ops_across_the_retry(tmp_path, no_fact_audi
 def test_auto_flag_on_accepts_the_kept_subset_at_the_reject_cap(tmp_path, no_fact_audit):
     P, segs, man = _prepared(tmp_path)
     director, tries = _director(always_bad=True)
-    code, info = pd.auto_run(P, _flagged(_fake_model(P, segs, man, director=director), True))
+    code, info = pd.auto_run(P, _flagged(_fake_model(P, segs, man, director=director), True), max_rounds=1)
     st = _load(P, "preprod/director/auto_state.json")
     assert len(tries) == pd.MAX_REJECTS and st["round"] == 1, info.get("summary")
     part = st["partial"]["1"]
@@ -448,9 +448,9 @@ def test_auto_flag_on_resume_does_not_count_a_reject_twice(tmp_path, no_fact_aud
     model = _flagged(_fake_model(P, segs, man, director=director), True)
     hit = _crash_once(monkeypatch, "unlink", lambda p: p.name == "director_patch_r01.json")
     with pytest.raises(_Crash):
-        pd.auto_run(P, model)
+        pd.auto_run(P, model, max_rounds=1)
     assert hit and _load(P, "preprod/director/auto_state.json")["rejects"]["director_patch_r01.json"] == 1
-    code, info = pd.auto_run(P, model)
+    code, info = pd.auto_run(P, model, max_rounds=1)
     st = _load(P, "preprod/director/auto_state.json")
     assert st["rejects"]["director_patch_r01.json"] == 1 and len(tries) == 2, info.get("summary")
     assert len(list((P / "preprod" / "answers").glob("director_patch_r01.rejected*.json"))) == 1
@@ -465,9 +465,9 @@ def test_auto_flag_on_cap_acceptance_keeps_its_partial_record_after_a_crash(tmp_
     hit = _crash_once(monkeypatch, "write_text", lambda p: p.name == "director_patch_r01.json"
                       and (p.parent / "director_patch_r01.rejected3.json").is_file())
     with pytest.raises(_Crash):
-        pd.auto_run(P, model)
+        pd.auto_run(P, model, max_rounds=1)
     assert hit
-    code, info = pd.auto_run(P, model)
+    code, info = pd.auto_run(P, model, max_rounds=1)
     st = _load(P, "preprod/director/auto_state.json")
     assert len(tries) == pd.MAX_REJECTS and st["round"] == 1, info.get("summary")
     assert st["rejects"]["director_patch_r01.json"] == pd.MAX_REJECTS and st["partial"]["1"]["dropped"] >= 2
@@ -479,7 +479,7 @@ def test_auto_flag_on_cap_acceptance_keeps_its_partial_record_after_a_crash(tmp_
 def test_auto_flag_off_rejects_the_whole_answer_as_today(tmp_path, no_fact_audit, flag):
     P, segs, man = _prepared(tmp_path)
     director, tries = _director(always_bad=True)
-    code, info = pd.auto_run(P, _flagged(_fake_model(P, segs, man, director=director), flag))
+    code, info = pd.auto_run(P, _flagged(_fake_model(P, segs, man, director=director), flag), max_rounds=1)
     st = _load(P, "preprod/director/auto_state.json")
     assert code == pd.EXIT_BLOCKED and "rejected 3 times" in info["summary"]
     assert "partial" not in st and st["round"] == 0
@@ -531,7 +531,7 @@ def test_lens_retry_keeps_every_earlier_rejection_binding(tmp_path, no_fact_audi
         lines.extend(pd.wait_lines({"stage": stage, "tasks": tasks}))
         return real_wait(info, stage, tasks, note)
     monkeypatch.setattr(pd, "_wait", wait)
-    pd.auto_run(P, model)
+    pd.auto_run(P, model, max_rounds=1)
     third = prompts[2]
     if flag:
         assert "Earlier answers REJECTED" in third and PHONE in third and AXIS in third
@@ -595,7 +595,7 @@ def test_director_retry_keeps_every_earlier_rejection_binding(tmp_path, no_fact_
         lines.extend(pd.wait_lines({"stage": stage, "tasks": tasks}))
         return real_wait(info, stage, tasks, note)
     monkeypatch.setattr(pd, "_wait", wait)
-    pd.auto_run(P, _flagged(_fake_model(P, segs, man, director=director), flag))
+    pd.auto_run(P, _flagged(_fake_model(P, segs, man, director=director), flag), max_rounds=1)
     assert len(tries) == 3, len(tries)
     if flag:
         third = tries[2].split("## Earlier answers REJECTED", 1)
