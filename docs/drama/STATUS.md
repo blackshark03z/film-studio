@@ -85,7 +85,8 @@ Updated: 2026-12-02, ship run 1 stopped at video (provider-wide Muse 403, Owner 
 - agy: code worker (gemini-4-neon-high; -medium for mechanical edits), own worktree, one at a time, no judging,
   Opus merges; read-only design consultant (neon-xhigh) (OWNER_POLICY item 5). Not assigned as a worker yet.
 - CS + FS: decided 2026-12-02 (CS doc §8): contract import (a), re-sequenced. Now, CS-only, while Muse video is down:
-  N1 `fs_constraints/1` doc, N2 English us_human_drama pilot story (Owner approves). FS code (A1-A6) only after ship.
+  N1 done (CS b1d5ce3 `docs/FS_CONSTRAINTS_V1.md`); N2 running: `cs-n2-story` local_23e26caf (Sonnet, drives agy
+  neon-xhigh as writer), English us_human_drama pilot story -> Opus review -> Owner. FS code (A1-A6) only after ship.
 - Auto-resume: scheduled task `filmstudio-resume-after-limit` (every 30 min) resumes sessions stopped on a usage limit.
 - Next: Muse back -> ship1e master -> coordinator creative review -> Owner; ship run 2 (fresh project, runtime -51,
   `lane_stability_v1` ON, `lane bootstrap`) for criterion 1 once video works.
