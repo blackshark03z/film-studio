@@ -280,11 +280,106 @@ First pass (to the brief stop at director r01 attempt 2):
   - The usage limit hit during lens attempt 2. Two answers were already written (valid JSON, different from attempt 1) and were kept. The third was re-sent with the same verbatim prompt and still counts as attempt 2.
   - Per-stage snapshots are in `r5u1_snap/`, labelled epochs in `r5u1_marks.txt`, and step logs in `r5u1_run1..16.log`; final snapshot `r5u1_snap/r02_final`.
 
+### Step 8: same-field lens merge + lens must_show gate (`a73860ae`, flag `preprod_patch_per_beat_v1`)
+
+Design. Everything below runs only with the flag on; the flag-off path is unchanged (tests below).
+- **Merge task.** Sometimes two eligible lens patches (patching lens, not waived, not applied or refused earlier) set one field of a beat to different values. When that happens, `review_gate` writes nothing and waits on one merge task per beat: `review/review_merge_<BID>_task.md`, answer `preprod/answers/review_merge_<BID>_<digest>.json`.
+  - The task shows the beat, the neighbours in the same chapter, every colliding finding with its patch (F1, F2 ...), the must_show items the beat shows, and the gate rules.
+  - The answer gives one value per collided field plus the findings that value fixes. The other fields of a listed finding's patch are written with it. An unlisted finding's patch is not written, and its row stays open (WARN: noted) with a note.
+  - One task per beat rather than per field: in r5u1 B009 the patches carry other fields as well (generability's action_summary), so the beat is the unit that has to read as one picture.
+- **Merge gate.** It is the same patch gate, run on the merged beat. The reference is the film the lens gate accepted (`validate_review_answers` returns `work` when the flag is on), with the merges resolved so far. The merge may not add HARD, leave the beat RED or drop a covered must_show item.
+  - A rejected answer goes the lens way: kept as `.rejectedN.json`, with feedback in the task.
+  - At `MERGE_MAX_REJECTS` = 3 the first member patch that passes the gate is written, and every other finding stays open. If none passes, nothing is written and all stay open.
+- **Closed means listed and gated.** A finding counts as fixed only when the gate passed the merge and the answer lists it.
+  - The row's patch is the merged value, so the harvest replays it and the restage keeps it.
+  - `review/merge_state.json` holds the decision for the round, keyed by patch keys (not F labels). A rerun of the gate in the same round makes the same decision and the lens gate does not judge the merged patches again.
+  - `_archive_review` drops the record when the round is archived (flag on only).
+- **Lens must_show gate (B022).** `_patch_rejections` rejects a lens patch that leaves a covered must_show item uncovered film-wide, with its own class: `patch rejected: MUST_SHOW_DROPPED on <beat>: must_show [k] ...` (the director gate's per-item check). It also no longer counts a `refused:` patch, because that patch is never written.
+- **Auto loop.** A merge WAIT is its own stage, `review rNN (merge)`. It is never reported as `review exit`.
+- The simpler alternative, flagging the collision and giving the losing lens a retry, was not taken. The retry would be judged against the winner's value and could still collide with a third lens. One merged value judged once is the smaller loop.
+
+Codex astra (2 rounds, cap reached):
+- r1 (design pre-review, before code: `merge_design_review.md`): 6 High, 1 Medium, all designed in before coding.
+  - A film-wide must_show loss through a non-group patch.
+  - An S1 fixed row overwritten by the merge.
+  - `fixes` listing a finding the value does not fix (B040 unchanged value).
+  - A rerun losing replay and no_change.
+  - A rerun rejecting the lens answers before reading a valid merge.
+  - code_only lifting the WAIT.
+  - Medium: a digest that did not bind the task version.
+- r2: 6 High, 3 Medium. Fixed in `a73860ae`:
+  - H1: the merge gate's reference hid a HARD the group removed. It now judges against the lens gate's accepted film.
+  - H2: two dependent merges at the cap both fell back to nothing. The film reference makes each judged on the other's lens value; with no passing member, nothing is written and all rows stay open.
+  - H3: the lens gate counted a refused patch's coverage. It now skips `refused:` keys when the flag is on.
+  - H4: a waived member left a stale record whose patches the gate had skipped. `_stale_merges` drops it, and the answers are validated again.
+  - H5: verdicts were stored by F label. They are now stored as `fixed_keys` (patch keys); test `test_a_merge_record_follows_the_finding_not_its_position`.
+  - H6: a refused row that matched the beat read fixed after the merge overwrote it. With S1, every other fixed row on a merged beat whose patch is no longer in the beat reopens with `_LOST_NOTE`.
+  - M8: the speaker auto-fix broke record reuse. `_carries` lets characters_present grow.
+  - M9: the flag-off archive deleted `merge_state.json`. The unlink is now flag-gated; test `test_flag_off_archive_leaves_a_merge_record_as_it_was`.
+- Known limit, not fixed:
+  - M7: `code_only` and early-stop rows rebuild lens rows from the original patches, so a merge-closed finding can read open there. This only blocks, never closes.
+  - H2 rest: if no member of a dependent pair passes at the cap, both items can stay lost. The rows stay open and the code checks raise the loss.
+  - No third Codex round (cap). The r2 fixes are covered by the tests below, not by a Codex pass, so the flag stays default OFF.
+
+### Unattended run r5u2 (flag ON, tip `a73860ae`)
+
+Setup: the same as r5u1, with these differences.
+- Bed `D:/film-work/wp_p_arms/r5u2` is a new copy of the same farmer window (cues 38-67, 2 chapters, flags `arm_flags["b"]` + `preprod_patch_per_beat_v1: true`).
+- Snapshot `D:/film-work/_rt/r5u-a73860ae/src`.
+- `--max-rounds 2`. Code limits only: director `MAX_REJECTS` 3 + per-beat partial accept, lens 4, merge 3.
+- 0 Muse sends.
+- Every answer comes from a `preprod-answerer` on the verbatim `subagent prompt:` line, on opus where the task says so. Nobody edits an answer or adds a hint.
+
+Result (19 `preprod auto` steps, 0 Muse sends): **BLOCKED after 2 director rounds (exit 8), not converged.** Open findings per review: r00 23 -> r01 5 -> r02 3.
+
+| measure | r00 | r01 | r02 |
+|---|---|---|---|
+| lens first-attempt rejects | **0 / 6** (r5u1: 6 / 6) | **0 / 6** | **0 / 6** |
+| same-field collisions | 3: B008 action_summary, B015 action_summary, B020 opening_state | 4: B004 opening_state, B008 opening_state, B010 action_summary + opening_state (3 lenses), B011 opening_state | 0 |
+| merges | 3 / 3 passed the gate on attempt 1; every member listed (6 rows fixed by merge) | 4 / 4 passed on attempt 1; every member listed (9 rows fixed by merge) | - |
+| open S1 / S2 after the review | 9 / 14 | **2 / 3** (r5u1: 4 / 6) | **1 / 2** (r5u1: 4 / 2) |
+| must_show lost (of 8) | 0 | 0 | 0 |
+| director attempts | - | 3, then partial accept: 26 kept, 3 dropped, B037 left unfixed | 3 (rejected, rejected, accepted) |
+
+- The merge fallback (`MERGE_MAX_REJECTS`) never fired. No merge answer was rejected.
+- No lens patch was rejected, so `MUST_SHOW_DROPPED` never fired. Its coverage comes from the tests (B022), not from this run.
+- In both rounds every open row at the end came from code. Every lens row was fixed.
+- No collision left a lens finding open. r5u1 left all 4 of its S1 there.
+- The S1 left: `LOOK_TOKEN_DRIFT B009`.
+  - B009 is an insert of Bryce's phone screen showing a photo of Andre. Compile wants Andre's look token in the prompt.
+  - Director r02 attempt 1 emptied the cast, which was rejected as HARD OPENING_STATE_UNLISTED_CHAR. Attempt 3 kept the insert, and the finding stayed open.
+  - This is the insert-shot problem (open defect 8 family), not a lens collision.
+- The S2 left:
+  - `REVERSE_OTS_SWAP_RISK B037`: the director's r02 restage to an over-the-shoulder shot closed the S1 PRESENCE_CUT_HIDDEN and raised this risk.
+  - `LEAD_FACE_UNVERIFIABLE B026`: "eyes lowered".
+- The director rounds keep re-raising PRESENCE_CUT_HIDDEN on neighbours, the same cascade as r5u1:
+  - r01: B036 and B037;
+  - r02: B036, B009 and B041.
+  - These are most of the director rejects: 7 + 2 + 3 in r01, 3 + 4 in r02.
+
+Wall time. It counts from the prepare start to the BLOCKED verdict, answerer agents included. Film minutes are 2.91 fm (the sum of shot `target_trim_duration_s`; r5u1 used 2.97).
+
+| segment | wall | min/fm |
+|---|---|---|
+| r00: prepare -> director WAIT (bible, 2 chunks, 6 lenses, 3 merges) | 390 s | 2.2 |
+| r01: director 258 s + review and merges 129 s | 387 s | 2.2 |
+| r02: director 687 s + review 69 s | 756 s | 4.3 |
+| **whole run** | **1533 s = 25.6 min** | **8.8** (r5u1: 8.9) |
+
+- r02 includes about 180 s of driver wait: after each director answer file appeared, the driver waited for it to stay unchanged for 60 s (next bullet). Without that wait, r02 is about 576 s (3.3 min/fm) and the run is about 7.7 min/fm.
+- Driver race in r01, a driver bug and not a code bug. It does not change the counts above.
+  - `r5u2_next.sh` ran the next step 8 s after the answer file appeared. Director answerers sometimes write once and then plan a second edit.
+  - In r01, two director answerers ran at once for a while: attempt 1's agent was still alive when attempt 2's agent started. Attempt 1's agent made no second write; its write failed because the pipeline had already moved the file.
+  - Attempt 3's agent wanted to drop two gaze fields from B036 after its write, but the step had already judged it.
+  - Every judged answer is one agent's own complete write. From r02 the driver waits for the file to stay unchanged for 60 s.
+- Snapshots are in `r5u2_snap/` (r00_pre, r00_merge, r00_final, r01_merge, r01_final, r02_final), labelled epochs in `r5u2_marks.txt`, and step logs in `r5u2_run1..19.log`.
+- Minor: archiving a round leaves the earlier round's `review_merge_<BID>_task.md` files in `preprod/review/` (the r00 B015 and B020 tasks stayed through r02). Nothing reads them, because the merge WAIT lists only the current tasks.
+
 ### Tests
 
 ```
 PYTHONPATH=src python -m pytest -q -p no:cacheprovider src/muse_studio/tests/test_r5_patch_per_beat.py
-PYTHONPATH=src python -m pytest -q -p no:cacheprovider src/muse_studio/tests/ -k "preprod or review or director or story_fact or craft_s2 or r5"
+PYTHONPATH=src python -m pytest -q -p no:cacheprovider src/muse_studio/tests/ -k "preprod or review or director or story_fact or craft_s2 or r5 or wp_p or wp_mf"
 ```
 
 ### Next step
@@ -303,6 +398,11 @@ PYTHONPATH=src python -m pytest -q -p no:cacheprovider src/muse_studio/tests/ -k
    `test_auto_default_cap_still_stops_on_no_progress`; the R5 within-round retry tests pin `max_rounds=1`.
 7. Done (lens stability, task text only): the lens task states the patch gate rules up front (see r5u1 stability
    defect). Measure it on the next unattended run: lens r00 attempt-1 rejections (r5u1: 6 of 6).
-8. Open from r5u1 r02: the same-field lens collision (B009, B037, B040). Fix candidates: merge the patches into one
-   task or answer, or flag the collision and give the losing lens a retry. A re-review after the last round would not fix it.
-   Also open: the lens gate's missing must_show check (B022).
+8. Done in `a73860ae` (Step 8): the same-field lens collision is one merge task per collided beat, and the lens gate
+   checks must_show (`MUST_SHOW_DROPPED`). r5u2: 7 collisions, all merged on attempt 1, 0 lens findings left open by
+   a collision, 0 must_show lost, lens first-attempt rejects 0 / 6 in each review. The flag stays default OFF: Codex
+   r2 found 6 High; they are fixed and tested, but no Codex round checked the fixes (cap of 2 reached).
+9. Open: the director's PRESENCE_CUT_HIDDEN neighbour cascade is now the main cost (r5u2: most of the 12 director
+   rejects, and r02 took 687 s). The r5u2 S1 left (LOOK_TOKEN_DRIFT on the B009 phone-photo insert) belongs to the
+   insert-shot work (defect 8).
+10. Open, minor: M7 (`code_only` rebuilds lens rows from the original patches) and the rest of H2 (Step 8 known limits).
