@@ -386,6 +386,17 @@ def _presence_hidden_findings(bible: Dict[str, Any], manifest: Optional[Dict[str
     return out
 
 
+def _face_free_as_compiled(bible: Mapping[str, Any], beat: Mapping[str, Any], shot: Mapping[str, Any]) -> bool:
+    """R5 (r5u2 B009, flag preprod_patch_per_beat_v1): the face-free insert test the compiler ran on this shot. The
+    director pass marks an insert `lead_face_required: false` on the beats it compiles (never in beats.json) and the
+    shot carries the mark, so LOOK_TOKEN_DRIFT read the unmarked beat and raised HARD on a phone-photo insert whose
+    face traits the compiler had left out on purpose. Same selector as the compiler (gap_g3_v1 -> v2)."""
+    view = {**beat, **{k: shot[k] for k in ("lead_face_required", "framing_gate") if k in shot}}
+    if _causal.gap_g3_enabled(bible):
+        return ScreenplayCompiler._is_face_free_insert_v2(view)
+    return ScreenplayCompiler._is_face_free_insert(view)
+
+
 def _source_id(bid: str) -> str:
     """The source beat of a compiled shot's beat id: a director-pass fill (``<beat>__dp_...``) and a compiler staging
     shot (``<beat>__st_...``, reaction cutaways) belong to their anchor."""
@@ -612,6 +623,9 @@ def code_checks(beats: List[Dict[str, Any]], bible: Dict[str, Any], manifest: Op
                     # a face-free insert (hands, body part) leaves the face traits out by design; the rest of the look
                     # (age, build, skin tone, clothing) must still be there
                     beat = beat_by_id.get(s.get("beat_id")) or beat_by_id.get(P._source_beat_id(s)) or {}
+                    if P.patch_per_beat_enabled(bible) and _face_free_as_compiled(bible, beat, s) and \
+                            ScreenplayCompiler.strip_face_traits(look) in prompt:
+                        continue   # R5: an object / face-free insert as compiled: no face on screen, no drift
                     by_design = (ScreenplayCompiler._is_face_free_insert(beat)
                                  and ScreenplayCompiler.strip_face_traits(look) in prompt)
                     why = (f"face traits of {cid} are left out of this face-free insert" if by_design

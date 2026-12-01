@@ -164,8 +164,8 @@ Branch `claude/wp-r5-patch-per-beat-80d186` (merged origin/main, no rebase). Not
 6. r2 #8: MF2 `finish_fp` hashes the core sources, so any code change re-runs finish on resume and re-opens the review
    (seen on the replay probe). Existing rule; a replay must stay on one code snapshot.
 7. The lens patch gate hint (`_patch_red`) does not carry the must_show hint (only `red_gate` / the director task do).
-8. The must_show insert keeps the beat's CHAR `first_frame_path` / `keyframe_key`; the still stage must not reuse a
-   character keyframe for an object insert (check before the flag goes on in a real run).
+8. Closed (Step 9, proof + tests, no code change): the must_show insert showed the beat's CHAR `first_frame_path`.
+   The still stage never gives an object insert a character keyframe; see Step 9.
 9. Lens retry oscillation (b5pb2 r00, generability CH01 B012), a repeated defect: attempt 1 patch "holds his phone
    high" -> RED hands_on_small_prop; attempt 2 "hands out of shot" -> AXIS_MISMATCH; attempt 3 fixed the axis and
    brought back "holds his phone" -> RED again; attempt 4 (chest-up, no hands, no phone) passed.
@@ -387,6 +387,54 @@ Wall time. It counts from the prepare start to the BLOCKED verdict, answerer age
   - From r02 the driver waits for the file to stay unchanged for 60 s.
 - Snapshots are in `r5u2_snap/` (r00_pre, r00_merge, r00_final, r01_merge, r01_final, r02_final), labelled epochs in `r5u2_marks.txt`, and step logs in `r5u2_run1..19.log`.
 - Minor: archiving a round leaves the earlier round's `review_merge_<BID>_task.md` files in `preprod/review/` (the r00 B015 and B020 tasks stayed through r02). Nothing reads them, because the merge WAIT lists only the current tasks.
+
+### Step 9: director gate rules up front, B009 look drift, defect 8 (flag `preprod_patch_per_beat_v1`)
+
+1. **Director task** (`preprod_director.gate_up_front_lines`, `neighbour_cut_lines`; task text only, gates unchanged).
+   - With the flag on, a `## Gate rules (binding: read before you write any op)` block comes before `## Story bible`.
+     - It reuses the lens task's rule text (`R._PATCH_GATE_RULES`): RED staging, opening-state cast, partner presence and screen axis.
+     - It adds:
+       - the **cascade** rule: widening a beat to a two-shot makes each medium or tight single of the pair within 2 cuts fail;
+       - the fix for a single that drops a partner: add the partner and use a Medium Two-Shot or OTS, or use a Wide Shot;
+       - the **object-insert** rule: keep framing `Insert`, and keep a person seen only in a photo in characters_present;
+       - the listener_anchor / listener_side enums (r5u2 r01 rejected 3 listener_side values);
+       - the bible's SCREEN AXIS table.
+   - Under the findings, a `## Neighbour cuts` table covers each beat with an open finding or named in a rejected or earlier op.
+     - It lists every compiled cut within 2 of that beat in the same `blocking.scene`, fills included.
+     - Columns: cut, shot, beat (`*` = focus, `(fill)`), framing, tier (`single` marked), in frame, off frame, characters_present.
+     - This is the window `_presence_hidden_findings` counts.
+   - Flag off: the task is byte-identical (test strips both blocks and compares).
+   - Measure on r5u3: director attempts and the PRESENCE_CUT_HIDDEN reject lines (r5u2: 11 of 15).
+2. **B009 LOOK_TOKEN_DRIFT was a false positive.**
+   - B009 is an insert of Bryce's phone screen showing a photo of Andre.
+   - The director pass sets `lead_face_required: false` on the INSERT beat it compiles (`director_pass.py` ~1626, in memory only; beats.json never has it), and the shot carries the mark.
+   - The compiler then leaves Andre's face traits out on purpose (`screenplay_compiler` ~1264, `_is_face_free_insert[_v2]`).
+   - The review read the unmarked beats.json beat, so it wanted the full look and raised HARD.
+   - Fix (flag on, `preprod_review._face_free_as_compiled`): judge the shot as compiled, with the compiler's own selector on the beat plus the shot's `lead_face_required` / `framing_gate`.
+     - A face-free insert whose stripped look is in the prompt has no finding.
+     - A live framing of the same beat, or an insert that lost the rest of the look, is still HARD.
+     - Flag off: unchanged (HARD, as before).
+   - No Codex round: this is a rule-scope fix on one class; it only removes a finding that the compiler's own decision makes false.
+   - What the director tried in r5u2 r02 was wrong both ways:
+     - emptying the cast was rejected as OPENING_STATE_UNLISTED_CHAR;
+     - a Close-up of the photo makes Andre a live tight single, which raises PRESENCE_CUT_HIDDEN.
+     - The new task rule says to keep `Insert`.
+   - Not fixed, out of scope: the insert prompt still carries the "Subject: ... wardrobe" body text.
+3. **Defect 8 closed by proof plus tests; no still-stage change.**
+   - Keys:
+     - `keyframe_key` = `loc__framing_slug__cast__ctx__prop_tag` (`screenplay_compiler` ~1890), and an insert also carries `ins{idx:03d}` (~1862).
+     - So an insert key never equals a Close-up's or another insert's key, and stills are drawn and bound by key.
+   - Binding order (~1909-1927):
+     1. shot-id binding;
+     2. the key in `keyframes_map`;
+     3. a prop insert gets "";
+     4. otherwise the character anchor fallback.
+   - The `CHAR_*.png` in the preprod manifest is that fallback. Before stills exist, every non-prop shot shows it.
+   - Preflight's keyframe gate (`cli._keyframe_gate_errors`) raises FIRST_FRAME_IS_ANCHOR (HARD) for it once `assets/keyframes/keyframes_index.json` exists.
+   - Residual gap, not insert-specific: with no index, the gate returns NO_INDEX and skips. Nothing in preprod sends.
+   - Tests:
+     - `test_defect8_an_insert_never_takes_a_character_keyframe`: three keys are distinct, and an insert with no still of its own never binds the Close-up's or the other insert's still;
+     - `test_defect8_preflight_rejects_an_insert_bound_to_a_character_anchor`.
 
 ### Tests
 
