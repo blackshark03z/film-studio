@@ -640,6 +640,8 @@ class Ctx:
     """State + spec + paths + injected callables of one autopilot run (also the home of ``_process_wave``)."""
     handoff_on = False   # WP SO1 flag; class default for a Ctx built without __init__ (tests)
     judge_on = False     # WP SO2 flag; same
+    ls_on = False        # lane_stability_v1 flag; same
+    _vprobed = _vprobe_now = False   # S6 video probe of this process; same
     _probe_excluded: Set[str] = frozenset()   # type: ignore[assignment]  # WP SO4c: failed re-probe this round (flag on only)
 
     def __init__(self, cfg: Dict[str, Any], base: Dict[str, Any], run_dir: Path, st: Dict[str, Any], *,
@@ -685,6 +687,13 @@ class Ctx:
         # takes get one read-only Codex verdict each; this process (the lock holder) re-checks and applies a PASS
         self.judge_on = (isinstance(_rules, Mapping) and _rules.get("inrun_judge_v1") is True
                          and _rules.get("inrun_handoff_v1") is True)
+        # WP LANE_STABILITY_SHIP1 (world_rules.lane_stability_v1; OFF = nothing changes): S6 per-kind breaker (a video
+        # outage never stops stills), a 403 video_not_available is refunded and never resent, one video probe a process
+        self.ls_on = isinstance(_rules, Mapping) and _rules.get("lane_stability_v1") is True
+        self._vprobed = False      # S6: this process picked its one video probe
+        self._vprobe_now = False   # S6: the next build is that probe (one shot, one take, no variant, no spare)
+        if self.ls_on:
+            self.base["video_unavailable_hold"] = True   # S6: the runner drops its pending video on that 403
         self._late_checked: Set[str] = set()   # held keys looked at by a check that began past held_max_wait_s
         self._audited = False   # a full qc-audit ran in this process (WAVE_SCHEDULER_V1: one even on a stop)
         if self.ws_on:
@@ -1044,6 +1053,13 @@ class Ctx:
                 _refund(it)
                 it["reason"] = f"NOT_SENT: wave spec refused for {','.join(sorted(named))}"[:200]
                 return
+            if self.ls_on and kind == "stills" and "DESIGN_STALE" in why and not it.get("stale_replans"):
+                # S2 (D7): the recorded prompt predates a promote; one re-plan per still, then the same spec again
+                _refund(it)
+                it["stale_replans"] = 1
+                it["reason"] = "NOT_SENT: DESIGN_STALE, re-plan before the next send"
+                self.st.setdefault("design_replan", {"sig": "", "fails": 0, "attn": False})["stale"] = True
+                return
             # AP1: the spec step runs before any lease or send, and the same spec fails the same way again:
             # refund the attempt and flag the item instead of burning its attempts on identical retries.
             _refund(it)
@@ -1099,14 +1115,39 @@ class Ctx:
     def _held_ids(self) -> Set[str]:
         return {str(h.get("sid") or k) for k, h in self.st["held"].items()}
 
-    def _breaker(self, row: Mapping[str, Any]) -> None:
+    def _vbreaker(self) -> Dict[str, Any]:
+        """S6 (lane_stability_v1): the video breaker (``st["breaker"]`` is then the stills one)."""
+        return self.st.setdefault("vbreaker", {"dead": 0, "open": False, "probes": 0, "next_probe_at": 0,
+                                               "opened_at": 0, "cls": "", "attn": False})
+
+    def _vb_open(self, cls: str, wait_s: float) -> None:
+        """S6: open (or keep open) the video breaker; no video send before ``next_probe_at``."""
+        b, now = self._vbreaker(), self.now()
+        if not b["open"]:
+            b.update(open=True, opened_at=now, attn=False)
+            self.attention("OUTAGE_VIDEO", [], f"video breaker open ({cls}); stills go on, one video probe after "
+                                               f"{int(wait_s)} s")
+        b["cls"], b["next_probe_at"] = cls, now + wait_s
+
+    def _video_unavailable(self, row: Mapping[str, Any]) -> bool:
+        """S6: Muse refused video for the region / account (403 video_not_available): the runner marked the row, or a
+        failed receipt of its job says so."""
+        if row.get("video_unavailable") or str(row.get("reason") or "").startswith("VIDEO_UNAVAILABLE"):
+            return True
+        jd = str(row.get("job_dir") or "")
+        return bool(jd) and any(LR.VIDEO_UNAVAILABLE_TEXT in t
+                                for _s, t in LR.LaneRunner._failed_texts(str(self.muse / "jobs" / jd)))
+
+    def _breaker(self, row: Mapping[str, Any], kind: str = "stills", probe: bool = False) -> None:
         if not row.get("job_dir"):
             return
-        b = self.st["breaker"]
+        b = self._vbreaker() if self.ls_on and kind == "video" else self.st["breaker"]
         children = [c for c in (row.get("children") or []) if isinstance(c, (list, tuple)) and len(c) > 1]
         if row.get("lane_refused") == LANE_REFUSED:
             return   # WP S (i): a batch the lane refused before any send says nothing about Muse being up or down
         if any(c[1] in REGISTERED for c in children):
+            if b is self.st.get("vbreaker") and b["open"] and b.get("cls") == "VIDEO_UNAVAILABLE" and not probe:
+                return   # S6 (Codex r2 #3): only the probe closes a 403 hold, not a wave queued before the 403
             b.update(dead=0, open=False, probes=0, attn=False)
             self.st["quota"]["probe"] = False
             return
@@ -1114,6 +1155,13 @@ class Ctx:
         b["dead"] += 1
         if was_open:
             b["probes"] += 1
+        if b is self.st.get("vbreaker"):   # S6: no video until the next probe time; a failed probe backs off
+            if was_open:
+                b["next_probe_at"] = self.now() + min(self.cfg["probe_interval_s"] * 2 ** b["probes"],
+                                                      self.cfg["probe_interval_max_s"])
+            elif b["dead"] >= self.cfg["breaker_n"]:
+                self._vb_open("NO_VIDEO", self.cfg["probe_interval_s"])
+            return
         if b["dead"] >= self.cfg["breaker_n"] and not was_open:
             b.update(open=True, opened_at=self.now(), attn=False)
 
@@ -1158,6 +1206,10 @@ class Ctx:
                 continue
             mine = [r for r in results if (r.get("shot_id") or r.get("slot_id")) == i]
             passes = [r for r in mine if str(r.get("verdict") or "").upper() == "PASS"]
+            if self.ls_on and mine:   # S3 (D3): a take the provider returned off 16:9 is redone, not judged
+                off = [self._take_aspect(r) for r in mine]
+                if all(off) and self._aspect_redo(i, off[-1]):
+                    continue
             if passes:
                 self._promote(i, passes[-1])
             elif kf is not None and (str(kf.get("status") or "").upper() == "NOT_RUN"
@@ -1172,6 +1224,27 @@ class Ctx:
                 self._judge_candidate(i, mine)
             else:
                 self._retry_or_cap("stills", i, self._drift_redraw(i, mine) or "KF_CHECK_UNRESOLVED")
+
+    def _take_aspect(self, krow: Mapping[str, Any]) -> str:
+        p = Path(str(krow.get("path") or ""))
+        if not str(krow.get("path") or ""):
+            return ""
+        return _off_aspect(p if p.is_absolute() else self.muse / p)
+
+    def _aspect_redo(self, ident: str, why: str) -> bool:
+        """S3 (D3): the provider sometimes returns 3:2 for a 16:9 ask; the same request comes back right later (GLOVES
+        t4). Up to ASPECT_REDO_MAX times the attempt is given back and the still is sent again at the next take
+        number; the render still counts for the ledger cap, whose ceiling grows by the same redo. False = no redo left
+        (the miss is then a quality attempt)."""
+        it = self.stills[ident]
+        n = int(it.get("aspect_redos") or 0)
+        if n >= ASPECT_REDO_MAX:
+            return False
+        _refund(it)
+        it["aspect_redos"] = n + 1
+        it["take_index"] = int(it["take_index"]) + 1
+        it["reason"] = f"ASPECT_REDO: {why}"[:200]
+        return True
 
     def _drift_redraw(self, ident: str, rows: Sequence[Mapping[str, Any]]) -> str:
         """take_drift_gate_v1: a keyframe that FAILED for size / light drift is redrawn through the same attempt-capped retry
@@ -1264,6 +1337,9 @@ class Ctx:
                                 + (["--expect-sha256", str(judge.get("take_sha256") or "")] if judge is not None else []))
         res = _json_out(out)
         code = str(res.get("code") or "")
+        if code == "TAKE_REJECTED" and self.ls_on and "BAD_ASPECT_RATIO" in str(res.get("reason") or "") \
+                and self._aspect_redo(ident, str(res.get("reason") or "")):
+            return   # S3: the same technical redo as an off-aspect take caught at intake
         if code in ("TAKE_REJECTED", "KF_LEAD_FACE_WEAK"):
             # AP1: the take failed the image check (e.g. Muse returned 3:2 for a 16:9 ask): a provider miss, not a
             # design fault, so the still is sent again under the attempt cap instead of being flagged. Slice 2 fixes:
@@ -1401,7 +1477,11 @@ class Ctx:
         if jd:
             self.st["jobs"][jd] = {"wave": wid, "slots": ids}
             if not held:
-                self._breaker(row)
+                self._breaker(row, "video", bool(meta.get("vprobe")))
+        # S6 (lane_stability_v1): a 403 video_not_available is a provider block, not a render: refund, no resend loop
+        vu = self.ls_on and self._video_unavailable(row_in)
+        if vu:
+            self._vb_open("VIDEO_UNAVAILABLE", self.cfg["probe_interval_max_s"])
         report = _read_json(self.muse / "qc_audit_report.json", {}) if jd or gone else {}
         rows = {sid: self._spare_take1_row(sid) for sid in gone if not (so5 and self.video[sid]["pending"])}
         for sid in all_ids:
@@ -1428,6 +1508,9 @@ class Ctx:
                 self.set_status("video", sid, "FLAGGED", "DONE_WITHOUT_JOB_EVIDENCE")
             elif not it["sent_any"]:
                 self._unsent("video", sid, row, row.get("wave_ids", ids) if sid in rows else ids)
+            elif not it["reg_any"] and vu and not no_ev:
+                _refund(it)   # S6: nothing was rendered; the shot waits for the video breaker's probe
+                it["reason"] = "VIDEO_UNAVAILABLE: 403 video_not_available, refunded"
             elif not it["reg_any"]:
                 if no_ev:
                     self.set_status("video", sid, "FLAGGED", "DONE_WITHOUT_JOB_EVIDENCE")
@@ -1608,6 +1691,10 @@ class Ctx:
                 elif all(self.stills[d]["status"] == "PASS" for d in sdeps.get(i, ())):
                     ready.append(i)
             s = ready
+        if self.ls_on and s:   # S1 cap first (Codex r2 #6): a design still capped here settles the design phase now
+            s = self._render_cap(s, [])[0]
+        if self.ls_on and s:   # S2 (D2/D7): scene keyframes wait for the design stills and one re-plan after them
+            s = self._design_phase(s)
         v: List[str] = []
         deps = self._chain_deps() if self._chain_on() else {}
         for sid, it in self.video.items():
@@ -1626,17 +1713,60 @@ class Ctx:
                 self.set_status("video", sid, "CAPPED", it["reason"] or "ATTEMPTS")
             elif all(self.stills[n]["status"] == "PASS" for n in need) and not self._chain_wait(sid, deps):
                 v.append(sid)
+        if self.ls_on and v:
+            v = self._render_cap([], v)[1]
         if self.handoff_on and v and (single or both or not s):
             cand, v = v, self._handoff_gate(v)   # WP SO1: only shots bound to their promoted still go out
             if not v and any(self.video[x]["status"] != "PENDING" for x in cand):
                 # every candidate was flagged: a chained successor it held back may be free now. Bounded: each repeat
                 # follows at least one more FLAGGED shot
                 return self.pick(single, both)
+        if self.ls_on and v and (single or both or not s):   # only when the video is what goes out
+            v = self._vbreaker_pick(v)
         if single:
             return ([], v[:1]) if v else (s[:1], [])
         if both:
             return s, v
         return (s, []) if s else ([], v)
+
+    def _render_cap(self, s: List[str], v: List[str]) -> Tuple[List[str], List[str]]:
+        """S1 ledger backstop (D4/D15): whatever the state says, no item gets a render past its cap, counted from the
+        film ledger over every run and shot version. Stills: max_attempts_per_shot + its technical aspect redos (S3);
+        video: max_attempts_per_shot x the takes one attempt may carry."""
+        attempts, why = self._ledger_attempts()
+        if why:
+            self.stop("STOP_HELD", f"render cap: the film ledger is unreadable ({why})", s + v)
+            return [], []
+        vslots = 2 if (self.cfg["variants"] or self.cfg["retry_variants"] or self.takes_on or self.spec_on) else 1
+        keep: Tuple[List[str], List[str]] = ([], [])
+        for kind, ids, out in (("stills", s, keep[0]), ("video", v, keep[1])):
+            for i in ids:
+                it = self.st[kind][i]
+                slots = 1 if kind == "stills" else vslots
+                ceiling = self.max_attempts * slots + (int(it.get("aspect_redos") or 0) if kind == "stills" else 0)
+                paid = _paid_renders(attempts, i)
+                if paid + slots > ceiling:
+                    self.set_status(kind, i, "CAPPED", f"RENDER_CAP_REACHED: {paid} paid renders, cap {ceiling}")
+                else:
+                    out.append(i)
+        return keep
+
+    def _vbreaker_pick(self, v: List[str]) -> List[str]:
+        """S6: while the video breaker is open no video goes out, except one probe a process after ``next_probe_at``."""
+        b = self.st.get("vbreaker")
+        if not b or not b["open"]:
+            return v
+        if self._vprobed or self.now() < b["next_probe_at"]:
+            return []
+        self._vprobed = self._vprobe_now = True
+        return v[:1]
+
+    def _video_outage_left(self) -> List[str]:
+        """S6: video shots that only the open video breaker keeps from going out."""
+        b = self.st.get("vbreaker")
+        if not (self.ls_on and b and b["open"]):
+            return []
+        return [x for x, it in self.video.items() if it["status"] == "PENDING" and not it["pending"]]
 
     # -- WP SO2 in-run judge (world_rules.inrun_judge_v1 + inrun_handoff_v1; OFF = none of this runs) --
     def _judge_candidate(self, ident: str, rows: Sequence[Mapping[str, Any]]) -> None:
@@ -2141,6 +2271,92 @@ class Ctx:
         finally:
             self._defer = d
 
+    def _scene_kf_ids(self) -> Set[str]:
+        """S2: this run's scene keyframes, by the planner's own naming (``lane_plan._planned`` "scenes": always
+        ``KF_<first manifest shot of a keyframe_key>`` or ``KF_<kf_id>``); never by design_kind (scenes are "plate"
+        too, like location plates). An item design_stills.json lists with another kind (an anchor whose image stem is
+        ``KF_*``) is not a scene (Codex r2 #8); an unreadable file falls back to the name rule."""
+        try:
+            items = _load_design_items(self.muse)
+        except (OSError, ValueError):
+            items = {}
+        return {i for i in self.stills
+                if i.startswith("KF_") and (items.get(i) or {}).get("design_kind", "plate") == "plate"}
+
+    def _design_phase(self, s: List[str]) -> List[str]:
+        """S2 (D2/D7): while any other still of the run (anchor, turnaround, plate, prop) is PENDING, scene keyframes
+        are not picked: in ship1 30 KF stills went out with no reference inputs. Once the design stills are settled
+        and any of them PASSed since the last re-plan, ``lane-design plan`` runs once (no scene keyframe in flight)
+        so the scene prompts use the promoted refs; items it adds (turnarounds) join the run PENDING. A FLAGGED /
+        CAPPED design still never blocks (attention DESIGN_INCOMPLETE). Three failed re-plans stop STOP_DESIGN_REPLAN."""
+        scenes = self._scene_kf_ids()
+        design = [i for i in self.stills if i not in scenes]
+        dr = self.st.setdefault("design_replan", {"sig": "", "fails": 0, "attn": False})
+        if dr.get("stale"):   # a SPEC_FAILED DESIGN_STALE: re-plan once no still wave is out, before it is sent again
+            if not self._inflight() and self._replan_once(dr, [], scenes):
+                dr["stale"] = False
+            if dr.get("stale"):
+                s = [i for i in s if not str(self.stills[i]["reason"]).startswith("NOT_SENT: DESIGN_STALE")]
+        rest = [i for i in s if i not in scenes]
+        if any(self.stills[i]["status"] == "PENDING" for i in design):
+            return rest
+        passed = sorted(i for i in design if self.stills[i]["status"] == "PASS")
+        sig = hashlib.sha256(json.dumps(passed).encode("utf-8")).hexdigest()[:16] if passed else ""
+        if sig != dr["sig"]:
+            if any(self.stills[i]["pending"] for i in scenes):
+                return rest   # lane_plan refuses WAVE_IN_FLIGHT: re-plan when the keyframe waves are back
+            if not self._replan_once(dr, passed, scenes):
+                return rest
+            dr["sig"] = sig
+            added = self._add_planned(scenes)
+            if added:
+                return rest + added   # their deps (the anchors) are settled: the design phase goes on with them
+        bad = sorted(i for i in design if self.stills[i]["status"] in ("FLAGGED", "CAPPED"))
+        if bad and not dr["attn"]:
+            dr["attn"] = True
+            self.attention("DESIGN_INCOMPLETE", bad, "scene keyframes go with the design refs that exist")
+        return s
+
+    def _replan_once(self, dr: Dict[str, Any], passed: Sequence[str], scenes: Set[str]) -> bool:
+        """Up to 3 tries in a row (nothing else may be left to send meanwhile), then STOP_DESIGN_REPLAN."""
+        for _ in range(3):
+            if self._replan_all(passed):
+                dr["fails"] = 0
+                return True
+            dr["fails"] = int(dr["fails"]) + 1
+        self.stop("STOP_DESIGN_REPLAN", "lane-design plan failed 3 times after the design stills", sorted(scenes))
+        return False
+
+    def _replan_all(self, passed: Sequence[str]) -> bool:
+        argv = [self.py, "-m", "muse_studio.cli", "lane-design", str(self.muse), "plan"]
+        rc, out = self.muse_cmd(argv)
+        res = _json_out(out)
+        ok = rc == 0 and res.get("ok") is True
+        self._jsonl("replan.jsonl", {"at": self.iso(), "round": self.st["round"], "after_design": list(passed),
+                                     "groups": "all", "rc": rc, "ok": ok, "code": res.get("code") or "",
+                                     "reason": str(res.get("reason") or "")[:300]})
+        return ok
+
+    def _add_planned(self, scenes: Set[str]) -> List[str]:
+        """S2: design items the re-plan added (e.g. turnarounds once an anchor exists) whose image is not on disk."""
+        try:
+            items = _load_design_items(self.muse)
+        except Exception:   # noqa: BLE001 - unreadable: the spec reports it
+            return []
+        added = []
+        for i, it in items.items():
+            if i in self.stills or i in scenes or i.startswith("KF_") or not isinstance(it, Mapping):
+                continue
+            tgt = self.design_target(i)
+            if tgt is None or tgt.exists():
+                continue
+            self.stills[i] = _new_state(self.run_id, {**self.cfg, "stills": [i], "video": []})["stills"][i]
+            added.append(i)
+        if added:
+            self.st.setdefault("planned_added", []).extend(added)
+            self._jsonl("replan.jsonl", {"at": self.iso(), "added": added})
+        return added
+
     def _replan(self, ids: Sequence[str]) -> None:
         """Re-record the planner's current form of re-keyed stills (their targets were just moved aside) before the
         spec reads ``design_stills.json``: after a restage / recompile the recorded prompt is stale and the spec would
@@ -2312,14 +2528,26 @@ class Ctx:
             keep = (stills + videos)[:left]
             stills, videos = [i for i in stills if i in keep], [i for i in videos if i in keep]
             n = len(keep)
+        vprobe, self._vprobe_now = self._vprobe_now and bool(videos), False
+        if vprobe:   # S6: the video breaker's probe is one shot, one take, in every configuration
+            variants = []
         takes: Dict[str, int] = {}   # WP SO5: shot -> takes this build (empty = flag OFF)
-        if self.takes_on and videos and not probe:   # WP SO5: the breaker / quota canary build is one take
+        if self.takes_on and videos and not probe and not vprobe:   # WP SO5: the breaker / quota canary build is one take
             takes = self._takes_for(videos, min(cfg["variant_daily_cap"] - self._variants_today(attempts), left - n))
+            if self.ls_on:   # S1 (Codex r2 #1): the takes policy never sends past the ledger render cap
+                for x in takes:
+                    takes[x] = max(1, min(takes[x], self.max_attempts * 2 - _paid_renders(attempts, x)))
             variants = [x for x in videos if takes[x] > 1]
         extra = sum(takes.values()) - len(takes) if takes else len(variants)   # sends beyond one per id
         rnd = st["round"]
         rdir = self.D / f"round_{rnd}"
         rdir.mkdir(parents=True, exist_ok=True)
+        if self.ls_on:   # S1 (D9): never a take number the ledger or the disk already used for this still
+            for i in stills:
+                it = self.stills[i]
+                used = [int(a.get("take_index") or 0) for a in attempts if a.get("_shot") == i]
+                used += _made_takes({"film_root": str(self.film_root)}, i, it.get("promoted") or "")
+                it["take_index"] = max([int(it["take_index"])] + [u + 1 for u in used])
         for i in stills:
             self._move_aside(i)
         self._replan([i for i in stills if self.stills[i].get("redo")])
@@ -2403,6 +2631,8 @@ class Ctx:
                           "shot_version": ver}
             if tmap is not None:   # SO5b: per-id logical take (the wave's --take-index is only the physical one)
                 metas[wid]["takes"] = dict(tmap)
+            if vprobe:
+                metas[wid]["vprobe"] = True   # S6: the breaker's probe wave (only it closes a 403 hold)
             if self.takes_on:
                 metas[wid]["so5"] = True   # WP SO5: twin rules follow the stored wave, never the flag at resume
         try:   # validate before anything is committed
@@ -2485,6 +2715,8 @@ class Ctx:
         st, cfg = self.st, self.cfg
         if extra <= 0 or st["stop"] or st["breaker"]["open"] or st["quota"]["probe"] or self._disk_low():
             return []
+        if self.ls_on and (st.get("vbreaker") or {}).get("open"):
+            return []   # S6: no spare take while video is out (a probe is one take)
         attempts, why = self._ledger_attempts()
         if why:
             return []
@@ -2819,8 +3051,15 @@ class Ctx:
         if why:
             return False, "LEDGER_UNREADABLE"
         shots, wid = set(info.get("slots") or []), info.get("wave")
-        if any(a.get("status") in lane_ledger.BLOCKING_STATUSES and (a.get("wave_id") == wid or a["_shot"] in shots)
-               for a in attempts):
+
+        def mine(a: Mapping[str, Any]) -> bool:
+            # WP LANE_STABILITY_SHIP1 S7 (D14): wave ids restart per run_id (three runs each had ap0_stills_12), so an
+            # attempt belongs to this job by its batch id (= the job dir name); the wave id only for an attempt that
+            # carries no batch id. An open attempt of one of the job's shots still blocks, whatever job it is in.
+            bid = a.get("batch_id")
+            return (bid == jd if bid else a.get("wave_id") == wid) or a["_shot"] in shots
+
+        if any(a.get("status") in lane_ledger.BLOCKING_STATUSES and mine(a) for a in attempts):
             return False, "LEDGER_BLOCKING"
         try:
             from film_pipeline.agentic import lane_jobs, broker
@@ -3354,11 +3593,56 @@ class Ctx:
         path.unlink(missing_ok=True)
         return True
 
+    def _recover_orphans(self) -> None:
+        """WP LANE_STABILITY_SHIP1 S8: a state saved by a build whose round never started (killed between the two saves,
+        before S8 made them one commit) has pending waves that no round names, so pick() skips the item for good. With
+        no round in flight, such a wave never reached the runner unless the ledger says so: matched by take identity
+        (shot id + take index, video also shot version), never by wave id (wave ids repeat across run ids, D14). No
+        attempt -> the wave is dropped and its attempt refunded; an attempt (or an unreadable ledger) -> FLAGGED, never
+        resent."""
+        st = self.st
+        orphans = [(kind, i, wid) for kind in ("stills", "video") for i, it in st[kind].items()
+                   for wid in list(it.get("pending") or [])]
+        if not orphans:
+            return
+        attempts, why = self._ledger_attempts()
+        refunded = 0
+        for kind, i, wid in orphans:
+            it, meta = st[kind][i], st["wmeta"].get(wid) or {}
+            take = _item_take(meta, i)
+            # Codex r2 #7: match the ledger by the physical --take-index: a stills wave's meta says take 1 (its index is
+            # the chunk's max take_index); a mixed video wave (SO5b) keeps the logical take in "takes", the physical in
+            # "take". The refund below still follows the logical take.
+            phys = int(meta.get("take") or 1) if kind == "video" else take
+            if kind == "stills":
+                phys = max([int(st["stills"][x].get("take_index") or 1) for x in meta.get("ids") or [i]
+                            if x in st["stills"]] or [take])
+            sent = bool(why) or any(
+                a.get("_shot") == i and int(a.get("take_index") or 0) == phys
+                and (kind == "stills" or int(a.get("_version") or 0) == int(meta.get("shot_version") or 0))
+                for a in attempts)
+            it["pending"].remove(wid)
+            if sent:
+                self.set_status(kind, i, "FLAGGED", "ORPHAN_WAVE_LEDGER_UNREADABLE" if why else "ORPHAN_WAVE_SENT")
+                continue
+            if take == 1:
+                _refund(it)
+            it["reason"] = f"NOT_SENT: orphan wave {wid} (no round started it)"[:200]
+            refunded += 1
+        if refunded and refunded == len(orphans):
+            st["sends"] = max(0, st["sends"] - int(st.pop("_cost", 0) or 0))
+        self.attention("ORPHAN_WAVES", sorted({i for _k, i, _w in orphans}),
+                       f"{len(orphans)} pending wave(s) with no round in flight: {refunded} refunded (no ledger "
+                       "attempt), the rest FLAGGED")
+        self.save()
+
     def run(self) -> None:
         st, cfg = self.st, self.cfg
         if st["stop"] == "STOP_PAUSED":
             st["stop_reason"] = ""
         st["stop"] = ""
+        if not st["current"]:
+            self._recover_orphans()
         self._round_start = st["round"] + (1 if st["current"] else 0)
         why = _runtime_mismatch(self.py)
         if why:   # before any child CLI (re-intake, promote, qc-audit) runs on the wrong interpreter
@@ -3416,6 +3700,12 @@ class Ctx:
                     continue
                 if self.final_audit():
                     continue
+                left = self._video_outage_left()
+                if left:   # S6: stills are done; video waits for the provider, never a resend loop in this process
+                    b = st["vbreaker"]
+                    self.stop("STOP_OUTAGE_VIDEO", f"video breaker open ({b['cls']}): {len(left)} shot(s) wait; "
+                              f"one probe on a resume after {int(b['next_probe_at'])}", left)
+                    return
                 if self.judge_on:
                     self._judge_takes()   # WP SO2: FLAGGED / INCONCLUSIVE takes, after the one full audit
                 return
@@ -3433,9 +3723,16 @@ class Ctx:
             if st["stop"]:
                 return
             before = st["sends"]
-            waves, rstop = self.build(s, v, trim=cfg["streaming"], probe=probing,
-                                      free=self.free_count(self._plan_accounts()) if self.pull_mode else None)
+            # WP LANE_STABILITY_SHIP1 S8 (Codex r1 #8): the build's pending / attempts / sends and start_round's
+            # ``current`` are one state commit; a kill in between used to leave pending waves no round would replay
+            self._defer += 1
+            try:
+                waves, rstop = self.build(s, v, trim=cfg["streaming"], probe=probing,
+                                          free=self.free_count(self._plan_accounts()) if self.pull_mode else None)
+            finally:
+                self._defer -= 1
             if st["stop"]:
+                self.save()
                 return
             if self.spec_on and waves and not rstop:   # SPEC_TAKES_V1: accounts this round start leaves idle
                 self._defer += 1   # F1: the spares are committed by start_round's save, with current + their waves
@@ -3445,6 +3742,7 @@ class Ctx:
                     self._defer -= 1
                 waves = waves + spares
             if not waves:
+                self.save()
                 continue
             st["_cost"] = st["sends"] - before
             self.start_round(waves, "+".join(k for k, ids in (("stills", s), ("video", v)) if ids))
@@ -3842,6 +4140,71 @@ def _made_takes(raw: Mapping[str, Any], ident: str, promoted: str = "") -> List[
     return [int(m.group(1)) for n in names for m in [_TAKE_NO.search(n or "")] if m]
 
 
+# -- WP LANE_STABILITY_SHIP1 S1 (world_rules.lane_stability_v1): one memory per film across run_ids --
+PAID_RESOLVED = ("RESULT_RECEIVED", "INELIGIBLE_SPENT", "NO_RESULT_ABANDONED")   # resolved attempts Muse charged
+
+
+def _ls_flag(base: Mapping[str, Any]) -> bool:
+    """lane_stability_v1 from the film's story_bible (read before a Ctx exists: it decides the run dir)."""
+    bible = _read_json(Path(str(base.get("muse_film") or "")) / "story_bible.json", {})
+    rules = bible.get("world_rules") if isinstance(bible, Mapping) else None
+    return isinstance(rules, Mapping) and rules.get("lane_stability_v1") is True
+
+
+def _run_states(root: Path, skip: Path) -> List[Tuple[float, Path, Dict[str, Any]]]:
+    """(mtime, run dir, state) of every other readable autopilot state of the film."""
+    out = []
+    for f in sorted(root.glob("*/autopilot_state.json")):
+        if f.parent == skip:
+            continue
+        doc = _read_json(f, None)
+        if isinstance(doc, dict) and doc.get("schema") == SCHEMA:
+            try:
+                out.append((f.stat().st_mtime, f.parent, doc))
+            except OSError:
+                continue
+    return out
+
+
+def _round_floor(root: Path, skip: Path, own: Optional[Mapping[str, Any]] = None) -> int:
+    """S1: the first round whose wave ids no run of the film used (``ap<round>_<kind>_<k>``), ``own`` included
+    (``round`` is the next round to build: it is raised when a round ends)."""
+    top = -1
+    for doc in [d for _m, _d, d in _run_states(root, skip)] + ([own] if own else []):
+        top = max([top, int(doc.get("round") or 0)]
+                  + [int(m.group(1)) for w in (doc.get("wmeta") or {}) for m in [re.match(r"ap(\d+)_", str(w))] if m])
+    return top + 1
+
+
+def _park(st: Dict[str, Any], fresh: Mapping[str, Any]) -> None:
+    """S1: items of an adopted state that this spec does not name wait in ``parked`` (never picked, never judged for
+    DONE) unless a wave of theirs is in flight or held; a later spec that names one brings it back as it was."""
+    parked = st.setdefault("parked", {"stills": {}, "video": {}})
+    held = {str(h.get("sid") or k) for k, h in (st.get("held") or {}).items() if isinstance(h, Mapping)} | set(
+        k for k in (st.get("held") or {}))
+    for kind in ("stills", "video"):
+        for i in list(parked[kind]):
+            if i in fresh[kind]:
+                st[kind][i] = parked[kind].pop(i)
+        for i in list(st[kind]):
+            added = st.get("planned_added") or [] if kind == "stills" else []   # S2: the planner's own additions stay
+            if i not in fresh[kind] and i not in added and not st[kind][i].get("pending") and i not in held:
+                parked[kind][i] = st[kind].pop(i)
+
+
+def _paid_renders(attempts: Sequence[Mapping[str, Any]], ident: str) -> int:
+    """S1 ledger backstop: Muse renders charged to ``ident`` over every run and shot version, one per physical slot
+    (batch, take). NOT_SENT and FAILED_TERMINAL (e.g. a 403) are no render."""
+    slots = set()
+    for a in attempts:
+        if a.get("_shot") != ident:
+            continue
+        st, why = str(a.get("status") or ""), str(a.get("reason") or "")
+        if st in lane_ledger.BLOCKING_STATUSES or (st == "RESOLVED" and why in PAID_RESOLVED):
+            slots.add((str(a.get("batch_id") or a.get("wave_id") or ""), int(a.get("take_index") or 0)))
+    return len(slots)
+
+
 def _spec_why(row: Mapping[str, Any]) -> str:
     why = str(row.get("spec_dropped_reason") or "")
     return why if why.startswith("SPEC_FAILED") else ("SPEC_FAILED: " + why)[:420]
@@ -3865,6 +4228,22 @@ def _item_take(meta: Mapping[str, Any], ident: str) -> int:
     if isinstance(tmap, Mapping) and ident in tmap:
         return int(tmap[ident])
     return int(meta.get("take") or 1)
+
+
+ASPECT_TARGET, ASPECT_TOL = 16.0 / 9.0, 0.08   # the promote check's own rule (keyframe_composer BAD_ASPECT_RATIO)
+ASPECT_REDO_MAX = 1   # S3: technical redos of an off-aspect still on top of the quality cap
+
+
+def _off_aspect(path: Path) -> str:
+    """S3: ``"<w>x<h>"`` when the image at ``path`` is off 16:9 by more than the promote tolerance; "" when it is
+    within it or cannot be read (an unreadable take goes to the usual check)."""
+    try:
+        from PIL import Image   # lazy: only a flag-on run reads pixels here
+        with Image.open(path) as im:
+            w, h = im.size
+    except Exception:   # noqa: BLE001 - missing file, not an image, no PIL
+        return ""
+    return f"{w}x{h}" if abs(w / max(1, h) - ASPECT_TARGET) > ASPECT_TOL else ""
 
 
 def _refund(it: Dict[str, Any]) -> None:
@@ -4098,8 +4477,15 @@ def run_autopilot(spec_path: Any, *, run_round: Optional[Callable[..., Tuple[Dic
                                                  "started_at": datetime.now(timezone.utc).isoformat()})
     if refused is not None:
         return refused, 3
+    D = root / rid
+    if _ls_flag(base) and not (D / "autopilot_state.json").exists():
+        # S1 (D6/D9/D15): a new run_id continues the film's newest run where it lives (state, round plans, runner
+        # state, custody journals, approvals); the new id is only a label (``adopted_as``)
+        prior = _run_states(root, D)
+        if prior:
+            D = max(prior, key=lambda r: r[0])[1]
     try:
-        return _run(cfg, base, raw, rid, root / rid, run_round, muse_cmd or _default_cmd, lane_cmd or _default_cmd,
+        return _run(cfg, base, raw, rid, D, run_round, muse_cmd or _default_cmd, lane_cmd or _default_cmd,
                     sleep, clock, free_bytes, custody_check, probe_age, reprobe, job_children, started_at)
     finally:
         _drop_lock(lock_fd)
@@ -4142,6 +4528,10 @@ def _run(cfg, base, raw, rid, D, run_round, muse_cmd, lane_cmd, sleep, clock, fr
                 st[kind].setdefault(i, it)
         for k, v in fresh.items():
             st.setdefault(k, v)
+        if _ls_flag(base):   # S1: this spec's items only; the rest of an adopted state waits, as it was
+            _park(st, fresh)
+            if D.name != rid and rid not in st.setdefault("adopted_as", []):
+                st["adopted_as"].append(rid)
         if predates:
             st["state_rev"] = 0   # stays refused on every rerun until a person moves the state aside
         for k, h in list(st["held"].items()):   # F3: migrate holds saved before F4 (key = shot id, no sid/kind)
@@ -4159,6 +4549,8 @@ def _run(cfg, base, raw, rid, D, run_round, muse_cmd, lane_cmd, sleep, clock, fr
             return shutil.disk_usage(q).free
     if run_round is None:
         run_round = lambda p, feed=None, pull=None: LR.run_plan(p, feed=feed, pull=pull)   # noqa: E731
+    if _ls_flag(base) and not st["current"]:   # S1: never a wave id another run of the film used
+        st["round"] = max(int(st["round"]), _round_floor(D.parent, D, st))
     if probe_age is None and not os.environ.get("AFP_AUTOPILOT_NO_PROBE_CHECK"):
         probe_age = _default_probe_age(cfg["broker_db"])
     ctx = Ctx(cfg, base, D, st, run_round=run_round, muse_cmd=muse_cmd, lane_cmd=lane_cmd, sleep=sleep, clock=clock,
@@ -4189,11 +4581,13 @@ def _run(cfg, base, raw, rid, D, run_round, muse_cmd, lane_cmd, sleep, clock, fr
              "video": {s: it["status"] for s, it in st["video"].items()}}
     fa = st.get("final_audit") or {}
     not_clear: List[str] = []
+    why_open: Dict[str, str] = {}   # S7 (D14): the reason each job is not clear, so CUSTODY_OPEN names its cause
     if not st["stop"]:
         for jd, info in st["jobs"].items():
-            ok, _ = ctx.custody_clear(jd, info)
+            ok, why = ctx.custody_clear(jd, info)
             if not ok:
                 not_clear.append(jd)
+                why_open[jd] = why
     all_pass = all(v == "PASS" for k in items.values() for v in k.values())
     audit_ok = (fa.get("rc") == 0 and not fa.get("scoped") and not fa.get("regressed")) or not st["video"] \
         or not any(v == "PASS" for v in items["video"].values())
@@ -4204,12 +4598,15 @@ def _run(cfg, base, raw, rid, D, run_round, muse_cmd, lane_cmd, sleep, clock, fr
         code = "CUSTODY_OPEN" if not_clear or st["held"] else ("APPROVAL_MISSING" if unsigned else (
             "FINAL_AUDIT_FAILED" if all_pass else "ITEMS_FLAGGED"))
         ctx.attention(code, [i for k in items.values() for i, v in k.items() if v != "PASS"] or not_clear,
-                      "not every item is PASS with a clean audit and clear custody; see autopilot_state.json")
+                      "not every item is PASS with a clean audit and clear custody; see autopilot_state.json"
+                      + (f" (custody: {', '.join(f'{j} {w}' for j, w in list(why_open.items())[:6])})"
+                         if why_open else ""))
     elif code == "DONE":
         ctx.attention("DONE", [], f"{sum(len(k) for k in items.values())} items PASS; final audit rc {fa.get('rc')}")
     ctx.save()
     out = {"ok": code == "DONE", "code": code, "run_id": rid, "state_path": str(D / "autopilot_state.json"),
            "rounds": st["round"], "sends": st["sends"], "items": items, "final_audit_rc": fa.get("rc"),
            "final_audit": fa or None, "held": sorted(ctx._held_ids()), "custody_open": not_clear,
+           **({"custody_why": why_open} if why_open else {}),   # S7: only when custody is open (output unchanged otherwise)
            "stop_reason": st.get("stop_reason", ""), "attention": str(ctx.attn_path)}
     return out, 0 if code == "DONE" else 1

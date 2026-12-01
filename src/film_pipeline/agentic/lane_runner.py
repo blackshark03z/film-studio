@@ -67,6 +67,10 @@ BLOCK_TEXT = ("429", "quota", "captcha", "verification", "unusual activity", "ro
               "limit reached", "daily limit", "video limit", "daily budget", "out of credit", "insufficient credit",
               "no credits remaining", "out of usage", "hết lượt")
 OUTAGE_FIELDS = ("reason", "error", "error_kind", "upstream_kind", "upstream_status")
+# WP LANE_STABILITY_SHIP1 S6: Muse refuses video for the region / account ("Video generation isn't available in your
+# country or region (403 video_not_available)"): no render, no outage resend; with the plan key video_unavailable_hold
+# the runner drops its pending video waves (NOT_RUN) instead of sending each into the same 403
+VIDEO_UNAVAILABLE_TEXT = "video_not_available"
 # intake child states that prove a send did NOT deliver: only these may be resent (D14). AMBIGUOUS / PENDING /
 # REGISTERED / a missing child are never resent.
 RESEND_SAFE_STATES = frozenset({"FAILED", "FAILED_TERMINAL", "NOT_SENT"})
@@ -308,6 +312,8 @@ def load_plan(raw: Mapping[str, Any]) -> Dict[str, Any]:
         "qc_async": qc_async, "qc_async_retries": qc_async_retries, "spec_prune": spec_prune,
         # Muse video outage: one 1-shot canary wave at a time while it lasts, resend the outage-failed shots
         "outage_canary": bool(raw.get("outage_canary", True)), "outage_resend_max": outage_resend_max,
+        # S6 (lane_stability_v1): only when set, so a plan without it parses byte-identical to main
+        **({"video_unavailable_hold": True} if raw.get("video_unavailable_hold") is True else {}),
         "outage_resend_backoff_s": float(outage_backoff),
         "canary_max_fail": canary_max_fail,
         # L63: re-probe an idle account before the broker's probe_max_age_s (6 h) runs out; 0 = only on a refusal
@@ -781,6 +787,7 @@ class LaneRunner:
         self.logs = Path(plan["logs_dir"])
         self.env = {**(dict(base_env) if base_env is not None else dict(os.environ)), **plan["env"]}
         self.t_start = 0.0
+        self.video_unavailable = False   # S6: a 403 video_not_available was seen (only with video_unavailable_hold)
         self.outage = False         # Muse video outage suspected: only a 1-shot canary video wave goes out (cond held)
         self.canary_inflight = ""   # wave id of the canary in flight
         self.canary_fails = 0       # consecutive canaries that failed on the outage
@@ -982,6 +989,9 @@ class LaneRunner:
                 gate = self.plan["outage_canary"] and self.outage
                 for wid in self.order:
                     w = self.waves[wid]
+                    if self.video_unavailable and w.kind == "video" and w.state == "PENDING":
+                        w.state, w.detail["reason"] = "NOT_RUN", "VIDEO_UNAVAILABLE: 403 video_not_available earlier"
+                        continue   # S6 (plan key video_unavailable_hold): a later video wave is not sent either
                     if self._ready(w, acct):
                         if gate and w.kind == "video":   # outage: one 1-shot canary at a time, the rest of the video waits
                             if self.canary_inflight:
@@ -1041,6 +1051,18 @@ class LaneRunner:
                 other.after.append(cid)
         del w.ids[0]
         return c
+
+    def _video_unavailable(self, w: Wave) -> None:
+        """S6: drop every pending video wave (NOT_RUN, nothing sent); later video waves are dropped by ``_next``."""
+        with self.cond:
+            if not self.video_unavailable:
+                self.video_unavailable = True
+                now = self.clock()
+                self._timing("lane_video_unavailable", now, now, "ENTER", wave_id=w.wave_id)
+            for x in self.waves.values():
+                if x.state == "PENDING" and x.kind == "video":
+                    x.state, x.detail["reason"] = "NOT_RUN", f"VIDEO_UNAVAILABLE: 403 video_not_available ({w.wave_id})"
+            self.cond.notify_all()
 
     def _apply_outage(self, w: Wave, was_canary: bool, n_ok: int, outage: Sequence[str]) -> None:
         """Outage-mode bookkeeping for one classified video wave (cond held)."""
@@ -1259,6 +1281,11 @@ class LaneRunner:
         self._resuming = True
         self.resumed = report
         prior = self._read_prior_state() if self.plan["resume"] else {}
+        if self.plan.get("video_unavailable_hold") and any(   # S6: a resumed round keeps the 403 hold
+                isinstance(v, Mapping) and (v.get("video_unavailable") is True
+                                            or str(v.get("reason") or "").startswith("VIDEO_UNAVAILABLE"))
+                for v in (prior.get("waves") or {}).values()):
+            self.video_unavailable = True
         if self.speed_t:
             # WP G5 (High A, r2-H1): restore BEFORE any step that can save the state (journal take-over, a start-up
             # intake's qc-deferred save, the publish save below): every save of this start-up then carries the previous
@@ -2541,6 +2568,10 @@ class LaneRunner:
             return None, {}, None
         done = {str(c.get("slot_id")) for c in kids if c.get("state") == "REGISTERED"}
         n_ok = sum(1 for c in kids if c.get("state") == "REGISTERED")
+        if self.plan.get("video_unavailable_hold") and any(
+                VIDEO_UNAVAILABLE_TEXT in t for _s, t in self._failed_texts(jd_path)):
+            self._video_unavailable(w)   # S6: never an outage resend into a region / account block
+            return (n_ok, []), {"video_unavailable": True}, None
         outage_all = [i for i in self._outage_ids(jd_path) if i not in done]
         if not outage_all:
             return (n_ok, outage_all), {}, None
