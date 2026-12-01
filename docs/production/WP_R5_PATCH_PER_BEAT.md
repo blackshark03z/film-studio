@@ -164,8 +164,8 @@ Branch `claude/wp-r5-patch-per-beat-80d186` (merged origin/main, no rebase). Not
 6. r2 #8: MF2 `finish_fp` hashes the core sources, so any code change re-runs finish on resume and re-opens the review
    (seen on the replay probe). Existing rule; a replay must stay on one code snapshot.
 7. The lens patch gate hint (`_patch_red`) does not carry the must_show hint (only `red_gate` / the director task do).
-8. The must_show insert keeps the beat's CHAR `first_frame_path` / `keyframe_key`; the still stage must not reuse a
-   character keyframe for an object insert (check before the flag goes on in a real run).
+8. Closed (Step 9, proof + tests, no code change): the must_show insert showed the beat's CHAR `first_frame_path`.
+   The still stage never gives an object insert a character keyframe; see Step 9.
 9. Lens retry oscillation (b5pb2 r00, generability CH01 B012), a repeated defect: attempt 1 patch "holds his phone
    high" -> RED hands_on_small_prop; attempt 2 "hands out of shot" -> AXIS_MISMATCH; attempt 3 fixed the axis and
    brought back "holds his phone" -> RED again; attempt 4 (chest-up, no hands, no phone) passed.
@@ -319,7 +319,9 @@ Codex astra (2 rounds, cap reached):
 - Known limit, not fixed:
   - M7: `code_only` and early-stop rows rebuild lens rows from the original patches, so a merge-closed finding can read open there. This only blocks, never closes.
   - H2 rest: if no member of a dependent pair passes at the cap, both items can stay lost. The rows stay open and the code checks raise the loss.
-  - No third Codex round (cap). The r2 fixes are covered by the tests below, not by a Codex pass, so the flag stays default OFF.
+  - No third Codex round (cap), so the flag stays default OFF. Correction (verifier, 2026-12-01): at `a73860ae` only
+    H5, M9 and the lens must_show gate had a test that fails when the fix is disabled; a mutant of H1/H2, H3, H4, H6
+    or M8 still gave a green suite. Step 10 adds one mutation-killing test per fix.
 
 ### Unattended run r5u2 (flag ON, tip `a73860ae`)
 
@@ -388,22 +390,170 @@ Wall time. It counts from the prepare start to the BLOCKED verdict, answerer age
 - Snapshots are in `r5u2_snap/` (r00_pre, r00_merge, r00_final, r01_merge, r01_final, r02_final), labelled epochs in `r5u2_marks.txt`, and step logs in `r5u2_run1..19.log`.
 - Minor: archiving a round leaves the earlier round's `review_merge_<BID>_task.md` files in `preprod/review/` (the r00 B015 and B020 tasks stayed through r02). Nothing reads them, because the merge WAIT lists only the current tasks.
 
+### Step 9: director gate rules up front, B009 look drift, defect 8 (flag `preprod_patch_per_beat_v1`)
+
+1. **Director task** (`preprod_director.gate_up_front_lines`, `neighbour_cut_lines`; task text only, gates unchanged).
+   - With the flag on, a `## Gate rules (binding: read before you write any op)` block comes before `## Story bible`.
+     - It reuses the lens task's rule text (`R._PATCH_GATE_RULES`): RED staging, opening-state cast, partner presence and screen axis.
+     - It adds:
+       - the **cascade** rule: widening a beat to a two-shot makes each medium or tight single of the pair within 2 cuts fail;
+       - the fix for a single that drops a partner: add the partner and use a Medium Two-Shot or OTS, or use a Wide Shot;
+       - the **object-insert** rule: keep framing `Insert`, and keep a person seen only in a photo in characters_present;
+       - the listener_anchor / listener_side enums (r5u2 r01 rejected 3 listener_side values);
+       - the bible's SCREEN AXIS table.
+   - Under the findings, a `## Neighbour cuts` table covers each beat with an open finding or named in a rejected or earlier op.
+     - It lists every compiled cut within 2 of that beat in the same `blocking.scene`, fills included.
+     - Columns: cut, shot, beat (`*` = focus, `(fill)`), framing, tier (`single` marked), in frame, off frame, characters_present.
+     - This is the window `_presence_hidden_findings` counts.
+   - Flag off: the task is byte-identical (test strips both blocks and compares).
+   - Measure on r5u3: director attempts and the PRESENCE_CUT_HIDDEN reject lines (r5u2: 11 of 15).
+2. **B009 LOOK_TOKEN_DRIFT was a false positive.**
+   - B009 is an insert of Bryce's phone screen showing a photo of Andre.
+   - The director pass sets `lead_face_required: false` on the INSERT beat it compiles (`director_pass.py` ~1626, in memory only; beats.json never has it), and the shot carries the mark.
+   - The compiler then leaves Andre's face traits out on purpose (`screenplay_compiler` ~1264, `_is_face_free_insert[_v2]`).
+   - The review read the unmarked beats.json beat, so it wanted the full look and raised HARD.
+   - Fix (flag on, `preprod_review._face_free_as_compiled`): judge the shot as compiled, with the compiler's own selector on the beat plus the shot's `lead_face_required` / `framing_gate`.
+     - A face-free insert whose stripped look is in the prompt has no finding.
+     - A live framing of the same beat, or an insert that lost the rest of the look, is still HARD.
+     - Flag off: unchanged (HARD, as before).
+   - No Codex round: this is a rule-scope fix on one class; it only removes a finding that the compiler's own decision makes false.
+   - What the director tried in r5u2 r02 was wrong both ways:
+     - emptying the cast was rejected as OPENING_STATE_UNLISTED_CHAR;
+     - a Close-up of the photo makes Andre a live tight single, which raises PRESENCE_CUT_HIDDEN.
+     - The new task rule says to keep `Insert`.
+   - Not fixed, out of scope: the insert prompt still carries the "Subject: ... wardrobe" body text.
+3. **Defect 8 closed by proof plus tests; no still-stage change.**
+   - Keys:
+     - `keyframe_key` = `loc__framing_slug__cast__ctx__prop_tag` (`screenplay_compiler` ~1890), and an insert also carries `ins{idx:03d}` (~1862).
+     - So an insert key never equals a Close-up's or another insert's key, and stills are drawn and bound by key.
+   - Binding order (~1909-1927):
+     1. shot-id binding;
+     2. the key in `keyframes_map`;
+     3. a prop insert gets "";
+     4. otherwise the character anchor fallback.
+   - The `CHAR_*.png` in the preprod manifest is that fallback. Before stills exist, every non-prop shot shows it.
+   - Preflight's keyframe gate (`cli._keyframe_gate_errors`) raises FIRST_FRAME_IS_ANCHOR (HARD) for it once `assets/keyframes/keyframes_index.json` exists.
+   - Residual gap, not insert-specific: with no index, the gate returns NO_INDEX and skips. Nothing in preprod sends.
+   - Tests:
+     - `test_defect8_an_insert_never_takes_a_character_keyframe`: three keys are distinct, and an insert with no still of its own never binds the Close-up's or the other insert's still;
+     - `test_defect8_preflight_rejects_an_insert_bound_to_a_character_anchor`.
+
+### Step 10: M8 follow-up (cast-narrowing merge) and mutation-killing tests for the Step 8 fixes
+
+1. **HIGH (verifier): a merge that drops a character was never written.** `_apply_merges` skipped the write when the
+   merged `characters_present` was a strict subset of the beat's (the M8 `_carries` superset check), yet the rows read
+   `fixed`. Fix (`preprod_review.py:1846`, `:1932-1934`): `_resolve_merges` marks a group it reuses from an earlier
+   run of this round (`g["reused"]`, never serialized: `report["merge"]` holds the tasks only), and only such a group
+   may keep a grown cast (the speaker auto-fix after the first write). A first write always writes the merged value,
+   a narrower cast included. The record-reuse checks (`_merged_keys`, `_stale_merges`, the reuse branch) keep the
+   superset rule. Why not "always write `v`": under reuse the beat already carries the merged value plus the speaker
+   the auto-fix added; writing `v` again would drop that speaker and re-open SPEAKER_NOT_PRESENT on every rerun.
+2. **Mutation-killing tests** (`src/muse_studio/tests/test_r5_merge_mutants.py`, new; each passes on the real code and
+   fails under the mutant that disables its fix):
+
+   | Fix | Mutant | Test | Fails with |
+   |---|---|---|---|
+   | H1 | `_resolve_merges(..., None)` | `test_h1_a_merge_is_judged_on_the_film_the_lens_gate_accepted` | exit 6, not 2 (the merge that drops the towel is accepted) |
+   | H2 | same | `test_h2_two_merges_at_the_cap_are_judged_on_each_others_lens_value` | neither beat keeps the towel |
+   | H3 | delete the `refused:` skip | `test_h3_a_refused_patch_never_counts_in_the_lens_gate` | exit 6, not 3 |
+   | H4 | `_stale_merges` returns `[]` | `test_h4_a_merge_record_whose_group_changed_is_dropped_and_judged_again` | exit 6, not 3 |
+   | H6 | `if s1:` -> `if False:` | `test_h6_a_row_closed_on_a_merged_beat_reopens_when_the_merge_overwrote_its_patch` | row reads `fixed`, not `open` |
+   | M8 | `_carries` -> equality | `test_m8_the_speaker_auto_fix_after_a_merge_keeps_the_rerun_idempotent` | rerun rejected: SPEAKER_NOT_PRESENT on B005 |
+   | M8 follow-up | drop `g.get("reused") and` | `test_m8_a_first_merge_write_narrows_the_cast` | cast stays `[a, b, c]` |
+
+   Limits: H1 is killed through MUST_SHOW_DROPPED (a patch outside the group removes the towel the group's value put
+   on B001), not through a hidden HARD, because `_added_hard` also compares the finding text and a HARD case drifts
+   for other reasons. H3 and H6 seed `applied_patches.json` with a `refused:<key>` entry instead of running a real
+   refusing round. The M8 follow-up test is unit-level (`_apply_merges`), not end to end. Mutation runs: a scratch
+   copy of `src` with one mutant at a time (`H1H2`: 2 failed; each other mutant: 1 failed; no mutant: all passed);
+   H6 re-checked by hand on a separate copy (1 failed, 6 passed).
+3. **Noted, not fixed (Medium, predates Step 8):**
+   - With S1 off, the H6 reopen loop does not run, so a merged beat's overwritten patch can read `fixed`.
+   - Serial lens-gate judging: a later patch that removes a must_show an earlier patch of the same review added can be
+     rejected before the merge runs, which can reach MAX_REJECTS and then director EXIT_REJECTED. Fix only if a run
+     hits it (r5u3: see below).
+
+### Unattended run r5u3 (flag ON, tip `84f78580`)
+
+Setup: the same as r5u2, with these differences.
+- Bed `D:/film-work/wp_p_arms/r5u3` is a new copy of the same farmer window (cues 38-67, 2 chapters, 47 shots,
+  flags `arm_flags["b"]` + `preprod_patch_per_beat_v1: true`); snapshot `D:/film-work/_rt/r5u-84f78580/src` (Step 9,
+  without the Step 10 M8 follow-up).
+- Driver race fixed: `r5u3_next.sh` steps only when every answer file exists and the newest one has been unchanged
+  for >= 60 s.
+- `--max-rounds 2`, code limits only, 0 Muse sends, answers from `preprod-answerer` on the verbatim prompts (opus
+  where the task says so); nobody edits an answer or adds a hint.
+
+Result (20 `preprod auto` steps, 0 Muse sends): **WARN after 2 director rounds (exit 7): open S1 0, S2 1, waived 2,
+Owner questions 0.** Open findings per review: r00 31 -> r01 7 -> r02 1. r5u2 ended BLOCKED (S1 1).
+
+| measure | r00 | r01 | r02 |
+|---|---|---|---|
+| lens first-attempt rejects | 1 / 6 (continuity CH02, B043) | 2 / 6 (continuity CH02: empty `characters_present`; generability CH02: `MUST_SHOW_DROPPED` B043) | 0 / 6 |
+| lens attempts beyond the first | 2 (continuity CH02; attempt 3 set B043 to `patch: null`) | 2 (1 each, both passed) | 0 |
+| same-field collisions = merges | 4: B007, B021, B032, B034 | 2: B009, B021 | 1: B040 |
+| merge rejects | 0 | 0 | 0 |
+| merge members left open on purpose | B007 F1, B034 F2 | B021 F3 | 0 |
+| open S1 / S2 after the review | 12 / 19 | 2 / 5 | **0 / 1** |
+| must_show lost (of 7) | 0 | 0 | 0 |
+| director attempts | - | 2 (rejected 5 errors, accepted) | 2 (rejected 1 error, accepted) |
+| director PRESENCE_CUT_HIDDEN error lines | - | 3 of 5 | 0 of 1 |
+
+- Director cascade (item 1): PRESENCE_CUT_HIDDEN error lines fell from 11 of 15 (r5u2) to 3 of 6, and director
+  attempts from 3 + 3 to 2 + 2, with no partial accept. The 3 lines are one cascade: B043's two-shot against the Andre
+  singles B037 / B038 (same scene; B039-B042 sit between them in the neighbour table). Attempt 2 (3 ops) closed it.
+- The same B043 cascade cost the r00 continuity lens 2 retries: the lens task has the gate rules up front but no
+  neighbour table. A lens neighbour table is the next candidate, task text only.
+- `MUST_SHOW_DROPPED` fired for the first time in a real run (r01 generability B043) and the retry kept the item.
+- Cast-narrowing check (verifier request): no merge value in r5u3 sets `characters_present` (all 7 merge answers write
+  `action_summary` or `opening_state` only), and no beat's cast shrank across any merge step (beats.json diffed before
+  and after each merge). No "fixed" row is suspect, so no re-run.
+- The Medium items did not occur: S1 was on (H6 ran), and no serial lens-gate reject reached `MAX_REJECTS`.
+- New gap seen: a lens patch with `characters_present: []` (a shot with nobody in frame) is rejected as "must be bible
+  character ids". The lens dropped the field; B021 still lists Bryce. Not fixed (no S1 left from it). B021's cast
+  grew [] -> [Bryce] at the r00 merge step without any merge value writing the field (the speaker auto-fix), so the
+  final Bryce on B021 stands because the gate blocks an empty cast, not because a model judged him in that shot.
+- The S2 left: `TWO_PEOPLE_TOUCHING B041` (the shove is must_show). Waived by the director r02: `CROWD_OVER_THREE`
+  B002 and B005 (six students is a source fact and must_show[0]).
+
+Wall time from the prepare start to the verdict, answerers included. Film minutes 3.04 fm (sum of shot
+`target_trim_duration_s`, 47 shots; r5u2 used 2.91).
+
+| segment | wall | min/fm |
+|---|---|---|
+| r00: prepare -> director WAIT (bible, chunk, 6 lenses + 2 retries, 4 merges) | 920 s | 5.0 |
+| r01: director 763 s (attempt 1 alone 557 s) + review, 2 lens retries, merges 385 s | 1148 s | 6.3 |
+| r02: director 331 s + review and merge 260 s | 591 s | 3.2 |
+| **whole run** | **2659 s = 44.3 min** | **14.6** (r5u2: 8.8) |
+
+- The wall is not comparable to r5u2. The 60 s settle rule runs before each of the 17 steps after the first lens
+  WAIT, so up to about 17 min of the 44 min is driver wait, not pipeline or answerer time (not measured per step).
+  r5u2 waited 8 s per step, so the like-for-like excess is at most 17 x 52 s = about 15 min: the comparable wall is
+  at least about 30 min, i.e. at least about 9.7 min/fm (a floor, not an estimate). The r00 lens retries (about 3 min)
+  are the other difference.
+- Snapshots `r5u3_snap/` (beats before and after each merge, final), marks `r5u3_marks.txt`, step logs
+  `r5u3_run1..20.log`.
+
 ### Tests
 
 ```
-PYTHONPATH=src python -m pytest -q -p no:cacheprovider src/muse_studio/tests/test_r5_patch_per_beat.py
-PYTHONPATH=src python -m pytest -q -p no:cacheprovider src/muse_studio/tests/ -k "preprod or review or director or story_fact or craft_s2 or r5 or wp_p or wp_mf"
+PYTHONPATH=src python -m pytest -q -p no:cacheprovider src/muse_studio/tests/test_r5_patch_per_beat.py src/muse_studio/tests/test_r5_merge_mutants.py
+PYTHONPATH=src python -m pytest -q -p no:cacheprovider src/muse_studio/tests/ -k "preprod or review or director or story_fact or craft_s2 or r5 or wp_p or wp_mf or kf_staging or preflight_keyframe or insert_still"
 ```
 
 ### Next step
 
 1. Coordinator: Codex has not reviewed `a6d6d18d`, the `pb_judged` clear or `8cfb43bc` (cap of 2 rounds reached);
-   decide whether a review is worth it before the flag goes on in a real run.
+   decide whether a review is worth it before the flag goes on in a real run. Same for the Step 10 M8 follow-up
+   (`59879e1c`, `_apply_merges` write condition + `g["reused"]`): it changes gate logic but belongs to the Step 8
+   merge sub-WP whose cap is spent; `test_m8_a_first_merge_write_narrows_the_cast` is its guard. Checked by hand:
+   `reused` is set only on the in-memory group (preprod_review.py:1846, read only at :1933); the persisted merge record
+   (`recs[bid]["accepted"]`) never gets it, so a later load cannot treat a first write as reused.
 2. Re-run the b5 replay on the branch tip to measure the lens-retry fix (defect 9) on wall and lens attempts.
 3. Convergence is still not one round: the S1 left come from the r01 review (new findings on the patched beats).
    R5 step 2 should let the director round fix the r01 review's findings, or run the review before the director
    accepts (judge the patched beats in the same round).
-4. Before the flag goes on: defect 8 (insert keyframe reuse), defect 4 (restage re-rank).
+4. Before the flag goes on: defect 4 (restage re-rank; r5u3 did not hit it). Defect 8 is closed (Step 9).
 5. Done in `dfe66f22`: the flag-on director retry lost its earlier rejections too; it now keeps every earlier
    rejection binding (r5u1 attempt 2 brought none back).
 6. Done (coordinator decision 2026-12-01): `preprod_director.MAX_ROUNDS = 2` (was 1), no third round; the
@@ -415,7 +565,10 @@ PYTHONPATH=src python -m pytest -q -p no:cacheprovider src/muse_studio/tests/ -k
    checks must_show (`MUST_SHOW_DROPPED`). r5u2: 7 collisions, all merged on attempt 1, 0 lens findings left open by
    a collision, 0 must_show lost, lens first-attempt rejects 0 / 6 in each review. The flag stays default OFF: Codex
    r2 found 6 High; they are fixed and tested, but no Codex round checked the fixes (cap of 2 reached).
-9. Open: the director's PRESENCE_CUT_HIDDEN neighbour cascade is now the main cost. In r5u2 it appeared in all 5
+9. Mostly done (Step 9, r5u3): the director cascade fell to 3 of 6 error lines, 2 + 2 attempts, final WARN with
+   S1 0. Left: the lens task has no neighbour table (r00 continuity lens 2 retries on the same cascade); the empty
+   `characters_present` lens patch is rejected. History: the director's PRESENCE_CUT_HIDDEN neighbour cascade was the main cost. In r5u2 it appeared in all 5
    rejected director attempts, as 11 of 15 printed error lines, and r02's director took 687 s. The r5u2 S1 left (LOOK_TOKEN_DRIFT on the B009 phone-photo insert) belongs to the
    insert-shot work (defect 8).
 10. Open, minor: M7 (`code_only` rebuilds lens rows from the original patches) and the rest of H2 (Step 8 known limits).
+    r5u3 hit neither.

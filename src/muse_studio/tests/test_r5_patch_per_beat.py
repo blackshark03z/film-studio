@@ -946,3 +946,149 @@ def test_flag_off_validate_returns_no_reference_film(tmp_path):
     _collide(P)
     bible, beats = _load(P, "story_bible.json"), _load(P, "beats.json")
     assert "work" not in rv.validate_review_answers(P, beats, bible)
+
+
+# --------------------------------------------- R5 step 9: director gate rules up front, B009 look drift, defect 8
+from muse_studio import cli as _cli  # noqa: E402
+from muse_studio.core.screenplay_compiler import ScreenplayCompiler  # noqa: E402
+
+
+def _director_task(P, findings, rejected=()):
+    return pd.write_director_task(P, 1, findings, rejected=rejected).read_text(encoding="utf-8")
+
+
+def test_director_task_states_the_gate_rules_up_front_and_the_neighbour_cuts(tmp_path):
+    """r5u2: PRESENCE_CUT_HIDDEN was 11 of 15 director reject lines, most on a neighbour of the beat the answer fixed.
+    Flag on: the gate rules (partner presence, the cascade, the object-insert rule, the listener enums, the SCREEN AXIS
+    table) come before the story, and a table lists every compiled cut within 2 of each beat with an open finding or a
+    rejected op, in the same scene. Flag off: the task is byte-identical; the two blocks are the only change."""
+    P, _, _ = _finished(tmp_path)
+    mp = P / "shots_manifest.json"
+    man = _load(P, "shots_manifest.json")
+    single = next(s for s in man["shots"] if s["beat_id"] == "B005")
+    single["blocking"].update(tier="medium", in_frame=["CHAR_ANDRE"], off_frame=["CHAR_BRYCE"])
+    other = next(s for s in man["shots"] if s["beat_id"] == "B002")
+    other["blocking"]["scene"] = "chunk_01::S2"   # another scene: never in B004's window
+    mp.write_text(json.dumps(man), encoding="utf-8")
+    f = rv._finding("PRESENCE_CUT_HIDDEN", "HARD", "B004", "B004 hides Bryce", "S004")
+    finding = {**f, "key": pd.finding_key(f), "s": pd.severity_of(f)}   # as open_findings lists it
+    rejected = ["director op rejected: PRESENCE_CUT_HIDDEN on B007 (Bryce in frame two cuts back)"]
+    off = _director_task(P, [finding], rejected)
+    assert pd.GATE_UP_FRONT_HEAD not in off and pd.NEIGHBOUR_HEAD not in off
+    bp = P / "story_bible.json"
+    bible = _load(P, "story_bible.json")
+    bible.setdefault("world_rules", {})[FLAG] = True
+    bp.write_text(json.dumps(bible), encoding="utf-8")
+    on = _director_task(P, [finding], rejected)
+    head = on.index(pd.GATE_UP_FRONT_HEAD)
+    assert head < on.index("## Story bible (ids)") < on.index(pd.NEIGHBOUR_HEAD)
+    rules = on[head:on.index("## Story bible (ids)")]
+    for words in ("Partner presence", "Cascade", "keeps framing `Insert`", "listener_side is one of screen-left, "
+                  "screen-right", "OFF_FRAME", "SCREEN AXIS"):
+        assert words in rules, words
+    start = on.index("\n\n" + pd.NEIGHBOUR_HEAD)
+    end = on.index("\n\n## ", start + 2) if "\n\n## " in on[start + 2:] else len(on)
+    table = on[start:end]
+    rows = [r for r in table.split("\n") if r.startswith("| ") and not r.startswith("| cut")]
+    beats_in = [r.split(" | ")[2] for r in rows]
+    # B004 (finding) -> cuts B003..B006; B007 (named in a rejected line) -> B005..B007; B002 is another scene
+    assert beats_in == ["B003", "B004*", "B005", "B006", "B007*"], beats_in
+    assert "medium single" in next(r for r in rows if " B005 " in r)
+    assert "Scene chunk_01::S1:" in table and "chunk_01::S2" not in table
+    plain = on[:head] + on[on.index("## Story bible (ids)"):start] + on[end:]
+    assert plain == off   # the two blocks are the only change
+
+
+def test_director_task_without_a_focus_beat_has_no_neighbour_table(tmp_path):
+    P, _, _ = _finished(tmp_path)
+    bp = P / "story_bible.json"
+    bible = _load(P, "story_bible.json")
+    bible.setdefault("world_rules", {})[FLAG] = True
+    bp.write_text(json.dumps(bible), encoding="utf-8")
+    on = _director_task(P, [])
+    assert pd.GATE_UP_FRONT_HEAD in on and pd.NEIGHBOUR_HEAD not in on
+
+
+def _photo_insert(flag):
+    """r5u2 B009: Bryce's phone screen shows a photo of Andre. The director pass marks the compiled insert shot
+    `lead_face_required: false` (in memory, never in beats.json), so the compiler leaves Andre's face traits out."""
+    look = "lean old farmer, grey hair, sun-browned skin, blue work shirt"
+    stripped = ScreenplayCompiler.strip_face_traits(look)
+    bible = _tpr._bible_mini()
+    bible["characters"][0]["look_verbatim"] = look
+    if flag:
+        bible["world_rules"] = {FLAG: True}
+    beat = _tpr._beat_mini("B09", framing="Insert", action_summary="Bryce's phone screen shows a photo of Andre.")
+    shot = {"shot_id": "S009", "beat_id": "B09", "location": "LOC_1", "primary_character_id": "CHAR_A",
+            "framing": "Insert", "lead_face_required": False, "compiled_prompt": f"a phone screen. {stripped}.",
+            "generability": {"level": "GREEN"}}
+    return [beat, _tpr._beat_mini("B10")], bible, shot, stripped
+
+
+def test_look_drift_judges_an_object_insert_as_compiled_with_the_flag_on():
+    beats, bible, shot, stripped = _photo_insert(flag=True)
+    drift = lambda shots: [(f["beat_id"], f["severity"]) for f in rv.code_checks(beats, bible, {"shots": shots})
+                           if f["class"] == "LOOK_TOKEN_DRIFT"]
+    assert drift([shot]) == []   # face-free as compiled, the rest of the look is there: no finding
+    # a live single of the same beat still needs the whole look, and an insert that lost the rest of it still drifts
+    assert drift([dict(shot, framing="Close-up", lead_face_required=True)]) == [("B09", "HARD")]
+    assert drift([dict(shot, compiled_prompt="a phone screen.")]) == [("B09", "HARD")]
+    assert stripped in shot["compiled_prompt"]
+
+
+def test_look_drift_on_an_object_insert_is_unchanged_with_the_flag_off():
+    beats, bible, shot, _ = _photo_insert(flag=False)
+    found = [f for f in rv.code_checks(beats, bible, {"shots": [shot]}) if f["class"] == "LOOK_TOKEN_DRIFT"]
+    assert [(f["beat_id"], f["severity"]) for f in found] == [("B09", "HARD")]   # the beat is unmarked, as before
+
+
+def _kf_bible():
+    return {"characters": [{"id": "CHAR_ANDRE", "name": "Andre Quinn", "look_verbatim": "Andre look",
+                            "anchor_image": "CHAR_ANDRE.png"},
+                           {"id": "CHAR_BRYCE", "name": "Bryce Holden", "look_verbatim": "Bryce look",
+                            "anchor_image": "CHAR_BRYCE.png"}],
+            "locations": [{"id": "LOC_PORCH", "name": "Porch", "look_verbatim": "a porch"}],
+            "props_ledger": [{"id": "PROP_PHONE", "name": "phone", "keywords": ["phone"], "state_tracking": {}}]}
+
+
+def _kf_beat(bid, framing, **kw):
+    b = {"beat_id": bid, "shot_id": "S" + bid[1:], "chapter_id": "CH01", "location": "LOC_PORCH",
+         "characters_present": ["CHAR_ANDRE", "CHAR_BRYCE"], "framing": framing, "camera_angle": "eye level",
+         "action_summary": "Andre looks at Bryce.", "opening_state": "Both standing on the porch."}
+    b.update(kw)
+    return b
+
+
+def test_defect8_an_insert_never_takes_a_character_keyframe():
+    """Defect 8 (r5u1/r5u2 preprod manifest: the B009 phone insert showed `first_frame_path: CHAR_ANDRE.png`). The
+    still stage keys a keyframe by location, framing, cast, context and props, and an insert key also carries its own
+    `insNNN` index, so an insert never binds a Close-up's (or another insert's) still. The CHAR png is the anchor
+    fallback every shot shows before stills exist; preflight's keyframe gate rejects it once stills are indexed."""
+    beats = [_kf_beat("B08", "Close-up", characters_present=["CHAR_ANDRE"]),
+             _kf_beat("B09", "Insert", action_summary="Bryce's phone screen shows a photo of Andre."),
+             _kf_beat("B10", "Insert", action_summary="Bryce's phone screen shows a photo of Andre.")]
+    shots = ScreenplayCompiler.compile_shots(bible=_kf_bible(), beats=beats, strict_bible=False)["shots"]
+    keys = [s["keyframe_key"] for s in shots]
+    assert len(set(keys)) == 3, keys
+    assert all("__ins" in k for k in keys[1:]) and "__ins" not in keys[0]
+    kmap = {keys[0]: "assets/keyframes/closeup.png", keys[2]: "assets/keyframes/b10_insert.png"}
+    bound = ScreenplayCompiler.compile_shots(bible=_kf_bible(), beats=beats, strict_bible=False,
+                                             keyframes_map=kmap)["shots"]
+    ff = [str(s.get("first_frame_path") or "") for s in bound]
+    assert ff[0].endswith("closeup.png") and ff[2].endswith("b10_insert.png")
+    assert not ff[1].endswith(("closeup.png", "b10_insert.png")), ff[1]   # no still of its own: never a neighbour's
+
+
+def test_defect8_preflight_rejects_an_insert_bound_to_a_character_anchor(tmp_path):
+    anchors = tmp_path / "assets" / "anchors"
+    anchors.mkdir(parents=True)
+    (anchors / "CHAR_ANDRE.png").write_bytes(b"png")
+    kdir = tmp_path / "assets" / "keyframes"
+    kdir.mkdir(parents=True)
+    (kdir / "keyframes_index.json").write_text("{}", encoding="utf-8")
+    (kdir / "ins.png").write_bytes(b"png")
+    manifest = {"shots": [{"shot_id": "S009", "framing": "Insert", "first_frame_path": str(anchors / "CHAR_ANDRE.png")},
+                          {"shot_id": "S010", "framing": "Insert", "first_frame_path": str(kdir / "ins.png")}]}
+    status, errors = _cli._keyframe_gate_errors(tmp_path, manifest)
+    assert status == "FAIL" and [(e["shot_id"], e["error"].split(":")[0]) for e in errors] == [
+        ("S009", "FIRST_FRAME_IS_ANCHOR")]

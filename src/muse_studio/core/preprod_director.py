@@ -1698,6 +1698,90 @@ PATCH_ONLY = ("## Patch only", "",
               "do not change. No prose outside the JSON. When the file is written, reply with one line.")
 
 
+# R5 (r5u2, 2026-12-01): PRESENCE_CUT_HIDDEN was in all 5 rejected director attempts (11 of 15 error lines), most on a
+# NEIGHBOUR of the beat the answer fixed: widening B037 to a two-shot made the single at B036 fail, an insert restaged
+# as a Close-up made the photo a live single. The lens task got its gate rules up front and went from 6/6 to 0/6
+# first-attempt rejects. With world_rules.preprod_patch_per_beat_v1 on, the director task states the same rules before
+# the story, plus the compiled cuts within 2 of every beat with an open finding (what the presence gate counts). Off:
+# the task is byte-identical; the gates themselves are unchanged.
+GATE_UP_FRONT_HEAD = "## Gate rules (binding: read before you write any op)"
+NEIGHBOUR_HEAD = "## Neighbour cuts"
+_BEAT_REF = re.compile(r"\b(B\d+[A-Za-z0-9_]*)")
+
+
+def gate_up_front_lines(bible: Mapping[str, Any]) -> List[str]:
+    """The director's binding gate rules, the lens task's rule text first (one wording for both tasks)."""
+    lens = R._PATCH_GATE_RULES.rstrip("\n").split("\n")
+    start = next(i for i, x in enumerate(lens) if x.startswith("  - "))
+    shared = [x[2:] for x in lens[start:]]
+    return [GATE_UP_FRONT_HEAD, "",
+            "Code applies your ops, recompiles the shots and REJECTS the answer when a rule below breaks on any beat it "
+            "leaves, the beats next to the ones you change included. In earlier runs most rejected answers broke "
+            "partner presence on a NEIGHBOUR of the beat they fixed.",
+            *shared,
+            "- Cascade: a two-shot or over-the-shoulder beat shows the pair in frame together. Every medium or tight "
+            "single of either of them within 2 cuts of it in the same scene must then show the partner too, or be a Wide "
+            "Shot. Before you widen a beat, read its rows in \"Neighbour cuts\" below and restage, in the same answer, "
+            "every single there that would fail; before you narrow a beat to a single, check that no cut within 2 shows "
+            "that subject with a partner.",
+            "- The fix for a single that drops a partner: add the partner to characters_present and set framing Medium "
+            "Two-Shot or an over-the-shoulder framing, or set a Wide Shot. A framing change that keeps one person in "
+            "frame does not fix it.",
+            "- An object insert (a phone screen, a photo, a document, a prop at rest) keeps framing `Insert`: an insert "
+            "has no single to check. Any other framing stages the people in characters_present live in the frame (a "
+            "Close-up of a photo of Andre becomes a tight single of Andre). A person seen only in that photo or on that "
+            "screen stays in characters_present when opening_state names them.",
+            f"- listener_anchor is one of {', '.join(P.LISTENER_ANCHORS)}; listener_side is one of "
+            f"{', '.join(P.SIDES)} (no other value, no null).",
+            "", R.axis_block(dict(bible)).rstrip("\n")]
+
+
+def neighbour_cut_lines(manifest: Mapping[str, Any], beats: Sequence[Mapping[str, Any]], focus: set,
+                        width: int = 2) -> List[str]:
+    """The compiled cuts within `width` of every shot of a focus beat, in the same blocking scene: the window
+    `R._presence_hidden_findings` counts (fills `__dp_` / `__st_` included). One table per run of cuts."""
+    shots = [s for s in manifest.get("shots") or [] if isinstance(s.get("blocking"), dict)]
+    keep: set = set()
+    for i, s in enumerate(shots):
+        if R._source_id(str(s.get("beat_id"))) not in focus:
+            continue
+        scene = s["blocking"].get("scene")
+        keep.update(k for k in range(i - width, i + width + 1)
+                    if 0 <= k < len(shots) and shots[k]["blocking"].get("scene") == scene)
+    if not keep:
+        return []
+    cast = {str(b.get("beat_id")): b.get("characters_present") or [] for b in beats}
+    out = [f"{NEIGHBOUR_HEAD} ({width} each side, same scene) of the beats with open findings", "",
+           "The partner-presence gate counts these compiled cuts. A fill shot (`__dp_`, `__st_`) follows its beat and "
+           "changes with it. `*` = a beat with an open finding or a rejected op; single = a medium or tight shot with "
+           "one person in frame.", ""]
+    run: List[int] = []
+    for k in sorted(keep) + [None]:
+        if run and (k is None or k != run[-1] + 1 or shots[k]["blocking"].get("scene")
+                    != shots[run[-1]]["blocking"].get("scene")):
+            out += [f"Scene {shots[run[0]]['blocking'].get('scene')}:", "",
+                    "| cut | shot | beat | framing | tier | in frame | off frame | characters_present |",
+                    "|---|---|---|---|---|---|---|---|"]
+            for j in run:
+                s, blk = shots[j], shots[j]["blocking"]
+                bid = str(s.get("beat_id"))
+                src = R._source_id(bid)
+                inf = list(blk.get("in_frame") or [])
+                tier = str(blk.get("tier") or "-")
+                if tier in ("medium", "tight") and len(inf) == 1:
+                    tier += " single"
+                present = cast.get(bid, s.get("characters_present") or [])
+                out.append(f"| {j + 1} | {s.get('shot_id')} | {src}{'*' if src in focus else ''}"
+                           f"{' (fill)' if bid != src else ''} | {s.get('framing') or '-'} | {tier} | "
+                           f"{', '.join(inf) or '-'} | {', '.join(blk.get('off_frame') or []) or '-'} | "
+                           f"{', '.join(present) or '-'} |")
+            out.append("")
+            run = []
+        if k is not None:
+            run.append(k)
+    return out[:-1]
+
+
 def write_director_task(project_dir: Path, rnd: int, findings: Sequence[Mapping[str, Any]],
                         rejected: Sequence[str] = (), max_rounds: int = MAX_ROUNDS,
                         prev_answer: Optional[Path] = None, kept_note: Optional[str] = None,
@@ -1726,6 +1810,9 @@ def write_director_task(project_dir: Path, rnd: int, findings: Sequence[Mapping[
              "location_graph: " + json.dumps(bible.get("location_graph") or None, ensure_ascii=False),
              "scene_blocking: " + json.dumps(bible.get("scene_blocking") or None, ensure_ascii=False),
              "", "## Source segments (verbatim; never change)", ""]
+    per_beat = P.patch_per_beat_enabled(bible)
+    if per_beat:   # R5: the gate rules before the story (flag off: nothing here)
+        lines[4:4] = [*gate_up_front_lines(bible), ""]
     lines += [f"- {s['id']} [{s.get('chapter_id', '')}] {s['text']}" for s in segs]
     lines += ["", "## Beats (film order)", ""]
     lines += [_beat_line(b, shots) for b in beats]
@@ -1743,6 +1830,13 @@ def write_director_task(project_dir: Path, rnd: int, findings: Sequence[Mapping[
     if rest:
         lines += ["", f"Advisory S2 findings not listed ({sum(rest.values())}; they do not block): "
                   + ", ".join(f"{k} x{v}" for k, v in sorted(rest.items()))]
+    if per_beat:   # R5: the cuts the partner-presence gate counts around every beat the answer has to touch
+        ids = {str(b.get("beat_id")) for b in beats}
+        focus = {str(f.get("beat_id")) for f in findings if f.get("beat_id")}
+        focus |= {m for r in (*rejected, *earlier) for m in _BEAT_REF.findall(str(r)) if m in ids}
+        table = neighbour_cut_lines(manifest, beats, {R._source_id(x) for x in focus})
+        if table:
+            lines += ["", *table]
     owned = _lens_owned(findings, beats, bible)
     if owned:   # WP P round 3: the lens may not restage a must_show beat; the director fixes it in this round
         lines += ["", f"## Lens left these to you ({len(owned)}): S1 on a must_show beat, no lens patch", "",
