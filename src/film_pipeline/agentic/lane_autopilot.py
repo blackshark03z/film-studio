@@ -1053,6 +1053,13 @@ class Ctx:
                 _refund(it)
                 it["reason"] = f"NOT_SENT: wave spec refused for {','.join(sorted(named))}"[:200]
                 return
+            if self.ls_on and kind == "stills" and "DESIGN_STALE" in why and not it.get("stale_replans"):
+                # S2 (D7): the recorded prompt predates a promote; one re-plan per still, then the same spec again
+                _refund(it)
+                it["stale_replans"] = 1
+                it["reason"] = "NOT_SENT: DESIGN_STALE, re-plan before the next send"
+                self.st.setdefault("design_replan", {"sig": "", "fails": 0, "attn": False})["stale"] = True
+                return
             # AP1: the spec step runs before any lease or send, and the same spec fails the same way again:
             # refund the attempt and flag the item instead of burning its attempts on identical retries.
             _refund(it)
@@ -1682,6 +1689,8 @@ class Ctx:
                 elif all(self.stills[d]["status"] == "PASS" for d in sdeps.get(i, ())):
                     ready.append(i)
             s = ready
+        if self.ls_on and s:   # S2 (D2/D7): scene keyframes wait for the design stills and one re-plan after them
+            s = self._design_phase(s)
         v: List[str] = []
         deps = self._chain_deps() if self._chain_on() else {}
         for sid, it in self.video.items():
@@ -2257,6 +2266,86 @@ class Ctx:
             self.save()
         finally:
             self._defer = d
+
+    def _scene_kf_ids(self) -> Set[str]:
+        """S2: this run's scene keyframes, by the planner's own naming (``lane_plan._planned`` "scenes": always
+        ``KF_<first manifest shot of a keyframe_key>`` or ``KF_<kf_id>``); never by design_kind (scenes are "plate"
+        too, like location plates)."""
+        return {i for i in self.stills if i.startswith("KF_")}
+
+    def _design_phase(self, s: List[str]) -> List[str]:
+        """S2 (D2/D7): while any other still of the run (anchor, turnaround, plate, prop) is PENDING, scene keyframes
+        are not picked: in ship1 30 KF stills went out with no reference inputs. Once the design stills are settled
+        and any of them PASSed since the last re-plan, ``lane-design plan`` runs once (no scene keyframe in flight)
+        so the scene prompts use the promoted refs; items it adds (turnarounds) join the run PENDING. A FLAGGED /
+        CAPPED design still never blocks (attention DESIGN_INCOMPLETE). Three failed re-plans stop STOP_DESIGN_REPLAN."""
+        scenes = self._scene_kf_ids()
+        design = [i for i in self.stills if i not in scenes]
+        dr = self.st.setdefault("design_replan", {"sig": "", "fails": 0, "attn": False})
+        if dr.get("stale"):   # a SPEC_FAILED DESIGN_STALE: re-plan once no still wave is out, before it is sent again
+            if not self._inflight() and self._replan_once(dr, [], scenes):
+                dr["stale"] = False
+            if dr.get("stale"):
+                s = [i for i in s if not str(self.stills[i]["reason"]).startswith("NOT_SENT: DESIGN_STALE")]
+        rest = [i for i in s if i not in scenes]
+        if any(self.stills[i]["status"] == "PENDING" for i in design):
+            return rest
+        passed = sorted(i for i in design if self.stills[i]["status"] == "PASS")
+        sig = hashlib.sha256(json.dumps(passed).encode("utf-8")).hexdigest()[:16] if passed else ""
+        if sig != dr["sig"]:
+            if any(self.stills[i]["pending"] for i in scenes):
+                return rest   # lane_plan refuses WAVE_IN_FLIGHT: re-plan when the keyframe waves are back
+            if not self._replan_once(dr, passed, scenes):
+                return rest
+            dr["sig"] = sig
+            added = self._add_planned(scenes)
+            if added:
+                return rest + added   # their deps (the anchors) are settled: the design phase goes on with them
+        bad = sorted(i for i in design if self.stills[i]["status"] in ("FLAGGED", "CAPPED"))
+        if bad and not dr["attn"]:
+            dr["attn"] = True
+            self.attention("DESIGN_INCOMPLETE", bad, "scene keyframes go with the design refs that exist")
+        return s
+
+    def _replan_once(self, dr: Dict[str, Any], passed: Sequence[str], scenes: Set[str]) -> bool:
+        """Up to 3 tries in a row (nothing else may be left to send meanwhile), then STOP_DESIGN_REPLAN."""
+        for _ in range(3):
+            if self._replan_all(passed):
+                dr["fails"] = 0
+                return True
+            dr["fails"] = int(dr["fails"]) + 1
+        self.stop("STOP_DESIGN_REPLAN", "lane-design plan failed 3 times after the design stills", sorted(scenes))
+        return False
+
+    def _replan_all(self, passed: Sequence[str]) -> bool:
+        argv = [self.py, "-m", "muse_studio.cli", "lane-design", str(self.muse), "plan"]
+        rc, out = self.muse_cmd(argv)
+        res = _json_out(out)
+        ok = rc == 0 and res.get("ok") is True
+        self._jsonl("replan.jsonl", {"at": self.iso(), "round": self.st["round"], "after_design": list(passed),
+                                     "groups": "all", "rc": rc, "ok": ok, "code": res.get("code") or "",
+                                     "reason": str(res.get("reason") or "")[:300]})
+        return ok
+
+    def _add_planned(self, scenes: Set[str]) -> List[str]:
+        """S2: design items the re-plan added (e.g. turnarounds once an anchor exists) whose image is not on disk."""
+        try:
+            items = _load_design_items(self.muse)
+        except Exception:   # noqa: BLE001 - unreadable: the spec reports it
+            return []
+        added = []
+        for i, it in items.items():
+            if i in self.stills or i in scenes or i.startswith("KF_") or not isinstance(it, Mapping):
+                continue
+            tgt = self.design_target(i)
+            if tgt is None or tgt.exists():
+                continue
+            self.stills[i] = _new_state(self.run_id, {**self.cfg, "stills": [i], "video": []})["stills"][i]
+            added.append(i)
+        if added:
+            self.st.setdefault("planned_added", []).extend(added)
+            self._jsonl("replan.jsonl", {"at": self.iso(), "added": added})
+        return added
 
     def _replan(self, ids: Sequence[str]) -> None:
         """Re-record the planner's current form of re-keyed stills (their targets were just moved aside) before the
@@ -4076,7 +4165,8 @@ def _park(st: Dict[str, Any], fresh: Mapping[str, Any]) -> None:
             if i in fresh[kind]:
                 st[kind][i] = parked[kind].pop(i)
         for i in list(st[kind]):
-            if i not in fresh[kind] and not st[kind][i].get("pending") and i not in held:
+            added = st.get("planned_added") or [] if kind == "stills" else []   # S2: the planner's own additions stay
+            if i not in fresh[kind] and i not in added and not st[kind][i].get("pending") and i not in held:
                 parked[kind][i] = st[kind].pop(i)
 
 

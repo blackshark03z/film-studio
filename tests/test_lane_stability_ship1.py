@@ -437,3 +437,93 @@ def test_s5_a_live_autopilot_of_the_film_keeps_the_48_hour_gate(tmp_path, monkey
         _refused(w, now, "48")
     finally:
         AP._drop_lock(fd)
+
+
+# -- S2 (D2/D7): design stills before scene keyframes, then one re-plan before the keyframes go --
+def _plan_log(w, on_plan=None, rc=0):
+    """Record (sends so far, argv) at each ``lane-design plan``; ``on_plan`` may rewrite design_stills.json."""
+    calls, orig = [], w.muse_cmd
+
+    def muse(argv):
+        if argv[3] == "lane-design" and argv[5] == "plan":
+            calls.append((len(w.sent), list(argv)))
+            w.muse_calls.append(list(argv))
+            if on_plan:
+                on_plan(len(calls))
+            return rc, json.dumps({"ok": rc == 0, "planned": []} if rc == 0 else {"ok": False, "code": "X"})
+        return orig(argv)
+    w.muse_cmd = muse
+    return calls
+
+
+def _still_waves(w):
+    return [s["wave"]["ids"] for s in w.sent if s["wave"]["kind"] == "stills"]
+
+
+@pytest.mark.parametrize("flag", [True, False])
+def test_s2_scene_keyframes_wait_for_the_design_stills_and_one_replan(tmp_path, flag):
+    # ship1 (D2): 30 KF stills went out in the anchors' round with no reference inputs; (D7) no re-plan after promote
+    w = World(tmp_path, stills=("ANCHOR_A", "LOC_SHED__wide", "KF_S1", "KF_S2"), video=(), needs={}, wave_size=8)
+    if flag:
+        _flag_on(w)
+    calls = _plan_log(w)
+    out, rc = w.go()
+    waves = _still_waves(w)
+    if flag:
+        assert waves[0] == ["ANCHOR_A", "LOC_SHED__wide"] and sorted(sum(waves[1:], [])) == ["KF_S1", "KF_S2"]
+        assert len(calls) == 1 and "--group" not in calls[0][1] and calls[0][0] == 1   # after the design wave only
+        assert out["code"] == "DONE"
+    else:
+        assert sorted(waves[0]) == ["ANCHOR_A", "KF_S1", "KF_S2", "LOC_SHED__wide"] and calls == []
+
+
+def test_s2_items_the_replan_adds_join_the_run_before_the_keyframes(tmp_path):
+    # ship1 (D7): the re-plan after the anchors emitted 5 new turnaround items
+    w = World(tmp_path, stills=("ANCHOR_A", "KF_S1"), video=(), needs={}, wave_size=8)
+    _flag_on(w)
+
+    def add_turnaround(n):
+        if n == 1:
+            doc = json.loads((w.muse / "design_stills.json").read_text(encoding="utf-8"))
+            doc["items"].append({"shot_id": "ANCHOR_A__turn", "design_kind": "turnaround", "kf_id": "kf_t",
+                                 "compiled_prompt": "p", "aspect_ratio": "16:9", "extra_refs": [],
+                                 "design_target": "assets/setups/ANCHOR_A__turn.png"})
+            (w.muse / "design_stills.json").write_text(json.dumps(doc), encoding="utf-8")
+    calls = _plan_log(w, add_turnaround)
+    out, rc = w.go()
+    st = w.state()
+    assert _still_waves(w) == [["ANCHOR_A"], ["ANCHOR_A__turn"], ["KF_S1"]] and out["code"] == "DONE"
+    assert st["planned_added"] == ["ANCHOR_A__turn"] and st["stills"]["ANCHOR_A__turn"]["status"] == "PASS"
+    assert len(calls) == 2 and not (st.get("parked") or {}).get("stills")
+
+
+def test_s2_a_failing_replan_stops_after_three_tries_and_sends_no_keyframe(tmp_path):
+    w = World(tmp_path, stills=("ANCHOR_A", "KF_S1"), video=(), needs={}, wave_size=8)
+    _flag_on(w)
+    calls = _plan_log(w, rc=3)
+    out, rc = w.go()
+    assert out["code"] == "STOP_DESIGN_REPLAN" and len(calls) == 3 and _still_waves(w) == [["ANCHOR_A"]]
+
+
+def test_s2_design_stale_is_refunded_and_replanned_once_then_flagged(tmp_path):
+    # ship1b (D7): every KF still failed SPEC_FAILED DESIGN_STALE and was FLAGGED with 0 sends
+    w = World(tmp_path, stills=("KF_S1", "KF_S2"), video=(), needs={}, wave_size=8)
+    _flag_on(w)
+    calls, plain, stale = _plan_log(w), w.exec_wave, {"KF_S1": 1, "KF_S2": 2}
+
+    def exec_wave(wd, prefix="j-"):
+        bad = [i for i in wd["ids"] if stale.get(i)]
+        if wd["kind"] == "stills" and bad:
+            for i in bad:
+                stale[i] -= 1
+            w.sent.append({"wave": wd, "spec_failed": True})
+            return {"state": "FAILED", "account": "A",
+                    "reason": "SPEC_FAILED DESIGN_STALE: " + "; ".join(
+                        f"{i}: design_stills.json differs from the current planner" for i in bad)}   # lane_plan.py:322
+        return plain(wd, prefix)
+    w.exec_wave = exec_wave
+    out, rc = w.go()
+    st = w.state()["stills"]
+    assert st["KF_S1"]["status"] == "PASS" and st["KF_S1"]["stale_replans"] == 1 and st["KF_S1"]["attempts"] == 1
+    assert st["KF_S2"]["status"] == "FLAGGED" and "DESIGN_STALE" in st["KF_S2"]["reason"]
+    assert len(calls) == 1 and "--group" not in calls[0][1]
