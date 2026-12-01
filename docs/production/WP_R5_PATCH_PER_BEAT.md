@@ -510,7 +510,9 @@ Owner questions 0.** Open findings per review: r00 31 -> r01 7 -> r02 1. r5u2 en
   and after each merge). No "fixed" row is suspect, so no re-run.
 - The Medium items did not occur: S1 was on (H6 ran), and no serial lens-gate reject reached `MAX_REJECTS`.
 - New gap seen: a lens patch with `characters_present: []` (a shot with nobody in frame) is rejected as "must be bible
-  character ids". The lens dropped the field; B021 still lists Bryce. Not fixed (no S1 left from it).
+  character ids". The lens dropped the field; B021 still lists Bryce. Not fixed (no S1 left from it). B021's cast
+  grew [] -> [Bryce] at the r00 merge step without any merge value writing the field (the speaker auto-fix), so the
+  final Bryce on B021 stands because the gate blocks an empty cast, not because a model judged him in that shot.
 - The S2 left: `TWO_PEOPLE_TOUCHING B041` (the shove is must_show). Waived by the director r02: `CROWD_OVER_THREE`
   B002 and B005 (six students is a source fact and must_show[0]).
 
@@ -525,8 +527,10 @@ Wall time from the prepare start to the verdict, answerers included. Film minute
 | **whole run** | **2659 s = 44.3 min** | **14.6** (r5u2: 8.8) |
 
 - The wall is not comparable to r5u2. The 60 s settle rule runs before each of the 17 steps after the first lens
-  WAIT, so up to about 17 min of the 44 min is driver wait, not pipeline or answerer time. Without it the run is about
-  27 min, near 9 min/fm. The r00 lens retries (about 3 min) are the other difference.
+  WAIT, so up to about 17 min of the 44 min is driver wait, not pipeline or answerer time (not measured per step).
+  r5u2 waited 8 s per step, so the like-for-like excess is at most 17 x 52 s = about 15 min: the comparable wall is
+  at least about 30 min, i.e. at least about 9.7 min/fm (a floor, not an estimate). The r00 lens retries (about 3 min)
+  are the other difference.
 - Snapshots `r5u3_snap/` (beats before and after each merge, final), marks `r5u3_marks.txt`, step logs
   `r5u3_run1..20.log`.
 
@@ -540,7 +544,11 @@ PYTHONPATH=src python -m pytest -q -p no:cacheprovider src/muse_studio/tests/ -k
 ### Next step
 
 1. Coordinator: Codex has not reviewed `a6d6d18d`, the `pb_judged` clear or `8cfb43bc` (cap of 2 rounds reached);
-   decide whether a review is worth it before the flag goes on in a real run.
+   decide whether a review is worth it before the flag goes on in a real run. Same for the Step 10 M8 follow-up
+   (`59879e1c`, `_apply_merges` write condition + `g["reused"]`): it changes gate logic but belongs to the Step 8
+   merge sub-WP whose cap is spent; `test_m8_a_first_merge_write_narrows_the_cast` is its guard. Checked by hand:
+   `reused` is set only on the in-memory group (preprod_review.py:1846, read only at :1933); the persisted merge record
+   (`recs[bid]["accepted"]`) never gets it, so a later load cannot treat a first write as reused.
 2. Re-run the b5 replay on the branch tip to measure the lens-retry fix (defect 9) on wall and lens attempts.
 3. Convergence is still not one round: the S1 left come from the r01 review (new findings on the patched beats).
    R5 step 2 should let the director round fix the r01 review's findings, or run the review before the director
@@ -563,3 +571,4 @@ PYTHONPATH=src python -m pytest -q -p no:cacheprovider src/muse_studio/tests/ -k
    rejected director attempts, as 11 of 15 printed error lines, and r02's director took 687 s. The r5u2 S1 left (LOOK_TOKEN_DRIFT on the B009 phone-photo insert) belongs to the
    insert-shot work (defect 8).
 10. Open, minor: M7 (`code_only` rebuilds lens rows from the original patches) and the rest of H2 (Step 8 known limits).
+    r5u3 hit neither.
