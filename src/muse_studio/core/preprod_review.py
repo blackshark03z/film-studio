@@ -1843,6 +1843,7 @@ def _resolve_merges(project_dir: Path, beats: List[Dict[str, Any]], bible: Dict[
             acc = rec.get("accepted")
             if acc and acc.get("keys") == keys and _carries(by_id[bid], acc["candidate"]):
                 g["resolved"] = acc   # written by an earlier run of this round: the same decision, never judged again
+                g["reused"] = True
                 film[bid] = by_id[bid]
                 out["groups"].append(g)
                 continue
@@ -1927,7 +1928,9 @@ def _apply_merges(project_dir: Path, beats: List[Dict[str, Any]], answers: List[
         if "no_change" not in res:
             res["no_change"] = all(pre_lens[bid].get(k) == v for k, v in res["candidate"].items())
         for k, v in res["candidate"].items():
-            if beat.get(k) != v and not (k == "characters_present" and _carries(beat, {k: v})):
+            # verifier (M8 follow-up): only a group an earlier run of this round wrote may keep a grown cast (the
+            # speaker auto-fix); a first write always writes the merged value, a narrower cast included
+            if beat.get(k) != v and not (g.get("reused") and k == "characters_present" and _carries(beat, {k: v})):
                 beat[k] = copy.deepcopy(v)
         where = (f"same-field merge on {', '.join(g['fields'])} "
                  f"({res.get('answer') or 'capped: the first patch that passes the gate'})")

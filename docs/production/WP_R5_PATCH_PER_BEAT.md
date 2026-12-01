@@ -319,7 +319,9 @@ Codex astra (2 rounds, cap reached):
 - Known limit, not fixed:
   - M7: `code_only` and early-stop rows rebuild lens rows from the original patches, so a merge-closed finding can read open there. This only blocks, never closes.
   - H2 rest: if no member of a dependent pair passes at the cap, both items can stay lost. The rows stay open and the code checks raise the loss.
-  - No third Codex round (cap). The r2 fixes are covered by the tests below, not by a Codex pass, so the flag stays default OFF.
+  - No third Codex round (cap), so the flag stays default OFF. Correction (verifier, 2026-12-01): at `a73860ae` only
+    H5, M9 and the lens must_show gate had a test that fails when the fix is disabled; a mutant of H1/H2, H3, H4, H6
+    or M8 still gave a green suite. Step 10 adds one mutation-killing test per fix.
 
 ### Unattended run r5u2 (flag ON, tip `a73860ae`)
 
@@ -436,11 +438,46 @@ Wall time. It counts from the prepare start to the BLOCKED verdict, answerer age
      - `test_defect8_an_insert_never_takes_a_character_keyframe`: three keys are distinct, and an insert with no still of its own never binds the Close-up's or the other insert's still;
      - `test_defect8_preflight_rejects_an_insert_bound_to_a_character_anchor`.
 
+### Step 10: M8 follow-up (cast-narrowing merge) and mutation-killing tests for the Step 8 fixes
+
+1. **HIGH (verifier): a merge that drops a character was never written.** `_apply_merges` skipped the write when the
+   merged `characters_present` was a strict subset of the beat's (the M8 `_carries` superset check), yet the rows read
+   `fixed`. Fix (`preprod_review.py:1846`, `:1932-1934`): `_resolve_merges` marks a group it reuses from an earlier
+   run of this round (`g["reused"]`, never serialized: `report["merge"]` holds the tasks only), and only such a group
+   may keep a grown cast (the speaker auto-fix after the first write). A first write always writes the merged value,
+   a narrower cast included. The record-reuse checks (`_merged_keys`, `_stale_merges`, the reuse branch) keep the
+   superset rule. Why not "always write `v`": under reuse the beat already carries the merged value plus the speaker
+   the auto-fix added; writing `v` again would drop that speaker and re-open SPEAKER_NOT_PRESENT on every rerun.
+2. **Mutation-killing tests** (`src/muse_studio/tests/test_r5_merge_mutants.py`, new; each passes on the real code and
+   fails under the mutant that disables its fix):
+
+   | Fix | Mutant | Test | Fails with |
+   |---|---|---|---|
+   | H1 | `_resolve_merges(..., None)` | `test_h1_a_merge_is_judged_on_the_film_the_lens_gate_accepted` | exit 6, not 2 (the merge that drops the towel is accepted) |
+   | H2 | same | `test_h2_two_merges_at_the_cap_are_judged_on_each_others_lens_value` | neither beat keeps the towel |
+   | H3 | delete the `refused:` skip | `test_h3_a_refused_patch_never_counts_in_the_lens_gate` | exit 6, not 3 |
+   | H4 | `_stale_merges` returns `[]` | `test_h4_a_merge_record_whose_group_changed_is_dropped_and_judged_again` | exit 6, not 3 |
+   | H6 | `if s1:` -> `if False:` | `test_h6_a_row_closed_on_a_merged_beat_reopens_when_the_merge_overwrote_its_patch` | row reads `fixed`, not `open` |
+   | M8 | `_carries` -> equality | `test_m8_the_speaker_auto_fix_after_a_merge_keeps_the_rerun_idempotent` | rerun rejected: SPEAKER_NOT_PRESENT on B005 |
+   | M8 follow-up | drop `g.get("reused") and` | `test_m8_a_first_merge_write_narrows_the_cast` | cast stays `[a, b, c]` |
+
+   Limits: H1 is killed through MUST_SHOW_DROPPED (a patch outside the group removes the towel the group's value put
+   on B001), not through a hidden HARD, because `_added_hard` also compares the finding text and a HARD case drifts
+   for other reasons. H3 and H6 seed `applied_patches.json` with a `refused:<key>` entry instead of running a real
+   refusing round. The M8 follow-up test is unit-level (`_apply_merges`), not end to end. Mutation runs: a scratch
+   copy of `src` with one mutant at a time (`H1H2`: 2 failed; each other mutant: 1 failed; no mutant: all passed);
+   H6 re-checked by hand on a separate copy (1 failed, 6 passed).
+3. **Noted, not fixed (Medium, predates Step 8):**
+   - With S1 off, the H6 reopen loop does not run, so a merged beat's overwritten patch can read `fixed`.
+   - Serial lens-gate judging: a later patch that removes a must_show an earlier patch of the same review added can be
+     rejected before the merge runs, which can reach MAX_REJECTS and then director EXIT_REJECTED. Fix only if a run
+     hits it (r5u3: see below).
+
 ### Tests
 
 ```
-PYTHONPATH=src python -m pytest -q -p no:cacheprovider src/muse_studio/tests/test_r5_patch_per_beat.py
-PYTHONPATH=src python -m pytest -q -p no:cacheprovider src/muse_studio/tests/ -k "preprod or review or director or story_fact or craft_s2 or r5 or wp_p or wp_mf"
+PYTHONPATH=src python -m pytest -q -p no:cacheprovider src/muse_studio/tests/test_r5_patch_per_beat.py src/muse_studio/tests/test_r5_merge_mutants.py
+PYTHONPATH=src python -m pytest -q -p no:cacheprovider src/muse_studio/tests/ -k "preprod or review or director or story_fact or craft_s2 or r5 or wp_p or wp_mf or kf_staging or preflight_keyframe or insert_still"
 ```
 
 ### Next step
