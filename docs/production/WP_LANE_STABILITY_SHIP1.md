@@ -146,7 +146,8 @@ Branch `claude/lane-stability-ship1-d551f8` (worktree only; origin/main merged i
 Muse send: every step is proved by tmp-dir tests with fake runners / fake Muse CLI.
 
 Commits: 416072be S7 + plan, d56dfec0 S8, baf41f67 S6, cae19ed5 S1, 572c5675 S3, 12a1e981 S5, 1a07c194 S2,
-d2383236 kill/resume simulation, 83fb5621 S4, a027d2d5 / b77567a8 / 90cf985e Codex r2 fixes.
+d2383236 kill/resume simulation, 83fb5621 S4, a027d2d5 / b77567a8 / 90cf985e Codex r2 fixes, 85229342 docs,
+73a7eb96 S8 mixed video orphans, aa627ec0 regression count.
 
 ### Files (line anchors at 90cf985e)
 - `src/film_pipeline/agentic/lane_autopilot.py`: S1 `_render_cap` :1732, `_ledger_attempts` :2241, `_paid_renders`
@@ -224,8 +225,13 @@ Each new test was run against the code without its fix and failed there.
   the same 3-file run (`test_lane_stability_ship1 test_lane_bootstrap test_so3_identity_verdict`) failed once
   (1 failed, 123 passed) and passed the next time (124 passed); each file alone with so3 passes (112 / 81 passed).
   Cause: `face_identity._sha256` (src/studio_face/face_identity.py:1023/:1036) caches by (path, mtime_ns, size); the
-  test rewrites `b"one"` -> `b"two"` (same size) and gets the stale hash when mtime does not move. This WP touches
+  test rewrites `b"one"` -> `b"two"` (same size) and gets the stale hash when mtime does not move. Reproduced:
+  the same write/hash/rewrite/hash loop through `fi._file_sha256` returned the stale hash 101 of 200 times. This WP touches
   neither file (`git diff 74995bf8 HEAD -- src/studio_face tests/test_so3_identity_verdict.py` is empty).
+  The full run predates 73a7eb96; on HEAD the orphan/runner/recovery suites (`test_lane_runner
+  test_recovery_matrix_002 test_s2_lite_intake test_so1_inrun_handoff test_so4c_autopilot_reprobe
+  test_s1_cap_failfast test_wp_s_account_reroute test_wp_s_chain_refresh test_wp_s_overdue_job test_wp_s_stale_close`)
+  -> 778 passed.
 
 ### Next step
 Turn `lane_stability_v1` on for one fresh film only: `afp-film lane bootstrap <muse_film> --from-spec <template>
