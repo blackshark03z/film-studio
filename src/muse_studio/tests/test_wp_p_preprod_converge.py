@@ -149,14 +149,41 @@ def _lazy(P, rnd, prompt):
     return {"round": rnd, "ops": [{"op": "set", "beat_id": b["beat_id"], "fields": {"subtext": f"r{rnd}"}}]}
 
 
-def test_auto_default_cap_is_one_director_round(tmp_path, no_fact_audit):
-    """farmer25_s4 ran 3 director rounds (52 wall min) and still had 13 S1 open: the shipped default is 1."""
-    assert pd.MAX_ROUNDS == 1
+def _shifting_lens(P):
+    """A continuity lens that reports one new beat per call: every re-review differs, so the run never stops on
+    "no progress" and only the round cap ends it."""
+    calls = []
+
+    def lens(P_, kind, chapter):
+        if kind != "continuity":
+            return []
+        calls.append(chapter)
+        b = _load(P, "beats.json")[len(calls) % len(_load(P, "beats.json"))]
+        return [{"beat_id": b["beat_id"], "severity": "HARD", "class": "PRESENCE_POP_IN",
+                 "finding": f"pop-in {len(calls)}"}]
+    return lens
+
+
+def test_auto_default_cap_is_two_director_rounds(tmp_path, no_fact_audit):
+    """farmer25_s4 ran 3 director rounds (52 wall min) and still had 13 S1 open; R5 (2026-12-01): the shipped
+    default is 2 rounds, no third."""
+    assert pd.MAX_ROUNDS == 2
+    P, segs, man = _prepared(tmp_path)
+    code, info = pd.auto_run(P, _fake_model(P, segs, man, director=_lazy, lens=_shifting_lens(P)))
+    rep = _load(P, "preprod/director/MODEL_FIRST_REPORT.json")
+    assert code == pd.EXIT_BLOCKED and rep["rounds"] == 2 and "2 director rounds done" in rep["reason"]
+    assert "round 1 of 2" in pd.director_task(P, 1).read_text(encoding="utf-8")
+    assert "round 2 of 2" in pd.director_task(P, 2).read_text(encoding="utf-8")
+    assert not pd.director_answer(P, 3).is_file() and not pd.director_task(P, 3).is_file()
+
+
+def test_auto_default_cap_still_stops_on_no_progress(tmp_path, no_fact_audit):
+    """The no-progress stop still ends a run before the cap: the same open findings after r01 -> verdict, no r02."""
     P, segs, man = _prepared(tmp_path)
     code, info = pd.auto_run(P, _fake_model(P, segs, man, director=_lazy))
     rep = _load(P, "preprod/director/MODEL_FIRST_REPORT.json")
-    assert code == pd.EXIT_BLOCKED and rep["rounds"] == 1 and "1 director rounds done" in rep["reason"]
-    assert "round 1 of 1" in pd.director_task(P, 1).read_text(encoding="utf-8")
+    assert rep["rounds"] == 1 and "no progress" in rep["reason"]
+    assert "round 1 of 2" in pd.director_task(P, 1).read_text(encoding="utf-8")
     assert not pd.director_answer(P, 2).is_file()
 
 
@@ -203,16 +230,16 @@ def test_cli_auto_passes_max_rounds_and_fresh(tmp_path, monkeypatch):
 
 
 def test_explicit_cap_survives_a_plain_resume(tmp_path, no_fact_audit):
-    """Codex r1 M9: `--max-rounds 2` then a plain `preprod auto` resume keeps the cap of 2."""
+    """Codex r1 M9: `--max-rounds 3` then a plain `preprod auto` resume keeps the cap of 3 (not the default 2)."""
     P, segs, man = _prepared(tmp_path)
-    code, _ = pd.auto_step(P, max_rounds=2)
+    code, _ = pd.auto_step(P, max_rounds=3)
     assert code == pd.EXIT_WAIT
     pd.auto_run(P, _fake_model(P, segs, man, director=_lazy))
     rep = _load(P, "preprod/director/MODEL_FIRST_REPORT.json")
     # the lazy director stops on "no progress" after r01, not on a cap of 1
-    assert "round 1 of 2" in pd.director_task(P, 1).read_text(encoding="utf-8")
+    assert "round 1 of 3" in pd.director_task(P, 1).read_text(encoding="utf-8")
     assert "director rounds done" not in rep["reason"] and "no progress" in rep["reason"]
-    assert _load(P, "preprod/director/auto_state.json")["max_rounds"] == 2
+    assert _load(P, "preprod/director/auto_state.json")["max_rounds"] == 3
 
 
 def test_fresh_archives_before_a_chunk_wait_and_auto_run_archives_once(tmp_path, no_fact_audit):

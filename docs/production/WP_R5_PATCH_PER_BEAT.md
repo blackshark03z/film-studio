@@ -210,6 +210,57 @@ snapshot for the whole run, see open defect 6), flag ON, lenses answered by sonn
   the answerer only the task file, so it may need more attempts or hit the cap.
 - 0 Muse sends (preprod only, no stills, no takes).
 
+### Unattended run r5u1 (flag ON, tip `293c823a`)
+
+Setup (written before the first answer):
+- Bed `D:/film-work/wp_p_arms/r5u1`. It holds adapted farmer SRT cues 38-67, source 03:28.2-08:55.2: Bryce's gym, his pick of Andre, the farm, the county fair, and the refused $5,000 challenge. No earlier bed used this window (s2-s4, slice1/2 and b5 used 13:28-18:54; the demo used the first 2 min).
+  - Two chapters: "Bryce Picks His Mark" and "The County Fair" at 02:42.
+  - Target 3.5 fm, chunk 30.
+  - Seed flags are `arm_flags.json["b"]` plus `preprod_patch_per_beat_v1: true`.
+- Code is a `git archive` snapshot `D:/film-work/_rt/r5u-293c823a/src`.
+  - Each step runs `preprod auto --audio-mode native_drama --cinematic-cutaways --wave-size 6 --max-rounds 2` (`r5u1_step.sh`).
+- Every answer comes from a `preprod-answerer` subagent. Each subagent gets the `subagent prompt:` line that `wait_lines` prints, taken verbatim from the run log, and runs on opus where the task says `[model opus]`. Nobody adds hints or edits an answer.
+  - A wave's tasks go out in parallel.
+  - Wall time includes the time the answerer agents take.
+- **Cap rule: an answer gets at most 2 attempts.** The code allows more: a director answer gets 3, and per-beat partial accept happens only at the 3rd reject; a lens answer gets 4. When a WAIT asks for attempt 3 of any answer, no attempt 3 is sent. That answer counts as NOT CONVERGED, and the run stops there, because no code path moves on without an answer. A round the run cannot reach counts as not reached.
+
+Result (9 `preprod auto` steps, 20 answers, 0 Muse sends): **stopped at the cap in director r01, r02 not reached.**
+
+| measure | r01 | r02 |
+|---|---|---|
+| converged | **no**: director attempt 2 rejected (3 errors), attempt 3 not sent (cap rule) | not reached |
+| open S1 / S2 | **16 / 22** (r00 review; no r01 patch was accepted, so nothing closed) | - |
+| must_show lost | **0** of 7 (film-wide cover before and after the lens patches; no director patch applied) | - |
+| preprod wall | **1049 s = 5.9 min/fm** to the stop (2.97 fm planned trim; r00 prepare -> director WAIT 492 s, director r01 557 s; a 3.4 h usage-limit pause excluded) | - |
+| attempts per answer | bible 1, chunk_01 1, chunk_02 1; lens r00: 6 answers x 2 (all 6 rejected on attempt 1, all accepted on attempt 2); director r01: 2, both rejected | - |
+| oscillation | none (no A -> B -> A); **cascade** B040 -> B028 and B045 stuck (below) | - |
+
+- Director r01 attempt 1 (opus, 39 ops, 451 s): 5 errors, per-beat accept kept 35.
+  - B040 PRESENCE_CUT_HIDDEN, a new error.
+  - B003 AXIS_MISMATCH, also new.
+  - B003 and B045 PRESENCE_CUT_HIDDEN, still open.
+- Director r01 attempt 2 (5 ops, 65 s): the B003 op was kept (36 kept in all).
+  - The B040 two-shot made its neighbour B028 drop Andre out of frame. That is a new HARD PRESENCE_CUT_HIDDEN, the same neighbour-pop cascade as b5pb2 B015/B032/B057.
+  - B045 "stays open" in both attempts: its two-shot op was dropped each time. The cause was not traced.
+  - The earlier-rejection list from `dfe66f22` showed up on the WAIT line ("rejected earlier (do not bring back)"), and neither of attempt 1's two new errors (B040, B003 AXIS_MISMATCH) came back.
+- **Stability defect: all 6 lens r00 answers were rejected on their first attempt** (8 gate errors in all):
+  - 4 RED-left "hands on small object / hand on pinned prop" (B009 phone, B035 cash twice, B031 tomato);
+  - 2 HARD OPENING_STATE_UNLISTED_CHAR (B012, the same patch from two lenses);
+  - 1 HARD PRESENCE_CUT_HIDDEN (B040);
+  - 1 HARD AXIS_MISMATCH (B046).
+
+  Every class is a rule the gate enforces, but the lens task does not state it up front. The answerer learns it only from the rejection. Fix (R5 step 2 candidate): state the RED staging rules, the unlisted-character rule and the partner-presence rule in the lens task before the first answer.
+- Quality cost of the accepted lens patches: generability CH02 attempt 2 dropped three story actions to pass the RED rules.
+  - B031: the tomato toss.
+  - B035: the cash slap. It is now already lying on the tomatoes.
+  - B046: the walk-off.
+
+  The director's r01 answer kept B031 and B035 without the toss and the slap, and gave B046 its walk-off back. must_show still passes, because the cover rule (half the words) is satisfied, but the source beats are gone from the picture.
+- Minor: the director WAIT prints an error twice when two ops cause it (B040 in attempt 1, B028 in attempt 2).
+- Run notes:
+  - The usage limit hit during lens attempt 2. Two answers were already written (valid JSON, different from attempt 1) and were kept. The third was re-sent with the same verbatim prompt and still counts as attempt 2.
+  - Per-stage snapshots are in `r5u1_snap/`, labelled epochs in `r5u1_marks.txt`, and step logs in `r5u1_run1..9.log`.
+
 ### Tests
 
 ```
@@ -226,5 +277,8 @@ PYTHONPATH=src python -m pytest -q -p no:cacheprovider src/muse_studio/tests/ -k
    R5 step 2 should let the director round fix the r01 review's findings, or run the review before the director
    accepts (judge the patched beats in the same round).
 4. Before the flag goes on: defect 8 (insert keyframe reuse), defect 4 (restage re-rank).
-5. Not checked: whether the flag-on director retry loses its earlier rejections the same way (defect 9 was a lens
-   retry; the director task is rewritten each attempt too).
+5. Done in `dfe66f22`: the flag-on director retry lost its earlier rejections too; it now keeps every earlier
+   rejection binding (r5u1 attempt 2 brought none back).
+6. Done (coordinator decision 2026-12-01): `preprod_director.MAX_ROUNDS = 2` (was 1), no third round; the
+   no-progress stop still ends a run early. Tests: `test_auto_default_cap_is_two_director_rounds`,
+   `test_auto_default_cap_still_stops_on_no_progress`; the R5 within-round retry tests pin `max_rounds=1`.
