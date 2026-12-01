@@ -142,4 +142,82 @@ rubric item). No code here.
 
 ## 6. Result + handoff
 
-(filled at the end of the WP)
+Branch `claude/lane-stability-ship1-d551f8` (worktree only; origin/main merged in at 74995bf8, no rebase). No real
+Muse send: every step is proved by tmp-dir tests with fake runners / fake Muse CLI.
+
+Commits: 416072be S7 + plan, d56dfec0 S8, baf41f67 S6, cae19ed5 S1, 572c5675 S3, 12a1e981 S5, 1a07c194 S2,
+d2383236 kill/resume simulation, 83fb5621 S4, a027d2d5 / b77567a8 / 90cf985e Codex r2 fixes.
+
+### Files (line anchors at 90cf985e)
+- `src/film_pipeline/agentic/lane_autopilot.py`: S1 `_render_cap` :1732, `_ledger_attempts` :2241, `_paid_renders`
+  :4192, `_round_floor` :4166, `_park` :4176, adoption in `run_autopilot` :4480/:4530 (`adopted_as`); S2
+  `_scene_kf_ids` :2274, `_design_phase` :2286, `_replan_once` :2320, `_add_planned` :2340; S3 `_aspect_redo` :1234,
+  `_off_aspect` :4234; S6 `_vb_open` :1123, `_video_unavailable` :1132, `_breaker` :1141, `_vbreaker_pick` :1754;
+  S7 `_custody_default` :3046; S8 `_recover_orphans` :3596.
+- `src/film_pipeline/agentic/lane_runner.py`: S6 plan key `video_unavailable_hold` :316, hold :790/:992, resumed hold
+  after `_read_prior_state` (~:1284).
+- `src/film_pipeline/agentic/lane_intake.py`: S5 `STALE_DEAD_HOLDER_MIN_AGE_S` :106, flag reader :180.
+- `src/film_pipeline/agentic/lane_bootstrap.py` (new): `bootstrap` :177, `needs_mismatch` :77, index restore :253.
+- `src/film_pipeline/cli.py`: `lane_bootstrap` :306, verb `lane bootstrap --from-spec/--spec-out/--dry-run`.
+- Tests: `tests/test_lane_stability_ship1.py` (42), `tests/test_lane_bootstrap.py` (12).
+
+### Decisions and deviations from §2
+- S1: an unreadable ledger stops the run `STOP_HELD` for stills too (not FLAGGED `LEDGER_UNREADABLE`): one rule,
+  nothing goes out blind. The takes policy is clamped to `max_attempts_per_shot x 2 - paid` (Codex r2 #1); with the
+  takes policy an UNKNOWN shot (3 takes) therefore gets one attempt under cap 2.
+- S2: the re-plan runs inside pick once every design still is settled (not strictly at round end). Guard: no scene
+  wave in flight; for the DESIGN_STALE path, no wave in flight at all. The 3 tries run back to back, then
+  `STOP_DESIGN_REPLAN`. The S1 render cap now runs on the stills before the design phase (Codex r2 #6). A `KF_*` id
+  whose design_stills.json kind is not `plate` is a design still, not a scene (Codex r2 #8).
+- S3: an off-aspect redo is technical, so with cap 2 a still can get 3 physical renders (accepted at r1 #5).
+- S4: `--from-spec` (template) is required; its film_root / muse_film are overridden. Bindings added to
+  keyframes_index.json get no sidecar stamp, so compile can print `BLOCKING_STILL_PREDATES` warnings. Index bindings
+  that existed before are restored if `lane-design plan` moved them (Codex r2 #4); a `KF_<first shot>` item of
+  another key fails `NEEDS_MISMATCH` (Codex r2 #5). Idempotency is proved against the fake plan/compile only; not yet
+  run against the real Muse plan/compile.
+- S5: only matters once `STALE_LIVE_CLOSE_ENABLED` (lane_intake.py:102) is turned on after its own review; until then
+  `--reconcile-stale` stays a dry-run audit and the shorter age gate shows in that audit only.
+- S6: the 403 hold survives a resumed round (runner reads it back from the prior runner_state, Codex r2 #2); only the
+  probe wave (`wmeta.vprobe`) closes a `VIDEO_UNAVAILABLE` breaker (Codex r2 #3). The autopilot test World's fake
+  runner has no `video_unavailable_hold`; the runner side is tested with the runner's own fake.
+- S7: `custody_open` keeps its shape (list of job dirs); `custody_why` {jd: reason} is added only when there is one.
+- S8: orphan stills waves are matched by the physical take (`--take-index` = max take_index of the chunk), the refund
+  still follows the logical take 1 (Codex r2 #7). Video keeps the meta take.
+
+### Codex round 2 (diff) dispositions (final round, no round 3)
+
+| # | Sev | Finding | Disposition |
+|---|---|---|---|
+| 1 | High | Takes policy can send past the S1 render cap | Fixed a027d2d5; `test_s1_the_takes_policy_never_sends_past_the_ledger_render_cap` |
+| 2 | High | Resumed round re-sends video the 403 hold dropped | Fixed a027d2d5; `test_s6_a_resumed_round_keeps_the_403_hold_...` |
+| 3 | High | Another wave's REGISTERED closes the 403 video breaker | Fixed a027d2d5; `test_s6_a_registered_wave_of_the_same_round_...` |
+| 4 | High | `lane-design plan` may rewrite existing index bindings | Fixed b77567a8; `test_a_binding_the_plan_rewrites_is_restored_...` |
+| 5 | High | key / kf_id mismatch passes verify | Fixed b77567a8; `test_a_kf_item_of_another_key_fails_needs_mismatch_...` |
+| 6 | Medium | Design phase + render cap in one pick strand the keyframes | Fixed 90cf985e; `test_s2_a_design_still_the_render_cap_takes_...` |
+| 7 | Medium | Orphan stills matched by meta take 1 | Fixed 90cf985e; `test_s8_an_orphan_stills_wave_is_matched_by_its_physical_take` |
+| 8 | Medium | Anchor named `KF_*` counted as a scene | Fixed 90cf985e; `test_s2_an_anchor_named_kf_is_a_design_still_not_a_scene` |
+
+Each new test was run against the code without its fix and failed there.
+
+### Open defects / residuals
+- S1: a lease child the broker recorded with no ledger attempt (lane died between lease and PENDING_SEND) is not
+  seen by the take floor (residual from §2).
+- S8: orphan video waves of a mixed (SO5b) wave still match by the meta take; not reported, not changed.
+- S4 against real Muse: unverified (plan/compile idempotency, `BLOCKING_STILL_PREDATES` noise).
+- The live held leases of farmer25_ship1 (D12) are untouched; S5 does not release anything while
+  `STALE_LIVE_CLOSE_ENABLED` is off.
+- D5: out of scope (§5).
+
+### Test commands
+- `python -m pytest -q -p no:cacheprovider tests/test_lane_stability_ship1.py tests/test_lane_bootstrap.py
+  tests/test_s1_autopilot.py tests/test_ap1_autopilot_fixes.py tests/test_so5_takes_policy.py tests/test_lane_runner.py`
+  -> 576 passed.
+- Full lane/autopilot/broker regression (32 files + bootstrap + stale-close + onboard, deselect
+  `test_gate_sync::test_deliver_syncs_film_json_gates_and_reuses_archive`): see the coordinator report for the last
+  count; known failures at base: 2 in `test_m3_import_boundary`; `test_so3_identity_verdict::test_gate_version_...`
+  failed once inside the full run and passes alone (69 passed), order-dependent, not touched by this WP.
+
+### Next step
+Turn `lane_stability_v1` on for one fresh film only: `afp-film lane bootstrap <muse_film> --from-spec <template>
+--dry-run`, then without `--dry-run`, then the autopilot on stills only. Video waits until Muse video is back
+(provider-wide 403 now); the first video send of that film is the S6 probe.
