@@ -435,6 +435,34 @@ def cmd_accounts_verify(args) -> int:
     return 0 if ready_count > 0 else 1
 
 
+def cmd_accounts_onboard(args) -> int:
+    """One account's login check and Muse onboarding with stored cookies only (no password, no mail code), for
+    ``afp-film lane accounts onboard``. The last line is a JSON object naming the account id and nothing personal."""
+    mgr = AccountManager()
+    aid = args.account_id
+
+    def done(status: str, code: str = "", onboarding: str = "unknown", rc: int = 1) -> int:
+        print(json.dumps({"account_id": aid, "status": status, "code": code, "onboarding": onboarding}))
+        return rc
+
+    if not mgr.get_account(aid):
+        return done("ERROR", "ACCOUNT_UNKNOWN")
+    if aid in LeaseRegistry().live_leases():
+        return done("SKIPPED", "LEASED", rc=0)
+    res = mgr.auto_login_and_verify(aid, cookies_only=True)
+    status = str(res.get("status") or "ERROR")
+    if status == "BLOCKED":
+        info = send_halt.halt_info(Exception(res.get("message") or "BLOCKED at login"), aid, "LOGIN")
+        send_halt.publish_halt(info)
+        send_halt.finish_publication()
+        done("BLOCKED")
+        print(send_halt.halted_line(info), file=sys.stderr)
+        return send_halt.HALTED_EXIT_CODE
+    onboarding = str(res.get("onboarding") or "unknown")
+    ok = status in ("READY", "COOLDOWN") and onboarding in ("none", "answered")
+    return done(status, str(res.get("code") or ""), onboarding, 0 if ok else 1)
+
+
 def cmd_accounts_redeem(args) -> int:
     mgr = AccountManager()
     accounts = mgr.list_accounts()
@@ -3518,6 +3546,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_ver = sub.add_parser("accounts-verify")
     p_ver.add_argument("--account-id", default=None)
     p_ver.set_defaults(func=cmd_accounts_verify)
+
+    p_onb = sub.add_parser("accounts-onboard")
+    p_onb.add_argument("--account-id", required=True)
+    p_onb.set_defaults(func=cmd_accounts_onboard)
 
     p_red = sub.add_parser("accounts-redeem")
     p_red.add_argument("--code", required=True, help="Mã invite code để nạp token bonus trên Muse")

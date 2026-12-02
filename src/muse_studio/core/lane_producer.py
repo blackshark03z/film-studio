@@ -24,12 +24,14 @@ from __future__ import annotations
 import asyncio
 import contextvars
 import hashlib
+import io
 import json
 import os
 import re
 import sys
 import time
 import uuid
+import zipfile
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Tuple
 
@@ -652,12 +654,96 @@ def downscale_keyframes(batch_dir: Path) -> Dict[str, Any]:
     return out
 
 
+IDENTITY_FROM_CONTENT = "content_hashes"
+_CONTENT_OK_STATUSES = ("ok", "success", "succeeded")
+
+
+def lane_stability_on(film: Path) -> bool:
+    """``story_bible.json`` world_rules.lane_stability_v1 is JSON ``true``; unreadable = off."""
+    bible = _load_json(Path(film) / "story_bible.json")
+    rules = bible.get("world_rules") if isinstance(bible, dict) else None
+    return isinstance(rules, dict) and rules.get("lane_stability_v1") is True
+
+
+def _handoff_expected(data: bytes, slot: Mapping[str, Any]) -> Optional[Tuple[str, str]]:
+    """``(prompt_sha256, first_frame_sha256)`` the dispatched handoff zip holds for this slot's request, recomputed from
+    the zip's own prompt and first-frame bytes. None when the zip does not say exactly that."""
+    try:
+        with zipfile.ZipFile(io.BytesIO(data)) as z:
+            hits = []
+            for name in z.namelist():
+                if name.startswith("shots/") and name.endswith("/request.json"):
+                    doc = json.loads(z.read(name).decode("utf-8"))
+                    if doc.get("request_id") == slot["request_id"]:
+                        hits.append((name[:-len("request.json")], doc))
+            if len(hits) != 1:
+                return None
+            folder, doc = hits[0]
+            if doc.get("slot_id") != slot["slot_id"] or doc.get("shot_id") != slot["shot_id"]:
+                return None
+            frame = doc["first_frame"]
+            prompt = hashlib.sha256(z.read(folder + "prompt.txt")).hexdigest()
+            image = hashlib.sha256(z.read(folder + str(frame["path"]))).hexdigest()
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, zipfile.BadZipFile):
+        return None
+    return (prompt, image) if (doc.get("prompt_sha256"), frame.get("sha256")) == (prompt, image) else None
+
+
+def _content_hash_identity(slot: Mapping[str, Any], batch_dir: Path, batch_id: str, extract_dir: Path,
+                           slot_items: List[Dict[str, Any]], batch_items: List[Dict[str, Any]],
+                           fail_items: List[Dict[str, Any]], paths: List[Path]) -> Optional[Dict[str, Any]]:
+    """W8 (ship1 D51): the Muse agent wrote receipts with no ``request_id`` anywhere. The slot receipt, with the slot's
+    identity and the clip sha filled in, only when content hashes prove it: both receipts name this batch and shot and
+    succeeded; the batch receipt's ``input.handoff_sha256`` is the dispatched zip's; both carry the prompt and first
+    frame sha256 that zip holds for this slot's request; the clip's sha256 is the batch item's. None = not proven, and
+    the normal rules hold the slot. A ``request_id`` that is present is never overridden."""
+    sid = slot["slot_id"]
+    if len(slot_items) != 1 or len(batch_items) != 1 or len(paths) != 1 or fail_items:
+        return None
+    own, row, clip = slot_items[0], batch_items[0], paths[0]
+    if clip.name != f"{sid}.mp4":
+        return None
+    for rec in (own, row):
+        if (rec.get("request_id") is not None or rec.get("batch_id") != batch_id
+                or rec.get("shot_id") != slot["shot_id"] or rec.get("slot_id") not in (None, sid)
+                or str(rec.get("status") or "").lower() not in _CONTENT_OK_STATUSES
+                or (rec.get("output_file") is not None and Path(str(rec["output_file"])).name != clip.name)):
+            return None
+    docs = [d for d in (_load_json(p) for p in extract_dir.rglob("*receipt*.json"))
+            if isinstance(d, dict) and any(isinstance(d.get(g), list) for g in _BATCH_OK_GROUPS["video"])]
+    if len(docs) != 1 or docs[0].get("batch_id") != batch_id:
+        return None
+    sent = docs[0].get("input")
+    handoff = Path(batch_dir) / f"{batch_id}_handoff.zip"
+    if not isinstance(sent, dict) or (sent.get("handoff_zip") is not None
+                                      and Path(str(sent["handoff_zip"])).name != handoff.name):
+        return None
+    try:
+        data = handoff.read_bytes()
+        have = sha256_file(clip)
+    except OSError:
+        return None
+    if sent.get("handoff_sha256") != hashlib.sha256(data).hexdigest():
+        return None
+    expected = _handoff_expected(data, slot)
+    if expected is None or any((r.get("prompt_sha256"), r.get("first_frame_sha256")) != expected for r in (own, row)):
+        return None
+    verified = own.get("verification")
+    claimed = [own.get("sha256"), verified.get("sha256") if isinstance(verified, dict) else None]
+    if row.get("sha256") != have or any(c not in (None, have) for c in claimed):
+        return None
+    return {**own, "request_id": slot["request_id"], "slot_id": sid, "sha256": have}
+
+
 def classify_children(slots: List[Mapping[str, Any]], batch_dir: Path, batch_id: str,
                       shots_by_id: Optional[Mapping[str, Any]] = None,
-                      kind: str = "video") -> Tuple[List[Dict[str, Any]], List[str]]:
+                      kind: str = "video", content_identity: bool = False
+                      ) -> Tuple[List[Dict[str, Any]], List[str]]:
     """Custody per slot from the files on disk. RESULT needs an exact receipt (batch_id, request_id, shot_id, slot_id)
     and clip sha256 == receipt sha256. ``kind`` picks the output folder and file types (video: verified_clips/*.mp4,
-    stills: keyframes/*.png|jpg|webp); the custody rules are the same. Returns (children, batch-level problems)."""
+    stills: keyframes/*.png|jpg|webp); the custody rules are the same. ``content_identity`` (lane_stability_v1, video):
+    receipts with no request_id at all may be attributed by content hashes (``_content_hash_identity``).
+    Returns (children, batch-level problems)."""
     batch_dir = Path(batch_dir)
     extract_dir = batch_dir / OUTPUT_FOLDER[kind]
     exts = OUTPUT_EXTS[kind]
@@ -714,6 +800,12 @@ def classify_children(slots: List[Mapping[str, Any]], batch_dir: Path, batch_id:
             out.append(_child(slot, CUSTODY_AMBIGUOUS, "DUPLICATE_RECEIPT", {"count": len(items)}))
             continue
         item = slot_items[0] if slot_items else (batch_items[0] if batch_items else None)
+        if content_identity and kind == "video":
+            proven = _content_hash_identity(slot, batch_dir, batch_id, extract_dir, slot_items, batch_items,
+                                            fail_items, paths)
+            if proven is not None:
+                item, slot_items, batch_items = proven, [proven], [proven]
+                ev["identity_from"] = IDENTITY_FROM_CONTENT
         if item is not None and slot_items and batch_items:
             a, b = slot_items[0], batch_items[0]
             if ((a.get("request_id"), a.get("sha256")) != (b.get("request_id"), b.get("sha256"))
@@ -975,7 +1067,9 @@ def reclassify_job(job_dir: Path, *, film_project: Optional[Path] = None, now: O
     try:
         # Re-read under the batch lock: a concurrent rejudge may have cleared a mark since the first read.
         old, ledger, marks = read_state()
-        children, problems = classify_children(slots, batch_dir, batch_id, kind=kind)
+        children, problems = classify_children(
+            slots, batch_dir, batch_id, kind=kind,
+            content_identity=lane_stability_on(Path(film_project).resolve() if film_project else job_dir.parent.parent))
         for i, c in enumerate(children):
             mark = marks.get(c["slot_id"])
             if mark:

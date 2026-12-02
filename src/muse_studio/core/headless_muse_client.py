@@ -95,6 +95,16 @@ THREAD_LOAD_MAX_S = 120.0   # ship1 D47: a slow proxied load took > 60 s; observ
 THREAD_LOAD_MIN_S = 5.0
 THREAD_LOAD_POLL_S = 1.0
 THREAD_LOAD_MAX_S_ENV = "AFP_THREAD_LOAD_MAX_S"
+# Activity panel load wait (ship1e: three discoveries read an unloaded panel as "0 tasks"; a read of 60 s or more showed
+# 2 / 3 / 2). The list counts as loaded once ACTIVITY_SETTLE_READS reads in a row show the same tasks.
+ACTIVITY_LOAD_MAX_S = 90.0
+ACTIVITY_LOAD_POLL_S = 2.0
+ACTIVITY_SETTLE_READS = 4
+ACTIVITY_LOAD_MAX_S_ENV = "AFP_ACTIVITY_LOAD_MAX_S"
+# request-thread scan (ship2-readiness W1, evidence (d)): read the main chat up to its top, looking for the relay message
+THREAD_SCAN_MAX_SCROLLS = 150
+THREAD_SCAN_PAUSE_S = 2.0
+THREAD_TOP_STILL_READS = 5     # about 10 s without movement or new text: older messages loaded on scroll would show
 USER_ATTACH_CARD_WINDOW_S = 20.0
 
 _USER_ATTACH_CARD_JS = """(name) => {
@@ -106,6 +116,16 @@ _USER_ATTACH_CARD_JS = """(name) => {
   const body = (document.body && document.body.innerText) || '';
   return body.includes(name + ', ZIP') || body.includes(name + '\\nZIP');
 }"""
+
+
+def activity_load_max_seconds(env: Optional[Dict[str, str]] = None) -> float:
+    """Cap in seconds to wait for the Activity list to load (default 90, floor 10)."""
+    env = os.environ if env is None else env
+    try:
+        v = float(str(env.get(ACTIVITY_LOAD_MAX_S_ENV, "")).strip() or ACTIVITY_LOAD_MAX_S)
+    except ValueError:
+        return ACTIVITY_LOAD_MAX_S
+    return max(10.0, v) if math.isfinite(v) else ACTIVITY_LOAD_MAX_S
 
 
 def thread_load_max_seconds(env: Optional[Dict[str, str]] = None) -> float:
@@ -461,6 +481,31 @@ CHAT_SCROLL_UP_JS = r"""
 })()
 """
 
+# Request-thread scan: start at the newest end of every scroller, then go up less than one view at a time, so a list
+# that only mounts visible messages shows each of them at least once. ``below`` counts scrollers not yet at their top.
+# A column-reverse scroller counts its offset downwards from 0.
+_SCROLLERS_JS = r"""
+  const list = [document.scrollingElement].concat(Array.from(document.querySelectorAll('main, main *, body > div *')))
+    .filter(e => e && e.scrollHeight > e.clientHeight + 20 && !e.closest('[role=dialog]')
+      && (e === document.scrollingElement || ['auto', 'scroll', 'overlay'].includes(getComputedStyle(e).overflowY)));
+  const rev = e => getComputedStyle(e).flexDirection === 'column-reverse';
+  const top = e => rev(e) ? e.clientHeight - e.scrollHeight : 0;
+"""
+THREAD_BOTTOM_JS = "(() => {" + _SCROLLERS_JS + r"""
+  for (const e of list) e.scrollTop = rev(e) ? 0 : e.scrollHeight;
+  return list.length;
+})()"""
+THREAD_UP_JS = "(() => {" + _SCROLLERS_JS + r"""
+  let moved = 0, below = 0;
+  for (const e of list) {
+    const before = e.scrollTop;
+    if (before > top(e) + 1) e.scrollTop = Math.max(top(e), before - Math.max(100, Math.floor(e.clientHeight * 0.8)));
+    if (Math.abs(e.scrollTop - before) >= 1) moved++;
+    if (e.scrollTop > top(e) + 1) below++;
+  }
+  return {moved, below};
+})()"""
+
 _TASK_DIALOG_TEXT_CAP = 30000   # the text slice in TASK_DIALOG_JS
 _TASK_SUMMARY_CAP = 6000
 _TASK_STATUS_CAP = 2000     # the status slice in TASK_DIALOG_JS
@@ -573,6 +618,8 @@ def activity_scan_summary(items: List[Dict[str, Any]], stats: Optional[Dict[str,
     if times:
         oldest_group = min(times)[1]
     return {"items": len(keyed), "list_end": bool(st.get("list_end")), "rounds": st.get("rounds"),
+            "loaded": st.get("loaded") is True, "load_wait_s": st.get("load_wait_s"),
+            "load_reason": str(st.get("load_reason") or "")[:160],
             "read_errors": st.get("read_errors"),
             "collapsed_remaining": st.get("collapsed_remaining"), "unparsed": unparsed,
             "oldest_epoch": min(times)[0] if times else None, "oldest_group": oldest_group[:60],
@@ -1734,6 +1781,127 @@ class HeadlessMuseClient:
             await self._check_page_errors(page, account_id)
         return clicked
 
+    async def _wait_for_activity_loaded(self, page: Page, account_id: Optional[str],
+                                        read: Callable[[], Any], items: List[Dict[str, Any]]
+                                        ) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
+        """Poll the Activity panel until ACTIVITY_SETTLE_READS reads in a row show the same tasks (or collapsed groups),
+        or the cap passes. An empty panel never counts as loaded: it cannot be told from one still loading. Returns
+        ``(last read, {"loaded", "load_wait_s", "load_reason"})``."""
+        cap = activity_load_max_seconds()
+        waited, same, prev, shown = 0.0, 0, None, False
+        while True:
+            ready = any(it.get("key") or it.get("short") or (it.get("hkey") and not it.get("expanded")) for it in items)
+            shown = shown or ready
+            sig = sorted((self._activity_identity(it) if it.get("key") else
+                          (str(it.get("group") or ""), "", str(it.get("lines") or ""))) for it in items)
+            same = (same + 1 if sig == prev else 1) if ready else 0
+            prev = sig
+            if same >= ACTIVITY_SETTLE_READS:
+                return items, {"loaded": True, "load_wait_s": waited, "load_reason": ""}
+            if waited >= cap:
+                why = "the list kept changing" if shown else "no task row appeared"
+                return items, {"loaded": False, "load_wait_s": waited,
+                               "load_reason": f"ACTIVITY_NOT_LOADED after {int(waited)} s: {why}"}
+            await asyncio.sleep(ACTIVITY_LOAD_POLL_S)
+            waited += ACTIVITY_LOAD_POLL_S
+            raise_if_halted(account_id)
+            await self._check_page_errors(page, account_id)
+            items = await read()
+
+    async def _scan_request_thread(self, page: Page, account_id: str, batch_id: str,
+                                   result_name: str) -> Tuple[Dict[str, Any], Any]:
+        """Read the chat now open from its newest message up to the top, looking for any mention of ``batch_id`` (the relay
+        message names it) and for the result card. Returns ``({"loaded", "top_reached", "request_seen", "scrolls",
+        "reason"}, card or None)``. Only ``loaded and top_reached and not request_seen`` says the message is absent.
+        Read-only: reads text and scrolls."""
+        import re
+        info: Dict[str, Any] = {"loaded": False, "top_reached": False, "request_seen": False, "history_seen": False,
+                                "scrolls": 0, "reason": ""}
+        try:
+            await self._wait_for_thread_loaded(page, account_id, {})
+        except ThreadNotLoadedException as exc:
+            info["reason"] = str(exc)[:160]
+            return info, None
+        info["loaded"] = True
+        named = re.compile(r"(?<![0-9a-z])" + re.escape(batch_id.lower()) + r"(?![0-9a-z])")
+        still, prev = 0, None
+        try:
+            await page.evaluate(THREAD_BOTTOM_JS)
+        except Exception:
+            info["reason"] = "the thread could not be scrolled"
+            return info, None
+        await asyncio.sleep(THREAD_SCAN_PAUSE_S)
+        while True:
+            raise_if_halted(account_id)
+            await self._check_page_errors(page, account_id)
+            try:
+                body = await page.locator("body").inner_text(timeout=5000) or ""
+            except Exception:
+                info["reason"] = "the thread text could not be read"
+                return info, None
+            info["request_seen"] = info["request_seen"] or bool(named.search(body.lower()))
+            # positive control: another batch's relay message shows the history of this chat has rendered
+            info["history_seen"] = info["history_seen"] or any(
+                other != batch_id.lower() for other in
+                re.findall(r"afp muse (?:batch request|keyframe batch)[ \t]+([0-9a-f]{12})(?![0-9a-z_])",
+                           body.lower()))
+            card = await self._find_attachment_card(page, result_name, exact=True)
+            if card is not None or info["request_seen"]:
+                return info, card
+            try:
+                step = await page.evaluate(THREAD_UP_JS)
+                moved, below = int(step["moved"]), int(step["below"])
+            except Exception:
+                info["reason"] = "the thread could not be scrolled"
+                return info, None
+            still = still + 1 if not moved and not below and body == prev else 0
+            prev = body
+            if still >= THREAD_TOP_STILL_READS:
+                info["top_reached"] = True
+                return info, None
+            if info["scrolls"] >= THREAD_SCAN_MAX_SCROLLS:
+                info["reason"] = "the scroll limit was reached before the top"
+                return info, None
+            await asyncio.sleep(THREAD_SCAN_PAUSE_S)
+            info["scrolls"] += 1
+
+    async def _scan_request_chats(self, page: Page, account_id: str, batch_id: str, result_name: str,
+                                  chat_url: str) -> Tuple[Dict[str, Any], Any]:
+        """:meth:`_scan_request_thread` over the main chat and, when the send recorded one, its own chat URL. The request
+        is absent only if every chat loaded, was read to its top and does not mention it. A failed read is recorded, not
+        raised (the rest of the check stands); a challenge, halt or quota screen still propagates."""
+        own = safe_chat_url(chat_url, self.muse_url)
+        total: Dict[str, Any] = {"loaded": True, "top_reached": True, "request_seen": False, "history_seen": False,
+                                 "scrolls": 0, "chats": 0, "receipt_chat_scanned": False, "reason": ""}
+        for url in [self.muse_url] + ([own] if own else []):
+            card = None
+            try:
+                await page.goto(url, timeout=45000, wait_until="domcontentloaded")
+                await asyncio.sleep(3.0)
+                if url == own and safe_chat_url(page.url, self.muse_url) != own:
+                    info = {"loaded": False, "top_reached": False, "request_seen": False, "scrolls": 0,
+                            "reason": "the receipt chat redirected elsewhere"}
+                else:
+                    info, card = await self._scan_request_thread(page, account_id, batch_id, result_name)
+            except (BlockedException, HaltedException, QuotaExceededException):
+                raise
+            except Exception as exc:
+                info = {"loaded": False, "top_reached": False, "request_seen": False, "scrolls": 0,
+                        "reason": f"{type(exc).__name__}: {str(exc)[:120]}"}
+            for key in ("loaded", "top_reached"):
+                total[key] = total[key] and info[key]
+            total["request_seen"] = total["request_seen"] or info["request_seen"]
+            total["scrolls"] += info["scrolls"]
+            if url == self.muse_url:
+                total["history_seen"] = info.get("history_seen") is True
+            total["chats"] += 1
+            total["reason"] = total["reason"] or info["reason"]
+            if url == own:
+                total["receipt_chat_scanned"] = info["loaded"]
+            if card is not None or total["request_seen"]:
+                return total, card
+        return total, None
+
     async def list_activity_items(self, page: Page, account_id: Optional[str] = None,
                                   max_rounds: int = 12) -> List[Dict[str, Any]]:
         """Every task listed in the Activity panel as {"key", "group", "lines", "dup"}, page order (newest first).
@@ -1769,6 +1937,7 @@ class HeadlessMuseClient:
             await asyncio.sleep(2.0)
             await self._check_page_errors(page, account_id)
             items = await _read()
+        items, load = await self._wait_for_activity_loaded(page, account_id, _read, items)
         expanded: set = set()
         seen: Dict[Tuple[str, str, str, int], Dict[str, Any]] = {}
         dups: set = set()
@@ -1803,7 +1972,8 @@ class HeadlessMuseClient:
             items = await _read()
         # How far this listing reached (read by ``activity_scan_summary``; a later call overwrites it).
         self.last_activity_stats = {"rounds": rounds, "list_end": list_end, "read_errors": len(errors),
-                                    "collapsed_remaining": len(bare - rowed), "short_rows": list(short.values())}
+                                    "collapsed_remaining": len(bare - rowed), "short_rows": list(short.values()),
+                                    **load}
         out = []
         for ukey, it in seen.items():
             it = dict(it)
@@ -1880,6 +2050,8 @@ class HeadlessMuseClient:
         slot_count: Optional[int] = None,
         submitted_epoch: Optional[float] = None,
         now: Optional[float] = None,
+        thread_check: bool = False,
+        thread_chat_url: str = "",
     ) -> Dict[str, Any]:
         """Late-result discovery (L49): the batch has no receipt and no chat URL. Muse keeps one main chat; every relay
         message runs as a task in the Activity panel. Look for the exact `<batch>_result.zip` card in the main chat
@@ -1944,8 +2116,11 @@ class HeadlessMuseClient:
             out["scan"] = activity_scan_summary(items, getattr(self, "last_activity_stats", None), now_local, batch_id)
             out["page_utc_offset_min"] = await self._page_utc_offset(page)
             out["host_utc_offset_min"] = int(now_local.astimezone().utcoffset().total_seconds() // 60)
+            # --stale-check (thread_check) must show EVERY task since the send, however late it started
+            window = {"window_s": (-180.0, float("inf"))} if thread_check else {}
             every = rank_activity_items(items, batch_id=batch_id, kind=kind, slot_count=slot_count,
-                                        submitted_epoch=submitted_epoch, now_local=now_local, limit=len(items))
+                                        submitted_epoch=submitted_epoch, now_local=now_local, limit=len(items),
+                                        **window)
             ranked = every[:max(0, int(max_chats))]
             out["candidates"], out["candidates_total"] = len(ranked), len(every)
             for it in ranked:
@@ -1992,11 +2167,16 @@ class HeadlessMuseClient:
                              and str(e.get("badge") or "").strip().lower() not in ("complete", "error")
                              for e in out["matched"])
             out["inconclusive"] = {"ambiguous": ambiguous, "unread": unread, "unopened_named": unopened_named,
-                                   "named_unresolved": named_unresolved, "unfinished": unfinished}
+                                   "named_unresolved": named_unresolved, "unfinished": unfinished,
+                                   "not_loaded": not out["scan"]["loaded"]}   # "0 scanned" of an unloaded list
             if named and not any(out["inconclusive"].values()) and all(e.get("failure") for e in named):
                 reasons = sorted({str(e["failure"]) for e in named})
                 out["muse_failure"] = {"reason": reasons[0] if len(reasons) == 1 else "+".join(reasons),
                                        "items": len(named)}
+            if thread_check and batch_id:   # evidence (d): is the relay message in the thread at all?
+                out["thread"], card = await self._scan_request_chats(page, account_id, batch_id, name, thread_chat_url)
+                if card is not None:
+                    return await _download(card)
             return out
 
     async def generate_keyframes_batch(

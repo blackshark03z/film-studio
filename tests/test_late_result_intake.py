@@ -64,7 +64,8 @@ def _frozen(w):
 def test_reconcile_actions_include_the_late_result_transition():
     assert B.RECONCILE_ACTIONS == ("RECONCILE_RESULT", "RECONCILE_LATE_RESULT", "RECONCILE_LATE_FAILED",
                                 "RECONCILE_REQUEST_HELD", "RECONCILE_REQUEST_HELD_FAILED",
-                                "RECONCILE_INELIGIBLE_SPENT", "RECONCILE_NO_RESULT", "RECONCILE_STALE")
+                                "RECONCILE_INELIGIBLE_SPENT", "RECONCILE_NO_RESULT", "RECONCILE_STALE",
+                                "RECONCILE_NOT_DELIVERED", "RECONCILE_DECLARED_LOST")
 
 
 def test_late_reconcile_registers_exact_results_and_settles_the_children_with_an_audit(tmp_path):

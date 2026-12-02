@@ -317,9 +317,23 @@ def lane_bootstrap(muse_film: str | Path, *, cap: str | None = None, film_id: st
 def _lane(args: argparse.Namespace) -> int:
     """``afp-film lane``: S2-lite jobs and intake, synchronous. Exit 0 ok, 1 needs attention, 2 usage, 3 refused/error."""
     stray = [flag for flag, used in (("--reconcile-stale", args.reconcile_stale), ("--operator", args.operator),
+                                     ("--reconcile-not-delivered", args.reconcile_not_delivered),
+                                     ("--vm-receipt-only", args.vm_receipt_only),
+                                     ("--declare-lost", args.declare_lost), ("--reason", args.reason),
                                      ("--dry-run", args.dry_run and args.verb != "bootstrap")) if used]
     if stray and args.verb != "intake":   # a silently ignored --dry-run would turn a rehearsal into a real run
         _emit({"ok": False, "code": "USAGE", "reason": f"{', '.join(stray)} applies to 'lane intake' only"})
+        return 2
+    if args.verb == "accounts":   # ship2-readiness W4: Muse Studio account -> ACTIVE in the lease pool
+        if args.rest[:1] != ["onboard"]:
+            _emit({"ok": False, "code": "USAGE", "reason": "lane accounts onboard <account_id ...> | --all-new"})
+            return 2
+        from film_pipeline.agentic import lane_accounts
+        out, code = lane_accounts.onboard(args.rest[1:], all_new=args.all_new, broker_db=args.broker_db)
+        _emit(out)
+        return code
+    if args.rest or args.all_new:
+        _emit({"ok": False, "code": "USAGE", "reason": f"unexpected arguments for 'lane {args.verb}'"})
         return 2
     if args.verb == "record-attempt":   # the lane's locked check-and-record: no job store, no token, no broker call
         return _lane_record_attempt(args)
@@ -340,6 +354,8 @@ def _lane(args: argparse.Namespace) -> int:
             out, code = {"ok": False, "code": "USAGE", "reason": "autopilot needs --spec"}, 2
         elif args.pause:
             out, code = AP.request_pause(args.spec, args.why)
+        elif args.reset_breaker:
+            out, code = AP.reset_breaker(args.spec)
         elif args.requeue:
             out, code = AP.requeue(args.spec, args.requeue.split(","), args.requeue_reason)
         elif args.approve:
@@ -385,6 +401,9 @@ def _lane(args: argparse.Namespace) -> int:
                                 reconcile_request_held=args.reconcile_request_held,
                                 reconcile_no_result=args.reconcile_no_result,
                                 reconcile_stale=args.reconcile_stale, stale_operator=args.operator,
+                                reconcile_not_delivered=args.reconcile_not_delivered,
+                                vm_receipt_only=args.vm_receipt_only,
+                                declare_lost=args.declare_lost, lost_reason=args.reason,
                                 dry_run=args.dry_run,
                                 qc_scope=args.qc_scope, defer_muse_steps=args.defer_muse_steps)
         else:
@@ -904,7 +923,12 @@ def main(argv: list[str] | None = None) -> int:
                     "autopilot --spec FILE --approve ID=PATH [--approve ...] --why TEXT: agent review PASS of flagged "
                     "stills (lane-design promote) / takes (promote-take --allow-qc-reject), signed in approvals.jsonl.")
     ln.add_argument("verb", choices=["prepare", "intake", "status", "record-attempt", "onboard", "bootstrap", "run",
-                                     "autopilot"])
+                                     "autopilot", "accounts"])
+    ln.add_argument("rest", nargs="*",
+                    help="accounts onboard <account_id ...>: login check with stored cookies (no password, no mail code), "
+                         "Muse onboarding, usage probe, then ACTIVE in the lease pool")
+    ln.add_argument("--all-new", action="store_true",
+                    help="accounts onboard: every Muse Studio account not in the lease pool, never probed or NEEDS_LOGIN")
     ln.add_argument("--muse-film", type=Path, help="onboard/bootstrap: the Muse project directory")
     ln.add_argument("--cap", help="onboard/bootstrap: the film's muse_requests cap (a number or 'unlimited'; required on create)")
     ln.add_argument("--film-id", help="onboard/bootstrap: film id (default: the bible's film_id, else the Muse dir name)")
@@ -918,6 +942,9 @@ def main(argv: list[str] | None = None) -> int:
     ln.add_argument("--requeue", default="", help="autopilot: comma-separated still / shot ids to put back to PENDING "
                     "(stills re-key from attempts 0; a PASS shot is re-made; refused while the autopilot runs)")
     ln.add_argument("--requeue-reason", default="", help="autopilot --requeue: reason recorded on each item")
+    ln.add_argument("--reset-breaker", action="store_true",
+                    help="autopilot: close the outage breakers of a stopped run (the state is backed up first; refused "
+                         "while the autopilot runs or with a round in flight)")
     ln.add_argument("--approve", action="append", default=[], help="autopilot: ID=PATH of a flagged still (take png) "
                     "or shot (clip) the agent review passed; repeatable; refused while the autopilot runs")
     ln.add_argument("--pause", action="store_true", help="autopilot: request a safe pause without killing the process; "
@@ -984,9 +1011,30 @@ def main(argv: list[str] | None = None) -> int:
                          "reached back past the send and shows no task made since it; writes stale_close_audit.json "
                          "first, settles the spend as RECONCILE_STALE and releases the lease; exclusive with the other "
                          "reconcile flags; the live close is disabled until its review has no High finding")
+    ln.add_argument("--reconcile-not-delivered", action="store_true",
+                    help="intake: close a held job whose batch provably never reached Muse: only when EVERY child is "
+                         "held LANE_CUSTODY_AMBIGUOUS and has evidence (a) a VM receipt saying the handoff input is "
+                         "missing, or (b) a dispatch receipt with user_attachment_card false, no result card ever found "
+                         "and a send >= 2 h old, or (d) the same with the card false or missing plus a fresh "
+                         "recover-result --stale-check showing the relay message absent from the account's thread and "
+                         "every Activity task since the send belonging to other batches; "
+                         "children become NOT_SENT, the film-ledger attempts RESOLVED/NOT_SENT "
+                         "(fenced), the broker children settle at 0 as RECONCILE_NOT_DELIVERED; prints the evidence per "
+                         "child; a job held entirely SLOT_INELIGIBLE_DESIGN_CHANGED is closed instead as superseded "
+                         "(each an exact RESULT: INELIGIBLE_SPENT, paid, files kept, never registered); exclusive with "
+                         "the other reconcile flags")
+    ln.add_argument("--vm-receipt-only", action="store_true",
+                    help="intake --reconcile-not-delivered: take evidence (a) only (what the autopilot runs by itself)")
+    ln.add_argument("--declare-lost", action="store_true",
+                    help="intake: close a held job whose account was removed (absent from Muse accounts.json AND the "
+                         "lease pool) and whose batch dir holds nothing of a render: children become FAILED_TERMINAL / "
+                         "DECLARED_LOST, the film-ledger attempts RESOLVED/LOST (not a paid render), the broker children "
+                         "settle at 0 as RECONCILE_DECLARED_LOST; needs --reason; exclusive with the reconcile flags")
+    ln.add_argument("--reason", default="", help="intake --declare-lost: why (recorded; never an e-mail address)")
     ln.add_argument("--operator", default="", help="intake --reconcile-stale: who closes (id, never an e-mail address)")
     ln.add_argument("--dry-run", action="store_true",
-                    help="intake --reconcile-stale: run the gates and decisions on a copy of the jobs DB, change nothing; "
+                    help="intake --reconcile-stale / --reconcile-not-delivered / --declare-lost: run the gates and "
+                    "decisions on a copy of the jobs DB, change nothing; "
                     "bootstrap: print the plan and the keyframes_index entries it would write, run and write nothing")
     ht =actions.add_parser("halt", help="machine-wide production halt (any Flow account warning stops ALL sending): "
                                           "status | set --reason | clear --by human:ID|agent:ID --reason [--include-pending]")
