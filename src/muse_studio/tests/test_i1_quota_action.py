@@ -205,6 +205,30 @@ def test_fallback_to_dialog(no_sleep, kwargs):
     assert "Control+," in page.keyboard.calls
 
 
+class LateUsageLocator(FakeLocator):
+    """2026-12 Settings dialog: only the "Usage" heading renders at first, the figures arrive a moment later."""
+
+    def __init__(self, texts):
+        super().__init__(texts[0])
+        self._texts = list(texts)
+        self.reads = 0
+
+    def inner_text(self, timeout=None):
+        self.reads += 1
+        return self._texts[min(self.reads, len(self._texts)) - 1]
+
+
+def test_dialog_fallback_waits_for_late_usage_block(no_sleep):
+    heading_only = "Settings\nGeneral\nPassword, security, personal details\nUsage\nLanguage\nAppearance"
+    loc = LateUsageLocator([heading_only, heading_only, DIALOG_TEXT])
+    page = FakePage(evaluate_result=None, dialog_text=DIALOG_TEXT)
+    page.locator = lambda selector: loc if selector == '[role="dialog"]' else FakeLocator(None)
+    info = AccountManager._extract_usage_info_sync(page)
+    assert loc.reads == 3
+    assert info is not None and info["source"] == "settings_dialog"
+    assert info["weekly_used_pct"] == 40.0
+
+
 def test_parse_function_return_unchanged():
     assert "source" not in AccountManager.parse_usage_from_settings_text(DIALOG_TEXT)
 
