@@ -53,7 +53,7 @@ Creative/business calls are the agent's since 2026-12-02 (OWNER_POLICY item 6). 
 ## Hand edits on ship1e (criterion 1 defects)
 - D18 max_attempts_per_shot 4 -> 6 (ship-run). D19 coordinator re-probe of the new accounts. D20 breaker reset in
   `autopilot_state.json` (backup `autopilot_state.pre_breaker_reset_20261202.json`). D21 broker refusals counted dead.
-  D22 runtime switched -50 -> -52 mid-run (hand-patched -50 broke its manifest). D23 63 items requeued by hand.
+  D22 runtime switched -50 -> -52 mid-run (hand-patched -50 broke its manifest). D23 48 items requeued by hand (run u).
 
 ## Flags (all OFF on main by default)
 - Ship run 2 turns ON per project: `lane_stability_v1`, `preprod_patch_per_beat_v1`. `AFP_PACING_REPROBE_V1` is
