@@ -59,7 +59,8 @@ def _answered_after(norm_text: str, start: int) -> bool:
             if first_line == "you:":
                 i = j
                 continue
-            if 1 <= len(first_line) <= _MAX_ANSWER_LEN and not first_line.startswith(_BATCH_PREFIX):
+            if (1 <= len(first_line) <= _MAX_ANSWER_LEN and not first_line.startswith(_BATCH_PREFIX)
+                    and not any(m in first_line for m in ONBOARDING_MARKERS)):  # a quoted question is no answer
                 return True
             i = j + 1
             continue

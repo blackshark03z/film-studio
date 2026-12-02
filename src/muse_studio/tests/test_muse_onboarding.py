@@ -181,3 +181,17 @@ def test_thread_wait_propagates_challenge_block(monkeypatch):
 
     with pytest.raises(_Blocked):
         asyncio.run(H.HeadlessMuseClient._wait_for_thread_loaded(_Client(), object(), "acc_x", {}))
+
+
+def test_batch_turn_before_late_name_answer_counts_as_answered():
+    # ship1 D34 (live read 2026-12-02): relay batch sent while the question was open, then the name typed later.
+    body = ("What would you like to call me? You can always change this later.\n\nBodhi\nMarigold\nMuse\n6:41 PM\n"
+            "You:\n\nAFP MUSE BATCH REQUEST 3b6b08cef830\nRender all 6 shots\n\n7:01 PM\n"
+            "You:\n\nMuse\n\nMuse it is. I like it.\n")
+    assert onboarding_state(body) == "answered"
+    assert onboarding_state(body.split("7:01 PM")[0]) == "pending"
+
+
+def test_quoted_question_is_not_an_answer():
+    # Codex review r2 #1.
+    assert onboarding_state("What's your name?\nYou:\nWhat's your name?\n") == "pending"
