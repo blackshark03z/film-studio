@@ -442,7 +442,8 @@ def _probe(html: str):
 def test_challenge_shown_during_upload_is_caught_before_enter(tmp_path: Path, monkeypatch):
     """Finding 9: a hidden challenge iframe that appears while the zip uploads stops the real dispatch before Enter."""
     _stub_chat(monkeypatch)
-    html = ('<main><textarea placeholder="Message"></textarea><input type="file" id="f"></main>'
+    html = ('<main><div class="chat"><p>You:</p><p>ready</p></div>'
+            '<textarea placeholder="Message"></textarea><input type="file" id="f"></main>'
             f'<div id="cap" style="display:none">{HCAPTCHA}</div>'
             "<script>window.__entered=false;"
             "document.getElementById('f').addEventListener('change',()=>{"
