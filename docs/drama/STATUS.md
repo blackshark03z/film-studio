@@ -33,7 +33,9 @@ Full previous STATUS (flag notes, merged WPs, old account list): archive entry 2
 Creative/business calls are the agent's since 2026-12-02 (OWNER_POLICY item 6). Only actions remain:
 1. Accept the ship1e master after the coordinator's creative review (plan step 2, criterion 2).
 2. Optional: view the farmer25_s3 master v2 (`projects/farmer25_s3/MASTER_OUTPUT/final_master_1080p.mp4`).
-3. Optional: delete old Muse profiles `muse-data/profiles_purged_20261202/` (2 GB on C:).
+3. Muse account acc_c051e10e needs a re-login in Muse Studio (session expired; the agent does not enter
+   passwords). Not blocking: 9 accounts left.
+4. Optional: delete old Muse profiles `muse-data/profiles_purged_20261202/` (2 GB on C:).
 
 ## Decisions 2026-12-02 (`docs/production/BUSINESS_DECISIONS_20261202.md`)
 - N2 "Witness Mark" approved as the CS->FS route pilot; B029 note fixed (main rev 3 READY 49/70, CS 73ae3b9); delivery + A5/A6 after ship;
