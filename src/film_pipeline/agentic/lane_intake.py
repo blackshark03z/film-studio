@@ -1574,8 +1574,29 @@ def _media_problem(batch_dir: Path, result_zips: list[Path]) -> str:
                 for name in archive.namelist():
                     if not name.endswith("/") and not name.lower().endswith(_RECEIPT_ONLY_EXTS):
                         return f"result zip {zpath.name} holds more than receipts ({Path(name).name[:80]})"
+                    if name.lower().endswith(".json"):   # the zip may say what the loose copies do not
+                        claim = _delivery_claim(json.loads(archive.read(name).decode("utf-8-sig")))
+                        if claim:
+                            return f"result zip {zpath.name}: {Path(name).name[:60]} claims {claim}"
         except (OSError, ValueError, RuntimeError, zipfile.BadZipFile) as exc:
             return f"result zip {zpath.name} cannot be read ({type(exc).__name__})"
+    return ""
+
+
+def _delivery_claim(rec: Any) -> str:
+    """What in a receipt (any shape) says something was rendered, attempted or succeeded (``""`` = nothing)."""
+    if not isinstance(rec, (dict, list)):
+        return ""
+    for row in _dict_rows(rec):
+        claim = _render_claim(row)
+        if claim:
+            return claim
+        for key in ("passed", "succeeded", "total_succeeded", "passed_count"):
+            if row.get(key) not in (None, False, 0, []):
+                return key
+        for group in ("shots", "keyframes"):
+            if row.get(group):
+                return group
     return ""
 
 
@@ -1661,12 +1682,17 @@ def _missing_input_proof(request: dict[str, Any], ev: "Evidence",
     return out, ""
 
 
+def _has_recovery_record(lane: Any) -> bool:
+    """The lane records a recovered result zip: ``late_result`` (any shape) or a zip-citing ``reclassified``."""
+    return isinstance(lane, dict) and (lane.get("late_result") is not None or _late_record(lane) is not None)
+
+
 def _unread_late_result(lane: Any, ev: "Evidence") -> str:
     """Why the lane's ``late_result`` record is not covered by evidence (a) (``""`` = none, or covered): a recovered
     result counts only when its very zip is among the ones read here (and found to hold receipts only)."""
-    late = lane.get("late_result") if isinstance(lane, dict) else None
-    if late is None:
+    if not _has_recovery_record(lane):
         return ""
+    late = _late_record(lane)
     if isinstance(late, dict):
         for path in ev.result_zips:
             try:
@@ -1693,7 +1719,7 @@ def _task_not_failed(job_dir: Path, batch_id: str) -> str:
     matched, flags = rec.get("matched"), rec.get("inconclusive")
     alive = any(isinstance(m, dict) and m.get("names_batch") and not m.get("failure")
                 for m in (matched if isinstance(matched, list) else []))
-    if alive or (isinstance(flags, dict) and flags.get("named_unresolved")):
+    if alive or (isinstance(flags, dict) and (flags.get("named_unresolved") or flags.get("unopened_named"))):
         return f"{STALE_RECORD_NAME} shows a Muse task naming this batch that has not failed"
     return ""
 
@@ -1720,7 +1746,7 @@ def _nothing_came_back(job_dir: Path, lane: Any, ev: "Evidence", now: float | No
         return media, 0.0
     if not isinstance(lane, dict):
         return "no lane result", 0.0
-    if lane.get("late_result") is not None:
+    if _has_recovery_record(lane):
         return "the lane result carries a late_result record", 0.0
     try:
         rows = [json.loads(line) for line in (job_dir / "timings.jsonl").read_text(encoding="utf-8").splitlines()
@@ -1991,7 +2017,7 @@ def _lost_problem(job_dir: Path, request: dict[str, Any], lane: Any, ev: "Eviden
     if lane is None and (job_dir / "lane_result.json").exists():
         return "lane_result.json is there but cannot be read"
     if isinstance(lane, dict):
-        if lane.get("late_result") is not None:
+        if _has_recovery_record(lane):
             return "the lane result carries a late_result record"
         if any(isinstance(c, dict) and c.get("custody") == "RESULT" for c in lane.get("children") or []):
             return "a lane child is a RESULT"

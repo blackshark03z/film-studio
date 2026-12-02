@@ -162,7 +162,7 @@ def _chats(monkeypatch, page, chat_url="", *, loaded=True, block=False):
     return asyncio.run(c._scan_request_chats(page, "acct-1", "b1", "b1_result.zip", chat_url))
 
 
-OTHER = ["AFP MUSE BATCH REQUEST b10", "AFP MUSE BATCH REQUEST xb1", "older talk"]
+OTHER = ["AFP MUSE BATCH REQUEST 0a1b2c3d4e5f", "AFP MUSE BATCH REQUEST xb1 b10", "older talk"]
 
 
 def test_a_thread_read_to_its_top_without_the_request(monkeypatch):
@@ -175,6 +175,8 @@ def test_a_thread_read_to_its_top_without_the_request(monkeypatch):
     (OTHER, True),
     (["Home Chats Library " * 20], False),                       # chrome only: the history may not have rendered
     (["AFP MUSE BATCH REQUEST", "talk"], False),
+    (["AFP MUSE BATCH REQUEST\nLibrary", "AFP MUSE KEYFRAME BATCH library"], False),   # chrome, not an id
+    (["AFP MUSE KEYFRAME BATCH 0a1b2c3d4e5f"], True),
 ])
 def test_another_relay_message_is_the_proof_that_history_rendered(monkeypatch, views, seen):
     info, _ = _chats(monkeypatch, ThreadPage({MUSE: views}))

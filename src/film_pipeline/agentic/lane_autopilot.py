@@ -1771,6 +1771,8 @@ class Ctx:
             self._recheck_first_frames()
         if self.judge_on:
             self._judge_stills()   # WP SO2: before a FLAGGED still marks the shots that need it
+            if self._faulted():    # W6: nothing is flagged or built from a run that cannot run
+                return [], []
         held = self._held_ids()
         for i, it in self.stills.items():   # a still PENDING at its cap can never be sent again
             if it["status"] == "PENDING" and not it["pending"] and it["attempts"] >= self.max_attempts                     and i not in held and not it.get("promote_owed"):   # a held one has a result still to be read (_consume_reconciled decides)
@@ -3998,6 +4000,7 @@ class Ctx:
                     return
                 if self.judge_on:
                     self._judge_takes()   # WP SO2: FLAGGED / INCONCLUSIVE takes, after the one full audit
+                    self._faulted()       # W6: a judge that cannot run is STOP_RUNTIME, not ITEMS_FLAGGED
                 return
             if self._rounds_used() >= cfg["max_rounds"]:
                 self.stop("STOP_ROUNDS", f"max_rounds {cfg['max_rounds']} used by this run "

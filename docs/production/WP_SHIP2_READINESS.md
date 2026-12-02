@@ -78,7 +78,8 @@ send, no browser, nothing edited under `films/`, `projects/` or `D:/film-work/_r
 
 ### Commits
 - 8663c4cf W1, 2978b2ef W2, 585be260 W3, 3c7cb68b W4, 540b4273 W5, 41d35eff W6, 6c697090 W7,
-  51d3f1a0 W1 follow-up (Activity load wait, evidence (d)).
+  51d3f1a0 W1 follow-up (Activity load wait, evidence (d)), 13210a07 Codex round 1 fixes, then the round 2 fixes
+  (last commit of the branch).
 
 ### Decisions (choice: why)
 - W1 evidence (a) includes a `missing_handoff` code; the coded forms require the batch's own handoff zip to be named; a
@@ -90,6 +91,9 @@ send, no browser, nothing edited under `films/`, `projects/` or `D:/film-work/_r
   operator's command. (b) also refuses while `stale_check.json` shows a task naming the batch that has not failed.
   (a) with a `late_result` needs that very zip in the batch dir (receipts only). Every not-delivered close holds the
   Muse batch lock while it writes.
+- W1: a receipt inside a result zip counts too: a render claim, a success count, a listed shot or unreadable JSON
+  refuses. A zip-citing `reclassified` record counts like `late_result`. (b) also refuses on `unopened_named`.
+  (d)'s `history_seen` needs a 12-hex batch id on the header line.
 - W2: the account must be absent from accounts.json AND the lease pool; any render trace refuses.
 - W3: only exact results of re-designed shots close as INELIGIBLE_SPENT (DESIGN_CHANGED).
 - W4: login with stored cookies only; never READY while onboarding is pending; a never-probed probed row is infinitely
@@ -112,6 +116,18 @@ send, no browser, nothing edited under `films/`, `projects/` or `D:/film-work/_r
   and (d) also needs `thread.history_seen`: another batch's relay message seen in the main chat, so an unrendered
   history is never read as "absent". An account whose first relay was the lost one stays held.
 - W4: a chat that never loaded gives onboarding `unknown`, which `lane accounts onboard` never makes ACTIVE.
+
+### Codex review (astra high, 2 rounds, the cap)
+- Round 1: 6 High, 4 Medium. Fixed 9; the W3 mixed job is left (below).
+- Round 2: 6 High, 2 Medium. Fixed 6 (zip receipts, `reclassified`, unopened named task, `history_seen` regex, a
+  judge fault flagging or feeding waves, a final judge fault reported as ITEMS_FLAGGED). Those fixes had no third
+  review round.
+- Not changed, "the batch lock is released before the broker settles at 0": the lock covers proof re-check and the
+  decision write. The settle only follows that committed decision, and a result arriving after any audited close is
+  never auto-registered, before or after the settle.
+- Not changed, "login saves READY with onboarding `unknown`": main read the same unloaded chat as `none` and saved
+  READY. `lane accounts onboard` refuses to activate it, and the send path re-checks for a pending question after the
+  thread loads (`_wait_for_thread_loaded`, then `_is_chat_ready`). Marking a slow account ERROR is what D47 removed.
 
 ### Open defects / limits
 - Old `stale_check.json` files have no `scan.loaded` / `thread`: run `recover-result --stale-check` again.

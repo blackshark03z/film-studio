@@ -52,7 +52,7 @@ def _put(w, name, doc):
 def _zip(w, *names):
     with zipfile.ZipFile(w.batch_dir() / f"{w.request['batch_id']}_result.zip", "w") as z:
         for name in names:
-            z.writestr(name, "x")
+            z.writestr(name, "{}" if name.endswith(".json") else "x")
 
 
 def _shape_input_file_not_found(w, **slot_over):
@@ -417,6 +417,44 @@ def test_a_recorded_recovery_counts_for_evidence_a_only_with_its_receipts_only_z
     else:
         assert out["code"] == "RECONCILE_NOT_APPLICABLE" and "recovered result" in out["reason"], out
         assert _frozen(w) == before
+
+
+@pytest.mark.parametrize("receipt", ['{"total_succeeded": 1}', '{"shots": [{"shot_id": "S1"}]}',
+                                     '{"failed_shots": [{"shot_id": "S1", "video_generated": true}]}', "not json"])
+def test_a_result_zip_that_says_more_than_the_loose_receipts_refuses(tmp_path, receipt):
+    w = _sent(tmp_path)
+    _shape_handoff_found_false(w)
+    with zipfile.ZipFile(w.batch_dir() / f"{w.request['batch_id']}_result.zip", "w") as z:
+        z.writestr("batch_receipt.json", receipt)
+    out = intake(w)
+    assert out["state"] == "AMBIGUOUS", out
+    before = _frozen(w)
+    out = intake(w, reconcile_not_delivered=True)
+    assert out["code"] == "RECONCILE_NOT_APPLICABLE", out
+    assert _frozen(w) == before
+
+
+def test_a_reclassified_record_without_its_zip_refuses(tmp_path):
+    w = _sent(tmp_path, flag=False)
+    _shape_input_file_not_found(w)
+    intake(w)
+    path = w.job_dir / "lane_result.json"
+    lane = json.loads(path.read_text(encoding="utf-8"))
+    lane["reclassified"] = {"result_zip": f"{w.request['batch_id']}_result.zip", "result_zip_sha256": "0" * 64}
+    path.write_text(json.dumps(lane), encoding="utf-8")
+    before = _frozen(w)
+    out = intake(w, reconcile_not_delivered=True)
+    assert out["code"] == "RECONCILE_NOT_APPLICABLE" and "recovered result" in out["reason"], out
+    assert _frozen(w) == before
+
+
+def test_evidence_b_yields_to_a_listed_task_of_this_batch_that_was_never_opened(tmp_path):
+    w = _sent(tmp_path, flag=False, card=False)
+    intake(w)
+    (w.job_dir / "stale_check.json").write_text(json.dumps({
+        "batch_id": w.request["batch_id"], "matched": [], "inconclusive": {"unopened_named": True}}), encoding="utf-8")
+    out = intake(w, reconcile_not_delivered=True, now=LATER)
+    assert out["code"] == "RECONCILE_NOT_APPLICABLE" and "has not failed" in out["reason"], out
 
 
 @pytest.mark.parametrize("failure", ["", "handoff_not_in_user_files"])

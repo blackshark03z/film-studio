@@ -1809,7 +1809,8 @@ class HeadlessMuseClient:
             # positive control: another batch's relay message shows the history of this chat has rendered
             info["history_seen"] = info["history_seen"] or any(
                 other != batch_id.lower() for other in
-                re.findall(r"afp muse (?:batch request|keyframe batch)\s+([0-9a-z][0-9a-z_\-]*)", body.lower()))
+                re.findall(r"afp muse (?:batch request|keyframe batch)[ \t]+([0-9a-f]{12})(?![0-9a-z_])",
+                           body.lower()))
             card = await self._find_attachment_card(page, result_name, exact=True)
             if card is not None or info["request_seen"]:
                 return info, card
