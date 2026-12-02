@@ -929,7 +929,13 @@ class AccountManager:
         try:
             dlg = AccountManager._open_settings_dialog_sync(page)
             if dlg.count() > 0 and dlg.is_visible():
+                # The Usage block renders after the dialog opens (2026-12 layout): only the "Usage" heading shows
+                # at first, so poll until a "% used" figure appears (bounded) before parsing.
                 txt = dlg.inner_text(timeout=2500)
+                deadline = time.time() + 15.0
+                while "% used" not in txt and time.time() < deadline:
+                    time.sleep(1.0)
+                    txt = dlg.inner_text(timeout=2500)
                 page.keyboard.press("Escape")
                 time.sleep(0.3)
                 parsed = AccountManager.parse_usage_from_settings_text(txt)
