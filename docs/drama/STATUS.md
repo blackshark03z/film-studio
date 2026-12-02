@@ -50,7 +50,7 @@ Updated: 2026-12-02 22:05Z, ship run 1 paused at video: Muse 403 region; Muse ac
    but did not reach chat. Cause: the tempmail inboxes hold a Meta "Action needed: confirm you're human to use your
    profile" (30 days) for acc_03ae220d, acc_abfb37a4, acc_b51146c4 (same hour, 2026-12-02). Verification checkpoint
    -> STOPPED (no bypass); acc_03ae220d and acc_abfb37a4 set to ERROR in the account store (b51146c4 already
-   quarantined). The other 7 new accounts are not tempmail; their mail was not checked. Owner: clear the checkpoint
+   quarantined). The other accounts are not tempmail boxes; their mail was not checked. Owner: clear the checkpoint
    (VPN, log in, confirm human) on one account, then the agent runs the reset (cloud cookies + Reset Data) + the
    text-only probe and rolls out if it renders.
 1. Re-login of NEEDS_LOGIN accounts (not required now, 10 new accounts): acc_1dd1bc12, acc_2d9dce62, acc_55398715,
