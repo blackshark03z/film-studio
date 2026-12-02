@@ -5,6 +5,12 @@ import asyncio
 from pathlib import Path
 from playwright.async_api import async_playwright
 
+try:
+    from muse_studio.core.muse_onboarding import onboarding_state, onboarding_variant
+except ImportError:
+    from core.muse_onboarding import onboarding_state, onboarding_variant
+
+
 async def finish_onboarding(acc_id):
     pw = await async_playwright().start()
     profile_dir = Path(rf"D:\Muse\muse_studio\data\profiles\{acc_id}")
@@ -16,26 +22,39 @@ async def finish_onboarding(acc_id):
     page = context.pages[0] if context.pages else await context.new_page()
     await page.goto("https://muse.ai", timeout=45000, wait_until="domcontentloaded")
     await asyncio.sleep(4)
-    
-    # 1. Nếu có câu hỏi tên
-    chat_box = page.locator('textarea, input[placeholder*="Message" i], [contenteditable="true"]').first
-    body_text = await page.locator("body").inner_text()
-    if "what's your name" in body_text.lower():
-        if await chat_box.count() > 0:
-            await chat_box.click()
-            await chat_box.fill("Director")
-            await asyncio.sleep(1)
-            await page.keyboard.press("Enter")
-            await asyncio.sleep(4)
-            
-    # 2. Nếu có nút chọn tên bot: Pax, Alder, Muse
-    muse_btn = page.locator('button:has-text("Muse"), [role="button"]:has-text("Muse")').first
-    if await muse_btn.count() > 0:
-        await muse_btn.click()
-        print(f"[+] [{acc_id}] Đã bấm chọn tên 'Muse'!")
-        await asyncio.sleep(4)
-        
-    print(f"[+] [{acc_id}] Onboarding hoàn tất!")
+
+    for _ in range(5):
+        body_text = await page.locator("body").inner_text() or ""
+        if onboarding_state(body_text) != "pending":
+            break
+        variant = onboarding_variant(body_text)
+        if variant == "call_me":
+            muse_chip = page.get_by_role("button", name="Muse", exact=True).first
+            if await muse_chip.count() > 0 and await muse_chip.is_visible():
+                await muse_chip.click()
+                print(f"[+] [{acc_id}] Clicked exact 'Muse' onboarding chip.")
+                await asyncio.sleep(4)
+                continue
+            chat_box = page.locator('textarea, input[placeholder*="Message" i], [contenteditable="true"]').first
+            if await chat_box.count() > 0 and await chat_box.is_visible():
+                await chat_box.click()
+                await chat_box.fill("Muse")
+                await asyncio.sleep(1)
+                await page.keyboard.press("Enter")
+                await asyncio.sleep(4)
+                continue
+        else:
+            chat_box = page.locator('textarea, input[placeholder*="Message" i], [contenteditable="true"]').first
+            if await chat_box.count() > 0 and await chat_box.is_visible():
+                await chat_box.click()
+                await chat_box.fill("Director")
+                await asyncio.sleep(1)
+                await page.keyboard.press("Enter")
+                await asyncio.sleep(4)
+                continue
+        break
+
+    print(f"[+] [{acc_id}] Onboarding check complete.")
     await context.close()
     await pw.stop()
 

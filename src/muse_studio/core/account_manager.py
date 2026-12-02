@@ -15,11 +15,13 @@ try:
     from . import send_halt
     from .config import ACCOUNTS_FILE, PROFILES_DIR, DEFAULT_MUSE_URL
     from .data_dir import require_test_owned
+    from .muse_onboarding import normalize_quotes, onboarding_state, onboarding_variant
     from .tempmail_client import TempMailClient
 except ImportError:
     from core import send_halt
     from core.config import ACCOUNTS_FILE, PROFILES_DIR, DEFAULT_MUSE_URL
     from core.data_dir import require_test_owned
+    from core.muse_onboarding import normalize_quotes, onboarding_state, onboarding_variant
     from core.tempmail_client import TempMailClient
 
 # Verification / unusual-activity page text (lower case). Seeing one stops ALL sending: never fail over to another
@@ -652,10 +654,13 @@ class AccountManager:
 
     @staticmethod
     def _is_muse_chat_ready(page) -> bool:
-        """Kiểm tra đã vào giao diện chat Muse kèm ô nhập lệnh và upload file chưa."""
+        """Check whether the Muse chat UI with composer and file upload is ready."""
         try:
-            body_text = (page.locator("body").inner_text(timeout=3000) or "").lower()
-            if any(k in body_text for k in ("what's your name", "choose your", "confirm your birthday", "enter the 6-digit")):
+            body_text = page.locator("body").inner_text(timeout=3000) or ""
+            norm_body = normalize_quotes(body_text)
+            if onboarding_state(body_text) == "pending":
+                return False
+            if any(k in norm_body for k in ("choose your", "confirm your birthday", "enter the 6-digit")):
                 return False
             box = page.locator('textarea[placeholder*="Message" i], textarea').first
             file_in = page.locator('input[type="file"]').first
@@ -680,7 +685,7 @@ class AccountManager:
         for _ in range(5):
             time.sleep(1.5)
             try:
-                body_txt = (page.locator("body").inner_text(timeout=3000) or "").lower()
+                body_txt = page.locator("body").inner_text(timeout=3000) or ""
             except Exception:
                 body_txt = ""
 
@@ -739,22 +744,32 @@ class AccountManager:
                     time.sleep(4)
                     continue
 
-            # 2. Hỏi tên người dùng trong chat onboarding
-            if "what's your name" in body_txt:
-                cbox = page.locator('textarea, input[placeholder*="Message" i], [contenteditable="true"]').first
-                if cbox.count() > 0 and cbox.is_visible():
-                    cbox.click()
-                    cbox.fill("Director")
-                    page.keyboard.press("Enter")
-                    time.sleep(3)
-                    continue
+            # 2. Chat onboarding questions ("what's your name" / "what would you like to call me")
+            if onboarding_state(body_txt) == "pending":
+                variant = onboarding_variant(body_txt)
+                if variant == "call_me":
+                    muse_chip = page.get_by_role("button", name="Muse", exact=True).first
+                    if muse_chip.count() > 0 and muse_chip.is_visible():
+                        muse_chip.click()
+                        time.sleep(3)
+                        continue
+                    cbox = page.locator('textarea, input[placeholder*="Message" i], [contenteditable="true"]').first
+                    if cbox.count() > 0 and cbox.is_visible():
+                        cbox.click()
+                        cbox.fill("Muse")
+                        page.keyboard.press("Enter")
+                        time.sleep(3)
+                        continue
+                else:
+                    cbox = page.locator('textarea, input[placeholder*="Message" i], [contenteditable="true"]').first
+                    if cbox.count() > 0 and cbox.is_visible():
+                        cbox.click()
+                        cbox.fill("Director")
+                        page.keyboard.press("Enter")
+                        time.sleep(3)
+                        continue
 
-            # 3. Chọn persona Muse / bấm Continue / Get started
-            muse_btn = page.locator('button:has-text("Muse"), [role="button"]:has-text("Muse")').first
-            if muse_btn.count() > 0 and muse_btn.is_visible():
-                muse_btn.click()
-                time.sleep(2)
-
+            # 3. Continue / Get started / Next step
             next_btn = page.locator('button:has-text("Get started"), button:has-text("Continue"), button:has-text("Next")').first
             if next_btn.count() > 0 and next_btn.is_visible() and not next_btn.is_disabled():
                 next_btn.click()
