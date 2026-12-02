@@ -31,9 +31,7 @@ Full previous STATUS (flag notes, merged WPs, old account list): archive entry 2
 Creative/business calls are the agent's since 2026-12-02 (OWNER_POLICY item 6). Only actions remain:
 1. Accept the ship1e master after the coordinator's creative review (plan step 2, criterion 2).
 2. Optional: view the farmer25_s3 master v2 (`projects/farmer25_s3/MASTER_OUTPUT/final_master_1080p.mp4`).
-3. Muse account acc_c051e10e needs a re-login in Muse Studio (session expired; the agent does not enter
-   passwords). Not blocking: 9 accounts left.
-4. Optional: delete old Muse profiles `muse-data/profiles_purged_20261202/` (2 GB on C:).
+3. Optional: delete old Muse profiles `muse-data/profiles_purged_20261202/` (2 GB on C:).
 
 ## Decisions 2026-12-02 (`docs/production/BUSINESS_DECISIONS_20261202.md`)
 - N2 "Witness Mark" approved as the CS->FS route pilot; B029 note fixed (main rev 3 READY 49/70, CS 73ae3b9); delivery + A5/A6 after ship;
@@ -77,8 +75,8 @@ Creative/business calls are the agent's since 2026-12-02 (OWNER_POLICY item 6). 
 ## Runtime and disk
 - `studio-rt-20261203-57` = ship1e runtime (-56 + onboarding detector reads inline "User message:" turns, D52 false
   pending on acc_b55c66c4; main 8bb20a06, rt 079deb48; manifest sha256 445b9efa...). -56 kept the old detector (not
-  used for sends). -56..-53 retired (on disk); -51 (244816f0).
-- Disk 2026-12-03: D: 8.3 GB free (floor 5.4; retired -53..-56 ~1.7 GB each can go after ship1e).
+  used for sends). -56 kept as fallback. -50..-55 deleted 2026-12-03 (Owner OK); manifests stay in `_rt/`.
+- Disk 2026-12-03: D: 14 GB free after the delete (floor 5.4).
 - Known: `test_gate_sync::test_deliver_syncs_film_json_gates_and_reuses_archive` hangs on main; test_assemble_fast
   golden needs PYTHONPATH=src; C: < 5 GB -> LOW_DISK if TEMP is on C:.
 
