@@ -125,3 +125,59 @@ def test_thread_load_max_seconds_env_parsing():
         assert thread_load_max_seconds({"AFP_THREAD_LOAD_MAX_S": below}) == THREAD_LOAD_MIN_S
     for invalid in ("", "abc", "nan", "inf", "-inf"):
         assert thread_load_max_seconds({"AFP_THREAD_LOAD_MAX_S": invalid}) == THREAD_LOAD_MAX_S
+
+
+def test_keyframe_relay_header_is_not_an_answer():
+    # Codex review 4105a973 #1: any AFP relay header (keyframe batches too) is not a name answer.
+    body = "Muse\nwhat’s your name?\n\n6:41 PM\nYou:\n\nAFP MUSE KEYFRAME BATCH 3b6b08cef830\nRender stills\n"
+    assert onboarding_state(body) == "pending"
+
+
+def test_user_quoting_the_question_keeps_earlier_answer():
+    # Codex review 4105a973 #5: a later quote of the marker in a user turn must not reset the answer.
+    body = ("What would you like to call me?\nBodhi\nMarigold\nMuse\nYou:\n\nMuse\nGreat!\n"
+            "You:\n\nWhat would you like to call me?\n")
+    assert onboarding_state(body) == "answered"
+
+
+def test_thread_wait_times_out_without_raising_and_checks_challenges(monkeypatch):
+    import asyncio
+    from muse_studio.core import headless_muse_client as H
+
+    calls = {"check": 0}
+
+    class _Loc:
+        async def inner_text(self, timeout=None):
+            return "Message"
+
+    class _Page:
+        def locator(self, sel):
+            return _Loc()
+
+    class _Client:
+        async def _check_page_errors(self, page, account_id):
+            calls["check"] += 1
+
+    monkeypatch.setenv(H.THREAD_LOAD_MAX_S_ENV, "5")
+    monkeypatch.setattr(H, "THREAD_LOAD_POLL_S", 0.0)
+    receipt = {}
+    asyncio.run(H.HeadlessMuseClient._wait_for_thread_loaded(_Client(), _Page(), "acc_x", receipt))
+    assert receipt["thread_wait_timeout"] is True
+    assert receipt["thread_body_chars"] == len("Message")
+    assert calls["check"] >= 1
+
+
+def test_thread_wait_propagates_challenge_block(monkeypatch):
+    import asyncio
+    import pytest
+    from muse_studio.core import headless_muse_client as H
+
+    class _Blocked(Exception):
+        pass
+
+    class _Client:
+        async def _check_page_errors(self, page, account_id):
+            raise _Blocked("BLOCKED: challenge")
+
+    with pytest.raises(_Blocked):
+        asyncio.run(H.HeadlessMuseClient._wait_for_thread_loaded(_Client(), object(), "acc_x", {}))
