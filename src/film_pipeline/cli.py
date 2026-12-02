@@ -994,7 +994,9 @@ def main(argv: list[str] | None = None) -> int:
                          "missing, or (b) a dispatch receipt with user_attachment_card false, no result card ever found "
                          "and a send >= 2 h old; children become NOT_SENT, the film-ledger attempts RESOLVED/NOT_SENT "
                          "(fenced), the broker children settle at 0 as RECONCILE_NOT_DELIVERED; prints the evidence per "
-                         "child; exclusive with the other reconcile flags")
+                         "child; a job held entirely SLOT_INELIGIBLE_DESIGN_CHANGED is closed instead as superseded "
+                         "(each an exact RESULT: INELIGIBLE_SPENT, paid, files kept, never registered); exclusive with "
+                         "the other reconcile flags")
     ln.add_argument("--declare-lost", action="store_true",
                     help="intake: close a held job whose account was removed (absent from Muse accounts.json AND the "
                          "lease pool) and whose batch dir holds nothing of a render: children become FAILED_TERMINAL / "

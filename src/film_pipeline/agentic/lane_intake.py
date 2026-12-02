@@ -109,6 +109,11 @@ DECLARED_LOST_OPEN_REASONS = ("LANE_CUSTODY_AMBIGUOUS", "LANE_RESULT_MISSING")
 LEDGER_LOST = "LOST"
 LOST_REASON_MAX = 200
 ACCOUNT_LIST_TIMEOUT_S = 120.0
+# ship2-readiness W3: an exact RESULT whose shot was re-designed after the send is superseded: INELIGIBLE_SPENT (paid,
+# kept on disk, never registered), so the new shot version is not blocked by it
+SUPERSEDED_MARK = "DESIGN_CHANGED"
+SUPERSEDED_HELD_REASON = "SLOT_INELIGIBLE_" + SUPERSEDED_MARK
+SUPERSEDE_REOPEN = "SUPERSEDE"                   # ``_write_decisions`` token
 _MEDIA_EXTS = (".mp4", ".mov", ".webm", ".mkv", ".m4v", ".avi", ".gif", ".png", ".jpg", ".jpeg", ".webp")
 # D29 / D29d / D29f: the reasons a job may be held for and still be re-opened by ``--reconcile-request-held``: the old
 # D26 bug, a slot receipt that lacked slot_id, an unknown ok-status alias, or a batch receipt whose failed_shots used
@@ -920,11 +925,13 @@ class Context:
     reconcile_not_delivered: bool = False   # W1: the explicit close of a batch proven not delivered (re-opens a held job)
     closed_not_delivered: bool = False      # W1: the decisions rest on a not-delivered proof (re-proved under the locks)
     declare_lost: str = ""                  # W2: the operator's reason; set = close the job's children as lost
+    supersede_design: bool = False          # W3: an exact RESULT of a re-designed shot closes INELIGIBLE_SPENT
+    reconcile_superseded: bool = False      # W3: the command re-opens a job held only for SUPERSEDED_HELD_REASON
 
     @property
     def reconciling(self) -> bool:     # any audited reconcile: all-or-nothing, nothing written unless every child is exact
         return (self.reconcile_prepared or self.reconcile_late or self.reconcile_request_held or self.reconcile_no_result
-                or self.reconcile_not_delivered or bool(self.declare_lost))
+                or self.reconcile_not_delivered or bool(self.declare_lost) or self.reconcile_superseded)
 
     @property
     def abandon_mark(self) -> str:   # the child-evidence key of an abandon; ``_post_commit`` picks the audit action by it
@@ -1134,6 +1141,9 @@ def _reconcile_held(ctx: "Context", decisions: list[Decision]) -> list[str]:
     if ctx.reconcile_prepared and decisions and all(d.state == "NOT_SENT" for d in decisions):
         return []
 
+    if ctx.reconcile_superseded:   # W3: every child an exact RESULT of the old design, nothing else
+        return [f"{d.slot['slot_id']}:{d.reason}" + (f" ({str(d.evidence['why'])[:120]})" if d.evidence.get("why") else "")
+                for d in decisions if not (d.state == "INELIGIBLE_SPENT" and _superseded(d))]
     if ctx.declare_lost:   # W2: every child closed as lost, nothing else
         return [f"{d.slot['slot_id']}:{d.reason}" + (f" ({str(d.evidence['why'])[:120]})" if d.evidence.get("why") else "")
                 for d in decisions
@@ -1757,6 +1767,11 @@ def _decide_not_delivered(slot: dict[str, Any], ctx: "Context", proof: tuple[str
     d.ledger_status, d.ledger_reason = "RESOLVED", "NOT_SENT"
     d.evidence[NOT_DELIVERED_MARK] = {"kind": proof[0], "why": proof[1][:200], "request_id": slot["request_id"]}
     return d
+
+
+def _superseded(d: "Decision") -> bool:
+    mark = d.evidence.get("reconcile_ineligible_spent")
+    return isinstance(mark, dict) and mark.get("ineligible_reason") == SUPERSEDED_MARK
 
 
 # ---- declared lost (ship2-readiness W2) -----------------------------------------------------------------------------
@@ -2456,7 +2471,8 @@ def decide_child(slot: dict[str, Any], ctx: Context) -> Decision:
 
     def ineligible_hold(mark: Any, source: str) -> Decision | None:
         nonlocal spent_ineligible
-        if ctx.submitted_reconcile and custody == "RESULT" and str(mark) in SPENT_INELIGIBLE_MARKS:
+        if custody == "RESULT" and ((ctx.submitted_reconcile and str(mark) in SPENT_INELIGIBLE_MARKS)
+                                    or (ctx.supersede_design and str(mark) == SUPERSEDED_MARK)):
             spent_ineligible = spent_ineligible or (str(mark), source)
             return None
         return ambiguous("SLOT_INELIGIBLE_" + str(mark)[:40], ineligible_reason=str(mark)[:40], source=source)
@@ -2812,6 +2828,10 @@ def intake_job(ref: str, *, store: JobStore | None = None, broker_db: Path | str
     the attempts RESOLVED/NOT_SENT (fenced), the broker children settle at 0 (``RECONCILE_NOT_DELIVERED``). The plain
     first intake does the same for evidence (a) only, behind ``lane_stability_v1``.
 
+    W3: the same command also takes a job whose children are ALL held ``SLOT_INELIGIBLE_DESIGN_CHANGED``: each must be
+    an exact RESULT; it closes INELIGIBLE_SPENT (superseded: paid render, files kept, never registered). The plain first
+    intake does that by itself behind ``lane_stability_v1``.
+
     ``declare_lost=True`` with ``lost_reason`` (ship2-readiness W2, ``lane intake --declare-lost --reason "..."``,
     ``dry_run`` for the plan) closes a job held AMBIGUOUS whose account was removed: it must be absent from Muse's
     accounts.json (``account_lister`` replaces the probe in tests) and from the lease pool, and nothing of a render may
@@ -2898,10 +2918,14 @@ def intake_job(ref: str, *, store: JobStore | None = None, broker_db: Path | str
                     "reason": "a no-result reconcile closes only an AMBIGUOUS job whose children are ALL held for "
                               "LANE_CUSTODY_AMBIGUOUS" + (": " + ", ".join(bad)[:300] if bad else "")}
         reopen = True
+    superseding = False
     if reconcile_not_delivered:   # W1: a job already held; the evidence gate runs in phase A
         kids_now = store.children(job["job_key"])
-        bad = [f"{k['slot_id']}:{k['state']}/{k['reason']}" for k in kids_now
-               if not (k["state"] == "AMBIGUOUS" and k["reason"] in NOT_DELIVERED_OPEN_REASONS and not k["take_id"])]
+        superseding = bool(kids_now) and all(   # W3: the whole job held only because the design moved on
+            k["state"] == "AMBIGUOUS" and k["reason"] == SUPERSEDED_HELD_REASON and not k["take_id"] for k in kids_now)
+        bad = [] if superseding else [
+            f"{k['slot_id']}:{k['state']}/{k['reason']}" for k in kids_now
+            if not (k["state"] == "AMBIGUOUS" and k["reason"] in NOT_DELIVERED_OPEN_REASONS and not k["take_id"])]
         if job["state"] != "AMBIGUOUS" or bad or not kids_now:
             return {"ok": False, "code": "RECONCILE_NOT_APPLICABLE", "job_key": job["job_key"], "state": job["state"],
                     "changed": False,
@@ -3045,7 +3069,10 @@ def intake_job(ref: str, *, store: JobStore | None = None, broker_db: Path | str
         design_marks, design_problem = (design_checker or run_design_check)(muse_film, results) if results else ({}, "")
         _intake_timing(muse_film, "intake_design_check", t_design, "FAILED" if design_problem else "OK",
                        job=job["job_dir"], results=len(results))
+        # the plain first intake closes by itself only behind lane_stability_v1 (W1 evidence (a), W3 superseded results)
+        automatic = not reconciling and job["state"] == "ADMITTED" and lane_stability_on(muse_film)
         ctx = Context(request=request, job=job, lane=lane, lane_problem=lane_problem, lane_children=lane_children,
+                      supersede_design=automatic or superseding, reconcile_superseded=superseding,
                       evidence=ev, stage_afp=stage_afp, stage_shas=shas, ledger=ledger, ledger_problem=ledger_problem,
                       broker=broker, broker_db=broker_db, settle_not_sent=settle_unsent, ledger_absent=ledger_absent,
                       job_marks=job_marks, job_marks_problem=job_marks_problem,
@@ -3053,22 +3080,21 @@ def intake_job(ref: str, *, store: JobStore | None = None, broker_db: Path | str
                       reconcile_late=reconcile_late_result, reconcile_request_held=reconcile_request_held,
                       reconcile_no_result=reconcile_no_result or reconcile_stale, no_result_evidence=no_result_ev,
                       no_result_now=now, reconcile_stale=reconcile_stale, stale_operator=stale_operator,
-                      held_reasons=held_reasons, reconcile_not_delivered=reconcile_not_delivered,
+                      held_reasons=held_reasons, reconcile_not_delivered=reconcile_not_delivered and not superseding,
                       declare_lost=lost_reason)
         slots = [{**s, "slot_id": s["slot_id"]} for s in request["slots"]]
         # W1: a whole batch proven not delivered. The explicit command takes evidence (a) or (b); the plain first intake
         # takes (a) only, behind lane_stability_v1, and falls back to the normal decisions on any disagreement.
-        automatic = not reconciling and job["state"] == "ADMITTED" and lane_stability_on(muse_film)
         decisions: list[Decision] = []
-        if reconcile_not_delivered or automatic:
+        if ctx.reconcile_not_delivered or automatic:
             proof, why = _not_delivered_proof(job_dir, request, lane, ev, lambda p: stage_afp / p.relative_to(job_dir),
-                                              allow_no_card=reconcile_not_delivered, now=now)
+                                              allow_no_card=ctx.reconcile_not_delivered, now=now)
             if proof:
                 decisions = [_decide_not_delivered(s, ctx, proof[s["slot_id"]]) for s in slots]
                 if automatic and any(d.state != "NOT_SENT" for d in decisions):
                     decisions = []
                 ctx.closed_not_delivered = bool(decisions)
-            elif reconcile_not_delivered:
+            elif ctx.reconcile_not_delivered:
                 return {"ok": False, "code": "RECONCILE_NOT_APPLICABLE", "job_key": job["job_key"],
                         "state": job["state"], "changed": False,
                         "reason": ("the batch is not proven undelivered: " + why)[:600]}
@@ -3084,7 +3110,14 @@ def intake_job(ref: str, *, store: JobStore | None = None, broker_db: Path | str
         if reconciling:
             held = _reconcile_held(ctx, decisions)
             refused = "a reconcile settles a job only when every child is an exact RESULT (a late reconcile also: or a receipt-proven failure) or every child is proven NOT_SENT; held: " + ", ".join(held)[:300] if held else ""
-            if dry_run and not held and reconcile_not_delivered:
+            if dry_run and not held and superseding:
+                return {"ok": True, "code": "DRY_RUN", "would_close": True, "changed": False, "job_key": job["job_key"],
+                        "state": job["state"],
+                        "plan": [f"{d.slot['slot_id']}: child -> INELIGIBLE_SPENT (superseded, result kept, never "
+                                 f"registered), film ledger -> RESOLVED/INELIGIBLE_SPENT, broker child settled at its "
+                                 f"normal spend" for d in decisions],
+                        "reason": "dry run: the superseded close would apply; nothing was changed"}
+            if dry_run and not held and ctx.reconcile_not_delivered:
                 return {"ok": True, "code": "DRY_RUN", "would_close": True, "changed": False, "job_key": job["job_key"],
                         "state": job["state"], "evidence": _evidence_used(decisions),
                         "plan": [f"{d.slot['slot_id']}: child -> NOT_SENT, film ledger -> RESOLVED/NOT_SENT (fenced), "
@@ -3364,6 +3397,7 @@ def _commit(job: dict[str, Any], request: dict[str, Any], ctx: Context, decision
     _write_decisions(store, job, decisions, alarms, lane, lane_exit_code, reopen=reopen,
                      reopen_reason=(DECLARED_LOST_REOPEN if ctx.declare_lost else
                                 NOT_DELIVERED_REOPEN if ctx.reconcile_not_delivered else
+                                SUPERSEDE_REOPEN if ctx.reconcile_superseded else
                                     STALE_REOPEN if ctx.reconcile_stale else
                                     "LANE_CUSTODY_AMBIGUOUS" if ctx.reconcile_late or ctx.reconcile_no_result else
                                     "REQUEST_MODIFIED_OR_MISSING" if ctx.reconcile_request_held else
@@ -3462,6 +3496,8 @@ def _patch_for(d: Decision, job_dir: str):
             note = f"not delivered, evidence {mark['kind']}: {mark['why']}" if mark else ""
             if lost:
                 note = f"declared lost: {lost['reason']}"
+            if d.state == "INELIGIBLE_SPENT" and _superseded(d):
+                note = "superseded: the design changed after the send; the result is kept and never registered"
             _history(attempt, job_dir, d.ledger_status, d.ledger_reason, note=note[:300])
         else:
             _history(attempt, job_dir, "AMBIGUOUS", d.reason, note="held by AFP intake; status unchanged")
@@ -3475,9 +3511,11 @@ def _write_decisions(store: JobStore, job: dict[str, Any], decisions: list[Decis
     ``reopen_reason`` (CHILD_PREPARING_WITH_EVIDENCE, LANE_CUSTODY_AMBIGUOUS for a late result, or - D29, only
     ``--reconcile-request-held`` - REQUEST_MODIFIED_OR_MISSING) instead of ADMITTED/PENDING; ``broker_settled`` is reset
     so the post-commit settle runs."""
-    strict = reopen_reason in (STALE_REOPEN, NOT_DELIVERED_REOPEN, DECLARED_LOST_REOPEN)   # every child row, or nothing
+    strict = reopen_reason in (STALE_REOPEN, NOT_DELIVERED_REOPEN, DECLARED_LOST_REOPEN,
+                               SUPERSEDE_REOPEN)   # every child row must change, or nothing does
     if reopen_reason not in ("CHILD_PREPARING_WITH_EVIDENCE", "LANE_CUSTODY_AMBIGUOUS", "BROKER_CHILD_MISSING",
-                             "REQUEST_MODIFIED_OR_MISSING", STALE_REOPEN, NOT_DELIVERED_REOPEN, DECLARED_LOST_REOPEN):
+                             "REQUEST_MODIFIED_OR_MISSING", STALE_REOPEN, NOT_DELIVERED_REOPEN, DECLARED_LOST_REOPEN,
+                             SUPERSEDE_REOPEN):
         raise ValueError(f"unknown reopen reason {reopen_reason!r}")
     states = [d.state for d in decisions]
     new_state = _aggregate(states)
@@ -3492,7 +3530,8 @@ def _write_decisions(store: JobStore, job: dict[str, Any], decisions: list[Decis
         held_for = (REQUEST_HELD_REASONS if reopen_reason == "REQUEST_MODIFIED_OR_MISSING" else
                     STALE_OPEN_REASONS if reopen_reason == STALE_REOPEN else
                     NOT_DELIVERED_OPEN_REASONS if reopen_reason == NOT_DELIVERED_REOPEN else
-                    DECLARED_LOST_OPEN_REASONS if reopen_reason == DECLARED_LOST_REOPEN else (reopen_reason,))
+                    DECLARED_LOST_OPEN_REASONS if reopen_reason == DECLARED_LOST_REOPEN else
+                    (SUPERSEDED_HELD_REASON,) if reopen_reason == SUPERSEDE_REOPEN else (reopen_reason,))
         child_guard = (f"state = 'AMBIGUOUS' AND reason IN ({', '.join(repr(r) for r in held_for)}) AND take_id = ''"
                        if reopen else "state = 'PENDING'")
         for d in decisions:
