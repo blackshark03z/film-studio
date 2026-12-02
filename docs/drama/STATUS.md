@@ -54,6 +54,7 @@ Creative/business calls are the agent's since 2026-12-02 (OWNER_POLICY item 6). 
 - D18 max_attempts_per_shot 4 -> 6 (ship-run). D19 coordinator re-probe of the new accounts. D20 breaker reset in
   `autopilot_state.json` (backup `autopilot_state.pre_breaker_reset_20261202.json`). D21 broker refusals counted dead.
   D22 runtime switched -50 -> -52 mid-run (hand-patched -50 broke its manifest). D23 48 items requeued by hand (run u).
+  D24-D27: runtime -53 (settle env overrides), requeues of not-delivered/lost items, lease release (ship-run).
 
 ## Flags (all OFF on main by default)
 - Ship run 2 turns ON per project: `lane_stability_v1`, `preprod_patch_per_beat_v1`. `AFP_PACING_REPROBE_V1` is
@@ -61,7 +62,8 @@ Creative/business calls are the agent's since 2026-12-02 (OWNER_POLICY item 6). 
 - First real use in ship1e: SO1 `inrun_handoff_v1`, `still_face_precheck_v1`.
 
 ## Sessions
-- Working: `ship-run` (plan step 1; run u on -52, sends 165, no master yet).
+- Working: `ship-run` (plan step 1). Blocker 3: handoff zip not reaching Muse on proxied accounts (D24, D27 probe
+  blind). Runtime -53 + one diagnostic batch with a long upload settle; if uploads never land via proxy -> Owner.
 - Done, idle, archivable: `cs-n2-story`, `lane-stability`, `r5-patch`,
   `s2-fixes`, `probes-p3p2`, `r3-min`, `cs-handoff-review`.
 - agy: code worker (gemini-4-neon-high) in its own worktree, or read-only consultant (neon-xhigh); OWNER_POLICY
@@ -69,8 +71,8 @@ Creative/business calls are the agent's since 2026-12-02 (OWNER_POLICY item 6). 
 - Auto-resume: scheduled task `filmstudio-resume-after-limit` (every 30 min) resumes sessions stopped on a limit.
 
 ## Runtime and disk
-- `studio-rt-20261202-52` = ship1e runtime from 2026-12-02 (f46d7e66 + cherry-pick cbdaf9b0, commit a3614493, not on
-  main). `-50` (f46d7e66) retired after the switch; `-51` (244816f0). Ship run 2 builds a new tag from main.
+- `studio-rt-20261202-53` = ship1e runtime (f46d7e66 + cbdaf9b0 + d2536b45 upload settle env; branch
+  `rt/ship1-upload-settle`, not main). -52, -50 retired; -51 (244816f0). Ship run 2 builds a new tag from main.
 - Disk 2026-12-02: D: 19 GB, C: 17 GB free. Keep D: >= 5.4 GB.
 - Known: `test_gate_sync::test_deliver_syncs_film_json_gates_and_reuses_archive` hangs on main; test_assemble_fast
   golden needs PYTHONPATH=src; C: < 5 GB -> LOW_DISK if TEMP is on C:.
