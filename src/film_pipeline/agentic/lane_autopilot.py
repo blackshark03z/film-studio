@@ -1145,6 +1145,8 @@ class Ctx:
         children = [c for c in (row.get("children") or []) if isinstance(c, (list, tuple)) and len(c) > 1]
         if row.get("lane_refused") == LANE_REFUSED:
             return   # WP S (i): a batch the lane refused before any send says nothing about Muse being up or down
+        if self.ls_on and children and all(c[1] == "NOT_SENT" for c in children):
+            return   # ship2-readiness W5 (D21): nothing reached Muse (broker refusal, stop before Enter): not a dead wave
         if any(c[1] in REGISTERED for c in children):
             if b is self.st.get("vbreaker") and b["open"] and b.get("cls") == "VIDEO_UNAVAILABLE" and not probe:
                 return   # S6 (Codex r2 #3): only the probe closes a 403 hold, not a wave queued before the 403
@@ -1164,6 +1166,35 @@ class Ctx:
             return
         if b["dead"] >= self.cfg["breaker_n"] and not was_open:
             b.update(open=True, opened_at=self.now(), attn=False)
+
+    # -- provider outage (ship2-readiness W5, D18) --
+    def _outage_send(self, jd: str, sid: str, children: Sequence[Any]) -> bool:
+        """The send of ``sid`` in job ``jd`` ended in a provider outage (403 video_not_available, an upstream-outage text
+        in its failed receipt) or never left the machine (every child NOT_SENT). ``children`` = ``(shot, state)`` pairs.
+        Anything else (a quality or policy failure, an open or registered child, no evidence) is False."""
+        states = [str(c[1]) for c in children
+                  if isinstance(c, (list, tuple)) and len(c) > 1 and str(c[0]) == sid]
+        if not jd or not states or any(s in REGISTERED or s == "AMBIGUOUS" for s in states):
+            return False
+        if all(s == "NOT_SENT" for s in states):
+            return True
+        path = str(self.muse / "jobs" / jd)
+        return sid in LR.LaneRunner._outage_ids(path) or any(
+            s == sid and LR.VIDEO_UNAVAILABLE_TEXT in t for s, t in LR.LaneRunner._failed_texts(path))
+
+    def _outage_refund(self, kind: str, ident: str) -> bool:
+        """Give the attempt of a provider-outage send back (it never counts toward ``max_attempts_per_shot``), at most
+        OUTAGE_REFUND_MAX times per item; False = the budget is used up and the send counts like any other."""
+        it = self.st[kind][ident]
+        n = int(it.get("outage_refunds") or 0)
+        if n >= OUTAGE_REFUND_MAX:
+            return False
+        _refund(it)
+        it["outage_refunds"] = n + 1
+        if kind == "stills":
+            it["take_index"] = int(it["take_index"]) + 1   # the closed attempt keeps its take identity
+        it["reason"] = "PROVIDER_OUTAGE: nothing was rendered; the attempt is given back"
+        return True
 
     # -- stills --
     def _proc_stills(self, wid: str, row: Mapping[str, Any], meta: Mapping[str, Any]) -> None:
@@ -1216,6 +1247,9 @@ class Ctx:
                     continue
             if passes:
                 self._promote(i, passes[-1])
+            elif (self.ls_on and not mine and self._outage_send(jd, i, row.get("children") or [])
+                    and self._outage_refund("stills", i)):
+                continue
             elif kf is not None and (str(kf.get("status") or "").upper() == "NOT_RUN"
                                      or any(str(r.get("verdict") or "").upper() == "NOT_RUN" for r in mine)):
                 self.set_status("stills", i, "FLAGGED", f"KF_NOT_RUN:{_kf_not_run_note(kf, mine)}"[:200])
@@ -1485,6 +1519,11 @@ class Ctx:
             self.st["jobs"][jd] = {"wave": wid, "slots": ids}
             if not held:
                 self._breaker(row, "video", bool(meta.get("vprobe")))
+        if self.ls_on and jd:   # W5: one unregistered send that was no provider outage makes the attempt count
+            for sid in ids:
+                if sid not in held and sid not in reg | refused and sid not in uncounted and children \
+                        and not self._outage_send(jd, sid, children):
+                    self.video[sid]["counted_fail"] = True
         # S6 (lane_stability_v1): a 403 video_not_available is a provider block, not a render: refund, no resend loop
         vu = self.ls_on and self._video_unavailable(row_in)
         if vu:
@@ -1526,7 +1565,7 @@ class Ctx:
             elif not it["reg_any"]:
                 if no_ev:
                     self.set_status("video", sid, "FLAGGED", "DONE_WITHOUT_JOB_EVIDENCE")
-                else:
+                elif not (self.ls_on and not it.get("counted_fail") and self._outage_refund("video", sid)):
                     self._retry_or_cap("video", sid, "NOT_REGISTERED")
             elif row.get("qc_unverified") or it.get("qc_unv_any"):
                 # THROUGHPUT_WP1 (Codex pre-1 H1): a registered take whose QC was never proven: never MISSING -> retry
@@ -1727,6 +1766,10 @@ class Ctx:
                 v.append(sid)
         if self.ls_on and v:
             v = self._render_cap([], v)[1]
+        if single and s and self.ls_on and self.st["breaker"]["open"]:
+            # ship2-readiness W5 (D20): the stills breaker is only answered by a still; a video probe would leave it
+            # open (and spend the video probe), so a resumed run would stop again without having tried one
+            return s[:1], []
         if self.handoff_on and v and (single or both or not s):
             cand, v = v, self._handoff_gate(v)   # WP SO1: only shots bound to their promoted still go out
             if not v and any(self.video[x]["status"] != "PENDING" for x in cand):
@@ -2670,6 +2713,7 @@ class Ctx:
                     it["sent_fingerprint"] = _design_fingerprint(self.muse, i)
                 if meta["kind"] == "video":
                     it.update(shot_version=meta["shot_version"], sent_any=False, reg_any=False, qc_unv_any=False)
+                    it.pop("counted_fail", None)
                     it.pop("spec_refused", None)
                     it.pop("undelivered_wave", None)
                     if self.takes_on:
@@ -3348,6 +3392,8 @@ class Ctx:
                 it.get("done_no_ev") or it.get("qc_unv_any") or (kind == "video" and it.get("reg_any"))):
             self._undelivered(kind, sid, closed[0])   # W1 / W2: no render to count; no verdict to read
             return
+        outage = bool(self.ls_on and known_unregistered and not it.get("counted_fail")
+                      and all(self._outage_send(j, sid, self._children_states(j)) for j in jds))   # W5
         if kind == "stills":
             res = []
             for j in jds:
@@ -3358,7 +3404,8 @@ class Ctx:
             if passes:
                 self._promote(sid, passes[-1])
             elif known_unregistered:
-                self._retry_or_cap("stills", sid, "RECONCILED_NOT_REGISTERED")
+                if not (outage and self._outage_refund("stills", sid)):
+                    self._retry_or_cap("stills", sid, "RECONCILED_NOT_REGISTERED")
             elif drift := self._drift_redraw(sid, [r for r in res if (r.get("shot_id") or r.get("slot_id")) == sid]):
                 # take_drift_gate_v1: the redraw the drift verdict asked for survives a crash between intake and here
                 self._retry_or_cap("stills", sid, drift)
@@ -3374,7 +3421,8 @@ class Ctx:
             meta = {**(self.st["wmeta"].get(str(h.get("wave") or "")) or {}), "wave": h.get("wave", "")}
             self._apply_video(sid, status, reason, lines, meta=meta, row={"job_dir": jd})
         elif known_unregistered:
-            self._retry_or_cap("video", sid, "RECONCILED_NOT_REGISTERED")
+            if not (outage and self._outage_refund("video", sid)):
+                self._retry_or_cap("video", sid, "RECONCILED_NOT_REGISTERED")
         else:
             self.set_status("video", sid, "FLAGGED", "RECONCILED_NO_VERDICT")
 
@@ -3744,6 +3792,12 @@ class Ctx:
         if st["stop"] == "STOP_PAUSED":
             st["stop_reason"] = ""
         st["stop"] = ""
+        b = st["breaker"]
+        if self.ls_on and b["open"] and b["probes"] >= cfg["max_probes"]:
+            # ship2-readiness W5 (D20): a resume after STOP_OUTAGE gets a new probe budget; the breaker stays open, so
+            # the next send is one probe wave and everything else waits for its verdict
+            b.update(probes=0, attn=False, opened_at=self.now())
+            self.save()
         if not st["current"]:
             self._recover_orphans()
         self._round_start = st["round"] + (1 if st["current"] else 0)
@@ -3782,6 +3836,10 @@ class Ctx:
                 return
             if gate == "wait":
                 continue
+            if self.ls_on and st["breaker"]["open"] and \
+                    not any(it["status"] == "PENDING" for it in st["stills"].values()):
+                st["breaker"] = _new_breaker()   # W5: no still is left to probe it; it must not slow the video down
+                self.save()
             probing = st["breaker"]["open"] or st["quota"]["probe"]
             s, v = self.pick(single=probing, both=cfg["streaming"])
             if not (s or v):
@@ -3857,6 +3915,10 @@ class Ctx:
 
 
 # ---- entry point ---------------------------------------------------------------------------------------------------
+def _new_breaker() -> Dict[str, Any]:
+    return {"dead": 0, "open": False, "probes": 0, "next_probe_at": 0, "opened_at": 0, "attn": False}
+
+
 def _new_state(run_id: str, cfg: Mapping[str, Any]) -> Dict[str, Any]:
     still = lambda: {"status": "PENDING", "attempts": 0, "take_index": 1, "redo": False, "correction": "", "reason": "",
                      "promoted": "", "waves": [], "pending": [], "moved_from": "", "moved_to": "", "moved_take": 0}
@@ -3865,7 +3927,7 @@ def _new_state(run_id: str, cfg: Mapping[str, Any]) -> Dict[str, Any]:
     return {"schema": SCHEMA, "run_id": run_id, "round": 0, "sends": 0, "stop": "", "stop_reason": "", "current": None,
             "stills": {i: still() for i in cfg["stills"]}, "video": {s: video() for s in cfg["video"]},
             "processed": [], "fed_waves": [], "wmeta": {}, "seq": {},
-            "breaker": {"dead": 0, "open": False, "probes": 0, "next_probe_at": 0, "opened_at": 0, "attn": False},
+            "breaker": _new_breaker(),
             "quota": {"waits": 0, "wait_s": 0, "probe": False, "attn": False},
             "held": {}, "jobs": {}, "disk": {"waited_s": 0, "attn": False}, "reprobe_retry": 0, "final_audit": None,
             "final_loops": 0, "variants_sent_today": {"day": "", "n": 0}, "state_rev": STATE_REV,
@@ -4096,8 +4158,10 @@ def request_pause(spec_path: Any, why: str = "", *, clock: Callable[[], float] =
 
 
 def _stopped_edit(spec_path: Any, ids: Sequence[str], tag: str, edit: Callable[..., Any], *,
-                  pid_alive: Optional[Callable[[int], bool]], clock: Callable[[], float]) -> Tuple[Dict[str, Any], int]:
-    """Run ``edit(st, raw, cfg, D, wanted)`` on the state of a stopped run under the autopilot lock (requeue / approve).
+                  pid_alive: Optional[Callable[[int], bool]], clock: Callable[[], float],
+                  run_wide: Optional[Tuple[str, str]] = None) -> Tuple[Dict[str, Any], int]:
+    """Run ``edit(st, raw, cfg, D, wanted)`` on the state of a stopped run under the autopilot lock (requeue / approve;
+    ``run_wide=(code, key)`` = an edit that names no item, e.g. reset-breaker).
 
     Refused while the autopilot runs (exit 3 AUTOPILOT_RUNNING), with a round in flight (exit 3 ROUND_IN_FLIGHT) or for
     a held slot (exit 3 HELD_IN_SCOPE: reconcile first). ``edit`` returns the done list, or an (out, code) refusal that
@@ -4116,7 +4180,7 @@ def _stopped_edit(spec_path: Any, ids: Sequence[str], tag: str, edit: Callable[.
     if not cfg["run_id"]:
         return usage(f"{tag} needs the spec's run_id")
     wanted = [i for i in dict.fromkeys(x.strip() for x in ids) if i]
-    if not wanted:
+    if not wanted and run_wide is None:
         return usage(f"{tag} needs at least one id")
     root = Path(raw["film_root"]) / "_autopilot"
     D = root / cfg["run_id"]
@@ -4147,7 +4211,8 @@ def _stopped_edit(spec_path: Any, ids: Sequence[str], tag: str, edit: Callable[.
         stamp = datetime.fromtimestamp(clock(), tz=timezone.utc).strftime("%Y%m%dT%H%M%SZ")
         _write_json(D / f"autopilot_state.pre_{tag}_{stamp}.json", before)
         _write_json(D / "autopilot_state.json", st)
-        return {"ok": True, "code": f"{tag.upper()}D", "run_id": cfg["run_id"], f"{tag}d": done}, 0
+        code, key = run_wide or (f"{tag.upper()}D", f"{tag}d")
+        return {"ok": True, "code": code, "run_id": cfg["run_id"], key: done}, 0
     finally:
         _drop_lock(lock_fd)
 
@@ -4326,6 +4391,7 @@ LANE_REFUSED = "ACCOUNT_NOT_ACTIVE"   # the runner's ``lane_refused`` wave marke
 REFUSED_UNSENT_MAX = 2   # WP S (i): refused-before-send refunds per shot before the normal attempt cap applies
 UNDELIVERED_MAX = 2   # ship2-readiness W1: undelivered sends refunded and queued again per item; the next one FLAGS it
 NEVER_PROBED_RETRY_S = 7200.0   # W4: OWNER_POLICY allows one login attempt per account per 2 h
+OUTAGE_REFUND_MAX = 4   # ship2-readiness W5: provider-outage sends given back per item; the next one counts
 CHAIN_REFRESH_BACKOFF_S = (5.0, 15.0, 45.0)   # WP S (iv): waits between tries of a refresh that could not start
 HANDOFF_TRIES = 2   # WP SO1: hand-off passes per pick before a shot whose opening will not bind is FLAGGED
 HANDOFF_WORKERS = 4   # parallel read-only describes per pass
@@ -4391,6 +4457,19 @@ def _design_fingerprint(muse: Path, ident: str) -> str:
         return ""
 
 
+def reset_breaker(spec_path: Any, *, pid_alive: Optional[Callable[[int], bool]] = None,
+                  clock: Callable[[], float] = time.time) -> Tuple[Dict[str, Any], int]:
+    """``lane autopilot --reset-breaker`` (ship2-readiness W5, D20): close the stills and video breakers of a stopped
+    run. The state before the edit is kept as autopilot_state.pre_reset_breaker_<ts>.json."""
+    def edit(st: Dict[str, Any], raw: Mapping[str, Any], cfg: Mapping[str, Any], D: Path, wanted: List[str]) -> Any:
+        was = {"breaker": st.get("breaker"), "vbreaker": st.pop("vbreaker", None)}
+        st["breaker"] = _new_breaker()
+        return was
+
+    return _stopped_edit(spec_path, [], "reset_breaker", edit, pid_alive=pid_alive, clock=clock,
+                         run_wide=("BREAKER_RESET", "was"))
+
+
 def requeue(spec_path: Any, ids: Sequence[str], reason: str = "", *, pid_alive: Optional[Callable[[int], bool]] = None,
             clock: Callable[[], float] = time.time) -> Tuple[Dict[str, Any], int]:
     """Put stills / video shots of a stopped run back to PENDING after an upstream fix (beat restage, recompile).
@@ -4416,6 +4495,8 @@ def requeue(spec_path: Any, ids: Sequence[str], reason: str = "", *, pid_alive: 
         for i in wanted:
             it = st["stills"].get(i) or st["video"][i]
             attempts = 0 if changed[i] else int(it.get("attempts") or 0)
+            it.pop("undelivered", None)       # W1 / W5: a requeued item gets its give-back budgets again
+            it.pop("outage_refunds", None)
             if i in st["stills"]:
                 made = _made_takes(raw, i, it.get("promoted") or "")
                 it.update(status="PENDING", redo=True, correction="", reason=why, pending=[], attempts=attempts,
