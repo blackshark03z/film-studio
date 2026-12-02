@@ -73,6 +73,9 @@ Creative/business calls are the agent's since 2026-12-02 (OWNER_POLICY item 6). 
 - Onboarding/attach fix merged on main ab6ddfe4 (agy 4105a973 + Opus fixes after 2 Codex rounds): state-based
   onboarding detect (both prompt variants), wait for thread load before attach, `user_attachment_card` receipt.
   Tag -54 from d2536b45 + these commits only if ship1e's first wave still loses zips; else it ships in ship run 2.
+- `ship2-ready` local_3e2c95a9 (Sonnet high, own worktree): WP `docs/production/WP_SHIP2_READINESS.md` W1-W7
+  (not-delivered close, declared-lost, design-changed stills, accounts onboard, breaker/attempts, STOP_RUNTIME, stale
+  flags). Coordinator merges + builds the ship run 2 runtime.
 - Done, idle, archivable: `cs-n2-story`, `lane-stability`, `r5-patch`,
   `s2-fixes`, `probes-p3p2`, `r3-min`, `cs-handoff-review`.
 - agy: code worker (gemini-4-neon-high) in its own worktree, or read-only consultant (neon-xhigh); OWNER_POLICY
