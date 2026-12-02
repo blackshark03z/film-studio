@@ -413,6 +413,17 @@ def _runtime_mismatch(python: str, environ: Optional[Mapping[str, str]] = None) 
     return ""
 
 
+def _runtime_missing(python: str, env: Mapping[str, str]) -> str:
+    """Why no child CLI or browser of this run can start ("" = nothing found): the spec interpreter or the Playwright
+    browsers directory it names does not exist."""
+    if python and os.path.dirname(python) and not os.path.isfile(python):
+        return f"spec python {python} does not exist"
+    browsers = str(env.get("PLAYWRIGHT_BROWSERS_PATH") or "").strip()
+    if browsers not in ("", "0") and not os.path.isdir(browsers):
+        return f"PLAYWRIGHT_BROWSERS_PATH {browsers} is not a directory"
+    return ""
+
+
 def _pctl(vals: Sequence[float], q: float) -> float:
     s = sorted(vals)
     return round(s[min(len(s) - 1, int(q * len(s)))], 1) if s else 0.0
@@ -746,6 +757,23 @@ class Ctx:
                 fh.write(line + "\n")
         except OSError:
             pass
+
+    run_fault = ""   # ship2-readiness W6: the run-level fault one of this process's own commands met
+
+    def _muse(self, argv: List[str]) -> Tuple[int, str]:
+        """A Muse child command; a run-level fault it reports is kept (``_faulted`` turns it into the stop). May be
+        called from worker threads: it only records."""
+        rc, out = self.muse_cmd(argv)
+        fault = LR.runtime_fault(rc, out)
+        if fault:
+            self.run_fault = fault
+        return rc, out
+
+    def _faulted(self) -> bool:
+        if not self.run_fault:
+            return False
+        self.stop("STOP_RUNTIME", self.run_fault)
+        return True
 
     def stop(self, code: str, reason: str, ids: Sequence[str] = ()) -> None:
         if not self.st["stop"]:
@@ -1370,9 +1398,15 @@ class Ctx:
             self._hold_for_review(ident, path, krow)
             return
         # a re-keyed still (requeue / restage) replaces its design image: the old one is archived, not a conflict
-        rc, out = self.muse_cmd([self.py, "-m", "muse_studio.cli", "lane-design", str(self.muse), "promote",
-                                 "--shot-id", ident, "--take", path] + (["--replace"] if it.get("redo") else [])
-                                + (["--expect-sha256", str(judge.get("take_sha256") or "")] if judge is not None else []))
+        rc, out = self._muse([self.py, "-m", "muse_studio.cli", "lane-design", str(self.muse), "promote",
+                              "--shot-id", ident, "--take", path] + (["--replace"] if it.get("redo") else [])
+                             + (["--expect-sha256", str(judge.get("take_sha256") or "")] if judge is not None else []))
+        if LR.runtime_fault(rc, out):
+            # W6: the still has its passing take; the promote is owed (never a flag, never another send)
+            if judge is None:
+                it["promote_owed"] = dict(krow)
+            self._faulted()
+            return
         res = _json_out(out)
         code = str(res.get("code") or "")
         if code == "TAKE_REJECTED" and self.ls_on and "BAD_ASPECT_RATIO" in str(res.get("reason") or "") \
@@ -1415,6 +1449,15 @@ class Ctx:
             if sh and ident in need and sh["status"] == "PENDING" and all(self.stills[n]["status"] == "PASS" for n in need) \
                     and not self._bound(sid, need):
                 self.set_status("video", sid, "FLAGGED", "FIRST_FRAME_NOT_BOUND")
+
+    def _settle_owed_promotes(self) -> None:
+        """W6: promote the passing takes a run-level fault left unpromoted."""
+        for i, it in list(self.stills.items()):
+            if self.run_fault or self.st["stop"]:
+                return
+            if it.get("promote_owed") and it["status"] == "PENDING":
+                self._promote(i, it.pop("promote_owed"))
+                self.save()
 
     def _approval_recorded(self, ident: str, sha: str, signed: str) -> bool:
         """SO2: a readable approvals row for ``ident`` + ``sha`` signed ``signed`` (line by line: a torn line is
@@ -1728,9 +1771,10 @@ class Ctx:
             self._judge_stills()   # WP SO2: before a FLAGGED still marks the shots that need it
         held = self._held_ids()
         for i, it in self.stills.items():   # a still PENDING at its cap can never be sent again
-            if it["status"] == "PENDING" and not it["pending"] and it["attempts"] >= self.max_attempts                     and i not in held:      # a held one has a result still to be read (_consume_reconciled decides)
+            if it["status"] == "PENDING" and not it["pending"] and it["attempts"] >= self.max_attempts                     and i not in held and not it.get("promote_owed"):   # a held one has a result still to be read (_consume_reconciled decides)
                 self.set_status("stills", i, "CAPPED", "KF_CHECK_UNRESOLVED")
-        s = [i for i, it in self.stills.items() if it["status"] == "PENDING" and not it["pending"] and i not in held]
+        s = [i for i, it in self.stills.items() if it["status"] == "PENDING" and not it["pending"] and i not in held
+             and not it.get("promote_owed")]
         s = [i for i in s if self._review_gate(i)]   # GATE_WP: scene keyframes wait for the preprod review
         sdeps = self._still_deps()   # item 5d: a view waits for its character's anchor / its ref still to PASS
         if sdeps:
@@ -1841,7 +1885,7 @@ class Ctx:
         prop = _read_json(out, None) if out.is_file() else None
         if not isinstance(prop, dict):
             out.parent.mkdir(parents=True, exist_ok=True)
-            rc, txt = self.muse_cmd([self.py, "-m", "muse_studio.core.inrun_judge", "judge", str(self.muse),
+            rc, txt = self._muse([self.py, "-m", "muse_studio.core.inrun_judge", "judge", str(self.muse),
                                      "--kind", kind, "--item", item, "--out", str(out)] + list(extra))
             code = str(_json_out(txt).get("code") or f"JUDGE_RC_{rc}")
             if code != "JUDGED":
@@ -1962,7 +2006,7 @@ class Ctx:
                     applied, code = True, "ALREADY_APPLIED"   # resume after the promote, before the state was saved
                 else:
                     take = (prop.get("bound") or {}).get("take") or raw
-                    rc, txt = self.muse_cmd([self.py, "-m", "muse_studio.cli", "promote-take", str(self.muse), sid,
+                    rc, txt = self._muse([self.py, "-m", "muse_studio.cli", "promote-take", str(self.muse), sid,
                                              str(take), "--judge-proposal", str(out)])
                     res = _json_out(txt)
                     applied = rc == 0 and res.get("success") is True
@@ -2044,7 +2088,7 @@ class Ctx:
         argv = [self.py, "-m", "muse_studio.core.shot_design", cmd, str(self.muse), "--shot-id", sid,
                 "--expect-sha", sha, "--json"] + (["--text-file", str(text_file)] if text_file is not None else [])
         try:
-            rc, out = self.muse_cmd(argv)
+            rc, out = self._muse(argv)
         except Exception as exc:   # noqa: BLE001 - a runner failure is a transient result
             return {"ok": False, "code": "RC", "reason": f"{type(exc).__name__}: {exc}"[:200]}
         res = _json_out(out)
@@ -2109,6 +2153,9 @@ class Ctx:
             if not queue or rnd == HANDOFF_TRIES:
                 break
             results = self._handoff_run(queue)
+            if self._faulted():   # W6: no shot is flagged for a fault of the run
+                self._manifest = None
+                return []
             todo = []
             for sid, sha in queue:
                 res = results.get(sid) or {}
@@ -2253,7 +2300,7 @@ class Ctx:
         while True:
             tries += 1
             try:
-                res = take_chaining.refresh(self.muse, cmd=self.muse_cmd, py=self.py) or {}
+                res = take_chaining.refresh(self.muse, cmd=self._muse, py=self.py) or {}
             except Exception as exc:   # noqa: BLE001
                 res = {"error": f"{type(exc).__name__}: {exc}"[:200]}
             if not res.get("error"):
@@ -2269,6 +2316,8 @@ class Ctx:
         self._manifest = None
         self._jsonl("chain.jsonl", {"at": self.iso(), "round": self.st["round"], "videos": list(videos),
                                     "chained": chained, "refresh": res, "tries": tries})
+        if res.get("error") and self._faulted():
+            return []
         if res.get("error") and res.get("transient"):
             return self._park_chains(videos, chained, str(res["error"]))
         if res.get("error"):
@@ -2378,13 +2427,15 @@ class Ctx:
             if self._replan_all(passed):
                 dr["fails"] = 0
                 return True
+            if self._faulted():
+                return False
             dr["fails"] = int(dr["fails"]) + 1
         self.stop("STOP_DESIGN_REPLAN", "lane-design plan failed 3 times after the design stills", sorted(scenes))
         return False
 
     def _replan_all(self, passed: Sequence[str]) -> bool:
         argv = [self.py, "-m", "muse_studio.cli", "lane-design", str(self.muse), "plan"]
-        rc, out = self.muse_cmd(argv)
+        rc, out = self._muse(argv)
         res = _json_out(out)
         ok = rc == 0 and res.get("ok") is True
         self._jsonl("replan.jsonl", {"at": self.iso(), "round": self.st["round"], "after_design": list(passed),
@@ -2436,7 +2487,7 @@ class Ctx:
         argv = [self.py, "-m", "muse_studio.cli", "lane-design", str(self.muse), "plan"]
         for g in groups:
             argv += ["--group", g]
-        rc, out = self.muse_cmd(argv)
+        rc, out = self._muse(argv)
         res = _json_out(out)
         self._jsonl("replan.jsonl", {"at": self.iso(), "round": self.st["round"], "ids": list(ids), "groups": groups,
                                      "rc": rc, "ok": res.get("ok") is True, "code": res.get("code") or "",
@@ -3586,7 +3637,9 @@ class Ctx:
         if st["stop"]:
             return
         low = sr.lower()
-        if "halt" in low:
+        if sr.startswith(LR.RUNTIME_FAULT):   # W6 (D23): one stop for the run; its unsent waves are refunded above
+            self.stop("STOP_RUNTIME", sr)
+        elif "halt" in low:
             self.stop("STOP_HALTED", sr)
         elif "quota" in low or (accounts and all(a.get("quota_out") for a in accounts.values())):
             q = st["quota"]
@@ -3675,8 +3728,11 @@ class Ctx:
         if not pass_shots and not sent:
             st["final_audit"] = {"rc": None, "scoped": False, "pass_count": 0, "regressed": []}
             return False
-        rc, _ = self.muse_cmd([self.py, "-m", "muse_studio.cli", "qc-audit", str(self.muse), "--no-ui-sync",
-                               "--lock-wait-s", "90"])
+        rc, _ = self._muse([self.py, "-m", "muse_studio.cli", "qc-audit", str(self.muse), "--no-ui-sync",
+                            "--lock-wait-s", "90"])
+        if self.run_fault:   # W6: the report is not this run's; no verdict is taken from it
+            self._faulted()
+            return False
         self._audited = True
         report = _read_json(self.muse / "qc_audit_report.json", {}) or {}
         scoped = "audit_scope" in report
@@ -3805,6 +3861,11 @@ class Ctx:
         if why:   # before any child CLI (re-intake, promote, qc-audit) runs on the wrong interpreter
             self.stop("STOP_RUNTIME_MISMATCH", why)
             return
+        why = _runtime_missing(self.py, {**os.environ, **(self.base.get("env") or {}),
+                                         **(self.base.get("producer_env") or {})})
+        if why:   # ship2-readiness W6 (D23)
+            self.stop("STOP_RUNTIME", why)
+            return
         bind_checked = False
         while True:
             if st["current"]:
@@ -3826,8 +3887,9 @@ class Ctx:
                               f"compile again before any send ({', '.join(unbound[:8])})", unbound)
                     return
             self._reeval_restage()
+            self._settle_owed_promotes()
             self.reconcile_held()
-            if st["stop"]:
+            if self._faulted() or st["stop"]:
                 return
             if self.pause_if_safe():
                 return
@@ -3842,6 +3904,8 @@ class Ctx:
                 self.save()
             probing = st["breaker"]["open"] or st["quota"]["probe"]
             s, v = self.pick(single=probing, both=cfg["streaming"])
+            if self._faulted():
+                return
             if not (s or v):
                 if st["held"]:
                     if self.ws_on:   # WAVE_SCHEDULER_V1: the stop deferred by reconcile_held, now that nothing else can go
@@ -3862,6 +3926,8 @@ class Ctx:
                     continue
                 if self.final_audit():
                     continue
+                if self._faulted():
+                    return
                 left = self._video_outage_left()
                 if left:   # S6: stills are done; video waits for the provider, never a resend loop in this process
                     b = st["vbreaker"]
@@ -4497,6 +4563,7 @@ def requeue(spec_path: Any, ids: Sequence[str], reason: str = "", *, pid_alive: 
             attempts = 0 if changed[i] else int(it.get("attempts") or 0)
             it.pop("undelivered", None)       # W1 / W5: a requeued item gets its give-back budgets again
             it.pop("outage_refunds", None)
+            it.pop("promote_owed", None)      # W6: requeued = a new take is asked for
             if i in st["stills"]:
                 made = _made_takes(raw, i, it.get("promoted") or "")
                 it.update(status="PENDING", redo=True, correction="", reason=why, pending=[], attempts=attempts,
@@ -4687,7 +4754,7 @@ def run_autopilot(spec_path: Any, *, run_round: Optional[Callable[..., Tuple[Dic
 
 
 # no child CLI on a wrong runtime / untrusted state; no audit (it copies winning clips) once the disk floor stopped the run
-WS_NO_STOP_AUDIT = ("STOP_RUNTIME_MISMATCH", "STATE_PREDATES_F2", "STOP_DISK")
+WS_NO_STOP_AUDIT = ("STOP_RUNTIME_MISMATCH", "STOP_RUNTIME", "STATE_PREDATES_F2", "STOP_DISK")
 
 
 def _write_wall_breakdown(ctx: "Ctx", started_at: float) -> None:

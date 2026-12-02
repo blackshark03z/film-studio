@@ -426,6 +426,40 @@ SPAWN_INIT_MAX_RUN_S = 10.0   # a command that ran longer than this did run: its
 _SPAWN_LOCK = threading.Lock()
 
 
+# ship2-readiness W6 (D23): a fault of the run itself (runtime tree, interpreter, browsers). Every command of the run
+# would fail alike, so the run stops once and nothing is charged to the wave that met it.
+RUNTIME_FAULT = "RUNTIME_FAULT"
+_RUNTIME_FAULT_LINE = re.compile(
+    r"^\s*(RUNTIME_(?:MANIFEST_MISMATCH|LANE_NO_MANIFEST|DATA_NOT_MIGRATED|LANE_ENTRY_REFUSED|LANE_RUN_POOL_REFUSED)\b.*"
+    r"|ModuleNotFoundError: No module named .*"
+    r"|.*Executable doesn't exist at .*)$", re.M)
+
+
+def runtime_fault(rc: int, *texts: str) -> str:
+    """The run-level fault a failed command reports ("" = none): a runtime refusal line, a missing Python module or
+    browser on its output, or the JSON code ``RUNTIME_UNAVAILABLE``."""
+    if rc == 0:
+        return ""
+    for text in texts:
+        found = _RUNTIME_FAULT_LINE.search(text or "")
+        if found:
+            return found.group(1).strip()[:200]
+        doc = _json(text or "")
+        if doc.get("code") == "RUNTIME_UNAVAILABLE":
+            return f"RUNTIME_UNAVAILABLE: {str(doc.get('reason') or '')[:160]}"
+    return ""
+
+
+def _tail_text(path: Path, size: int = 4000) -> str:
+    try:
+        with open(path, "rb") as fh:
+            fh.seek(0, os.SEEK_END)
+            fh.seek(max(0, fh.tell() - size))
+            return fh.read().decode("utf-8", errors="replace").replace("\r\n", "\n")
+    except OSError:
+        return ""
+
+
 def is_spawn_failure(rc: int) -> bool:
     """True for an exit code that means "the process could not be started", not "the command failed"."""
     return rc == EXIT_SPAWN_FAILED or (rc & 0xFFFFFFFF) in SPAWN_INIT_FAILURE_RCS
@@ -1839,6 +1873,10 @@ class LaneRunner:
             pass
         self._timing(f"lane_{stage}", t0, self.clock(), "OK" if rc == 0 else f"EXIT_{rc}", wave_id=w.wave_id,
                      account=acct, kind=w.kind, n=len(w.ids), exit_code=rc)
+        if rc != 0:
+            fault = runtime_fault(rc, out, _tail_text(self.logs / f"{stem}.{stage}.err"))
+            if fault:
+                self._stop(f"{RUNTIME_FAULT}: {stage}: {fault}")
         if stage.startswith(("intake", "reconcile")):
             self._note_qc_deferred(argv, out)
         return rc, out
@@ -2127,6 +2165,10 @@ class LaneRunner:
                     w.detail.update(spec_dropped=[i for i in w.ids if i in named], spec_dropped_reason=why)
                     self._timing("lane_spec_prune", self.clock(), self.clock(), "PRUNED", wave_id=w.wave_id,
                                  account=acct, kind=w.kind, dropped=sorted(named), n=len(keep))
+        if self.stop_reason.startswith(RUNTIME_FAULT) and (rc != 0 or not spec_out.get("ok") or not children):
+            w.attempts -= 1   # W6: a fault of the run, not of this wave: nothing was sent and nothing is charged
+            self._requeue(w)
+            return "stopped"
         if self.speed_t and spawn_hit and (rc != 0 or not spec_out.get("ok") or not children):
             # D27: the spec process could not even start (0xC0000142 / no memory): that says nothing about the wave. No
             # lease and no journal entry exist yet, so the wave goes back, its attempt is not spent, and the worker waits
@@ -2198,6 +2240,11 @@ class LaneRunner:
             released = _json(rout).get("code") == "OK"
             if released:
                 self._journal_drop(lease_key)
+            if released and self.stop_reason.startswith(RUNTIME_FAULT):   # W6: as for the spec step
+                self._custody.pop(acct, None)
+                w.attempts -= 1
+                self._requeue(w)
+                return "stopped"
             self._finish(w, "FAILED", reason=f"PREPARE_FAILED {prep.get('code') or rc}: "
                                              f"{str(prep.get('reason') or '')[:200]}",
                          lease_released=released, lease_key=lease_key)
