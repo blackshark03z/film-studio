@@ -140,7 +140,9 @@ def test_user_quoting_the_question_keeps_earlier_answer():
     assert onboarding_state(body) == "answered"
 
 
-def test_thread_wait_times_out_without_raising_and_checks_challenges(monkeypatch):
+def test_thread_wait_timeout_refuses_before_attach_and_checks_challenges(monkeypatch):
+    # ship1 D47: an attach after a timeout reached Muse without the zip; a timeout must refuse (NOT_SENT).
+    import pytest
     import asyncio
     from muse_studio.core import headless_muse_client as H
 
@@ -161,8 +163,11 @@ def test_thread_wait_times_out_without_raising_and_checks_challenges(monkeypatch
     monkeypatch.setenv(H.THREAD_LOAD_MAX_S_ENV, "5")
     monkeypatch.setattr(H, "THREAD_LOAD_POLL_S", 0.0)
     receipt = {}
-    asyncio.run(H.HeadlessMuseClient._wait_for_thread_loaded(_Client(), _Page(), "acc_x", receipt))
+    with pytest.raises(H.ThreadNotLoadedException):
+        asyncio.run(H.HeadlessMuseClient._wait_for_thread_loaded(_Client(), _Page(), "acc_x", receipt))
     assert receipt["thread_wait_timeout"] is True
+    # Not a session fault: the account must not be marked ERROR by the SessionInvalidException handler.
+    assert not issubclass(H.ThreadNotLoadedException, H.SessionInvalidException)
     assert receipt["thread_body_chars"] == len("Message")
     assert calls["check"] >= 1
 
