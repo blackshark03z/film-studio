@@ -21,12 +21,8 @@ Full previous STATUS (flag notes, merged WPs, old account list): archive entry 2
 1. Ship run 1 -> master. `ship-run` local_6c463cfa (Sonnet high) resumes `ship1e` video on the 10 new accounts, then
    take review, assemble, master. Stills done (45/65 KF PASS + 14 agent-approved, S028-S033 blocked).
 2. Coordinator creative review of the ship1e master, then the Owner reviews it (criterion 2).
-3. Fix WP `ship2-readiness` for D16-D40 (ledger `D:/film-work/ship1/defects.md`; D33/D34 done on main ab6ddfe4).
-   New since D23: an official close for a proven-not-delivered attempt (film ledger + held, D39/D40); post-Enter
-   attachment check acting on `user_attachment_card`; D25 intake of VM "input missing" receipts. Older items: probe new accounts at onboarding;
-   `_stale_probe` treats a never-probed account as stale; Muse server-action id discovery for the new bundle; a resume
-   after STOP_OUTAGE re-arms the breaker (or `autopilot reset-breaker`); broker refusals not counted as dead waves;
-   provider-outage sends not counted as attempts; runtime/env faults stop the run once, never flag items (D23).
+3. DONE 2026-12-03: WP `ship2-readiness` W1-W8 merged on main 907d2324 (`docs/production/WP_SHIP2_READINESS.md`
+   handoff: commands, open limits). W8 + Codex round-2 fixes had no third Codex round (cap); Opus read W8.
 4. Ship run 2 for criterion 1: fresh project, runtime rebuilt from main (needs cbdaf9b0 + step 3; -51 at 244816f0
    lacks both), `lane_stability_v1` ON, `preprod_patch_per_beat_v1` ON per project, `lane bootstrap`, no hand edits.
 5. After ship: the parked list below.
@@ -72,10 +68,7 @@ Creative/business calls are the agent's since 2026-12-02 (OWNER_POLICY item 6). 
 - Onboarding/attach fix merged on main ab6ddfe4 (agy 4105a973 + Opus fixes after 2 Codex rounds): state-based
   onboarding detect (both prompt variants), wait for thread load before attach, `user_attachment_card` receipt.
   Tag -54 from d2536b45 + these commits only if ship1e's first wave still loses zips; else it ships in ship run 2.
-- `ship2-ready` local_3e2c95a9 (Sonnet high, own worktree): WP `docs/production/WP_SHIP2_READINESS.md` W1-W7
-  (not-delivered close, declared-lost, design-changed stills, accounts onboard, breaker/attempts, STOP_RUNTIME, stale
-  flags). Coordinator merges + builds the ship run 2 runtime.
-- Done, idle, archivable: `cs-n2-story`, `lane-stability`, `r5-patch`,
+- Done, idle, archivable: `ship2-ready`, `cs-n2-story`, `lane-stability`, `r5-patch`,
   `s2-fixes`, `probes-p3p2`, `r3-min`, `cs-handoff-review`.
 - agy: code worker (gemini-4-neon-high) in its own worktree, or read-only consultant (neon-xhigh); OWNER_POLICY
   item 5. Not assigned.
