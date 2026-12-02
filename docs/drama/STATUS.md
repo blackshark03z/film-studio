@@ -83,10 +83,10 @@ Creative/business calls are the agent's since 2026-12-02 (OWNER_POLICY item 6). 
 - Auto-resume: scheduled task `filmstudio-resume-after-limit` (every 30 min) resumes sessions stopped on a limit.
 
 ## Runtime and disk
-- `studio-rt-20261202-54` = ship1e runtime from 2026-12-02 ~16:40Z (-53 + onboarding state/thread-load wait b67512ed,
-  b47c6a53, 221a3517; branch `rt/ship1-upload-settle`; manifest sha256 6c15c87d...). Reason: batch 1c63 on -53 never
-  reached the chat even after onboarding (D41). -53, -52, -50 retired (still on disk); -51 (244816f0).
-- Disk 2026-12-02 16:40Z: D: 11 GB free. Keep D: >= 5.4 GB.
+- `studio-rt-20261203-55` = ship1e runtime from 2026-12-03 (-54 + thread-load timeout refuses before attach, cap 120 s,
+  main 00f5bdc4 / rt branch `rt/ship1-upload-settle`; manifest sha256 4f963ebb...). Why: on -54 a send after a 60 s
+  thread-wait timeout reached Muse without the zip (D47). -54, -53, -52, -50 retired (on disk); -51 (244816f0).
+- Disk 2026-12-03: D: 9 GB free (retired runtimes -50/-52/-53 can go once ship1e is done). Keep D: >= 5.4 GB.
 - Known: `test_gate_sync::test_deliver_syncs_film_json_gates_and_reuses_archive` hangs on main; test_assemble_fast
   golden needs PYTHONPATH=src; C: < 5 GB -> LOW_DISK if TEMP is on C:.
 
