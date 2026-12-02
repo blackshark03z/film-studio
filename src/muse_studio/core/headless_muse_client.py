@@ -143,6 +143,23 @@ def thread_load_max_seconds(env: Optional[Dict[str, str]] = None) -> float:
     return v if v > THREAD_LOAD_MIN_S else THREAD_LOAD_MIN_S
 
 
+DOWNLOAD_BUTTON_WAIT_S = 20.0
+DOWNLOAD_BUTTON_POLL_S = 0.5
+DOWNLOAD_BUTTON_WAIT_S_ENV = "AFP_DOWNLOAD_BUTTON_WAIT_S"
+
+
+def download_button_wait_seconds(env: Optional[Dict[str, str]] = None) -> float:
+    """Cap in seconds to wait for the result preview's Download button (default 20, floor 2)."""
+    env = os.environ if env is None else env
+    try:
+        v = float(str(env.get(DOWNLOAD_BUTTON_WAIT_S_ENV, "")).strip() or DOWNLOAD_BUTTON_WAIT_S)
+    except ValueError:
+        return DOWNLOAD_BUTTON_WAIT_S
+    if not math.isfinite(v):
+        return DOWNLOAD_BUTTON_WAIT_S
+    return max(2.0, v)
+
+
 # WP SO4 (upload poll). `AFP_PACING_UPLOAD_POLL_V1`: unset/0 = the blind sleep above, exactly as before; `shadow` = poll
 # and record when the composer looked done, but still sleep the whole cap (zero risk, gathers the evidence); `1` = end the
 # wait early once the composer showed the attachment and nothing was uploading for UPLOAD_POLL_STABLE polls in a row.
@@ -1548,16 +1565,19 @@ class HeadlessMuseClient:
         except Exception:
             await _halt_gate()
             await found_card.dispatch_event("click")
+        # ship1 D49: the preview opened late on proxied accounts and a single look after 1.5 s missed the button, so
+        # a delivered result was reported as failed. Poll for it, bounded by AFP_DOWNLOAD_BUTTON_WAIT_S (default 20 s).
         await asyncio.sleep(1.5)
-        await self._check_page_errors(page, account_id)
+        wait_cap = download_button_wait_seconds()
+        t0 = time.monotonic()
+        while True:
+            await self._check_page_errors(page, account_id)
+            dl_btn = await self._find_download_button(page)
+            if dl_btn is not None or time.monotonic() - t0 >= wait_cap:
+                break
+            await asyncio.sleep(DOWNLOAD_BUTTON_POLL_S)
 
-        dl_btn = page.get_by_role("button", name="Download", exact=True)
-        if await dl_btn.count() == 0:
-            dl_btn = page.locator('button:has-text("Download"), a:has-text("Download")')
-        if await dl_btn.count() == 0:
-            dl_btn = page.locator('[aria-label*="download" i], [title*="download" i]')
-
-        if await dl_btn.count() == 0:
+        if dl_btn is None:
             await self._check_page_errors(page, account_id)
             # I2: no button -> the read-only RPC fallback, only on a proven identity; otherwise the same error as before
             if await self._rpc_fallback_download(page, expected_result_zip, expected_zip_name, account_id, _halt_gate):
@@ -1589,6 +1609,20 @@ class HeadlessMuseClient:
             await self._check_page_errors(page, account_id)
             raise
         return expected_result_zip
+
+    @staticmethod
+    async def _find_download_button(page: Page) -> Optional[Any]:
+        """The result preview's Download control, or None when it is not on the page yet."""
+        for make in (lambda: page.get_by_role("button", name="Download", exact=True),
+                     lambda: page.locator('button:has-text("Download"), a:has-text("Download")'),
+                     lambda: page.locator('[aria-label*="download" i], [title*="download" i]')):
+            try:
+                loc = make()   # lazily, in the old order: a later selector is built only when the earlier found nothing
+                if await loc.count() > 0:
+                    return loc
+            except Exception:
+                continue
+        return None
 
     @contextlib.asynccontextmanager
     async def _readonly_session(self, account_id: str, profile_owner_check: Optional[Callable[[], bool]] = None):
