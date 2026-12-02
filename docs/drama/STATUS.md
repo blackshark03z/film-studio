@@ -68,8 +68,9 @@ Creative/business calls are the agent's since 2026-12-02 (OWNER_POLICY item 6). 
   onboarding question (curly apostrophe + a 2nd variant the code misses); after answering, a test zip arrived. Not
   the proxy. Owner OK'd hand onboarding (D34); ship-run onboards the 9, applies held-map B (D29), resumes video on -53
   with a first-wave attachment check (attach-before-thread-load not ruled out).
-- agy worker (worktree `D:/film-work/_wt_agy_onboard`, branch `agy/onboard-attach`): state-based onboarding detect,
-  wait for thread load before attach, post-Enter attachment-card receipt. Opus review -> main -> tag -54 if needed.
+- Onboarding/attach fix merged on main ab6ddfe4 (agy 4105a973 + Opus fixes after 2 Codex rounds): state-based
+  onboarding detect (both prompt variants), wait for thread load before attach, `user_attachment_card` receipt.
+  Tag -54 from d2536b45 + these commits only if ship1e's first wave still loses zips; else it ships in ship run 2.
 - Done, idle, archivable: `cs-n2-story`, `lane-stability`, `r5-patch`,
   `s2-fixes`, `probes-p3p2`, `r3-min`, `cs-handoff-review`.
 - agy: code worker (gemini-4-neon-high) in its own worktree, or read-only consultant (neon-xhigh); OWNER_POLICY
