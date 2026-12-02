@@ -75,6 +75,7 @@ def _login(tmp_path: Path, monkeypatch, body: str, ready: bool):
     (PENDING, True, "ERROR", "pending"),       # the question rendered after the readiness look
     (PENDING, False, "ERROR", "pending"),
     ("chat\n" * 60, False, "ERROR", None),
+    ("", True, "READY", "unknown"),            # a thread that never loaded is not "no question": never made ACTIVE
 ])
 def test_cookie_only_login_never_reads_mail_and_never_passes_a_pending_onboarding(tmp_path, monkeypatch, body, ready,
                                                                                  status, onboarding):

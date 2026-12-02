@@ -3,7 +3,9 @@ spent 0) and costs no attempt. Receipt shapes are the ones real VMs returned (sh
 Muse process, no network."""
 from __future__ import annotations
 
+import hashlib
 import json
+import os
 import sqlite3
 import zipfile
 from types import SimpleNamespace
@@ -317,7 +319,8 @@ def _absent_world(tmp_path, *, card=None, flag=False, chat_url="", **over):
     rec = {"schema": 1, "status": "STALE_CHECKED", "batch_id": batch_id, "account_id": account,
            "result_zip": f"{batch_id}_result.zip", "batch_ids_searched": [batch_id], "checked_epoch": LATER - 60,
            "send_epochs": [SENT_EPOCH], "page_utc_offset_min": 420, "host_utc_offset_min": 420,
-           "thread": {"loaded": True, "top_reached": True, "request_seen": False, "receipt_chat_scanned": False},
+           "thread": {"loaded": True, "top_reached": True, "request_seen": False, "history_seen": True,
+                      "receipt_chat_scanned": False},
            "scan": {"items": 3, "loaded": True, "list_end": True, "read_errors": 0, "collapsed_remaining": 0,
                     "unparsed": 0, "named_items": 0},
            "inconclusive": {k: False for k in ("ambiguous", "unread", "unopened_named", "named_unresolved",
@@ -359,6 +362,7 @@ def test_the_recorded_chat_must_have_been_read(tmp_path):
     {"thread": {"loaded": False}},
     {"thread": {"top_reached": False}},
     {"thread": {"request_seen": True}},
+    {"thread": {"history_seen": False}},
     {"chat_url": "https://muse.example/c/abc"},
     {"scan": {"loaded": False}},
     {"scan": {"items": 0}},
@@ -393,6 +397,68 @@ def test_the_flag_is_exclusive_and_needs_a_held_job(tmp_path):
     assert intake(w, dry_run=True)["code"] == "RECONCILE_NOT_APPLICABLE"
 
 
+# ---- review round 1 -----------------------------------------------------------------------------------------------
+@pytest.mark.parametrize("matches", [True, False])
+def test_a_recorded_recovery_counts_for_evidence_a_only_with_its_receipts_only_zip(tmp_path, matches):
+    w = _sent(tmp_path, flag=False)
+    _shape_handoff_found_false(w)
+    intake(w)
+    zpath = w.batch_dir() / f"{w.request['batch_id']}_result.zip"
+    digest = hashlib.sha256(zpath.read_bytes()).hexdigest() if matches else "0" * 64
+    path = w.job_dir / "lane_result.json"
+    lane = json.loads(path.read_text(encoding="utf-8"))
+    lane["late_result"] = {"result_zip": zpath.name, "result_zip_sha256": digest}
+    path.write_text(json.dumps(lane), encoding="utf-8")
+    before = _frozen(w)
+    out = intake(w, reconcile_not_delivered=True)
+    if matches:
+        assert out["ok"], out
+        _assert_closed(w)
+    else:
+        assert out["code"] == "RECONCILE_NOT_APPLICABLE" and "recovered result" in out["reason"], out
+        assert _frozen(w) == before
+
+
+@pytest.mark.parametrize("failure", ["", "handoff_not_in_user_files"])
+def test_evidence_b_yields_to_a_task_of_this_batch_that_has_not_failed(tmp_path, failure):
+    w = _sent(tmp_path, flag=False, card=False)
+    intake(w)
+    (w.job_dir / "stale_check.json").write_text(json.dumps({
+        "batch_id": w.request["batch_id"], "matched": [{"names_batch": True, "failure": failure}]}), encoding="utf-8")
+    out = intake(w, reconcile_not_delivered=True, now=LATER)
+    if failure:
+        assert out["ok"], out
+    else:
+        assert out["code"] == "RECONCILE_NOT_APPLICABLE" and "has not failed" in out["reason"], out
+
+
+def test_the_vm_receipt_only_command_never_takes_evidence_b(tmp_path):
+    w = _sent(tmp_path, flag=False, card=False)
+    intake(w)
+    before = _frozen(w)
+    out = intake(w, reconcile_not_delivered=True, vm_receipt_only=True, now=LATER)
+    assert out["code"] == "RECONCILE_NOT_APPLICABLE", out
+    assert _frozen(w) == before
+    _shape_input_file_not_found(w)
+    assert intake(w, reconcile_not_delivered=True, vm_receipt_only=True, now=LATER)["ok"]
+
+
+def test_a_held_batch_lock_refuses_a_not_delivered_close(tmp_path):
+    w = _sent(tmp_path, flag=False)
+    _shape_input_file_not_found(w)
+    intake(w)
+    before = _frozen(w)
+    fd = os.open(str(w.job_dir.parent / f".{w.request['batch_id']}.lock"), os.O_RDWR | os.O_CREAT, 0o644)
+    try:
+        LI._os_byte_lock(fd, True)
+        out = intake(w, reconcile_not_delivered=True)
+        assert out["code"] == "RECONCILE_REFUSED" and "batch lock" in out["reason"], out
+    finally:
+        LI._os_byte_lock(fd, False)
+        os.close(fd)
+    assert _frozen(w) == before
+
+
 # ---- the autopilot side ---------------------------------------------------------------------------------------------
 def test_the_autopilot_reads_which_shots_cost_nothing(tmp_path):
     w = _sent(tmp_path)
@@ -425,9 +491,10 @@ def test_an_undelivered_send_costs_no_attempt_and_is_not_resent_without_end(tmp_
     assert len([s for s in w.sent if s["wave"]["kind"] == "video"]) == AP.UNDELIVERED_MAX + 1
 
 
-def test_a_held_job_closed_by_the_command_is_released_and_refunded(tmp_path, monkeypatch):
+@pytest.mark.parametrize("flag", [True, False])
+def test_a_held_job_closed_by_the_command_is_released_and_refunded(tmp_path, monkeypatch, flag):
     w = APWorld(tmp_path)
-    _flag(w.muse)
+    _flag(w.muse, flag)
     w.video_script["V1"] = ["LANE_CUSTODY_AMBIGUOUS", "PASS"]
     first: list = []
 
@@ -445,7 +512,11 @@ def test_a_held_job_closed_by_the_command_is_released_and_refunded(tmp_path, mon
     w.go()
     st = w.state()
     assert st["held"] == {} and st["video"]["V1"]["status"] == "PASS", st["video"]["V1"]
-    assert st["video"]["V1"]["undelivered"] == 1 and st["video"]["V1"]["attempts"] == 1
+    item = st["video"]["V1"]
+    # flag off: the old counting (no give-back)
+    assert (item.get("undelivered"), item["attempts"]) == ((1, 1) if flag else (None, 2)), item
+    auto = [c for c in w.lane_calls if "--reconcile-not-delivered" in c]
+    assert all("--vm-receipt-only" in c for c in auto)       # by itself: a VM receipt only
 
 
 def test_a_start_names_pending_attempts_nobody_holds(tmp_path):

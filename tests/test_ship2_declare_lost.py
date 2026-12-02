@@ -139,8 +139,12 @@ def _broken_lane(w):
     (w.job_dir / "lane_result.json").write_text("{", encoding="utf-8")
 
 
+def _integrity_failed(w):
+    (w.batch_dir() / "integrity_failed.json").write_text(json.dumps({"clips": ["S1.mp4"]}), encoding="utf-8")
+
+
 @pytest.mark.parametrize("breaker", [_clip, _zipped_media, _claimed_render, _result_child, _late_record, _download_row,
-                                     _broken_lane])
+                                     _broken_lane, _integrity_failed])
 def test_any_trace_of_a_render_refuses_and_writes_nothing(tmp_path, breaker):
     w = _held(tmp_path)
     breaker(w)

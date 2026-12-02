@@ -1941,6 +1941,8 @@ class Ctx:
                 continue
             out = self.D / "judge" / f"{key}.json"
             code, prop = self._judge_call("still", i, out, ["--still", str(path)])
+            if self.run_fault:
+                return   # W6: nothing is booked from a run that cannot run; the next run asks again
             ok = (code == "JUDGED" and self._judge_pass(prop, "still", i, sha) and _sha256(path) == sha
                   and it["status"] == "FLAGGED")
             entry = {"at": self.iso(), "kind": "still", "id": i, "sha256": sha, "code": code,
@@ -1950,6 +1952,8 @@ class Ctx:
                 # approvals row are idempotent (ALREADY_PROMOTED; one row per id + SHA-256)
                 self._promote(i, {**dict(cand.get("kf") or {}), "path": str(path)}, signed=JUDGE_SIGNED,
                               judge=self._judge_stamp(prop, out))
+                if self.run_fault:
+                    return   # W6: not applied for a run-level fault: not booked, so it is applied next run
                 entry["applied"] = it["status"] == "PASS"
                 if entry["applied"]:
                     self._judge_release_shots(i)
@@ -1994,6 +1998,8 @@ class Ctx:
                 continue
             out = self.D / "judge" / f"{key}.json"
             code, prop = self._judge_call("identity", sid, out, [])
+            if self.run_fault:
+                return
             applied = False
             if code == "JUDGED" and self._judge_pass(prop, "identity", sid, sha):
                 pin = rec.get("pin") if isinstance(rec.get("pin"), Mapping) else {}
@@ -2010,6 +2016,8 @@ class Ctx:
                     take = (prop.get("bound") or {}).get("take") or raw
                     rc, txt = self._muse([self.py, "-m", "muse_studio.cli", "promote-take", str(self.muse), sid,
                                              str(take), "--judge-proposal", str(out)])
+                    if self.run_fault:
+                        return   # W6: see _judge_stills
                     res = _json_out(txt)
                     applied = rc == 0 and res.get("success") is True
                     code = "PROMOTED" if applied else str(res.get("error") or res.get("code") or f"PROMOTE_RC_{rc}")
@@ -3365,7 +3373,8 @@ class Ctx:
             if self.ls_on and flag in ("--reconcile-late-result", "--reconcile-no-result"):
                 # W1: a batch proven never delivered closes at spend 0 and costs no attempt; anything else refuses
                 # without writing and goes on to the flag chosen above
-                if self._lane(self._intake_argv(jd, "--reconcile-not-delivered"))[0] == 0:
+                # by itself the autopilot takes only a VM receipt; evidence (b) / (d) stay an operator's command
+                if self._lane(self._intake_argv(jd, "--reconcile-not-delivered", "--vm-receipt-only"))[0] == 0:
                     flag = ""
             if flag:
                 self._lane(self._intake_argv(jd, flag))
@@ -3492,7 +3501,7 @@ class Ctx:
         # known NOT registered only when every job of the shot knows its child and none is registered
         known_unregistered = all(mine) and not any(s in REGISTERED for m in mine for s in m)
         closed = [self._uncounted_shots(j).get(sid, "") for j in jds]
-        if all(closed) and not (
+        if self.ls_on and all(closed) and not (
                 it.get("done_no_ev") or it.get("qc_unv_any") or (kind == "video" and it.get("reg_any"))):
             self._undelivered(kind, sid, closed[0])   # W1 / W2: no render to count; no verdict to read
             return

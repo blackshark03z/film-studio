@@ -318,6 +318,7 @@ def _lane(args: argparse.Namespace) -> int:
     """``afp-film lane``: S2-lite jobs and intake, synchronous. Exit 0 ok, 1 needs attention, 2 usage, 3 refused/error."""
     stray = [flag for flag, used in (("--reconcile-stale", args.reconcile_stale), ("--operator", args.operator),
                                      ("--reconcile-not-delivered", args.reconcile_not_delivered),
+                                     ("--vm-receipt-only", args.vm_receipt_only),
                                      ("--declare-lost", args.declare_lost), ("--reason", args.reason),
                                      ("--dry-run", args.dry_run and args.verb != "bootstrap")) if used]
     if stray and args.verb != "intake":   # a silently ignored --dry-run would turn a rehearsal into a real run
@@ -401,6 +402,7 @@ def _lane(args: argparse.Namespace) -> int:
                                 reconcile_no_result=args.reconcile_no_result,
                                 reconcile_stale=args.reconcile_stale, stale_operator=args.operator,
                                 reconcile_not_delivered=args.reconcile_not_delivered,
+                                vm_receipt_only=args.vm_receipt_only,
                                 declare_lost=args.declare_lost, lost_reason=args.reason,
                                 dry_run=args.dry_run,
                                 qc_scope=args.qc_scope, defer_muse_steps=args.defer_muse_steps)
@@ -1021,6 +1023,8 @@ def main(argv: list[str] | None = None) -> int:
                          "child; a job held entirely SLOT_INELIGIBLE_DESIGN_CHANGED is closed instead as superseded "
                          "(each an exact RESULT: INELIGIBLE_SPENT, paid, files kept, never registered); exclusive with "
                          "the other reconcile flags")
+    ln.add_argument("--vm-receipt-only", action="store_true",
+                    help="intake --reconcile-not-delivered: take evidence (a) only (what the autopilot runs by itself)")
     ln.add_argument("--declare-lost", action="store_true",
                     help="intake: close a held job whose account was removed (absent from Muse accounts.json AND the "
                          "lease pool) and whose batch dir holds nothing of a render: children become FAILED_TERMINAL / "

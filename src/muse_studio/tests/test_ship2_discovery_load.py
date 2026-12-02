@@ -171,6 +171,29 @@ def test_a_thread_read_to_its_top_without_the_request(monkeypatch):
     assert info["chats"] == 1 and info["scrolls"] >= len(OTHER) and info["receipt_chat_scanned"] is False
 
 
+@pytest.mark.parametrize("views, seen", [
+    (OTHER, True),
+    (["Home Chats Library " * 20], False),                       # chrome only: the history may not have rendered
+    (["AFP MUSE BATCH REQUEST", "talk"], False),
+])
+def test_another_relay_message_is_the_proof_that_history_rendered(monkeypatch, views, seen):
+    info, _ = _chats(monkeypatch, ThreadPage({MUSE: views}))
+    assert info["history_seen"] is seen, info
+
+
+@pytest.mark.parametrize("thread_check", [False, True])
+def test_the_stale_check_opens_a_task_started_long_after_the_send(tmp_path, monkeypatch, thread_check):
+    page = FakePage("muse_activity_panel.html", {("Today", "18:03"): "muse_task_dialog_error.html"})
+    c = _scan_client(monkeypatch, page)
+
+    async def chats(self_, *a, **k):
+        return {}, None
+    monkeypatch.setattr(H.HeadlessMuseClient, "_scan_request_chats", chats)
+    out = _discover(c, tmp_path / "ffffffffffff_result.zip", slot_count=99, submitted_epoch=SUB_9428 - 8 * 3600,
+                    thread_check=thread_check)
+    assert (("Today", "18:03") in page.clicks) is thread_check, (out["candidates_total"], page.clicks)
+
+
 def test_a_request_further_up_is_seen(monkeypatch):
     info, _ = _chats(monkeypatch, ThreadPage({MUSE: OTHER + ["AFP MUSE KEYFRAME BATCH b1\nb1_handoff.zip"]}))
     assert info["request_seen"] is True and info["top_reached"] is False, info

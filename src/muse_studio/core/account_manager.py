@@ -670,7 +670,8 @@ class AccountManager:
 
     @staticmethod
     def _settled_onboarding_state(page, tries: int = 8) -> str:
-        """``onboarding_state`` of the chat once its thread has loaded (ship1 D33/D34: a question can render late)."""
+        """``onboarding_state`` of the chat once its thread has loaded (ship1 D33/D34: a question can render late);
+        ``'unknown'`` when it never loaded, which is never read as "no question"."""
         body = ""
         for _ in range(tries):
             try:
@@ -678,9 +679,10 @@ class AccountManager:
             except Exception:
                 body = ""
             if thread_loaded(body):
-                break
+                return onboarding_state(body)
             time.sleep(1)
-        return onboarding_state(body)
+        state = onboarding_state(body)
+        return "unknown" if state == "none" else state
 
     @staticmethod
     def _detect_captcha_or_block(page) -> Optional[str]:

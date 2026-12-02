@@ -14,6 +14,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from film_pipeline.agentic import lane_runner as LR  # noqa: E402
 from test_lane_runner import Fake, make_plan, run, wave  # noqa: E402
 from test_s1_autopilot import World, _no_real_probe_db  # noqa: E402,F401
+from test_so2_inrun_judge import _env, _still_world, sheets  # noqa: E402,F401
 
 REFUSAL = "RUNTIME_MANIFEST_MISMATCH: source_sha256 differs from the manifest of studio-rt-x"
 
@@ -122,6 +123,17 @@ def test_a_refused_final_audit_flags_nothing(tmp_path):
     out, _ = w.go()
     assert out["code"] == "STOP_RUNTIME", out
     assert {i["status"] for i in _items(w).values()} == {"PASS"}
+
+
+def test_a_judged_still_whose_promote_is_refused_is_not_booked_and_is_applied_next_run(tmp_path, monkeypatch, sheets):
+    w = _still_world(tmp_path, monkeypatch)
+    undo = _refuse(w, "promote")
+    out, _ = w.go()
+    assert out["code"] == "STOP_RUNTIME", out
+    assert w.state()["stills"]["S1"]["status"] == "FLAGGED" and not w.state().get("judge"), w.state()["stills"]["S1"]
+    undo()
+    w.go()
+    assert w.state()["stills"]["S1"]["status"] == "PASS", w.state()["stills"]["S1"]
 
 
 @pytest.mark.parametrize("over, env, why", [

@@ -929,6 +929,7 @@ class Context:
     declare_lost: str = ""                  # W2: the operator's reason; set = close the job's children as lost
     supersede_design: bool = False          # W3: an exact RESULT of a re-designed shot closes INELIGIBLE_SPENT
     reconcile_superseded: bool = False      # W3: the command re-opens a job held only for SUPERSEDED_HELD_REASON
+    vm_receipt_only: bool = False           # W1: the command takes evidence (a) only (what the autopilot may do)
 
     @property
     def reconciling(self) -> bool:     # any audited reconcile: all-or-nothing, nothing written unless every child is exact
@@ -1660,6 +1661,43 @@ def _missing_input_proof(request: dict[str, Any], ev: "Evidence",
     return out, ""
 
 
+def _unread_late_result(lane: Any, ev: "Evidence") -> str:
+    """Why the lane's ``late_result`` record is not covered by evidence (a) (``""`` = none, or covered): a recovered
+    result counts only when its very zip is among the ones read here (and found to hold receipts only)."""
+    late = lane.get("late_result") if isinstance(lane, dict) else None
+    if late is None:
+        return ""
+    if isinstance(late, dict):
+        for path in ev.result_zips:
+            try:
+                if path.name == late.get("result_zip") \
+                        and hashlib.sha256(path.read_bytes()).hexdigest() == late.get("result_zip_sha256"):
+                    return ""
+            except OSError:
+                break
+    return "the lane result records a recovered result whose zip is not the one read here"
+
+
+def _task_not_failed(job_dir: Path, batch_id: str) -> str:
+    """Why a ``stale_check.json`` of this batch speaks against evidence (b) (``""`` = it does not, or there is none):
+    it shows a Muse task naming the batch that has not failed, so a result may still come."""
+    path = job_dir / STALE_RECORD_NAME
+    if not path.exists():
+        return ""
+    try:
+        rec = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return f"{STALE_RECORD_NAME} cannot be read"
+    if not isinstance(rec, dict) or rec.get("batch_id") != batch_id:
+        return ""
+    matched, flags = rec.get("matched"), rec.get("inconclusive")
+    alive = any(isinstance(m, dict) and m.get("names_batch") and not m.get("failure")
+                for m in (matched if isinstance(matched, list) else []))
+    if alive or (isinstance(flags, dict) and flags.get("named_unresolved")):
+        return f"{STALE_RECORD_NAME} shows a Muse task naming this batch that has not failed"
+    return ""
+
+
 def _own_dispatch_receipt(request: dict[str, Any], ev: "Evidence") -> tuple[dict[str, Any] | None, str]:
     path = ev.batch_dir / _DISPATCH_RECEIPT_NAME
     receipt, problem = _parse_receipt(path) if path.is_file() and not path.is_symlink() else (None, "missing")
@@ -1711,6 +1749,7 @@ def _no_attachment_proof(job_dir: Path, request: dict[str, Any], lane: Any, ev: 
     if receipt.get("user_attachment_card") is not False:
         return {}, "the dispatch receipt does not say user_attachment_card false"
     why, _sent = _nothing_came_back(job_dir, lane, ev, now)
+    why = why or _task_not_failed(job_dir, str(request["batch_id"]))
     if why:
         return {}, why
     return {s["slot_id"]: "dispatch user_attachment_card=false, no result card" for s in request["slots"]}, ""
@@ -1737,6 +1776,8 @@ def _absent_request_problem(rec: Any, batch_id: str, zip_name: str, account: str
     if not isinstance(thread, dict) or thread.get("loaded") is not True or thread.get("top_reached") is not True \
             or thread.get("request_seen") is not False:
         return "the thread was not read to its top without the request (thread)"
+    if thread.get("history_seen") is not True:
+        return "no other relay message was seen in the main chat, so its history may not have rendered (history_seen)"
     if chat_url and thread.get("receipt_chat_scanned") is not True:
         return "the chat the send recorded was not read (thread.receipt_chat_scanned)"
     page, host = rec.get("page_utc_offset_min"), rec.get("host_utc_offset_min")
@@ -1810,6 +1851,9 @@ def _not_delivered_proof(job_dir: Path, request: dict[str, Any], lane: Any, ev: 
         return {}, "a lane child is not AMBIGUOUS / FAILED_TERMINAL"
     found, why_a = _missing_input_proof(request, ev, read)
     if found:
+        why_a = _unread_late_result(lane, ev)
+        if why_a:
+            return {}, "(a) " + why_a
         return {sid: ("a", why) for sid, why in found.items()}, ""
     if not allow_no_card:
         return {}, "(a) " + why_a
@@ -1939,6 +1983,8 @@ def _lost_problem(job_dir: Path, request: dict[str, Any], lane: Any, ev: "Eviden
         return "a clip is on disk: register it instead (--reconcile-late-result)"
     if ev.unknown or ev.problems:
         return "unknown or unreadable files came back for this batch"
+    if ev.failed_names or ev.failed_problem:
+        return "a clip came back and failed its integrity check"
     media = _media_problem(ev.batch_dir, ev.result_zips)
     if media:
         return media
@@ -2049,7 +2095,7 @@ def _stale_batch_hold(path: Path) -> Iterator[None]:
     """Hold the Muse batch lock while a stale close re-proves its gate and writes its decisions (stale review H6): a
     Muse producer or recovery takes the same OS byte lock, so neither can bring a result in between. Same protocol as
     the Muse ``SessionLock`` (stdlib only). A lock that cannot be taken refuses the close (``ReconcileRefused``)."""
-    refused = "a stale close is refused: the batch lock is held (a producer or a recovery may be running)"
+    refused = "the close is refused: the batch lock is held (a producer or a recovery may be running)"
     fd = None
     try:
         fd = os.open(str(path), os.O_RDWR | os.O_CREAT, 0o644)
@@ -2849,7 +2895,8 @@ def intake_job(ref: str, *, store: JobStore | None = None, broker_db: Path | str
                now: float | None = None, qc_scope: str = "full",
                defer_muse_steps: bool = False, reconcile_stale: bool = False, stale_operator: str = "",
                dry_run: bool = False, reconcile_not_delivered: bool = False, declare_lost: bool = False,
-               lost_reason: str = "", account_lister: "AccountLister | None" = None) -> dict[str, Any]:
+               lost_reason: str = "", account_lister: "AccountLister | None" = None,
+               vm_receipt_only: bool = False) -> dict[str, Any]:
     """Intake one job (``job_key`` or ``job_dir``): see the module docstring. Returns a JSON-serialisable dict
     (``ok``, ``code``, ``state``, ``children``, ``alarms``, ...); never raises for bad lane files. ``run_muse_steps=False``
     leaves qc-audit / UI projection PENDING; ``defer_muse_steps=True`` (THROUGHPUT_WP1 item 2, the lane runner's
@@ -3184,14 +3231,15 @@ def intake_job(ref: str, *, store: JobStore | None = None, broker_db: Path | str
                       reconcile_no_result=reconcile_no_result or reconcile_stale, no_result_evidence=no_result_ev,
                       no_result_now=now, reconcile_stale=reconcile_stale, stale_operator=stale_operator,
                       held_reasons=held_reasons, reconcile_not_delivered=reconcile_not_delivered and not superseding,
-                      declare_lost=lost_reason)
+                      declare_lost=lost_reason, vm_receipt_only=vm_receipt_only)
         slots = [{**s, "slot_id": s["slot_id"]} for s in request["slots"]]
         # W1: a whole batch proven not delivered. The explicit command takes evidence (a) or (b); the plain first intake
         # takes (a) only, behind lane_stability_v1, and falls back to the normal decisions on any disagreement.
         decisions: list[Decision] = []
         if ctx.reconcile_not_delivered or automatic:
             proof, why = _not_delivered_proof(job_dir, request, lane, ev, lambda p: stage_afp / p.relative_to(job_dir),
-                                              allow_no_card=ctx.reconcile_not_delivered, now=now)
+                                              allow_no_card=ctx.reconcile_not_delivered and not ctx.vm_receipt_only,
+                                              now=now)
             if proof:
                 decisions = [_decide_not_delivered(s, ctx, proof[s["slot_id"]]) for s in slots]
                 if automatic and any(d.state != "NOT_SENT" for d in decisions):
@@ -3271,7 +3319,7 @@ def intake_job(ref: str, *, store: JobStore | None = None, broker_db: Path | str
         t_commit, commit_status = _clock(), "FAILED"
         try:
             hold = (_stale_batch_hold(job_dir.parent / f".{request['batch_id']}.lock")
-                    if reconcile_stale or declare_lost else nullcontext())
+                    if reconcile_stale or declare_lost or ctx.closed_not_delivered else nullcontext())
             with hold, film_lock(afp_root, timeout_s=30.0):
                 with film_ledger_lock(muse_film):
                     _commit(job, request, ctx, decisions, ledger, alarms, store, lane, lane_exit_code, afp_root, muse_film,
@@ -3551,7 +3599,8 @@ def _recheck_not_delivered(job: dict[str, Any], request: dict[str, Any], ctx: Co
     why = "lane_result.json is gone"
     if lane is not None:
         proof, why = _not_delivered_proof(job_dir, request, lane, discover(job_dir, request), lambda p: p,
-                                          allow_no_card=ctx.reconcile_not_delivered, now=ctx.no_result_now)
+                                          allow_no_card=ctx.reconcile_not_delivered and not ctx.vm_receipt_only,
+                                          now=ctx.no_result_now)
         if proof:
             return
     if ctx.reconcile_not_delivered:

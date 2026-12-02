@@ -1781,8 +1781,8 @@ class HeadlessMuseClient:
         "reason"}, card or None)``. Only ``loaded and top_reached and not request_seen`` says the message is absent.
         Read-only: reads text and scrolls."""
         import re
-        info: Dict[str, Any] = {"loaded": False, "top_reached": False, "request_seen": False, "scrolls": 0,
-                                "reason": ""}
+        info: Dict[str, Any] = {"loaded": False, "top_reached": False, "request_seen": False, "history_seen": False,
+                                "scrolls": 0, "reason": ""}
         try:
             await self._wait_for_thread_loaded(page, account_id, {})
         except ThreadNotLoadedException as exc:
@@ -1806,6 +1806,10 @@ class HeadlessMuseClient:
                 info["reason"] = "the thread text could not be read"
                 return info, None
             info["request_seen"] = info["request_seen"] or bool(named.search(body.lower()))
+            # positive control: another batch's relay message shows the history of this chat has rendered
+            info["history_seen"] = info["history_seen"] or any(
+                other != batch_id.lower() for other in
+                re.findall(r"afp muse (?:batch request|keyframe batch)\s+([0-9a-z][0-9a-z_\-]*)", body.lower()))
             card = await self._find_attachment_card(page, result_name, exact=True)
             if card is not None or info["request_seen"]:
                 return info, card
@@ -1832,8 +1836,8 @@ class HeadlessMuseClient:
         is absent only if every chat loaded, was read to its top and does not mention it. A failed read is recorded, not
         raised (the rest of the check stands); a challenge, halt or quota screen still propagates."""
         own = safe_chat_url(chat_url, self.muse_url)
-        total: Dict[str, Any] = {"loaded": True, "top_reached": True, "request_seen": False, "scrolls": 0, "chats": 0,
-                                 "receipt_chat_scanned": False, "reason": ""}
+        total: Dict[str, Any] = {"loaded": True, "top_reached": True, "request_seen": False, "history_seen": False,
+                                 "scrolls": 0, "chats": 0, "receipt_chat_scanned": False, "reason": ""}
         for url in [self.muse_url] + ([own] if own else []):
             card = None
             try:
@@ -1853,6 +1857,8 @@ class HeadlessMuseClient:
                 total[key] = total[key] and info[key]
             total["request_seen"] = total["request_seen"] or info["request_seen"]
             total["scrolls"] += info["scrolls"]
+            if url == self.muse_url:
+                total["history_seen"] = info.get("history_seen") is True
             total["chats"] += 1
             total["reason"] = total["reason"] or info["reason"]
             if url == own:
@@ -2075,8 +2081,11 @@ class HeadlessMuseClient:
             out["scan"] = activity_scan_summary(items, getattr(self, "last_activity_stats", None), now_local, batch_id)
             out["page_utc_offset_min"] = await self._page_utc_offset(page)
             out["host_utc_offset_min"] = int(now_local.astimezone().utcoffset().total_seconds() // 60)
+            # --stale-check (thread_check) must show EVERY task since the send, however late it started
+            window = {"window_s": (-180.0, float("inf"))} if thread_check else {}
             every = rank_activity_items(items, batch_id=batch_id, kind=kind, slot_count=slot_count,
-                                        submitted_epoch=submitted_epoch, now_local=now_local, limit=len(items))
+                                        submitted_epoch=submitted_epoch, now_local=now_local, limit=len(items),
+                                        **window)
             ranked = every[:max(0, int(max_chats))]
             out["candidates"], out["candidates_total"] = len(ranked), len(every)
             for it in ranked:

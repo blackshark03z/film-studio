@@ -70,3 +70,74 @@ no-candidate message names chain-blocked shots and their held predecessor.
 - Done = all items committed on the branch, tests green, Codex rounds done, a handoff section at the end of this file
   (decisions + why, files, open defects, test commands, next step), message to the coordinator. No merge to main,
   no runtime build, no real Muse sends: the coordinator merges and cuts the ship run 2 runtime.
+
+## Handoff (executor session, 2026-12-03)
+
+Branch `claude/wp-ship2-readiness-4adc14` (main 48fd483e merged in). Not merged, not pushed, no runtime built, no real
+send, no browser, nothing edited under `films/`, `projects/` or `D:/film-work/_rt/`.
+
+### Commits
+- 8663c4cf W1, 2978b2ef W2, 585be260 W3, 3c7cb68b W4, 540b4273 W5, 41d35eff W6, 6c697090 W7,
+  51d3f1a0 W1 follow-up (Activity load wait, evidence (d)).
+
+### Decisions (choice: why)
+- W1 evidence (a) includes a `missing_handoff` code; the coded forms require the batch's own handoff zip to be named; a
+  result zip holding receipts only is tolerated for (a). (b) needs a literal `user_attachment_card: false`, no
+  `producer.download` row and a send >= 2 h old. The command re-opens only AMBIGUOUS / LANE_CUSTODY_AMBIGUOUS.
+- W1: the autopilot refunds an undelivered send at most twice (`UNDELIVERED_MAX`), then flags NOT_DELIVERED_REPEATED.
+  Behind `lane_stability_v1`: with the flag off a command-closed send is counted as before (W2 too).
+- W1: by itself the autopilot takes evidence (a) only (`--reconcile-not-delivered --vm-receipt-only`); (b) and (d) are an
+  operator's command. (b) also refuses while `stale_check.json` shows a task naming the batch that has not failed.
+  (a) with a `late_result` needs that very zip in the batch dir (receipts only). Every not-delivered close holds the
+  Muse batch lock while it writes.
+- W2: the account must be absent from accounts.json AND the lease pool; any render trace refuses.
+- W3: only exact results of re-designed shots close as INELIGIBLE_SPENT (DESIGN_CHANGED).
+- W4: login with stored cookies only; never READY while onboarding is pending; a never-probed probed row is infinitely
+  stale; retried after `NEVER_PROBED_RETRY_S` (2 h).
+- W5: give-back and breaker changes are behind `lane_stability_v1`; `--reset-breaker` is explicit and unflagged, writes
+  `autopilot_state.pre_reset_breaker_<ts>.json` first and is refused while a run is live. Outage give-backs are bounded
+  (`OUTAGE_REFUND_MAX` 4). Policy / no-evidence failures still count. Under the flag a single probe prefers a still
+  (a video probe cannot close the stills breaker: the root cause of D20).
+- W6: not flagged (it changes no resend). A registered take whose QC could not run keeps QC_UNVERIFIED (safe hold); a
+  producer-stage fault still goes through intake for custody; a refused promote is owed (`promote_owed`), not flagged.
+- W7: behind `shot_design_v1` + `inrun_handoff_v1` + `lane_stability_v1`; once per frame sha; the still must still be
+  PASS and promoted.
+- W1 follow-up: the Activity list counts as loaded after 4 identical reads (cap 90 s, `AFP_ACTIVITY_LOAD_MAX_S`); an
+  empty panel never counts. An unloaded read sets `inconclusive.not_loaded`, so it writes no no-result record, and
+  `--reconcile-stale` needs `scan.loaded: true`. Evidence (b) never reads a discovery, so an unloaded "0" cannot count.
+  Evidence (d) is command-only (never automatic) and needs, from a `stale_check.json` at most 2 h old, run >= 2 h after
+  the send: main chat (and the receipt's chat URL when recorded) loaded and read to the top without the batch id;
+  Activity list loaded and read whole in this machine's time zone; every task opened since the send names another
+  batch; no muse_failure. Anything else stays held. `--stale-check` opens every task since the send (no 6 h window),
+  and (d) also needs `thread.history_seen`: another batch's relay message seen in the main chat, so an unrendered
+  history is never read as "absent". An account whose first relay was the lost one stays held.
+- W4: a chat that never loaded gives onboarding `unknown`, which `lane accounts onboard` never makes ACTIVE.
+
+### Open defects / limits
+- Old `stale_check.json` files have no `scan.loaded` / `thread`: run `recover-result --stale-check` again.
+- Evidence (d) and the load wait are tested on fake DOMs only. The thread scroll scripts and the "4 identical reads"
+  rule have not run against the live page; the first real `--stale-check` should be read before `--reconcile-not-delivered`.
+- (d) assumes a send lands in the main chat or in the chat URL its receipt recorded. A side chat with no URL of its own
+  is covered only by the Activity check. A thread longer than 150 scroll steps is never "read to the top": stays held.
+- Jobs 6fadc533be67 and bade8ecde02b have no `user_attachment_card` key: only (d), after a fresh stale check, closes
+  them. Job 64fc7573c672 has a `producer.download` row, so `--declare-lost` refuses it; try
+  `--reconcile-not-delivered`.
+- W3 (Codex round 1, Medium, left open): the command does not close a held job mixing design-changed and
+  already-decided siblings; it stays held. With `lane_stability_v1` on, the first intake decides such a batch itself, so
+  only a job held by an earlier runtime can have this shape (D36's job is not mixed). Closing it needs a partial
+  re-open in the job/broker writers.
+- Pre-existing on main, not touched: 2 failures in `tests/test_m3_import_boundary.py`
+  (`headless_muse_client.py`, `src/muse_studio/tests/test_assemble_prewarm.py` name film_pipeline).
+
+### Files
+`src/film_pipeline/agentic/{lane_intake,lane_autopilot,lane_runner,lane_accounts,broker}.py`, `src/film_pipeline/cli.py`,
+`src/muse_studio/cli.py`, `src/muse_studio/core/{account_manager,headless_muse_client,late_result}.py`, tests
+`tests/test_ship2_*.py`, `src/muse_studio/tests/test_ship2_*.py`.
+
+### Test commands (PowerShell: set `$env:PYTHONPATH="src"`)
+TESTS_PLACEHOLDER
+
+### Next step (coordinator)
+Review, merge, build the ship run 2 runtime from main with `lane_stability_v1` ON. Before the run: `lane accounts
+onboard --all-new`; close the old held jobs with `lane intake --job <id> --reconcile-not-delivered --dry-run` first;
+`lane autopilot --reset-breaker` only if the breaker is still open.
