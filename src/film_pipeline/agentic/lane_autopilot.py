@@ -1206,7 +1206,7 @@ class Ctx:
             if i in held or it["status"] != "PENDING":
                 continue
             if i in uncounted:
-                self._undelivered("stills", i)
+                self._undelivered("stills", i, uncounted[i])
                 continue
             mine = [r for r in results if (r.get("shot_id") or r.get("slot_id")) == i]
             passes = [r for r in mine if str(r.get("verdict") or "").upper() == "PASS"]
@@ -1463,7 +1463,7 @@ class Ctx:
             if wid in it["pending"]:
                 it["pending"].remove(wid)
             if sid in uncounted:
-                it["undelivered_wave"] = True
+                it["undelivered_wave"] = uncounted[sid]
             if meta.get("spare") or (so5 and not it["pending"]):   # WP SO5: the last take back decides
                 it.pop("spare_t1_row", None)
             elif any((self.st["wmeta"].get(w) or {}).get("spare") for w in it["pending"]) or (
@@ -1496,9 +1496,10 @@ class Ctx:
             row = rows.get(sid, row_in)
             if sid in held or it["status"] != "PENDING" or it["pending"]:
                 continue   # held / settled / a sibling (variant) wave still in flight: its verdict decides
-            if it.pop("undelivered_wave", False) and not it["sent_any"] and not it.get("done_no_ev"):
+            undelivered = it.pop("undelivered_wave", "")
+            if undelivered and not it["sent_any"] and not it.get("done_no_ev"):
                 it.pop("spec_refused", None)
-                self._undelivered("video", sid)
+                self._undelivered("video", sid, str(undelivered))
                 continue
             spec_why = it.pop("spec_refused", "")
             if spec_why and not it["sent_any"] and not it.get("done_no_ev"):
@@ -3240,11 +3241,12 @@ class Ctx:
             hk = self.st["held"].pop(k)
             self._consume_reconciled(jd, {**hk, "sid": str(hk.get("sid") or k)})
 
-    def _uncounted_shots(self, jd: str) -> Set[str]:
-        """Shots of job ``jd`` whose every child the books closed as never having reached a render (W1
-        NOT_DELIVERED_PROVEN): their attempt is given back. Read-only; any doubt = the shot is counted."""
+    def _uncounted_shots(self, jd: str) -> Dict[str, str]:
+        """``{shot: child reason}`` for the shots of job ``jd`` whose every child the books closed without a render to
+        count (W1 NOT_DELIVERED_PROVEN, W2 DECLARED_LOST): their attempt is given back. Read-only; any doubt = the shot
+        is counted."""
         if not jd or self._job_children is not None:
-            return set()
+            return {}
         import sqlite3
         try:
             from film_pipeline.agentic import lane_intake, lane_jobs
@@ -3255,20 +3257,28 @@ class Ctx:
             finally:
                 con.close()
         except Exception:   # noqa: BLE001
-            return set()
-        never = {("NOT_SENT", lane_intake.NOT_DELIVERED)}
-        shots = {str(r[0]) for r in rows}
-        return {s for s in shots if all((str(r[1]), str(r[2])) in never for r in rows if str(r[0]) == s)}
+            return {}
+        never = {("NOT_SENT", lane_intake.NOT_DELIVERED), ("FAILED_TERMINAL", lane_intake.DECLARED_LOST)}
+        out: Dict[str, str] = {}
+        for shot in {str(r[0]) for r in rows}:
+            mine = [(str(r[1]), str(r[2])) for r in rows if str(r[0]) == shot]
+            if all(m in never for m in mine):
+                out[shot] = mine[0][1]
+        return out
 
-    def _undelivered(self, kind: str, ident: str) -> None:
-        """Give the attempt back (it never counts toward ``max_attempts_per_shot``); an item whose sends keep going
-        undelivered is FLAGGED instead of being sent without end."""
+    def _undelivered(self, kind: str, ident: str, why: str) -> None:
+        """Give the attempt back (it never counts toward ``max_attempts_per_shot``); an item whose sends keep ending
+        without anything to count is FLAGGED instead of being sent without end."""
         it = self.st[kind][ident]
         n = it["undelivered"] = int(it.get("undelivered") or 0) + 1
         _refund(it)
-        it["reason"] = "NOT_DELIVERED: nothing reached Muse; the attempt is given back"
+        if kind == "stills":
+            it["take_index"] = int(it["take_index"]) + 1   # the closed attempt keeps its take identity
+        lost = why == "DECLARED_LOST"
+        it["reason"] = (("DECLARED_LOST: the account was removed" if lost else "NOT_DELIVERED: nothing reached Muse")
+                        + "; the attempt is given back")
         if n > UNDELIVERED_MAX:
-            self.set_status(kind, ident, "FLAGGED", f"NOT_DELIVERED_REPEATED: {n} sends never reached Muse")
+            self.set_status(kind, ident, "FLAGGED", f"NOT_DELIVERED_REPEATED: {n} sends ended with nothing to count")
 
     def _report_orphan_attempts(self) -> None:
         """W1 (D39): a PENDING_SEND film-ledger attempt whose job is neither held by this run nor still in flight blocks
@@ -3333,9 +3343,10 @@ class Ctx:
         mine = [[s for x, s in self._children_states(j) if x == sid] for j in jds]
         # known NOT registered only when every job of the shot knows its child and none is registered
         known_unregistered = all(mine) and not any(s in REGISTERED for m in mine for s in m)
-        if all(sid in self._uncounted_shots(j) for j in jds) and not (
+        closed = [self._uncounted_shots(j).get(sid, "") for j in jds]
+        if all(closed) and not (
                 it.get("done_no_ev") or it.get("qc_unv_any") or (kind == "video" and it.get("reg_any"))):
-            self._undelivered(kind, sid)   # W1: nothing was ever rendered; no verdict to read
+            self._undelivered(kind, sid, closed[0])   # W1 / W2: no render to count; no verdict to read
             return
         if kind == "stills":
             res = []

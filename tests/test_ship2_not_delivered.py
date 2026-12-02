@@ -319,8 +319,8 @@ def test_the_autopilot_reads_which_shots_cost_nothing(tmp_path):
     _shape_input_file_not_found(w)
     assert intake(w)["ok"]
     ctx = SimpleNamespace(_job_children=None, cfg={"jobs_db": str(w.tmp / "jobs.sqlite3")})
-    assert AP.Ctx._uncounted_shots(ctx, w.job["job_dir"]) == {"S1", "S2"}
-    assert AP.Ctx._uncounted_shots(ctx, "no-such-job") == set()
+    assert AP.Ctx._uncounted_shots(ctx, w.job["job_dir"]) == {"S1": LI.NOT_DELIVERED, "S2": LI.NOT_DELIVERED}
+    assert AP.Ctx._uncounted_shots(ctx, "no-such-job") == {}
 
 
 class UndeliveredWorld(APWorld):
@@ -337,7 +337,7 @@ class UndeliveredWorld(APWorld):
 def test_an_undelivered_send_costs_no_attempt_and_is_not_resent_without_end(tmp_path, monkeypatch):
     w = UndeliveredWorld(tmp_path)
     _flag(w.muse)
-    monkeypatch.setattr(AP.Ctx, "_uncounted_shots", lambda self, jd: {"V1"} if "video" in jd else set())
+    monkeypatch.setattr(AP.Ctx, "_uncounted_shots", lambda self, jd: {"V1": LI.NOT_DELIVERED} if "video" in jd else {})
     w.go()
     item = w.state()["video"]["V1"]
     assert item["status"] == "FLAGGED" and item["reason"].startswith("NOT_DELIVERED_REPEATED"), item
@@ -352,7 +352,7 @@ def test_a_held_job_closed_by_the_command_is_released_and_refunded(tmp_path, mon
     first: list = []
 
     def uncounted(self, jd):
-        return {"V1"} if first and jd == first[0] else set()
+        return {"V1": LI.NOT_DELIVERED} if first and jd == first[0] else {}
 
     def custody(jd, info):
         if "V1" in info.get("slots", []) and not first:

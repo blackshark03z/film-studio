@@ -62,7 +62,7 @@ UNCERTAIN = "QUARANTINED_PENDING_RECONCILE"
 _HELD = ("ACTIVE", UNCERTAIN)
 RECONCILE_ACTIONS = ("RECONCILE_RESULT", "RECONCILE_LATE_RESULT", "RECONCILE_LATE_FAILED",
                      "RECONCILE_REQUEST_HELD", "RECONCILE_REQUEST_HELD_FAILED", "RECONCILE_INELIGIBLE_SPENT",
-                     "RECONCILE_NO_RESULT", "RECONCILE_STALE", "RECONCILE_NOT_DELIVERED")
+                     "RECONCILE_NO_RESULT", "RECONCILE_STALE", "RECONCILE_NOT_DELIVERED", "RECONCILE_DECLARED_LOST")
 UNITS = ("credits", "VND", "USD", "muse_requests")
 JOB_KINDS = ("video", "stills")
 DEFAULT_SLOTS = {"flow": {"video": 1, "stills": 1}, "muse": {"video": 6, "stills": 4}}
@@ -1712,7 +1712,8 @@ class Broker:
         exact RESULT of a shot re-designed or removed after the send, settled as spent and never registered, D29b;
         ``RECONCILE_NO_RESULT``: a send that never returned a result, abandoned after the age gate, settled at the
         normal per-child spend, D29c; ``RECONCILE_NOT_DELIVERED``: the handoff provably never reached Muse, settled
-        at 0, ship2-readiness W1) adds
+        at 0, ship2-readiness W1; ``RECONCILE_DECLARED_LOST``: the job's account was removed, so whatever it held is
+        unrecoverable, settled at 0 on the operator's reason, ship2-readiness W2) adds
         one ``child_audit`` row per child closed, with ``evidence``, in the same transaction; the audit action needs
         evidence and a child key."""
         _check_spent(spent)

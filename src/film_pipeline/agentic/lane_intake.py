@@ -100,6 +100,15 @@ NOT_DELIVERED_OPEN_REASONS = ("LANE_CUSTODY_AMBIGUOUS",)   # what the command re
 _MISSING_INPUT_CODE = "input_file_not_found"
 _MISSING_INPUT_PREFIX = "missing_input:"
 _RECEIPT_ONLY_EXTS = (".json", ".txt", ".md", ".log")   # a result zip of an undelivered batch holds nothing else
+# ship2-readiness W2: a job on a removed account. The job DB keeps its state set (an older runtime shares it), so a lost
+# child is FAILED_TERMINAL / DECLARED_LOST; the film-ledger attempt is RESOLVED / LOST (not a paid render)
+DECLARED_LOST = "DECLARED_LOST"                  # child reason
+DECLARED_LOST_MARK = "declared_lost"             # child evidence key; ``_post_commit`` picks the broker audit by it
+DECLARED_LOST_REOPEN = "DECLARE_LOST"            # ``_write_decisions`` token
+DECLARED_LOST_OPEN_REASONS = ("LANE_CUSTODY_AMBIGUOUS", "LANE_RESULT_MISSING")
+LEDGER_LOST = "LOST"
+LOST_REASON_MAX = 200
+ACCOUNT_LIST_TIMEOUT_S = 120.0
 _MEDIA_EXTS = (".mp4", ".mov", ".webm", ".mkv", ".m4v", ".avi", ".gif", ".png", ".jpg", ".jpeg", ".webp")
 # D29 / D29d / D29f: the reasons a job may be held for and still be re-opened by ``--reconcile-request-held``: the old
 # D26 bug, a slot receipt that lacked slot_id, an unknown ok-status alias, or a batch receipt whose failed_shots used
@@ -910,11 +919,12 @@ class Context:
     held_reasons: dict[str, str] = field(default_factory=dict)   # D29/D29d: slot_id -> the reason the child was held for
     reconcile_not_delivered: bool = False   # W1: the explicit close of a batch proven not delivered (re-opens a held job)
     closed_not_delivered: bool = False      # W1: the decisions rest on a not-delivered proof (re-proved under the locks)
+    declare_lost: str = ""                  # W2: the operator's reason; set = close the job's children as lost
 
     @property
     def reconciling(self) -> bool:     # any audited reconcile: all-or-nothing, nothing written unless every child is exact
         return (self.reconcile_prepared or self.reconcile_late or self.reconcile_request_held or self.reconcile_no_result
-                or self.reconcile_not_delivered)
+                or self.reconcile_not_delivered or bool(self.declare_lost))
 
     @property
     def abandon_mark(self) -> str:   # the child-evidence key of an abandon; ``_post_commit`` picks the audit action by it
@@ -1124,6 +1134,10 @@ def _reconcile_held(ctx: "Context", decisions: list[Decision]) -> list[str]:
     if ctx.reconcile_prepared and decisions and all(d.state == "NOT_SENT" for d in decisions):
         return []
 
+    if ctx.declare_lost:   # W2: every child closed as lost, nothing else
+        return [f"{d.slot['slot_id']}:{d.reason}" + (f" ({str(d.evidence['why'])[:120]})" if d.evidence.get("why") else "")
+                for d in decisions
+                if not (d.state == "FAILED_TERMINAL" and d.reason == DECLARED_LOST and d.evidence.get(DECLARED_LOST_MARK))]
     if ctx.reconcile_not_delivered:   # W1: every child closed NOT_SENT on a not-delivered proof, nothing else
         return [f"{d.slot['slot_id']}:{d.reason}" + (f" ({str(d.evidence['why'])[:120]})" if d.evidence.get("why") else "")
                 for d in decisions if not (d.state == "NOT_SENT" and d.evidence.get(NOT_DELIVERED_MARK))]
@@ -1743,6 +1757,155 @@ def _decide_not_delivered(slot: dict[str, Any], ctx: "Context", proof: tuple[str
     d.ledger_status, d.ledger_reason = "RESOLVED", "NOT_SENT"
     d.evidence[NOT_DELIVERED_MARK] = {"kind": proof[0], "why": proof[1][:200], "request_id": slot["request_id"]}
     return d
+
+
+# ---- declared lost (ship2-readiness W2) -----------------------------------------------------------------------------
+AccountLister = Callable[[], "tuple[set[str] | None, str]"]
+
+
+def list_muse_accounts(*, timeout_s: float = ACCOUNT_LIST_TIMEOUT_S) -> tuple[set[str] | None, str]:
+    """The account ids in Muse's accounts.json, read by Muse's read-only probe in a child process (this package never
+    imports muse_studio). ``(None, why)`` when it cannot be read: that is never proof that an account is gone."""
+    argv = [sys.executable, "-m", "muse_studio.lane", "accounts", "--json"]
+    try:
+        proc = subprocess.run(argv, stdin=subprocess.DEVNULL, capture_output=True, text=True, encoding="utf-8",
+                              errors="replace", timeout=timeout_s, check=False, env=_child_env())
+    except (OSError, subprocess.SubprocessError) as exc:
+        return None, type(exc).__name__
+    if proc.returncode != 0:
+        return None, f"the account probe exited {proc.returncode}"
+    try:
+        rows = json.loads(proc.stdout)
+    except ValueError:
+        return None, "the account probe printed no JSON"
+    if not isinstance(rows, list) or not all(isinstance(r, dict) and isinstance(r.get("account_id"), str) for r in rows):
+        return None, "the account probe printed another shape"
+    return {r["account_id"] for r in rows}, ""
+
+
+def _account_gone_problem(account_id: str, broker_db: Path, lister: "AccountLister | None") -> str:
+    """Why ``account_id`` is not proven removed (``""`` = proven): it must be absent from Muse's accounts.json AND from
+    the broker's lease pool. Anything unreadable, or an empty accounts.json, keeps the job held."""
+    if not account_id:
+        return "the job names no account"
+    ids, why = (lister or list_muse_accounts)()
+    if ids is None:
+        return "accounts.json cannot be read: " + why
+    if not ids:
+        return "accounts.json lists no account at all: absence cannot be proven"
+    if account_id in ids:
+        return "the job's account is still in accounts.json"
+    try:
+        if not Path(broker_db).is_file():
+            return "the lease pool database does not exist"
+        with closing(sqlite3.connect(f"file:{Path(broker_db).as_posix()}?mode=ro", uri=True, timeout=30.0)) as conn:
+            if int(conn.execute("PRAGMA user_version").fetchone()[0]) != BROKER_SCHEMA_VERSION:
+                return "the lease pool database has another schema version"
+            if conn.execute("SELECT 1 FROM accounts WHERE account_id = ?", (account_id,)).fetchone() is not None:
+                return "the job's account is still in the lease pool"
+    except (sqlite3.Error, OSError) as exc:
+        return f"the lease pool cannot be read ({type(exc).__name__})"
+    return ""
+
+
+def _dict_rows(value: Any) -> Iterator[dict[str, Any]]:
+    if isinstance(value, dict):
+        yield value
+    for child in value.values() if isinstance(value, dict) else value if isinstance(value, list) else ():
+        yield from _dict_rows(child)
+
+
+def _lost_problem(job_dir: Path, request: dict[str, Any], lane: Any, ev: "Evidence", read: Callable[[Path], Path], *,
+                  holding_batch_lock: bool = False) -> str:
+    """Why the batch on disk still holds something a declared-lost close would throw away (``""`` = nothing): a lost
+    batch is sent again, so any result card, RESULT child, clip, media or receipt that claims a render refuses."""
+    if ev.clips:
+        return "a clip is on disk: register it instead (--reconcile-late-result)"
+    if ev.unknown or ev.problems:
+        return "unknown or unreadable files came back for this batch"
+    media = _media_problem(ev.batch_dir, ev.result_zips)
+    if media:
+        return media
+    if lane is None and (job_dir / "lane_result.json").exists():
+        return "lane_result.json is there but cannot be read"
+    if isinstance(lane, dict):
+        if lane.get("late_result") is not None:
+            return "the lane result carries a late_result record"
+        if any(isinstance(c, dict) and c.get("custody") == "RESULT" for c in lane.get("children") or []):
+            return "a lane child is a RESULT"
+    for path in [*ev.batch_receipts, *(p for paths in ev.slot_receipts.values() for p in paths)]:
+        rec, problem = _parse_receipt(read(path))
+        if rec is None:
+            return f"receipt {path.name} {problem}"
+        for row in _dict_rows(rec):
+            claim = _render_claim(row)
+            if claim:
+                return f"receipt {path.name} claims a render ({claim})"
+    timings = job_dir / "timings.jsonl"
+    if timings.exists():
+        try:
+            rows = [json.loads(line) for line in timings.read_text(encoding="utf-8").splitlines() if line.strip()]
+        except (OSError, ValueError) as exc:
+            return f"timings.jsonl cannot be read ({type(exc).__name__})"
+        if any(isinstance(r, dict) and r.get("stage") == "producer.download" for r in rows):
+            return "a result card was found (a producer.download row)"
+    if not holding_batch_lock and _batch_lock_held(job_dir.parent / f".{request['batch_id']}.lock"):
+        return "the batch lock is held (a producer or a recovery may be running)"
+    return ""
+
+
+def _decide_lost(slot: dict[str, Any], ctx: "Context") -> "Decision":
+    """The books must still be open, or already closed at spend 0: nothing here takes back a charged render."""
+    d = Decision(slot=slot, state="AMBIGUOUS", reason="")
+    sid, batch_id = slot["slot_id"], ctx.request["batch_id"]
+
+    def held(reason: str, why: str = "") -> Decision:
+        d.state, d.reason = "AMBIGUOUS", reason
+        if why:
+            d.evidence["why"] = why[:200]
+        return d
+
+    if ctx.broker.get("__error__"):
+        return held("BROKER_UNREADABLE", str(ctx.broker["__error__"]))
+    bro = ctx.broker.get(slot["child_key"])
+    if bro is None or bro.get("__many__"):
+        return held("BROKER_CHILD_MISSING" if bro is None else "BROKER_CHILD_NOT_UNIQUE")
+    d.evidence["broker"] = {"phase": bro["phase"], "outcome": bro["outcome"], "final": bool(bro["final"])}
+    if bro["final"]:
+        spent = bro.get("spent")
+        if not (bro["outcome"] in ("NOT_SENT", "SETTLED") and isinstance(spent, (int, float)) and spent == 0):
+            return held("DECLARED_LOST_BROKER_DISAGREES", f"broker child closed {bro['outcome']} with spent {spent}")
+    lane = ctx.lane_children.get(sid)
+    if isinstance(lane, dict) and (lane.get("child_key") not in (None, slot["child_key"])
+                                   or lane.get("request_id") not in (None, slot["request_id"])):
+        return held("LANE_IDENTITY_MISMATCH")
+    if ctx.ledger is None:
+        return held("FILM_LEDGER_UNREADABLE_OR_INVALID", ctx.ledger_problem)
+    found = attempts_of_batch(ctx.ledger, batch_id, sid)
+    if len(found) != 1:
+        return held("LEDGER_ATTEMPT_MISSING" if not found else "LEDGER_ATTEMPT_DUPLICATE")
+    attempt = found[0]
+    bad = _identity_mismatches(attempt, slot, ctx.request)
+    if bad:
+        return held("LEDGER_IDENTITY_MISMATCH", ", ".join(bad))
+    status = attempt.get("status")
+    if not (status in RESULT_OK_STATUSES or (status == "RESOLVED" and attempt.get("fenced") is True
+                                             and attempt.get("reason") in ("NOT_SENT", LEDGER_LOST))):
+        return held("LEDGER_STATUS_" + str(status), f"film-ledger attempt is {status}/{attempt.get('reason')}")
+    d.attempt_key, d.attempt_digest = (batch_id, sid, slot["request_id"]), attempt_digest(attempt)
+    d.state, d.reason, d.fenced = "FAILED_TERMINAL", DECLARED_LOST, True
+    d.ledger_status, d.ledger_reason = "RESOLVED", LEDGER_LOST
+    d.evidence[DECLARED_LOST_MARK] = {"reason": ctx.declare_lost, "request_id": slot["request_id"]}
+    return d
+
+
+def _recheck_lost(job: dict[str, Any], request: dict[str, Any]) -> None:
+    """W2, under the film locks and the batch lock: the gate ran without them. Anything that came back refuses."""
+    job_dir = Path(job["job_dir_path"])
+    lane, _problem, _children = read_lane_result(job_dir, request)
+    why = _lost_problem(job_dir, request, lane, discover(job_dir, request), lambda p: p, holding_batch_lock=True)
+    if why:
+        raise ReconcileRefused("the job can no longer be declared lost: " + why)
 
 
 def _batch_lock_held(path: Path) -> bool:
@@ -2566,7 +2729,8 @@ def intake_job(ref: str, *, store: JobStore | None = None, broker_db: Path | str
                reconcile_no_result: bool = False,
                now: float | None = None, qc_scope: str = "full",
                defer_muse_steps: bool = False, reconcile_stale: bool = False, stale_operator: str = "",
-               dry_run: bool = False, reconcile_not_delivered: bool = False) -> dict[str, Any]:
+               dry_run: bool = False, reconcile_not_delivered: bool = False, declare_lost: bool = False,
+               lost_reason: str = "", account_lister: "AccountLister | None" = None) -> dict[str, Any]:
     """Intake one job (``job_key`` or ``job_dir``): see the module docstring. Returns a JSON-serialisable dict
     (``ok``, ``code``, ``state``, ``children``, ``alarms``, ...); never raises for bad lane files. ``run_muse_steps=False``
     leaves qc-audit / UI projection PENDING; ``defer_muse_steps=True`` (THROUGHPUT_WP1 item 2, the lane runner's
@@ -2648,6 +2812,12 @@ def intake_job(ref: str, *, store: JobStore | None = None, broker_db: Path | str
     the attempts RESOLVED/NOT_SENT (fenced), the broker children settle at 0 (``RECONCILE_NOT_DELIVERED``). The plain
     first intake does the same for evidence (a) only, behind ``lane_stability_v1``.
 
+    ``declare_lost=True`` with ``lost_reason`` (ship2-readiness W2, ``lane intake --declare-lost --reason "..."``,
+    ``dry_run`` for the plan) closes a job held AMBIGUOUS whose account was removed: it must be absent from Muse's
+    accounts.json (``account_lister`` replaces the probe in tests) and from the lease pool, and nothing of a render may
+    be on disk (``_lost_problem``). Children become FAILED_TERMINAL / DECLARED_LOST, the attempts RESOLVED/LOST (not a
+    paid render), the broker children settle at 0 (``RECONCILE_DECLARED_LOST``).
+
     ``qc_scope='wave'`` (WP-S1, ``lane intake --qc-scope wave``) runs the qc-audit step on the job's own shots only
     (Muse ``qc-audit --shots``, a timeout sized to the shots) and does not mark siblings' qc as covered; the default
     ``'full'`` is the project-wide audit as before."""
@@ -2656,27 +2826,32 @@ def intake_job(ref: str, *, store: JobStore | None = None, broker_db: Path | str
     if qc_scope == "wave":
         muse_runner = WaveScopedRunner(muse_runner or run_muse_cli)
     if sum(map(bool, (reconcile_prepared, reconcile_late_result, reconcile_request_held, reconcile_no_result,
-                      reconcile_stale, reconcile_not_delivered))) > 1:
+                      reconcile_stale, reconcile_not_delivered, declare_lost))) > 1:
         return {"ok": False, "code": "RECONCILE_NOT_APPLICABLE", "changed": False,
                 "reason": "--reconcile-prepared, --reconcile-late-result, --reconcile-request-held, "
-                          "--reconcile-no-result, --reconcile-stale and --reconcile-not-delivered are exclusive"}
+                          "--reconcile-no-result, --reconcile-stale, --reconcile-not-delivered and --declare-lost "
+                          "are exclusive"}
+    lost_reason = " ".join(str(lost_reason or "").split())[:LOST_REASON_MAX]
+    if declare_lost != bool(lost_reason):
+        return {"ok": False, "code": "RECONCILE_NOT_APPLICABLE", "changed": False,
+                "reason": "--declare-lost and a non-empty --reason go together"}
     if reconcile_stale and not dry_run and not STALE_LIVE_CLOSE_ENABLED:
         return {"ok": False, "code": "RECONCILE_NOT_APPLICABLE", "changed": False,
                 "reason": "the live --reconcile-stale close is disabled until its review has no High finding; "
                           "--dry-run is allowed"}
-    if dry_run and not (reconcile_stale or reconcile_not_delivered):
+    if dry_run and not (reconcile_stale or reconcile_not_delivered or declare_lost):
         # a silently ignored flag would turn a rehearsal into the real intake
         return {"ok": False, "code": "RECONCILE_NOT_APPLICABLE", "changed": False,
-                "reason": "--dry-run applies to --reconcile-stale and --reconcile-not-delivered only"}
+                "reason": "--dry-run applies to --reconcile-stale, --reconcile-not-delivered and --declare-lost only"}
     reconciling = (reconcile_prepared or reconcile_late_result or reconcile_request_held or reconcile_no_result
-                   or reconcile_stale or reconcile_not_delivered)
+                   or reconcile_stale or reconcile_not_delivered or declare_lost)
     store = store or JobStore()
     job = store.find_job(ref)
     if job is None:
         return {"ok": False, "code": "NOT_FOUND", "reason": f"no job {ref!r}"}
     broker_db = Path(broker_db) if broker_db else default_db_path()
     if (reconcile_prepared and (job["state"] in ("QUEUED", "ADMITTED") or _held_broker_child_missing(store, job)))             or (job["state"] == "ADMITTED" and not reconcile_late_result and not reconcile_request_held
-                and not reconcile_no_result and not reconcile_stale and not reconcile_not_delivered
+                and not reconcile_no_result and not reconcile_stale and not reconcile_not_delivered and not declare_lost
                 and _never_started_fenced(store, job, broker_db)):
         out = _settle_never_started(store, job, broker_db)
         if out is not None:
@@ -2733,6 +2908,21 @@ def intake_job(ref: str, *, store: JobStore | None = None, broker_db: Path | str
                     "reason": "a not-delivered reconcile re-opens only an AMBIGUOUS job whose children are ALL held for "
                               + " / ".join(NOT_DELIVERED_OPEN_REASONS) + " (an ADMITTED job: run the plain intake first)"
                               + (": " + ", ".join(bad)[:300] if bad else "")}
+        reopen = True
+    if declare_lost:   # W2: a job already held; the account and disk gates run below
+        kids_now = store.children(job["job_key"])
+        bad = [f"{k['slot_id']}:{k['state']}/{k['reason']}" for k in kids_now
+               if not (k["state"] == "AMBIGUOUS" and k["reason"] in DECLARED_LOST_OPEN_REASONS and not k["take_id"])]
+        if job["state"] != "AMBIGUOUS" or bad or not kids_now:
+            return {"ok": False, "code": "RECONCILE_NOT_APPLICABLE", "job_key": job["job_key"], "state": job["state"],
+                    "changed": False,
+                    "reason": "--declare-lost closes only an AMBIGUOUS job whose children are ALL held for "
+                              + " / ".join(DECLARED_LOST_OPEN_REASONS) + " (an ADMITTED job: run the plain intake first)"
+                              + (": " + ", ".join(bad)[:300] if bad else "")}
+        why = _account_gone_problem(str(job["account_id"] or ""), broker_db, account_lister)
+        if why:
+            return {"ok": False, "code": "RECONCILE_NOT_APPLICABLE", "job_key": job["job_key"], "state": job["state"],
+                    "changed": False, "reason": "--declare-lost needs a removed account: " + why}
         reopen = True
     held_reasons: dict[str, str] = {}
     if reconcile_request_held:   # D29: the gate; the request itself is re-checked below (phase A) before anything is read
@@ -2793,7 +2983,7 @@ def intake_job(ref: str, *, store: JobStore | None = None, broker_db: Path | str
         if why:
             return {"ok": False, "code": "RECONCILE_NOT_APPLICABLE", "job_key": job["job_key"], "state": job["state"],
                     "changed": False, "reason": "a late-result reconcile needs a recovered result: " + why}
-    if reconciling and not (reconcile_stale and lane is None):   # no lane at all: the stale gate proves the run itself
+    if reconciling and not ((reconcile_stale or declare_lost) and lane is None):   # no lane at all: their gate decides
         # never register or settle as spent from a simulated (or unproven) run; everything above was read-only and
         # nothing below (discover, staging) has run yet
         sim = _simulation_evidence(lane, [job_dir / "BATCHES_V2" / request["batch_id"] / "render_fingerprints.json",
@@ -2863,7 +3053,8 @@ def intake_job(ref: str, *, store: JobStore | None = None, broker_db: Path | str
                       reconcile_late=reconcile_late_result, reconcile_request_held=reconcile_request_held,
                       reconcile_no_result=reconcile_no_result or reconcile_stale, no_result_evidence=no_result_ev,
                       no_result_now=now, reconcile_stale=reconcile_stale, stale_operator=stale_operator,
-                      held_reasons=held_reasons, reconcile_not_delivered=reconcile_not_delivered)
+                      held_reasons=held_reasons, reconcile_not_delivered=reconcile_not_delivered,
+                      declare_lost=lost_reason)
         slots = [{**s, "slot_id": s["slot_id"]} for s in request["slots"]]
         # W1: a whole batch proven not delivered. The explicit command takes evidence (a) or (b); the plain first intake
         # takes (a) only, behind lane_stability_v1, and falls back to the normal decisions on any disagreement.
@@ -2881,6 +3072,12 @@ def intake_job(ref: str, *, store: JobStore | None = None, broker_db: Path | str
                 return {"ok": False, "code": "RECONCILE_NOT_APPLICABLE", "job_key": job["job_key"],
                         "state": job["state"], "changed": False,
                         "reason": ("the batch is not proven undelivered: " + why)[:600]}
+        if declare_lost:
+            why = _lost_problem(job_dir, request, lane, ev, lambda p: stage_afp / p.relative_to(job_dir))
+            if why:
+                return {"ok": False, "code": "RECONCILE_NOT_APPLICABLE", "job_key": job["job_key"],
+                        "state": job["state"], "changed": False, "reason": ("--declare-lost is refused: " + why)[:600]}
+            decisions = [_decide_lost(s, ctx) for s in slots]
         if not decisions:
             decisions = [decide_child(s, ctx) for s in slots]
         settled: list[str] = []
@@ -2894,6 +3091,14 @@ def intake_job(ref: str, *, store: JobStore | None = None, broker_db: Path | str
                                  + ("broker child already closed at 0" if ctx.broker[d.slot["child_key"]]["final"]
                                     else "broker child settled at spent 0") for d in decisions],
                         "reason": "dry run: the not-delivered close would apply; nothing was changed"}
+            if dry_run and not held and declare_lost:
+                return {"ok": True, "code": "DRY_RUN", "would_close": True, "changed": False, "job_key": job["job_key"],
+                        "state": job["state"],
+                        "plan": [f"{d.slot['slot_id']}: child -> FAILED_TERMINAL/{DECLARED_LOST}, film ledger -> "
+                                 f"RESOLVED/{LEDGER_LOST} (fenced), broker child "
+                                 + ("already closed at 0" if ctx.broker[d.slot["child_key"]]["final"]
+                                    else "settled at spent 0") for d in decisions],
+                        "reason": "dry run: the declared-lost close would apply; nothing was changed"}
             if dry_run and not held:   # stop before the first write to the job, the ledger, the takes or the broker
                 return {"ok": True, "code": "DRY_RUN", "would_close": True, "changed": False, "job_key": job["job_key"],
                         "state": job["state"], "path": no_result_ev.get("path"),
@@ -2929,7 +3134,8 @@ def intake_job(ref: str, *, store: JobStore | None = None, broker_db: Path | str
         from film_pipeline.production.runtime import WriterBusy, film_lock
         t_commit, commit_status = _clock(), "FAILED"
         try:
-            hold = _stale_batch_hold(job_dir.parent / f".{request['batch_id']}.lock") if reconcile_stale else nullcontext()
+            hold = (_stale_batch_hold(job_dir.parent / f".{request['batch_id']}.lock")
+                    if reconcile_stale or declare_lost else nullcontext())
             with hold, film_lock(afp_root, timeout_s=30.0):
                 with film_ledger_lock(muse_film):
                     _commit(job, request, ctx, decisions, ledger, alarms, store, lane, lane_exit_code, afp_root, muse_film,
@@ -2974,9 +3180,9 @@ def intake_job(ref: str, *, store: JobStore | None = None, broker_db: Path | str
     out = _result(job, store, changed=True, post=post, alarms=[{"code": c, "detail": d} for c, d in alarms] +
                   [{"code": c, "slot_id": d.slot["slot_id"], "detail": x} for d in decisions for c, x in d.alarms],
                   **extra)
-    if reconcile_stale and post.get("broker_settle_failures"):   # the operator must not read this close as done
+    if (reconcile_stale or declare_lost) and post.get("broker_settle_failures"):   # the operator must not read it as done
         what = "; ".join(post["broker_settle_failures"])[:300]
-        out.update(ok=False, code="STALE_CLOSE_SETTLE_FAILED",
+        out.update(ok=False, code="STALE_CLOSE_SETTLE_FAILED" if reconcile_stale else "DECLARE_LOST_SETTLE_FAILED",
                    reason=f"the job is decided but the broker's books do not match the close ({what}): check the lease, "
                           f"then finish with 'lane intake --job {job['job_key']}'")
     return out
@@ -3072,6 +3278,8 @@ def _commit(job: dict[str, Any], request: dict[str, Any], ctx: Context, decision
         _recheck_no_result(job, request, ctx)
     if ctx.closed_not_delivered:
         _recheck_not_delivered(job, request, ctx, decisions)
+    if ctx.declare_lost:
+        _recheck_lost(job, request)
     if ctx.reconciling:   # the locked re-reads may have downgraded a slot: a reconcile is all-or-nothing
         held = _reconcile_held(ctx, decisions)
         if held:
@@ -3154,7 +3362,8 @@ def _commit(job: dict[str, Any], request: dict[str, Any], ctx: Context, decision
             alarms.append(("LEDGER_UPDATE_FAILED", str(exc)))
     # 4. ONE job-DB transaction: the children, the job, their events (F1)
     _write_decisions(store, job, decisions, alarms, lane, lane_exit_code, reopen=reopen,
-                     reopen_reason=(NOT_DELIVERED_REOPEN if ctx.reconcile_not_delivered else
+                     reopen_reason=(DECLARED_LOST_REOPEN if ctx.declare_lost else
+                                NOT_DELIVERED_REOPEN if ctx.reconcile_not_delivered else
                                     STALE_REOPEN if ctx.reconcile_stale else
                                     "LANE_CUSTODY_AMBIGUOUS" if ctx.reconcile_late or ctx.reconcile_no_result else
                                     "REQUEST_MODIFIED_OR_MISSING" if ctx.reconcile_request_held else
@@ -3246,11 +3455,14 @@ def _patch_for(d: Decision, job_dir: str):
     def patch(attempt: dict[str, Any]) -> None:
         if d.state in ("REGISTERED", "FAILED_TERMINAL", "NOT_SENT", "INELIGIBLE_SPENT"):
             attempt["status"], attempt["reason"] = d.ledger_status, d.ledger_reason
-            if d.state == "NOT_SENT":
+            lost = d.evidence.get(DECLARED_LOST_MARK)
+            if d.state == "NOT_SENT" or lost:
                 attempt["fenced"] = True
             mark = d.evidence.get(NOT_DELIVERED_MARK)
-            _history(attempt, job_dir, d.ledger_status, d.ledger_reason,
-                     note=f"not delivered, evidence {mark['kind']}: {mark['why']}"[:300] if mark else "")
+            note = f"not delivered, evidence {mark['kind']}: {mark['why']}" if mark else ""
+            if lost:
+                note = f"declared lost: {lost['reason']}"
+            _history(attempt, job_dir, d.ledger_status, d.ledger_reason, note=note[:300])
         else:
             _history(attempt, job_dir, "AMBIGUOUS", d.reason, note="held by AFP intake; status unchanged")
     return patch
@@ -3263,9 +3475,9 @@ def _write_decisions(store: JobStore, job: dict[str, Any], decisions: list[Decis
     ``reopen_reason`` (CHILD_PREPARING_WITH_EVIDENCE, LANE_CUSTODY_AMBIGUOUS for a late result, or - D29, only
     ``--reconcile-request-held`` - REQUEST_MODIFIED_OR_MISSING) instead of ADMITTED/PENDING; ``broker_settled`` is reset
     so the post-commit settle runs."""
-    strict = reopen_reason in (STALE_REOPEN, NOT_DELIVERED_REOPEN)   # every child row must change, or nothing does
+    strict = reopen_reason in (STALE_REOPEN, NOT_DELIVERED_REOPEN, DECLARED_LOST_REOPEN)   # every child row, or nothing
     if reopen_reason not in ("CHILD_PREPARING_WITH_EVIDENCE", "LANE_CUSTODY_AMBIGUOUS", "BROKER_CHILD_MISSING",
-                             "REQUEST_MODIFIED_OR_MISSING", STALE_REOPEN, NOT_DELIVERED_REOPEN):
+                             "REQUEST_MODIFIED_OR_MISSING", STALE_REOPEN, NOT_DELIVERED_REOPEN, DECLARED_LOST_REOPEN):
         raise ValueError(f"unknown reopen reason {reopen_reason!r}")
     states = [d.state for d in decisions]
     new_state = _aggregate(states)
@@ -3279,7 +3491,8 @@ def _write_decisions(store: JobStore, job: dict[str, Any], decisions: list[Decis
         # D29d: ``--reconcile-request-held`` re-opens children held for ANY of REQUEST_HELD_REASONS (constants, no input)
         held_for = (REQUEST_HELD_REASONS if reopen_reason == "REQUEST_MODIFIED_OR_MISSING" else
                     STALE_OPEN_REASONS if reopen_reason == STALE_REOPEN else
-                    NOT_DELIVERED_OPEN_REASONS if reopen_reason == NOT_DELIVERED_REOPEN else (reopen_reason,))
+                    NOT_DELIVERED_OPEN_REASONS if reopen_reason == NOT_DELIVERED_REOPEN else
+                    DECLARED_LOST_OPEN_REASONS if reopen_reason == DECLARED_LOST_REOPEN else (reopen_reason,))
         child_guard = (f"state = 'AMBIGUOUS' AND reason IN ({', '.join(repr(r) for r in held_for)}) AND take_id = ''"
                        if reopen else "state = 'PENDING'")
         for d in decisions:
@@ -3656,6 +3869,17 @@ def _stale_books_problem(child: dict[str, Any], row: dict[str, Any]) -> str:
             f"the stale close's spend {row.get('amount')}")
 
 
+def _lost_mark(child: dict[str, Any]) -> dict[str, Any] | None:
+    """W2: the declared-lost evidence of a child closed FAILED_TERMINAL / DECLARED_LOST."""
+    if child.get("state") != "FAILED_TERMINAL" or child.get("reason") != DECLARED_LOST:
+        return None
+    try:
+        mark = json.loads(child.get("evidence") or "{}").get(DECLARED_LOST_MARK)
+    except (ValueError, AttributeError):
+        return None
+    return mark if isinstance(mark, dict) else None
+
+
 def _not_delivered_mark(child: dict[str, Any]) -> dict[str, Any] | None:
     """The not-delivered evidence of a job child closed NOT_SENT by W1 (None for any other child)."""
     if child.get("state") != "NOT_SENT" or child.get("reason") != NOT_DELIVERED:
@@ -3725,9 +3949,9 @@ def _post_commit(job: dict[str, Any], store: JobStore, broker_db: Path, lane_exi
             if info.get("__error__") or not isinstance(row, dict):
                 failures.append(f"{c['slot_id']}: broker child unreadable")
                 continue
-            nd = _not_delivered_mark(c)
+            nd, lost = _not_delivered_mark(c), _lost_mark(c)
             if row.get("final"):   # the broker already closed this child (e.g. a committed PROVIDER_FAILED)
-                if nd and row.get("spent") != 0:
+                if (nd or lost) and row.get("spent") != 0:
                     failures.append(f"{c['slot_id']}: broker child closed with spent {row.get('spent')}, not 0")
                     continue
                 why = _stale_books_problem(c, row)
@@ -3740,6 +3964,15 @@ def _post_commit(job: dict[str, Any], store: JobStore, broker_db: Path, lane_exi
                                         audit_action="RECONCILE_NOT_DELIVERED",
                                         evidence=f"request_id={c['request_id']} evidence={str(nd.get('kind'))[:1]} "
                                                  f"{str(nd.get('why', ''))[:180]}", db=broker_db)
+                if not out.get("ok"):
+                    failures.append(f"{c['slot_id']}: {out.get('code')}")
+                continue
+            if lost:   # W2: the account is gone: settle at 0, audited with the operator's reason
+                out = broker_api.settle(job["lease_key"], spent=0.0, child_key=c["child_key"],
+                                        note=f"lane intake {job['job_dir']}: {DECLARED_LOST}",
+                                        audit_action="RECONCILE_DECLARED_LOST",
+                                        evidence=f"request_id={c['request_id']} reason={lost.get('reason')}"[:300],
+                                        db=broker_db)
                 if not out.get("ok"):
                     failures.append(f"{c['slot_id']}: {out.get('code')}")
                 continue

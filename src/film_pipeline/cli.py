@@ -318,6 +318,7 @@ def _lane(args: argparse.Namespace) -> int:
     """``afp-film lane``: S2-lite jobs and intake, synchronous. Exit 0 ok, 1 needs attention, 2 usage, 3 refused/error."""
     stray = [flag for flag, used in (("--reconcile-stale", args.reconcile_stale), ("--operator", args.operator),
                                      ("--reconcile-not-delivered", args.reconcile_not_delivered),
+                                     ("--declare-lost", args.declare_lost), ("--reason", args.reason),
                                      ("--dry-run", args.dry_run and args.verb != "bootstrap")) if used]
     if stray and args.verb != "intake":   # a silently ignored --dry-run would turn a rehearsal into a real run
         _emit({"ok": False, "code": "USAGE", "reason": f"{', '.join(stray)} applies to 'lane intake' only"})
@@ -387,6 +388,7 @@ def _lane(args: argparse.Namespace) -> int:
                                 reconcile_no_result=args.reconcile_no_result,
                                 reconcile_stale=args.reconcile_stale, stale_operator=args.operator,
                                 reconcile_not_delivered=args.reconcile_not_delivered,
+                                declare_lost=args.declare_lost, lost_reason=args.reason,
                                 dry_run=args.dry_run,
                                 qc_scope=args.qc_scope, defer_muse_steps=args.defer_muse_steps)
         else:
@@ -993,10 +995,16 @@ def main(argv: list[str] | None = None) -> int:
                          "and a send >= 2 h old; children become NOT_SENT, the film-ledger attempts RESOLVED/NOT_SENT "
                          "(fenced), the broker children settle at 0 as RECONCILE_NOT_DELIVERED; prints the evidence per "
                          "child; exclusive with the other reconcile flags")
+    ln.add_argument("--declare-lost", action="store_true",
+                    help="intake: close a held job whose account was removed (absent from Muse accounts.json AND the "
+                         "lease pool) and whose batch dir holds nothing of a render: children become FAILED_TERMINAL / "
+                         "DECLARED_LOST, the film-ledger attempts RESOLVED/LOST (not a paid render), the broker children "
+                         "settle at 0 as RECONCILE_DECLARED_LOST; needs --reason; exclusive with the reconcile flags")
+    ln.add_argument("--reason", default="", help="intake --declare-lost: why (recorded; never an e-mail address)")
     ln.add_argument("--operator", default="", help="intake --reconcile-stale: who closes (id, never an e-mail address)")
     ln.add_argument("--dry-run", action="store_true",
-                    help="intake --reconcile-stale / --reconcile-not-delivered: run the gates and decisions on a copy of "
-                    "the jobs DB, change nothing; "
+                    help="intake --reconcile-stale / --reconcile-not-delivered / --declare-lost: run the gates and "
+                    "decisions on a copy of the jobs DB, change nothing; "
                     "bootstrap: print the plan and the keyframes_index entries it would write, run and write nothing")
     ht =actions.add_parser("halt", help="machine-wide production halt (any Flow account warning stops ALL sending): "
                                           "status | set --reason | clear --by human:ID|agent:ID --reason [--include-pending]")
