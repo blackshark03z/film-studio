@@ -64,9 +64,27 @@ UPLOAD_SETTLE_S_PER_MB = 4.0
 UPLOAD_SETTLE_MAX_S = 90.0
 
 
-def upload_settle_seconds(zip_bytes: int) -> float:
+# Ship1 D24 (2026-12-02): proxied accounts may upload slower than 0.25 MB/s. Per-run overrides, defaults unchanged:
+# AFP_UPLOAD_SETTLE_S_PER_MB (seconds per MB) and AFP_UPLOAD_SETTLE_MAX_S (ceiling). A missing, non-numeric or
+# non-positive value falls back to the constant; an override never shortens the wait below the defaults.
+UPLOAD_SETTLE_S_PER_MB_ENV = "AFP_UPLOAD_SETTLE_S_PER_MB"
+UPLOAD_SETTLE_MAX_S_ENV = "AFP_UPLOAD_SETTLE_MAX_S"
+
+
+def _env_float_at_least(env: Dict[str, str], key: str, floor: float) -> float:
+    try:
+        v = float(str(env.get(key, "")).strip())
+    except ValueError:
+        return floor
+    return v if v == v and v > floor else floor   # NaN and smaller values keep the default
+
+
+def upload_settle_seconds(zip_bytes: int, env: Optional[Dict[str, str]] = None) -> float:
     """Seconds to let an attached handoff upload before the message is sent."""
-    return min(UPLOAD_SETTLE_MAX_S, UPLOAD_SETTLE_BASE_S + UPLOAD_SETTLE_S_PER_MB * zip_bytes / 1_000_000)
+    env = os.environ if env is None else env
+    per_mb = _env_float_at_least(env, UPLOAD_SETTLE_S_PER_MB_ENV, UPLOAD_SETTLE_S_PER_MB)
+    cap = _env_float_at_least(env, UPLOAD_SETTLE_MAX_S_ENV, UPLOAD_SETTLE_MAX_S)
+    return min(cap, UPLOAD_SETTLE_BASE_S + per_mb * zip_bytes / 1_000_000)
 
 
 # WP SO4 (upload poll). `AFP_PACING_UPLOAD_POLL_V1`: unset/0 = the blind sleep above, exactly as before; `shadow` = poll

@@ -131,3 +131,14 @@ def test_lane_send_refuses_oversize_batch_before_account_ledger_or_lease(tmp_pat
     assert (res["status"], res["reason"]) == ("REFUSED", "HANDOFF_TOO_LARGE")
     assert {c["custody"] for c in res["children"]} == {lp.CUSTODY_NOT_SENT}
     assert sorted(p.name for p in job.iterdir()) == ["shots_manifest.json"]
+
+
+def test_upload_settle_env_override_only_lengthens():
+    """Ship1 D24: proxied uplinks get a per-run slower budget; bad or smaller values keep the default."""
+    mb8 = 8_000_000
+    base = upload_settle_seconds(mb8, env={})
+    assert upload_settle_seconds(mb8, env={"AFP_UPLOAD_SETTLE_S_PER_MB": "20", "AFP_UPLOAD_SETTLE_MAX_S": "300"}) == 163.0
+    assert upload_settle_seconds(mb8, env={"AFP_UPLOAD_SETTLE_S_PER_MB": "20"}) == UPLOAD_SETTLE_MAX_S
+    for bad in ("", "x", "-5", "1", "nan", "0"):
+        assert upload_settle_seconds(mb8, env={"AFP_UPLOAD_SETTLE_S_PER_MB": bad, "AFP_UPLOAD_SETTLE_MAX_S": bad}) == base
+    assert upload_settle_seconds(500_000_000, env={"AFP_UPLOAD_SETTLE_MAX_S": "240"}) == 240.0
