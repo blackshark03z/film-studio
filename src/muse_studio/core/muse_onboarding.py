@@ -44,27 +44,49 @@ def _first_marker_positions(norm_text: str) -> List[Tuple[int, str]]:
     return sorted(found)
 
 
-def _answered_after(norm_text: str, start: int) -> bool:
-    """True iff a user turn after `start` has a first line of 1-40 chars that is not an AFP relay header."""
-    lines = norm_text[start:].splitlines()
+_USER_TURN_PREFIX = "user message:"   # ship1 D52: some renders label user turns inline ("User message: Director")
+
+
+def _user_turn_first_lines(lines: List[str]) -> List[str]:
+    """First non-empty line of every user turn. Muse renders a user turn either as a line "you:" followed by the
+    message, or as "user message: <text>" (text on the same line, or on the next non-empty line)."""
+    out: List[str] = []
     i, n = 0, len(lines)
     while i < n:
-        if lines[i].strip() == "you:":
-            j = i + 1
-            while j < n and not lines[j].strip():
-                j += 1
-            if j >= n:
-                return False
-            first_line = lines[j].strip()
-            if first_line == "you:":
-                i = j
-                continue
-            if (1 <= len(first_line) <= _MAX_ANSWER_LEN and not first_line.startswith(_BATCH_PREFIX)
-                    and not any(m in first_line for m in ONBOARDING_MARKERS)):  # a quoted question is no answer
-                return True
-            i = j + 1
+        line = lines[i].strip()
+        inline = None
+        if line == "you:":
+            inline = ""
+        elif line.startswith(_USER_TURN_PREFIX):
+            inline = line[len(_USER_TURN_PREFIX):].strip()
+        if inline is None:
+            i += 1
             continue
-        i += 1
+        if inline:
+            out.append(inline)
+            i += 1
+            continue
+        j = i + 1
+        while j < n and not lines[j].strip():
+            j += 1
+        if j >= n:
+            break
+        nxt = lines[j].strip()
+        if nxt == "you:" or nxt.startswith(_USER_TURN_PREFIX):
+            i = j   # an empty turn: the next line starts another turn
+            continue
+        out.append(nxt)
+        i = j + 1
+    return out
+
+
+def _answered_after(norm_text: str, start: int) -> bool:
+    """True iff a user turn after `start` has a first line of 1-40 chars that is not an AFP relay header and does not
+    quote an onboarding question."""
+    for first_line in _user_turn_first_lines(norm_text[start:].splitlines()):
+        if (1 <= len(first_line) <= _MAX_ANSWER_LEN and not first_line.startswith(_BATCH_PREFIX)
+                and not any(m in first_line for m in ONBOARDING_MARKERS)):  # a quoted question is no answer
+            return True
     return False
 
 
@@ -106,4 +128,4 @@ def thread_loaded(body_text: Optional[str], min_chars: int = 200) -> bool:
     norm = normalize_quotes(text)
     if any(marker in norm for marker in ONBOARDING_MARKERS):
         return True
-    return any(line.strip() == "you:" for line in norm.splitlines())
+    return any(line.strip() == "you:" or line.strip().startswith(_USER_TURN_PREFIX) for line in norm.splitlines())
