@@ -891,11 +891,13 @@ class HeadlessMuseClient:
         return acc
 
     @staticmethod
-    async def _is_chat_ready(page: Page) -> bool:
+    async def _is_chat_ready(page: Page, allow_onboarding_pending: bool = False) -> bool:
+        """Composer + file input present and no blocking screen. `allow_onboarding_pending`: read-only result recovery
+        and discovery may run on an account whose onboarding question is still open (Codex review 4105a973 #4)."""
         try:
             body_txt = await page.locator("body").inner_text(timeout=3000) or ""
             norm_body = normalize_quotes(body_txt)
-            if onboarding_state(body_txt) == "pending":
+            if not allow_onboarding_pending and onboarding_state(body_txt) == "pending":
                 return False
             if any(k in norm_body for k in ("choose your", "confirm your birthday", "enter the 6-digit")):
                 return False
@@ -905,13 +907,16 @@ class HeadlessMuseClient:
         except Exception:
             return False
 
-    @staticmethod
-    async def _wait_for_thread_loaded(page: Page, account_id: str, receipt: Dict[str, Any]) -> None:
-        """Poll body inner_text until the chat thread loads or AFP_THREAD_LOAD_MAX_S elapses."""
+    async def _wait_for_thread_loaded(self, page: Page, account_id: str, receipt: Dict[str, Any]) -> None:
+        """Poll body inner_text until the chat thread loads or AFP_THREAD_LOAD_MAX_S elapses (ship1 D33).
+
+        Each poll runs the page challenge check first, so a verification screen halts sending instead of timing out
+        as a session error. A timeout does not raise: a genuinely new, empty chat has a short body; the attach goes
+        ahead and `thread_wait_timeout` is recorded (Codex review 4105a973 #2, #3)."""
         cap_s = thread_load_max_seconds()
         t0 = time.monotonic()
-        body_txt = ""
         while True:
+            await self._check_page_errors(page, account_id)
             try:
                 body_txt = await page.locator("body").inner_text(timeout=3000) or ""
             except Exception:
@@ -922,10 +927,9 @@ class HeadlessMuseClient:
                 return
             if elapsed >= cap_s:
                 receipt["thread_wait_s"] = round(elapsed, 2)
-                raise SessionInvalidException(
-                    f"THREAD_NOT_LOADED after {elapsed:.1f}s (body_chars={len(body_txt.strip())}) "
-                    f"on account {account_id}"
-                )
+                receipt["thread_wait_timeout"] = True
+                receipt["thread_body_chars"] = len(body_txt.strip())
+                return
             await asyncio.sleep(min(THREAD_LOAD_POLL_S, max(0.0, cap_s - elapsed)))
 
     @staticmethod
@@ -1608,7 +1612,7 @@ class HeadlessMuseClient:
             await page.goto(url, timeout=45000, wait_until="domcontentloaded")
             await asyncio.sleep(2.0)
             await self._check_page_errors(page, account_id)
-            if not await self._is_chat_ready(page):
+            if not await self._is_chat_ready(page, allow_onboarding_pending=True):
                 raise NeedsLoginException(
                     f"NEEDS_LOGIN: session of {account_id} expired; recovery never logs in")
             if safe_chat_url(page.url, self.muse_url) != url:
@@ -1873,7 +1877,7 @@ class HeadlessMuseClient:
             await page.goto(self.muse_url, timeout=45000, wait_until="domcontentloaded")
             await asyncio.sleep(3.0)
             await self._check_page_errors(page, account_id)
-            if not await self._is_chat_ready(page):
+            if not await self._is_chat_ready(page, allow_onboarding_pending=True):
                 raise NeedsLoginException(
                     f"NEEDS_LOGIN: session of {account_id} expired; discovery never logs in")
             # 1) The main chat: the card of a finished task is already there (older ones render on scrolling up).

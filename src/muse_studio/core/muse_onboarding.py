@@ -3,7 +3,7 @@
 No Playwright import: operates purely on page body text.
 """
 
-from typing import Optional, Tuple
+from typing import List, Optional, Tuple
 
 _QUOTE_TRANS = str.maketrans({
     "\u2019": "'",  # right single quotation mark
@@ -22,7 +22,7 @@ _MARKER_VARIANTS = {
     ONBOARDING_MARKERS[1]: "call_me",
 }
 
-_BATCH_PREFIX = "afp muse batch request"
+_BATCH_PREFIX = "afp "  # every AFP relay header (video, keyframe, ...) starts with "AFP "
 _MAX_ANSWER_LEN = 40
 
 
@@ -31,60 +31,70 @@ def normalize_quotes(text: Optional[str]) -> str:
     return (text or "").translate(_QUOTE_TRANS).lower()
 
 
-def _find_last_marker(norm_text: str) -> Tuple[int, Optional[str]]:
-    """Return `(index, marker)` for the last occurrence of any onboarding marker."""
-    best_idx = -1
-    best_marker: Optional[str] = None
+def _first_marker_positions(norm_text: str) -> List[Tuple[int, str]]:
+    """`(index, marker)` of the FIRST occurrence of each onboarding marker present, in thread order.
+
+    Muse asks each question once; a later occurrence can be the user quoting it, which must not reset an earlier
+    answer (Codex review 4105a973 #5)."""
+    found = []
     for marker in ONBOARDING_MARKERS:
-        idx = norm_text.rfind(marker)
-        if idx > best_idx:
-            best_idx = idx
-            best_marker = marker
-    return best_idx, best_marker
+        idx = norm_text.find(marker)
+        if idx >= 0:
+            found.append((idx, marker))
+    return sorted(found)
 
 
-def onboarding_variant(body_text: Optional[str]) -> Optional[str]:
-    """Return `'name'` or `'call_me'` for the last onboarding marker, or None."""
-    norm = normalize_quotes(body_text)
-    _, marker = _find_last_marker(norm)
-    return _MARKER_VARIANTS.get(marker) if marker is not None else None
-
-
-def onboarding_state(body_text: Optional[str]) -> str:
-    """Classify onboarding state from page body text: `'none'`, `'pending'`, or `'answered'`.
-
-    Finds the last onboarding marker, then inspects user turns after it. Each user
-    turn starts after a line equal to `'you:'` (after stripping whitespace); its first
-    non-empty line is checked. Returns `'answered'` iff some user turn after the last
-    marker has a first line of 1-40 characters that does not start with
-    `'afp muse batch request'`.
-    """
-    norm = normalize_quotes(body_text)
-    idx, marker = _find_last_marker(norm)
-    if marker is None:
-        return "none"
-
-    after = norm[idx + len(marker):]
-    lines = after.splitlines()
-    i = 0
-    n = len(lines)
+def _answered_after(norm_text: str, start: int) -> bool:
+    """True iff a user turn after `start` has a first line of 1-40 chars that is not an AFP relay header."""
+    lines = norm_text[start:].splitlines()
+    i, n = 0, len(lines)
     while i < n:
         if lines[i].strip() == "you:":
             j = i + 1
             while j < n and not lines[j].strip():
                 j += 1
-            if j < n:
-                first_line = lines[j].strip()
-                if first_line == "you:":
-                    i = j
-                    continue
-                if 1 <= len(first_line) <= _MAX_ANSWER_LEN and not first_line.startswith(_BATCH_PREFIX):
-                    return "answered"
-                i = j + 1
+            if j >= n:
+                return False
+            first_line = lines[j].strip()
+            if first_line == "you:":
+                i = j
                 continue
-            break
+            if 1 <= len(first_line) <= _MAX_ANSWER_LEN and not first_line.startswith(_BATCH_PREFIX):
+                return True
+            i = j + 1
+            continue
         i += 1
-    return "pending"
+    return False
+
+
+def _first_unanswered(norm_text: str) -> Optional[str]:
+    for idx, marker in _first_marker_positions(norm_text):
+        if not _answered_after(norm_text, idx + len(marker)):
+            return marker
+    return None
+
+
+def onboarding_variant(body_text: Optional[str]) -> Optional[str]:
+    """`'name'` or `'call_me'` for the earliest unanswered onboarding question; else the last one asked; else None."""
+    norm = normalize_quotes(body_text)
+    marker = _first_unanswered(norm)
+    if marker is None:
+        found = _first_marker_positions(norm)
+        marker = found[-1][1] if found else None
+    return _MARKER_VARIANTS.get(marker) if marker is not None else None
+
+
+def onboarding_state(body_text: Optional[str]) -> str:
+    """`'none'` (no onboarding question), `'pending'` (some question has no answer) or `'answered'`.
+
+    A question counts as answered when a user turn after its first occurrence (a line `you:`, then the message) has a
+    first line of 1-40 chars that does not start with `'afp '` (every AFP relay header, video or keyframe, does:
+    Codex review 4105a973 #1). Relay messages sent while the question was open do not answer it (ship1 D33).
+    """
+    norm = normalize_quotes(body_text)
+    if not _first_marker_positions(norm):
+        return "none"
+    return "pending" if _first_unanswered(norm) is not None else "answered"
 
 
 def thread_loaded(body_text: Optional[str], min_chars: int = 200) -> bool:

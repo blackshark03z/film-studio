@@ -590,7 +590,7 @@ def _scan_client(monkeypatch, page, *, block_when=None, ready=True):
         if block_when and block_when(pg):
             raise BlockedException("captcha")
 
-    async def is_ready(pg):
+    async def is_ready(pg, **_k):
         return ready
 
     async def find_card(pg, name, exact=False):
@@ -1080,7 +1080,7 @@ def test_receipt_chat_recovery_honours_the_halt_and_pins_the_card(tmp_path, monk
     async def none(*_a, **_k):
         return None
 
-    async def ready(_pg):
+    async def ready(_pg, **_k):
         return True
 
     async def find(pg, name, exact=False):
