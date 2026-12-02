@@ -92,7 +92,9 @@ NO_RESULT_ABANDONED = "NO_RESULT_ABANDONED"
 # WP ship2-readiness W1: a batch proven NOT delivered (the handoff zip never reached Muse, nothing was rendered) closes
 # as NOT_SENT: child NOT_SENT, ledger attempt RESOLVED/NOT_SENT (fenced), broker child settled at 0. Evidence "a" = a VM
 # receipt that says the handoff input is missing; evidence "b" (the explicit command only) = the dispatch receipt says
-# no attachment card on the user turn AND no result card was ever found. Anything else stays held.
+# no attachment card on the user turn AND no result card was ever found; evidence "d" (the explicit command only) = a
+# fresh stale check shows the relay message absent from the account's thread, the receipt shows no attachment card
+# (false or missing) AND no result card was ever found. Anything else stays held.
 NOT_DELIVERED = "NOT_DELIVERED_PROVEN"          # child reason
 NOT_DELIVERED_MARK = "not_delivered"            # child evidence key; ``_post_commit`` picks the broker audit by it
 NOT_DELIVERED_REOPEN = "NOT_DELIVERED"          # ``_write_decisions`` token
@@ -1658,50 +1660,146 @@ def _missing_input_proof(request: dict[str, Any], ev: "Evidence",
     return out, ""
 
 
-def _no_attachment_proof(job_dir: Path, request: dict[str, Any], lane: Any, ev: "Evidence",
-                         now: float | None) -> tuple[dict[str, str], str]:
-    """Evidence (b): the dispatch receipt says ``user_attachment_card: false`` (literally; an absent key proves nothing)
-    and no result card was ever found: no receipt, clip, result zip, late result or ``producer.download`` timing row.
-    The send must also be at least :data:`NO_RESULT_MIN_AGE_S` old, so a render still running is never closed."""
-    handoff = f"{request['batch_id']}_handoff.zip"
+def _own_dispatch_receipt(request: dict[str, Any], ev: "Evidence") -> tuple[dict[str, Any] | None, str]:
     path = ev.batch_dir / _DISPATCH_RECEIPT_NAME
     receipt, problem = _parse_receipt(path) if path.is_file() and not path.is_symlink() else (None, "missing")
     if receipt is None:
-        return {}, f"dispatch receipt {problem}"
-    if receipt.get("handoff_zip") != handoff:
-        return {}, "the dispatch receipt is of another handoff"
-    if receipt.get("user_attachment_card") is not False:
-        return {}, "the dispatch receipt does not say user_attachment_card false"
+        return None, f"dispatch receipt {problem}"
+    if receipt.get("handoff_zip") != f"{request['batch_id']}_handoff.zip":
+        return None, "the dispatch receipt is of another handoff"
+    return receipt, ""
+
+
+def _nothing_came_back(job_dir: Path, lane: Any, ev: "Evidence", now: float | None) -> tuple[str, float]:
+    """``(why not, latest send epoch)``: no result card was ever found (no receipt, clip, result zip, late result or
+    ``producer.download`` timing row) and the send is at least :data:`NO_RESULT_MIN_AGE_S` old, so a render still
+    running is never closed."""
     if ev.clips or ev.slot_receipts or ev.batch_receipts or ev.result_zips or ev.unknown or ev.problems \
             or ev.failed_names or ev.failed_problem:
-        return {}, "something came back for this batch"
+        return "something came back for this batch", 0.0
     media = _media_problem(ev.batch_dir, [])
     if media:
-        return {}, media
+        return media, 0.0
     if not isinstance(lane, dict):
-        return {}, "no lane result"
+        return "no lane result", 0.0
     if lane.get("late_result") is not None:
-        return {}, "the lane result carries a late_result record"
+        return "the lane result carries a late_result record", 0.0
     try:
         rows = [json.loads(line) for line in (job_dir / "timings.jsonl").read_text(encoding="utf-8").splitlines()
                 if line.strip()]
     except (OSError, ValueError) as exc:
-        return {}, f"timings.jsonl cannot be read ({type(exc).__name__})"
+        return f"timings.jsonl cannot be read ({type(exc).__name__})", 0.0
     if any(isinstance(r, dict) and r.get("stage") == "producer.download" for r in rows):
-        return {}, "a result card was found (a producer.download row)"
+        return "a result card was found (a producer.download row)", 0.0
     epochs = _send_epochs(job_dir, ev.batch_dir, lane)
     if not epochs:
-        return {}, "the send time is unknown"
-    age = (time.time() if now is None else now) - max(ts for ts, _ in epochs)
+        return "the send time is unknown", 0.0
+    sent = max(ts for ts, _ in epochs)
+    age = (time.time() if now is None else now) - sent
     if age < NO_RESULT_MIN_AGE_S:
-        return {}, f"the send is {int(age)} s old; a result may still come (needs {int(NO_RESULT_MIN_AGE_S)} s)"
+        return f"the send is {int(age)} s old; a result may still come (needs {int(NO_RESULT_MIN_AGE_S)} s)", 0.0
+    return "", sent
+
+
+def _no_attachment_proof(job_dir: Path, request: dict[str, Any], lane: Any, ev: "Evidence",
+                         now: float | None) -> tuple[dict[str, str], str]:
+    """Evidence (b): the dispatch receipt says ``user_attachment_card: false`` (literally; an absent key proves nothing)
+    and nothing ever came back (:func:`_nothing_came_back`)."""
+    receipt, why = _own_dispatch_receipt(request, ev)
+    if receipt is None:
+        return {}, why
+    if receipt.get("user_attachment_card") is not False:
+        return {}, "the dispatch receipt does not say user_attachment_card false"
+    why, _sent = _nothing_came_back(job_dir, lane, ev, now)
+    if why:
+        return {}, why
     return {s["slot_id"]: "dispatch user_attachment_card=false, no result card" for s in request["slots"]}, ""
+
+
+def _absent_request_problem(rec: Any, batch_id: str, zip_name: str, account: str, chat_url: str, sent: float,
+                            now: float) -> str:
+    """Why a ``stale_check.json`` does not show that the relay message of ``batch_id`` is absent from the account's
+    thread (``""`` = it does). The main chat (and the send's own chat URL, when recorded) loaded and was read to its top
+    without a mention; the Activity list had loaded and was read whole, in this machine's time zone; every task opened
+    for this send belongs to other batches."""
+    if not isinstance(rec, dict) or rec.get("schema") != 1 or rec.get("status") != "STALE_CHECKED":
+        return f"no usable {STALE_RECORD_NAME}"
+    if (rec.get("batch_id"), rec.get("result_zip"), rec.get("batch_ids_searched")) != (batch_id, zip_name, [batch_id]):
+        return f"{STALE_RECORD_NAME} is for another batch"
+    if not account or rec.get("account_id") != account:
+        return f"{STALE_RECORD_NAME} is for another account than the send"
+    checked = _positive_epoch(rec.get("checked_epoch"))
+    if checked is None or checked > now + 300 or now - checked > STALE_RECORD_MAX_AGE_S:
+        return f"{STALE_RECORD_NAME} is missing its check time or older than 2 h"
+    if checked - sent < NO_RESULT_MIN_AGE_S:
+        return f"{STALE_RECORD_NAME} was taken too soon after the send"
+    thread = rec.get("thread")
+    if not isinstance(thread, dict) or thread.get("loaded") is not True or thread.get("top_reached") is not True \
+            or thread.get("request_seen") is not False:
+        return "the thread was not read to its top without the request (thread)"
+    if chat_url and thread.get("receipt_chat_scanned") is not True:
+        return "the chat the send recorded was not read (thread.receipt_chat_scanned)"
+    page, host = rec.get("page_utc_offset_min"), rec.get("host_utc_offset_min")
+    if type(page) is not int or type(host) is not int or page != host:
+        return "the page and this machine do not show the same time zone, so the task times prove nothing"
+    if not rec.get("send_epochs"):
+        return "the check did not know the send time (send_epochs)"
+    scan = rec.get("scan")
+    if not isinstance(scan, dict) or scan.get("loaded") is not True or scan.get("list_end") is not True \
+            or type(scan.get("items")) is not int or scan.get("items") < 1 \
+            or any(type(scan.get(k)) is not int or scan.get(k) != 0
+                   for k in ("read_errors", "collapsed_remaining", "unparsed", "named_items")):
+        return "the Activity list was not loaded and read whole, or names the batch (scan)"
+    flags = rec.get("inconclusive")
+    if not isinstance(flags, dict) or any(flags.get(k) is not False for k in
+                                          ("ambiguous", "unread", "unopened_named", "named_unresolved", "unfinished",
+                                           "not_loaded")):
+        return "the Activity scan was inconclusive"
+    matched = rec.get("matched")
+    if not isinstance(matched, list) or rec.get("candidates_total") != len(matched) or rec.get("scanned") != len(matched) \
+            or not all(isinstance(m, dict) and m.get("opened") is True and m.get("names_batch") is False
+                       and m.get("other_batches") for m in matched):
+        return "an Activity task since the send is not shown to belong to another batch (matched)"
+    if rec.get("muse_failure") is not None:
+        return "the record holds a muse_failure: the request reached Muse"
+    return ""
+
+
+def _absent_request_proof(job_dir: Path, request: dict[str, Any], lane: Any, ev: "Evidence",
+                          now: float | None) -> tuple[dict[str, str], str]:
+    """Evidence (d): the relay message is absent from the account's thread (Muse ``recover-result --stale-check``),
+    together with a dispatch receipt whose ``user_attachment_card`` is false or missing and nothing ever came back."""
+    receipt, why = _own_dispatch_receipt(request, ev)
+    if receipt is None:
+        return {}, why
+    if receipt.get("user_attachment_card", False) is not False:
+        return {}, "the dispatch receipt shows an attachment card in the request"
+    why, sent = _nothing_came_back(job_dir, lane, ev, now)
+    if why:
+        return {}, why
+    path = job_dir / STALE_RECORD_NAME
+    try:
+        rec = json.loads(path.read_text(encoding="utf-8")) if path.is_file() and not path.is_symlink() else None
+    except (OSError, ValueError):
+        rec = None
+    account = str(receipt.get("account_id") or "")
+    if account != str(lane.get("account_id") or account):
+        return {}, "the dispatch receipt is for another account than the lane result"
+    batch_id = str(request["batch_id"])
+    zip_name = f"{batch_id}_kf_result.zip" if str(request.get("kind") or "video") == "stills" \
+        else f"{batch_id}_result.zip"
+    why = _absent_request_problem(rec, batch_id, zip_name, account, str(receipt.get("chat_url") or ""), sent,
+                                  time.time() if now is None else now)
+    if why:
+        return {}, why
+    return {s["slot_id"]: "relay message absent from the thread, no attachment card, no result card"
+            for s in request["slots"]}, ""
 
 
 def _not_delivered_proof(job_dir: Path, request: dict[str, Any], lane: Any, ev: "Evidence",
                          read: Callable[[Path], Path], *, allow_no_card: bool,
                          now: float | None) -> tuple[dict[str, tuple[str, str]], str]:
-    """``({slot_id: (kind "a"|"b", why)}, "")`` when the WHOLE batch is proven not delivered, else ``({}, problem)``.
+    """``({slot_id: (kind "a"|"b"|"d", why)}, "")`` when the WHOLE batch is proven not delivered, else ``({}, problem)``.
     A simulated run proves nothing, and a lane child that is a RESULT refuses the batch (never resent)."""
     sim = _simulation_evidence(lane, [ev.batch_dir / "render_fingerprints.json", job_dir / "render_fingerprints.json"])
     if sim:
@@ -1718,7 +1816,10 @@ def _not_delivered_proof(job_dir: Path, request: dict[str, Any], lane: Any, ev: 
     found, why_b = _no_attachment_proof(job_dir, request, lane, ev, now)
     if found:
         return {sid: ("b", why) for sid, why in found.items()}, ""
-    return {}, f"(a) {why_a}; (b) {why_b}"
+    found, why_d = _absent_request_proof(job_dir, request, lane, ev, now)
+    if found:
+        return {sid: ("d", why) for sid, why in found.items()}, ""
+    return {}, f"(a) {why_a}; (b) {why_b}; (d) {why_d}"
 
 
 def _decide_not_delivered(slot: dict[str, Any], ctx: "Context", proof: tuple[str, str]) -> "Decision":
@@ -2063,6 +2164,8 @@ def _stale_scan_problem(rec: dict[str, Any], batch_id: str, first_send: float) -
         return "the scan could not parse some items (unparsed)", ""
     if count("named_items") != 0:
         return "the list shows an item naming this batch that was not resolved (named_items)", ""
+    if scan.get("loaded") is not True:
+        return "the Activity list had not loaded when it was read (loaded)", ""
     oldest = _positive_epoch(scan.get("oldest_epoch"))
     if oldest is None or oldest > first_send - STALE_COVERAGE_MARGIN_S:
         return ("the oldest item the scan read (oldest_epoch) is not at least 1 h before the first send: "

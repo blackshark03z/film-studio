@@ -50,7 +50,7 @@ def _audit(w, action=ACTION):
 
 
 def _scan(sent, **over):
-    scan = {"items": 26, "list_end": True, "rounds": 7, "collapsed_remaining": 0, "unparsed": 0,
+    scan = {"items": 26, "loaded": True, "list_end": True, "rounds": 7, "collapsed_remaining": 0, "unparsed": 0,
             "oldest_epoch": sent - 5 * 86400, "oldest_group": "Nov 20", "newest_epoch": sent - 4000,
             "named_items": 0, "read_errors": 0}
     scan.update(over)

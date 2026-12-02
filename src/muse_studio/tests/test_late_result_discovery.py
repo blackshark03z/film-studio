@@ -27,6 +27,10 @@ CLEAR_FLAGS = {"ambiguous": False, "unread": False, "unopened_named": False, "na
                "unfinished": False}
 
 
+# the first read after the listing settled (the Activity load wait): the one that finds an item again before its click
+REOPEN_READ = H.ACTIVITY_SETTLE_READS + 1
+
+
 class DiscoverClient(FakeClient):
     def __init__(self, *, found=CHAT, exc=None, candidates=3, scanned=3, failure=None, inconclusive=None,
                  result="zip"):
@@ -736,17 +740,17 @@ def test_a_lapsed_session_is_needs_login_never_a_login(tmp_path, monkeypatch):
 
 def test_an_item_whose_status_line_moved_on_is_still_opened(tmp_path, monkeypatch):
     def tick(pg):
-        if pg.enumerations == 2:          # between the listing and the open, the running task's status changes
+        if pg.enumerations == REOPEN_READ:          # between the listing and the open, the running task's status changes
             pg.set_line("18:03", "Render receipt not found in user files", "Stopped: receipt not found in user files")
     page = FakePage("muse_activity_panel.html", {("Today", "18:03"): "muse_task_dialog_error.html"}, on_items=tick)
     c = _scan_client(monkeypatch, page)
     out = _discover(c, tmp_path / "9428125c72e4_result.zip", slot_count=6, submitted_epoch=SUB_9428)
-    assert page.enumerations >= 2 and page.clicks == [("Today", "18:03")] and out["muse_failure"], out
+    assert page.enumerations >= REOPEN_READ and page.clicks == [("Today", "18:03")] and out["muse_failure"], out
 
 
 def test_two_items_with_the_same_identity_and_no_exact_match_are_never_clicked(tmp_path, monkeypatch):
     def tick(pg):
-        if pg.enumerations == 2:          # 17:01 is now ambiguous: two tasks, neither shows the listed status
+        if pg.enumerations == REOPEN_READ:          # 17:01 is now ambiguous: two tasks, neither shows the listed status
             pg.set_line("17:01", "Generated 3 keyframes and prepared zip delivery", "Working")
             pg.set_line("17:08", "17:08", "17:01")
     page = FakePage("muse_activity_panel_kf.html", on_items=tick)
@@ -759,7 +763,7 @@ def test_a_halt_published_while_the_list_is_read_again_stops_the_click(tmp_path,
     state = {"halted": False}
 
     def tick(pg):
-        if pg.enumerations == 2:
+        if pg.enumerations == REOPEN_READ:
             state["halted"] = True
 
     def halted(*_a, **_k):
@@ -795,7 +799,7 @@ def test_a_twin_task_with_the_same_title_and_time_blocks_the_failure_verdict(tmp
 
 def test_a_twin_that_appears_when_the_item_is_found_again_blocks_the_failure_verdict(tmp_path, monkeypatch):
     def tick(pg):
-        if pg.enumerations == 2:          # listed alone; a running twin shows up before the click
+        if pg.enumerations == REOPEN_READ:          # listed alone; a running twin shows up before the click
             node = pg.item_node("18:03")
             twin = _clone(node, node.parent)
             node.parent.kids.insert(node.parent.kids.index(node) + 1, twin)

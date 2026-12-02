@@ -305,6 +305,86 @@ def test_evidence_b_refuses(tmp_path, case):
     assert _frozen(w) == before
 
 
+# ---- evidence (d) -------------------------------------------------------------------------------------------------
+def _absent_world(tmp_path, *, card=None, flag=False, chat_url="", **over):
+    """A sent batch plus a fresh ``stale_check.json`` showing the relay message absent from the account's thread."""
+    w = _sent(tmp_path, flag=flag, card=card)
+    batch_id, account = w.request["batch_id"], w.request["account_id"]
+    path = w.batch_dir() / "dispatch_receipt.json"
+    receipt = json.loads(path.read_text(encoding="utf-8"))
+    receipt.update(account_id=account, chat_url=chat_url)
+    path.write_text(json.dumps(receipt), encoding="utf-8")
+    rec = {"schema": 1, "status": "STALE_CHECKED", "batch_id": batch_id, "account_id": account,
+           "result_zip": f"{batch_id}_result.zip", "batch_ids_searched": [batch_id], "checked_epoch": LATER - 60,
+           "send_epochs": [SENT_EPOCH], "page_utc_offset_min": 420, "host_utc_offset_min": 420,
+           "thread": {"loaded": True, "top_reached": True, "request_seen": False, "receipt_chat_scanned": False},
+           "scan": {"items": 3, "loaded": True, "list_end": True, "read_errors": 0, "collapsed_remaining": 0,
+                    "unparsed": 0, "named_items": 0},
+           "inconclusive": {k: False for k in ("ambiguous", "unread", "unopened_named", "named_unresolved",
+                                               "unfinished", "not_loaded")},
+           "scanned": 1, "candidates_total": 1, "muse_failure": None,
+           "matched": [{"opened": True, "names_batch": False, "other_batches": ["aaaaaaaaaaaa"]}]}
+    for key, value in over.items():
+        if isinstance(value, dict) and isinstance(rec.get(key), dict):
+            rec[key] = {**rec[key], **value}
+        else:
+            rec[key] = value
+    (w.job_dir / "stale_check.json").write_text(json.dumps(rec), encoding="utf-8")
+    return w
+
+
+@pytest.mark.parametrize("card, flag", [(None, False), (False, False), (None, True)])
+def test_a_request_absent_from_the_thread_closes_only_by_the_command(tmp_path, card, flag):
+    w = _absent_world(tmp_path, card=card, flag=flag)
+    if card is False:       # (b) already proves this one; (d) is what a receipt without the key needs
+        (w.job_dir / "stale_check.json").unlink()
+    first = intake(w, now=LATER)
+    assert first["state"] == "AMBIGUOUS", first
+    out = intake(w, reconcile_not_delivered=True, now=LATER)
+    assert out["ok"], out
+    kind = "b" if card is False else "d"
+    assert all(v.startswith(kind + ": ") for v in out["evidence"].values()), out
+    _assert_closed(w, kind)
+
+
+def test_the_recorded_chat_must_have_been_read(tmp_path):
+    w = _absent_world(tmp_path, chat_url="https://muse.example/c/abc", thread={"receipt_chat_scanned": True})
+    intake(w)
+    assert intake(w, reconcile_not_delivered=True, now=LATER)["ok"]
+
+
+@pytest.mark.parametrize("over", [
+    {"card": True},
+    {"thread": None},
+    {"thread": {"loaded": False}},
+    {"thread": {"top_reached": False}},
+    {"thread": {"request_seen": True}},
+    {"chat_url": "https://muse.example/c/abc"},
+    {"scan": {"loaded": False}},
+    {"scan": {"items": 0}},
+    {"scan": {"list_end": False}},
+    {"scan": {"named_items": 1}},
+    {"inconclusive": {"not_loaded": True}},
+    {"matched": [{"opened": True, "names_batch": False, "other_batches": []}]},
+    {"matched": [{"opened": True, "names_batch": True, "other_batches": ["aaaaaaaaaaaa"]}]},
+    {"candidates_total": 2},
+    {"muse_failure": {"reason": "task_error", "items": 1}},
+    {"page_utc_offset_min": 0},
+    {"send_epochs": []},
+    {"account_id": "another"},
+    {"batch_id": "another"},
+    {"checked_epoch": SENT_EPOCH + 600},
+    {"checked_epoch": LATER - 3 * 3600},
+])
+def test_evidence_d_refuses(tmp_path, over):
+    w = _absent_world(tmp_path, **over)
+    intake(w)
+    before = _frozen(w)
+    out = intake(w, reconcile_not_delivered=True, now=LATER)
+    assert out["code"] == "RECONCILE_NOT_APPLICABLE", out
+    assert _frozen(w) == before
+
+
 def test_the_flag_is_exclusive_and_needs_a_held_job(tmp_path):
     w = _sent(tmp_path, flag=False)
     _shape_input_file_not_found(w)

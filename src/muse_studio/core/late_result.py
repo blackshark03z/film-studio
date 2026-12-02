@@ -243,6 +243,7 @@ async def _recover_locked(job_dir: Path, client: Any, *, release_lock: Callable[
         if got is None:
             extra = {"candidates": discovery.get("candidates"), "scanned": discovery.get("scanned"),
                      "activity_items": discovery.get("activity_items"),
+                     "load_reason": (discovery.get("scan") or {}).get("load_reason") or "",
                      "matched": discovery.get("matched") or []} if discovery else {}
             failure = discovery.get("muse_failure") if discovery else None
             if failure:
@@ -427,7 +428,7 @@ async def _stale_check_locked(job_dir: Path, client: Any, *, wait_seconds: float
         if got is None:
             discovery = await client.discover_result_zip(
                 account_id, result_zip, max_chats=max_chats, batch_id=batch_id, kind=kind, slot_count=len(slots),
-                submitted_epoch=min(sends) if sends else None)
+                submitted_epoch=min(sends) if sends else None, thread_check=True, thread_chat_url=chat_url)
             got = discovery.get("path")
     except BlockedException as exc:
         _clear_stale_record(job_dir)
@@ -462,6 +463,7 @@ async def _stale_check_locked(job_dir: Path, client: Any, *, wait_seconds: float
         "host_utc_offset_min": discovery.get("host_utc_offset_min"),
         "activity_items": discovery.get("activity_items"), "matched": _compact_matched(discovery.get("matched")),
         "muse_failure": discovery.get("muse_failure") or None,
+        "thread": dict(discovery["thread"]) if isinstance(discovery.get("thread"), dict) else None,
     }
     try:
         path = job_dir / STALE_RECORD_NAME
