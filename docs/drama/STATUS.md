@@ -21,10 +21,10 @@ Full previous STATUS (flag notes, merged WPs, old account list): archive entry 2
 1. Ship run 1 -> master. `ship-run` local_6c463cfa (Sonnet high) resumes `ship1e` video on the 10 new accounts, then
    take review, assemble, master. Stills done (45/65 KF PASS + 14 agent-approved, S028-S033 blocked).
 2. Coordinator creative review of the ship1e master, then the Owner reviews it (criterion 2).
-3. Fix WP `ship2-readiness` for D16-D21 (ledger `D:/film-work/ship1/defects.md`): probe new accounts at onboarding;
+3. Fix WP `ship2-readiness` for D16-D23 (ledger `D:/film-work/ship1/defects.md`): probe new accounts at onboarding;
    `_stale_probe` treats a never-probed account as stale; Muse server-action id discovery for the new bundle; a resume
    after STOP_OUTAGE re-arms the breaker (or `autopilot reset-breaker`); broker refusals not counted as dead waves;
-   provider-outage sends not counted as attempts.
+   provider-outage sends not counted as attempts; runtime/env faults stop the run once, never flag items (D23).
 4. Ship run 2 for criterion 1: fresh project, runtime rebuilt from main (needs cbdaf9b0 + step 3; -51 at 244816f0
    lacks both), `lane_stability_v1` ON, `preprod_patch_per_beat_v1` ON per project, `lane bootstrap`, no hand edits.
 5. After ship: the parked list below.
@@ -47,12 +47,13 @@ Creative/business calls are the agent's since 2026-12-02 (OWNER_POLICY item 6). 
   accounts -> broker probe): weekly 100 %, bonus 1B tokens. ACTIVE in the lease pool (muse, video 6, probed 6 h).
   IDs in `projects/farmer25_ship1/_review/lane/spec_ship1s.json`. Old 23 deleted; backups
   `muse-data/accounts.json.bak_purge_20261202`, `~/.afp/lease_pool.backup_purge_20261202.sqlite3` (never commit).
-- Quota reader fixed cbdaf9b0 (Settings dialog renders Usage late: wait for "% used"); copied into runtime -50.
+- Quota reader fixed cbdaf9b0 (Settings dialog renders Usage late: wait for "% used"); shipped in runtime -52 (D22).
   The server-action fast path still finds no action id (falls back to the dialog).
 
 ## Hand edits on ship1e (criterion 1 defects)
 - D18 max_attempts_per_shot 4 -> 6 (ship-run). D19 coordinator re-probe of the new accounts. D20 breaker reset in
   `autopilot_state.json` (backup `autopilot_state.pre_breaker_reset_20261202.json`). D21 broker refusals counted dead.
+  D22 runtime switched -50 -> -52 mid-run (hand-patched -50 broke its manifest). D23 63 items requeued by hand.
 
 ## Flags (all OFF on main by default)
 - Ship run 2 turns ON per project: `lane_stability_v1`, `preprod_patch_per_beat_v1`. `AFP_PACING_REPROBE_V1` is
@@ -68,7 +69,8 @@ Creative/business calls are the agent's since 2026-12-02 (OWNER_POLICY item 6). 
 - Auto-resume: scheduled task `filmstudio-resume-after-limit` (every 30 min) resumes sessions stopped on a limit.
 
 ## Runtime and disk
-- `studio-rt-20261201-50` (ship1, f46d7e66 + account_manager from cbdaf9b0); `studio-rt-20261202-51` (244816f0).
+- `studio-rt-20261202-52` = ship1e runtime from 2026-12-02 (f46d7e66 + cherry-pick cbdaf9b0, commit a3614493, not on
+  main). `-50` (f46d7e66) retired after the switch; `-51` (244816f0). Ship run 2 builds a new tag from main.
 - Disk 2026-12-02: D: 19 GB, C: 17 GB free. Keep D: >= 5.4 GB.
 - Known: `test_gate_sync::test_deliver_syncs_film_json_gates_and_reuses_archive` hangs on main; test_assemble_fast
   golden needs PYTHONPATH=src; C: < 5 GB -> LOW_DISK if TEMP is on C:.
