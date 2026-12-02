@@ -36,7 +36,7 @@ Creative/business calls are the agent's since 2026-12-02 (OWNER_POLICY item 6). 
 3. Optional: delete old Muse profiles `muse-data/profiles_purged_20261202/` (2 GB on C:).
 
 ## Decisions 2026-12-02 (`docs/production/BUSINESS_DECISIONS_20261202.md`)
-- N2 "Witness Mark" approved as the CS->FS route pilot; fix B029 camera note first; delivery + A5/A6 after ship;
+- N2 "Witness Mark" approved as the CS->FS route pilot; B029 note fixed (main rev 3 READY 49/70, CS 73ae3b9); delivery + A5/A6 after ship;
   cast for the channel at A5.
 - SRT-route films (farmer) = internal benchmarks only, not published (YouTube inauthentic-content policy).
 - s4 bible FACT_ANDRE_PROMISE fixed to the source (Deborah is Andre's mother); s4 derived files not regenerated.
@@ -61,8 +61,8 @@ Creative/business calls are the agent's since 2026-12-02 (OWNER_POLICY item 6). 
 - First real use in ship1e: SO1 `inrun_handoff_v1`, `still_face_precheck_v1`.
 
 ## Sessions
-- Working: `ship-run` (plan step 1); `cs-n2-story` (N2 B029 note fix + approval record).
-- Done, idle, archivable: `lane-stability`, `r5-patch`,
+- Working: `ship-run` (plan step 1; run u on -52, sends 165, no master yet).
+- Done, idle, archivable: `cs-n2-story`, `lane-stability`, `r5-patch`,
   `s2-fixes`, `probes-p3p2`, `r3-min`, `cs-handoff-review`.
 - agy: code worker (gemini-4-neon-high) in its own worktree, or read-only consultant (neon-xhigh); OWNER_POLICY
   item 5. Not assigned.
