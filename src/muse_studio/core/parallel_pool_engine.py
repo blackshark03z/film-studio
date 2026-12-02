@@ -2035,7 +2035,7 @@ class ParallelPoolEngine:
             if kind == "stills":   # V6: store 1280x720 (a no-op for a smaller image; lp.KEYFRAME_DOWNSCALE_ENABLED)
                 await asyncio.to_thread(stage_timings.wrap_substep("downscale", lp.downscale_keyframes), out_dir)
             children, problems = stage_timings.wrap_substep("verify", lp.classify_children)(
-                slots, out_dir, batch_id, kind=kind)
+                slots, out_dir, batch_id, kind=kind, content_identity=lp.lane_stability_on(film))
             # Design change / shot removal while outstanding (contract s5): no release, no RESULT claim. The mark goes
             # on the job-dir entry (durable via settle's flush, under the batch lock the caller holds) and the child.
             for sid, mark in lp.design_marks(entries, film).items():

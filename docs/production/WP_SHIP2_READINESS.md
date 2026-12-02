@@ -73,13 +73,13 @@ no-candidate message names chain-blocked shots and their held predecessor.
 
 ## Handoff (executor session, 2026-12-03)
 
-Branch `claude/wp-ship2-readiness-4adc14` (main 48fd483e merged in). Not merged, not pushed, no runtime built, no real
+Branch `claude/wp-ship2-readiness-4adc14` (main 810e8e01 merged in). Not merged, not pushed, no runtime built, no real
 send, no browser, nothing edited under `films/`, `projects/` or `D:/film-work/_rt/`.
 
 ### Commits
 - 8663c4cf W1, 2978b2ef W2, 585be260 W3, 3c7cb68b W4, 540b4273 W5, 41d35eff W6, 6c697090 W7,
-  51d3f1a0 W1 follow-up (Activity load wait, evidence (d)), 13210a07 Codex round 1 fixes, then the round 2 fixes
-  (last commit of the branch).
+  51d3f1a0 W1 follow-up (Activity load wait, evidence (d)), 13210a07 Codex round 1 fixes, b6fc67a0 round 2 fixes,
+  then the merge of main and W8 (last commit of the branch).
 
 ### Decisions (choice: why)
 - W1 evidence (a) includes a `missing_handoff` code; the coded forms require the batch's own handoff zip to be named; a
@@ -117,6 +117,28 @@ send, no browser, nothing edited under `films/`, `projects/` or `D:/film-work/_r
   history is never read as "absent". An account whose first relay was the lost one stays held.
 - W4: a chat that never loaded gives onboarding `unknown`, which `lane accounts onboard` never makes ACTIVE.
 
+### W8: receipt identity by content hashes (coordinator add-on, ship1 D51)
+- Behind `lane_stability_v1`, video only. The producer (`classify_children`: the live run and `reclassify`) and AFP
+  intake (`decide_child`) each prove it from the files. Evidence key: `identity_from="content_hashes"`.
+- All of: no `request_id` in the slot receipt or its batch item; exactly one batch receipt and it names this batch; the
+  slot receipt names this batch; both name the shot and a success status; `input.handoff_sha256` is the sha of
+  `<batch>_handoff.zip`; both carry `prompt_sha256` and `first_frame_sha256` equal to what that zip holds for this
+  request id (recomputed from its prompt and first-frame bytes); the clip is `<slot_id>.mp4` and its sha is the batch
+  item's (any sha the slot receipt states agrees); no failed entry for the slot.
+- Expected hashes come from the dispatched zip: the request id ties its folder to the AFP request, the batch receipt
+  binds the zip by sha. A present, different `request_id` stays a mismatch. Stills are not covered (stay held), and a
+  slot receipt without `batch_id` is not combined with the D18 voucher.
+- Replay on a scratch copy of the real job f142d75e2d0a: flag off = 6 AMBIGUOUS / RECEIPT_CONFLICT (as recorded);
+  flag on = 6 RESULT, `reclassify_job` = COMPLETED with the 6 ledger entries RESOLVED / RESULT_RECEIVED; the intake
+  identity check proves 6/6 (before: RECEIPT_IDENTITY_MISMATCH:request_id). NOT replayed: the intake decision against
+  the real jobs DB, broker and film ledger (covered by fixtures only).
+- No Codex review for W8 (the 2-round cap was used on W1-W7).
+- To release f142d75e2d0a (not done: no runtime build, no edits under `projects/`): a runtime holding this branch AND
+  `world_rules.lane_stability_v1: true` in `projects/farmer25_ship1/story_bible.json` (not set today; it also switches
+  the other flagged behaviour on, so that is the coordinator's call); then `python -m muse_studio.pool_runner
+  reclassify <job_dir>`; then `lane intake --job <id>` (plain while the AFP job is ADMITTED;
+  `--reconcile-late-result` if it is held AMBIGUOUS / LANE_CUSTODY_AMBIGUOUS).
+
 ### Codex review (astra high, 2 rounds, the cap)
 - Round 1: 6 High, 4 Medium. Fixed 9; the W3 mixed job is left (below).
 - Round 2: 6 High, 2 Medium. Fixed 6 (zip receipts, `reclassified`, unopened named task, `history_seen` regex, a
@@ -142,18 +164,41 @@ send, no browser, nothing edited under `films/`, `projects/` or `D:/film-work/_r
   already-decided siblings; it stays held. With `lane_stability_v1` on, the first intake decides such a batch itself, so
   only a job held by an earlier runtime can have this shape (D36's job is not mixed). Closing it needs a partial
   re-open in the job/broker writers.
+- Seen while doing W8, not changed: `BatchPackager.unpack_batch_result` lists a shot whose status is "success" under
+  `failed_shots` (it accepts only none / ok / OK / COMPLETED), so such a batch records `unpack_verified: false`.
+  Custody does not read that field.
 - Pre-existing on main, not touched: 2 failures in `tests/test_m3_import_boundary.py`
   (`headless_muse_client.py`, `src/muse_studio/tests/test_assemble_prewarm.py` name film_pipeline).
 
 ### Files
 `src/film_pipeline/agentic/{lane_intake,lane_autopilot,lane_runner,lane_accounts,broker}.py`, `src/film_pipeline/cli.py`,
-`src/muse_studio/cli.py`, `src/muse_studio/core/{account_manager,headless_muse_client,late_result}.py`, tests
+`src/muse_studio/cli.py`,
+`src/muse_studio/core/{account_manager,headless_muse_client,late_result,lane_producer,parallel_pool_engine}.py`, tests
 `tests/test_ship2_*.py`, `src/muse_studio/tests/test_ship2_*.py`.
 
-### Test commands (PowerShell: set `$env:PYTHONPATH="src"`)
-TESTS_PLACEHOLDER
+### Test commands (Git Bash, from the repo root; PowerShell does not expand the globs)
+After the merge of main, with W8 applied:
+```bash
+export PYTHONPATH=src
+# A
+python -m pytest -q -p no:cacheprovider tests/test_s1_*.py tests/test_ap1_autopilot_fixes.py \
+  tests/test_wave_scheduler_v1.py tests/test_spec_takes_v1.py tests/test_so*.py tests/test_wp_g5_lane.py \
+  tests/test_gap_g4_take_qc.py tests/test_wp_s_stale_close.py tests/test_gate_rating_and_stale_audit.py \
+  tests/test_late_result_intake.py tests/test_s2_lite_*.py tests/test_m3_import_boundary.py
+# B
+python -m pytest -q -p no:cacheprovider src/muse_studio/tests/test_late_result_*.py \
+  src/muse_studio/tests/test_wp_s_*.py src/muse_studio/tests/test_review_d30_stale.py \
+  src/muse_studio/tests/test_stale_lock_d33.py src/muse_studio/tests/test_stop_all_r15.py \
+  src/muse_studio/tests/test_lane_*.py src/muse_studio/tests/test_muse_onboarding.py \
+  src/muse_studio/tests/test_handoff_size.py src/muse_studio/tests/test_round_a_lane_muse.py \
+  src/muse_studio/tests/test_s1_receipt_drift.py src/muse_studio/tests/test_s5_stills_lane.py \
+  src/muse_studio/tests/test_design_marks_d3.py src/muse_studio/tests/test_i2_session_id.py \
+  src/muse_studio/tests/test_ship2_*.py tests/test_ship2_*.py tests/test_lane_*.py
+```
+- A: 2 failed, 1201 passed, 1 skipped (the 2 are the pre-existing boundary tests)
+- B: 1161 passed
 
 ### Next step (coordinator)
 Review, merge, build the ship run 2 runtime from main with `lane_stability_v1` ON. Before the run: `lane accounts
 onboard --all-new`; close the old held jobs with `lane intake --job <id> --reconcile-not-delivered --dry-run` first;
-`lane autopilot --reset-breaker` only if the breaker is still open.
+`lane autopilot --reset-breaker` only if the breaker is still open. For f142d75e2d0a see W8.

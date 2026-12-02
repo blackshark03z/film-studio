@@ -47,6 +47,7 @@ Not in S2-lite: resuming a pending Muse halt publication (reported, not done).
 from __future__ import annotations
 
 import hashlib
+import io
 import json
 import os
 import re
@@ -781,6 +782,91 @@ def _receipt_problem(rec: dict[str, Any], slot: dict[str, Any], request: dict[st
     if "shot_id" in rec and rec["shot_id"] != slot["shot_id"]:
         return "RECEIPT_IDENTITY_MISMATCH:shot_id"
     return ""
+
+
+IDENTITY_FROM_CONTENT = "content_hashes"
+
+
+def _handoff_expected(data: bytes, slot: dict[str, Any]) -> tuple[str, str] | None:
+    """``(prompt_sha256, first_frame_sha256)`` the dispatched handoff zip holds for this slot's request, recomputed from
+    the zip's own prompt and first-frame bytes. None when the zip does not say exactly that."""
+    try:
+        with zipfile.ZipFile(io.BytesIO(data)) as archive:
+            hits = []
+            for name in archive.namelist():
+                if name.startswith("shots/") and name.endswith("/request.json"):
+                    doc = json.loads(archive.read(name).decode("utf-8"))
+                    if doc.get("request_id") == slot["request_id"]:
+                        hits.append((name[:-len("request.json")], doc))
+            if len(hits) != 1:
+                return None
+            folder, doc = hits[0]
+            if doc.get("slot_id") != slot["slot_id"] or doc.get("shot_id") != slot["shot_id"]:
+                return None
+            frame = doc["first_frame"]
+            prompt = hashlib.sha256(archive.read(folder + "prompt.txt")).hexdigest()
+            image = hashlib.sha256(archive.read(folder + str(frame["path"]))).hexdigest()
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, zipfile.BadZipFile):
+        return None
+    return (prompt, image) if (doc.get("prompt_sha256"), frame.get("sha256")) == (prompt, image) else None
+
+
+def _content_identity(ctx: "Context", slot: dict[str, Any], rec: dict[str, Any],
+                      batch_entries: list[dict[str, Any]], clips: list[Path]
+                      ) -> tuple[dict[str, Any], list[dict[str, Any]]] | None:
+    """W8 (ship1 D51), behind lane_stability_v1: receipts with no ``request_id`` anywhere, attributed by content hashes.
+    Intake proves it again from the staged receipts and clip and the dispatched handoff zip (the same rule as the
+    producer's): the slot receipt and the one batch item name this batch and shot and succeeded; the batch receipt's
+    ``input.handoff_sha256`` is that zip's; both carry the prompt and first frame sha256 the zip holds for this slot's
+    request; the clip's sha256 is the batch item's. Returns the receipt and batch entries with the slot's identity filled
+    in, or None (the normal checks then hold the slot). A ``request_id`` that is present is never overridden."""
+    request, ev, sid = ctx.request, ctx.evidence, slot["slot_id"]
+    batch_id = request["batch_id"]
+    if (rec.get("request_id") is not None or (request.get("kind") or "video") != "video" or sid in ev.mapped
+            or len(clips) != 1 or clips[0].name != f"{sid}.mp4" or len(ev.batch_receipts) != 1
+            or len(batch_entries) > 1 or any(e["__group"] in _FAILED_GROUPS for e in batch_entries)
+            or not lane_stability_on(Path(ctx.job["muse_film"]))):
+        return None
+    job_dir = Path(ctx.job["job_dir_path"])
+    doc, problem = _parse_receipt(ctx.stage_afp / ev.batch_receipts[0].relative_to(job_dir))
+    if doc is None or doc.get("batch_id") != batch_id or not isinstance(doc.get("shots"), list):
+        return None
+    rows = [r for r in doc["shots"] if isinstance(r, dict) and (r.get("slot_id") == sid or (
+        r.get("slot_id") is None and Path(str(r.get("output_file") or "")).stem == sid))]
+    if len(rows) != 1:
+        return None
+    row = rows[0]
+    if rec.get("batch_id") != batch_id or row.get("batch_id") not in (None, batch_id):
+        return None
+    for item in (rec, row):
+        if (item.get("request_id") is not None
+                or item.get("shot_id") != slot["shot_id"] or item.get("slot_id") not in (None, sid)
+                or item.get("status") is None or _status_class(item) != "ok"
+                or (_claimed_name(item) and _claimed_name(item) != clips[0].name)):
+            return None
+    sent = doc.get("input")
+    handoff = ev.batch_dir / f"{batch_id}_handoff.zip"
+    if not isinstance(sent, dict) or (sent.get("handoff_zip") is not None
+                                      and Path(str(sent["handoff_zip"])).name != handoff.name):
+        return None
+    try:
+        if handoff.is_symlink():
+            return None
+        data = handoff.read_bytes()
+    except OSError:
+        return None
+    if sent.get("handoff_sha256") != hashlib.sha256(data).hexdigest():
+        return None
+    expected = _handoff_expected(data, slot)
+    if expected is None or any((i.get("prompt_sha256"), i.get("first_frame_sha256")) != expected for i in (rec, row)):
+        return None
+    have = ctx.stage_shas.get(clips[0].relative_to(job_dir).as_posix())
+    verified = rec.get("verification")
+    claimed = [rec.get("sha256"), verified.get("sha256") if isinstance(verified, dict) else None]
+    if not have or row.get("sha256") != have or any(c not in (None, have) for c in claimed):
+        return None
+    filled = {"request_id": slot["request_id"], "slot_id": sid, "sha256": have}
+    return {**rec, **filled}, [{**row, **filled, "__group": "shots", "__batch_id": batch_id}]
 
 
 def _status_class(rec: dict[str, Any]) -> str:
@@ -2714,6 +2800,10 @@ def decide_child(slot: dict[str, Any], ctx: Context) -> Decision:
                 orec, _ = _parse_receipt(ctx.stage_afp / op.relative_to(jdir))
                 if orec is not None and _claimed_name(orec).lower() == mapped_low:
                     return ambiguous("MAPPED_CLIP_DISAGREE", lane=str(ev.mapped[sid])[:80], files=other_sid[:80])
+    proven = _content_identity(ctx, slot, rec, batch_entries, clips)
+    if proven is not None:
+        rec, batch_entries = proven
+        d.evidence["identity_from"] = IDENTITY_FROM_CONTENT
     problem = _receipt_problem(rec, slot, request, batch_entries)
     if problem:
         return ambiguous(problem)
