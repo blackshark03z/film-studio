@@ -200,3 +200,25 @@ def test_batch_turn_before_late_name_answer_counts_as_answered():
 def test_quoted_question_is_not_an_answer():
     # Codex review r2 #1.
     assert onboarding_state("What's your name?\nYou:\nWhat's your name?\n") == "pending"
+
+
+def test_inline_user_message_labels_count_as_answers():
+    # ship1 D52 (acc_b55c66c4, 2026-12-02): user turns rendered as "User message: X"; both questions answered.
+    body = ("Muse\nAssistant message: Hey! I\u2019m your personal agent.\n"
+            "Assistant message: Before we get started, what\u2019s your name?\n"
+            "User message: AFP MUSE BATCH REQUEST d6c2384ae3de\nRender all 5 shots\n"
+            "Assistant message: I can't run batch d6c2384ae3de yet\n"
+            "User message: Director\n"
+            "Assistant message: What would you like to call me? You can always change this later.\n"
+            "User message: Muse\n\nMuse it is. I like it.\n"
+            "You:\n\nAFP MUSE BATCH REQUEST f8b44bf5645a\n")
+    assert onboarding_state(body) == "answered"
+    pending = body.split("User message: Director")[0]
+    assert onboarding_state(pending) == "pending"
+    assert onboarding_variant(pending) == "name"
+
+
+def test_user_message_label_on_its_own_line():
+    body = "What's your name?\nUser message:\n\nDirector\n"
+    assert onboarding_state(body) == "answered"
+    assert onboarding_state("What's your name?\nUser message: AFP MUSE KEYFRAME BATCH 1\n") == "pending"
