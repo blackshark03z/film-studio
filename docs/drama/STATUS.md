@@ -85,9 +85,8 @@ Creative/business calls are the agent's since 2026-12-02 (OWNER_POLICY item 6). 
 ## Runtime and disk
 - `studio-rt-20261203-56` = ship1e runtime (-55 + Download button poll up to 20 s, main 7a922579, rt 6f4c8c46;
   manifest sha256 b5a0cdd0...). Why: delivered results reported failed after one look at 1.5 s (D49). -55 runs until
-  the next safe stop. -55, -54, -53, -52, -50 retired (on disk); -51 (244816f0).
-- Disk 2026-12-03: D: 6.8 GB free (floor 5.4). Removing retired runtimes -50/-52 (~3.4 GB) needs the Owner's OK
-  (permission denied for the agent).
+  the next safe stop. -55, -54, -53 retired (on disk); -52, -50 removed; -51 (244816f0).
+- Disk 2026-12-03: D: 10 GB free after the Owner removed retired runtimes -50/-52. Floor 5.4 GB.
 - Known: `test_gate_sync::test_deliver_syncs_film_json_gates_and_reuses_archive` hangs on main; test_assemble_fast
   golden needs PYTHONPATH=src; C: < 5 GB -> LOW_DISK if TEMP is on C:.
 
