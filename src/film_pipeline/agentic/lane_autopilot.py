@@ -1767,6 +1767,8 @@ class Ctx:
 
     def pick(self, single: bool = False, both: bool = False) -> Tuple[List[str], List[str]]:
         """(stills, video) ready to send now: not in flight, not held. Round mode: stills first, else video."""
+        if self.handoff_on and self.ls_on:
+            self._recheck_first_frames()
         if self.judge_on:
             self._judge_stills()   # WP SO2: before a FLAGGED still marks the shots that need it
         held = self._held_ids()
@@ -2081,6 +2083,32 @@ class Ctx:
             ok = False
         return ok, sha, ""
 
+    def _recheck_first_frames(self) -> None:
+        """ship2-readiness W7 (D31): a shot flagged HANDOFF_FIRST_FRAME_MISSING goes back to PENDING once its first
+        frame exists and is a promoted still of its needs. Once per frame: the same bytes never clear a second flag."""
+        held, cleared = self._held_ids(), []
+        for sid, it in self.video.items():
+            if it["status"] != "FLAGGED" or not str(it.get("reason") or "").startswith("HANDOFF_FIRST_FRAME_MISSING") \
+                    or it["pending"] or sid in held or it.get("done_no_ev"):
+                continue
+            shot = self._handoff_shot(sid)
+            base = self._handoff_base(shot) if shot else None
+            if base is None:
+                continue
+            sha = _sha256(base)
+            stills = [self.stills[n] for n in self.cfg["needs"].get(sid, [])]
+            promoted = {_sha256(Path(s["promoted"])) for s in stills
+                        if s["status"] == "PASS" and s.get("promoted") and Path(s["promoted"]).is_file()}
+            if sha not in promoted or it.get("frame_unflagged") == sha:
+                continue
+            it.update(status="PENDING", reason="", frame_unflagged=sha)
+            it.pop("handoff", None)
+            cleared.append(sid)
+        if cleared:
+            self._manifest = None
+            self.attention("FLAG_CLEARED", cleared, "the missing first frame now exists and is the promoted still")
+            self.save()
+
     def _handoff_text(self, sid: str, sha: str) -> Path:
         return self.D / "handoff" / f"{sid}.{sha[:12]}.txt"
 
@@ -2268,6 +2296,29 @@ class Ctx:
         p = deps.get(sid)
         pit = self.video.get(str(p)) if p else None
         return str(p) if pit is not None and pit["status"] not in ("PASS", "FLAGGED", "CAPPED") else ""
+
+    def _chain_blocked_note(self, held: Set[str]) -> str:
+        """ship2-readiness W7 (D30): the pending shots that only wait behind a held predecessor ("" = none), named in
+        the STOP_HELD message."""
+        if not self._chain_on():
+            return ""
+        deps, pairs = self._chain_deps(), []
+        for sid, it in self.video.items():
+            if it["status"] != "PENDING" or sid in held:
+                continue
+            p, seen = deps.get(sid), {sid}
+            while p and p not in seen:
+                if p in held:
+                    pairs.append(f"{sid} behind held {p}")
+                    break
+                seen.add(p)
+                if (self.video.get(p) or {}).get("status") != "PENDING":
+                    break
+                p = deps.get(p)
+        if not pairs:
+            return ""
+        more = f" +{len(pairs) - 6} more" if len(pairs) > 6 else ""
+        return f" (chain-blocked: {', '.join(pairs[:6])}{more})"
 
     def _park_chains(self, videos: List[str], chained: List[str], error: str) -> List[str]:
         """WP S (iv): the refresh kept failing to START (transient process failure). Only the chained shots wait: this round
@@ -2563,7 +2614,8 @@ class Ctx:
                 return [], "AUTOPILOT_STOP: STOP_HELD"
             blocked = sorted({a["_shot"] for a in attempts if a["_shot"] in videos and a.get("status") in lane_ledger.BLOCKING_STATUSES})
             if blocked:
-                self.stop("STOP_HELD", f"the film ledger holds {','.join(blocked)} (blocking attempt); not held by this run", blocked)
+                self.stop("STOP_HELD", f"the film ledger holds {','.join(blocked)} (blocking attempt); not held by this run"
+                          + self._chain_blocked_note(set(blocked) | self._held_ids()), blocked)
                 return [], "AUTOPILOT_STOP: STOP_HELD"
             if self._chain_on():
                 videos = self._chain_refresh(videos)
@@ -3285,7 +3337,8 @@ class Ctx:
                 continue
             if now - h["since"] >= cfg["held_max_wait_s"]:
                 if not self.ws_on:
-                    self.stop("STOP_HELD", f"{jd} still not clear after {int(now - h['since'])} s", sids)
+                    self.stop("STOP_HELD", f"{jd} still not clear after {int(now - h['since'])} s"
+                              + self._chain_blocked_note(self._held_ids()), sids)
                     return
                 if not h.get("long_attn"):   # WAVE_SCHEDULER_V1: these ids stay held; the rest of the film goes on
                     for k in keys:
@@ -3919,8 +3972,8 @@ class Ctx:
                             continue
                         late = sorted({str(h.get("sid") or k) for k, h in old})
                         if late:
-                            self.stop("STOP_HELD", f"held past held_max_wait_s and nothing else to send: "
-                                      f"{','.join(late)}", late)
+                            self.stop("STOP_HELD", f"held past held_max_wait_s and nothing else to send"
+                                      f"{self._chain_blocked_note(self._held_ids())}: {','.join(late)}", late)
                             return
                     self.sleep(cfg["reconcile_settle_s"])
                     continue
@@ -4564,6 +4617,7 @@ def requeue(spec_path: Any, ids: Sequence[str], reason: str = "", *, pid_alive: 
             it.pop("undelivered", None)       # W1 / W5: a requeued item gets its give-back budgets again
             it.pop("outage_refunds", None)
             it.pop("promote_owed", None)      # W6: requeued = a new take is asked for
+            it.pop("frame_unflagged", None)   # W7
             if i in st["stills"]:
                 made = _made_takes(raw, i, it.get("promoted") or "")
                 it.update(status="PENDING", redo=True, correction="", reason=why, pending=[], attempts=attempts,
