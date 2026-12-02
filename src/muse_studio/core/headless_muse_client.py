@@ -91,7 +91,7 @@ def upload_settle_seconds(zip_bytes: int, env: Optional[Dict[str, str]] = None) 
 
 
 # Ship1 D33/D34: wait for the chat thread body to load before attaching the handoff zip.
-THREAD_LOAD_MAX_S = 60.0
+THREAD_LOAD_MAX_S = 120.0   # ship1 D47: a slow proxied load took > 60 s; observed 12-46 s otherwise
 THREAD_LOAD_MIN_S = 5.0
 THREAD_LOAD_POLL_S = 1.0
 THREAD_LOAD_MAX_S_ENV = "AFP_THREAD_LOAD_MAX_S"
@@ -701,6 +701,11 @@ class NeedsLoginException(SessionInvalidException):
     """The account needs an interactive/automatic login and this client was told it must not do one (lane mode)."""
 
 
+class ThreadNotLoadedException(HeadlessMuseException):
+    """The chat thread never loaded before attach (ship1 D47): nothing attached, nothing sent (NOT_SENT). Not a
+    session fault, so the account is not marked ERROR."""
+
+
 class GenerationFailedException(HeadlessMuseException):
     pass
 
@@ -911,8 +916,9 @@ class HeadlessMuseClient:
         """Poll body inner_text until the chat thread loads or AFP_THREAD_LOAD_MAX_S elapses (ship1 D33).
 
         Each poll runs the page challenge check first, so a verification screen halts sending instead of timing out
-        as a session error. A timeout does not raise: a genuinely new, empty chat has a short body; the attach goes
-        ahead and `thread_wait_timeout` is recorded (Codex review 4105a973 #2, #3)."""
+        as a session error. A timeout raises ThreadNotLoadedException before any attach: on 2026-12-02 an attach after
+        a 60 s timeout reached Muse without the zip (ship1 D47, job 5b69fcf0d901). This bundle has no empty new chat
+        (`_start_fresh_chat` lands in the main thread, whose history always loads), so refusing is the safe default."""
         cap_s = thread_load_max_seconds()
         t0 = time.monotonic()
         while True:
@@ -929,7 +935,8 @@ class HeadlessMuseClient:
                 receipt["thread_wait_s"] = round(elapsed, 2)
                 receipt["thread_wait_timeout"] = True
                 receipt["thread_body_chars"] = len(body_txt.strip())
-                return
+                raise ThreadNotLoadedException(
+                    f"THREAD_NOT_LOADED after {elapsed:.1f}s (body_chars={len(body_txt.strip())}) on {account_id}")
             await asyncio.sleep(min(THREAD_LOAD_POLL_S, max(0.0, cap_s - elapsed)))
 
     @staticmethod
@@ -1243,9 +1250,6 @@ class HeadlessMuseClient:
                 await box.click()
                 await box.fill(relay_message)
                 await asyncio.sleep(0.8)
-                if receipt.get("thread_wait_timeout") and not await self._is_chat_ready(page):
-                    # The thread loaded during the upload wait and shows an open onboarding question (Codex r2 #2).
-                    raise SessionInvalidException(f"Chat not ready before Enter on account {account_id}")
                 # The one pre-Enter gate: page challenge, machine-wide halt, lease. Nothing awaits between its
                 # synchronous checks and the keystroke.
                 await pre_submit_gate(page, account_id, lease_guard)
