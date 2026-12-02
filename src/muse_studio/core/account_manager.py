@@ -15,13 +15,13 @@ try:
     from . import send_halt
     from .config import ACCOUNTS_FILE, PROFILES_DIR, DEFAULT_MUSE_URL
     from .data_dir import require_test_owned
-    from .muse_onboarding import normalize_quotes, onboarding_state, onboarding_variant
+    from .muse_onboarding import normalize_quotes, onboarding_state, onboarding_variant, thread_loaded
     from .tempmail_client import TempMailClient
 except ImportError:
     from core import send_halt
     from core.config import ACCOUNTS_FILE, PROFILES_DIR, DEFAULT_MUSE_URL
     from core.data_dir import require_test_owned
-    from core.muse_onboarding import normalize_quotes, onboarding_state, onboarding_variant
+    from core.muse_onboarding import normalize_quotes, onboarding_state, onboarding_variant, thread_loaded
     from core.tempmail_client import TempMailClient
 
 # Verification / unusual-activity page text (lower case). Seeing one stops ALL sending: never fail over to another
@@ -669,6 +669,20 @@ class AccountManager:
             return False
 
     @staticmethod
+    def _settled_onboarding_state(page, tries: int = 8) -> str:
+        """``onboarding_state`` of the chat once its thread has loaded (ship1 D33/D34: a question can render late)."""
+        body = ""
+        for _ in range(tries):
+            try:
+                body = page.locator("body").inner_text(timeout=2000) or ""
+            except Exception:
+                body = ""
+            if thread_loaded(body):
+                break
+            time.sleep(1)
+        return onboarding_state(body)
+
+    @staticmethod
     def _detect_captcha_or_block(page) -> Optional[str]:
         """Phát hiện CAPTCHA / Cloudflare / trang xác minh để dừng ngay, không bao giờ vượt rào.
 
@@ -1144,7 +1158,8 @@ class AccountManager:
         finally:
             v_lock.release()
 
-    def auto_login_and_verify(self, account_id: str, target_url: str = DEFAULT_MUSE_URL) -> Dict[str, Any]:
+    def auto_login_and_verify(self, account_id: str, target_url: str = DEFAULT_MUSE_URL, *,
+                              cookies_only: bool = False) -> Dict[str, Any]:
         """Tự động đăng nhập và xác thực hoàn toàn headless (có khóa per-account tránh trùng profile):
         1. Kiểm tra session persistent profile sẵn có trên muse.ai (hoặc nút Log in 1-click).
         2. Fallback: Nạp raw_cookie nếu có và kiểm tra lại composer.
@@ -1158,11 +1173,12 @@ class AccountManager:
             if not acc:
                 return {"status": "ERROR", "message": "Tài khoản không tồn tại"}
             self.update_account(account_id, status="CHECKING", error_message=None)
-            return self._auto_login_and_verify_impl(account_id, target_url)
+            return self._auto_login_and_verify_impl(account_id, target_url, cookies_only=cookies_only)
         finally:
             v_lock.release()
 
-    def _auto_login_and_verify_impl(self, account_id: str, target_url: str = DEFAULT_MUSE_URL) -> Dict[str, Any]:
+    def _auto_login_and_verify_impl(self, account_id: str, target_url: str = DEFAULT_MUSE_URL, *,
+                                    cookies_only: bool = False) -> Dict[str, Any]:
         acc = self.get_account(account_id)
         if not acc:
             return {"status": "ERROR", "message": "Tài khoản không tồn tại"}
@@ -1206,6 +1222,17 @@ class AccountManager:
 
                 def _save_ready(method: str, msg: str) -> Dict[str, Any]:
                     _check_block()
+                    onboarding = self._settled_onboarding_state(page)
+                    if onboarding == "pending":
+                        self._complete_onboarding_sync(page)
+                        _check_block()
+                        onboarding = self._settled_onboarding_state(page)
+                    if onboarding == "pending":   # ship2-readiness W4: never READY with a question unanswered
+                        context.close()
+                        p_msg = "Muse onboarding chưa xong (còn câu hỏi chưa được trả lời)."
+                        self.update_account(account_id, status="ERROR", error_message=p_msg)
+                        return {"status": "ERROR", "code": "ONBOARDING_PENDING", "onboarding": "pending",
+                                "message": p_msg}
                     try:
                         cookies_json = json.dumps(context.cookies(), ensure_ascii=False)
                     except Exception:
@@ -1251,7 +1278,8 @@ class AccountManager:
                             error_message=q_msg,
                             usage_info=usage_info,
                         )
-                        return {"status": "COOLDOWN", "method": method, "message": q_msg, "usage_info": usage_info}
+                        return {"status": "COOLDOWN", "method": method, "message": q_msg, "usage_info": usage_info,
+                                "onboarding": onboarding}
 
                     full_msg = f"{msg} — {usage_info['summary']}" if usage_info else msg
                     self.update_account(
@@ -1262,7 +1290,8 @@ class AccountManager:
                         error_message=None,
                         usage_info=usage_info,
                     )
-                    return {"status": "READY", "method": method, "message": full_msg, "usage_info": usage_info}
+                    return {"status": "READY", "method": method, "message": full_msg, "usage_info": usage_info,
+                            "onboarding": onboarding}
 
                 # ----------------- BƯỚC 1: KIỂM TRA SESSION SẴN CÓ -----------------
                 page.goto(target_url, timeout=45000, wait_until="domcontentloaded")
@@ -1338,7 +1367,7 @@ class AccountManager:
                             print(f"[!] Warning cookie injection {account_id}: {ce}")
 
                 # ----------------- BƯỚC 3: PASSWORDLESS EMAIL + TEMPMAIL OTP -----------------
-                if email:
+                if email and not cookies_only:   # onboarding never reads a mail code
                     try:
                         # Nếu đang ở màn hình 1-click card ("Use another account"), bấm nút đó để hiện form email
                         use_other = page.locator('button:has-text("Use another account")').first
@@ -1410,10 +1439,15 @@ class AccountManager:
                         print(f"[!] Fallback OTP login error ({account_id}): {fe}")
 
                 _check_block()
+                pending = self._settled_onboarding_state(page, tries=1) == "pending"
                 context.close()
                 err_msg = "Không thể tự động đăng nhập headless (Cookie hết hạn hoặc OTP không thành công)"
                 self.update_account(account_id, status="ERROR", error_message=err_msg)
-                return {"status": "ERROR", "message": err_msg}
+                if pending:
+                    return {"status": "ERROR", "code": "ONBOARDING_PENDING", "onboarding": "pending",
+                            "message": err_msg}
+                return {"status": "ERROR", "code": "COOKIE_LOGIN_FAILED" if cookies_only else "LOGIN_FAILED",
+                        "message": err_msg}
 
         except _LoginBlocked as blocked:
             self.update_account(account_id, status="ERROR", error_message=str(blocked))

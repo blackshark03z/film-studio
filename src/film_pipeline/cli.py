@@ -323,6 +323,17 @@ def _lane(args: argparse.Namespace) -> int:
     if stray and args.verb != "intake":   # a silently ignored --dry-run would turn a rehearsal into a real run
         _emit({"ok": False, "code": "USAGE", "reason": f"{', '.join(stray)} applies to 'lane intake' only"})
         return 2
+    if args.verb == "accounts":   # ship2-readiness W4: Muse Studio account -> ACTIVE in the lease pool
+        if args.rest[:1] != ["onboard"]:
+            _emit({"ok": False, "code": "USAGE", "reason": "lane accounts onboard <account_id ...> | --all-new"})
+            return 2
+        from film_pipeline.agentic import lane_accounts
+        out, code = lane_accounts.onboard(args.rest[1:], all_new=args.all_new, broker_db=args.broker_db)
+        _emit(out)
+        return code
+    if args.rest or args.all_new:
+        _emit({"ok": False, "code": "USAGE", "reason": f"unexpected arguments for 'lane {args.verb}'"})
+        return 2
     if args.verb == "record-attempt":   # the lane's locked check-and-record: no job store, no token, no broker call
         return _lane_record_attempt(args)
     import sqlite3
@@ -908,7 +919,12 @@ def main(argv: list[str] | None = None) -> int:
                     "autopilot --spec FILE --approve ID=PATH [--approve ...] --why TEXT: agent review PASS of flagged "
                     "stills (lane-design promote) / takes (promote-take --allow-qc-reject), signed in approvals.jsonl.")
     ln.add_argument("verb", choices=["prepare", "intake", "status", "record-attempt", "onboard", "bootstrap", "run",
-                                     "autopilot"])
+                                     "autopilot", "accounts"])
+    ln.add_argument("rest", nargs="*",
+                    help="accounts onboard <account_id ...>: login check with stored cookies (no password, no mail code), "
+                         "Muse onboarding, usage probe, then ACTIVE in the lease pool")
+    ln.add_argument("--all-new", action="store_true",
+                    help="accounts onboard: every Muse Studio account not in the lease pool, never probed or NEEDS_LOGIN")
     ln.add_argument("--muse-film", type=Path, help="onboard/bootstrap: the Muse project directory")
     ln.add_argument("--cap", help="onboard/bootstrap: the film's muse_requests cap (a number or 'unlimited'; required on create)")
     ln.add_argument("--film-id", help="onboard/bootstrap: film id (default: the bible's film_id, else the Muse dir name)")

@@ -3245,7 +3245,7 @@ class Ctx:
         """``{shot: child reason}`` for the shots of job ``jd`` whose every child the books closed without a render to
         count (W1 NOT_DELIVERED_PROVEN, W2 DECLARED_LOST): their attempt is given back. Read-only; any doubt = the shot
         is counted."""
-        if not jd or self._job_children is not None:
+        if not jd or getattr(self, "_job_children", None) is not None:
             return {}
         import sqlite3
         try:
@@ -3390,8 +3390,14 @@ class Ctx:
             except Exception:   # noqa: BLE001 - unknown age: the runner's own refusal path handles a stale probe
                 age = None
             if age is not None and age >= after:
+                if age == math.inf:   # W4: never probed. One login attempt per account per re-login interval
+                    tried = self.st.setdefault("never_probed_tried", {})
+                    if self.now() - float(tried.get(acct, -NEVER_PROBED_RETRY_S)) < NEVER_PROBED_RETRY_S:
+                        continue
+                    tried[acct] = self.now()
+                    self.save()
                 if not _pacing_reprobe_on(self.base):
-                    res = self._do_reprobe(acct, f"probe is {int(age)} s old")
+                    res = self._do_reprobe(acct, _probe_why(age))
                     if res == "halt":
                         self.stop("STOP_HALTED", f"re-probe login of {acct} was blocked")
                 else:
@@ -3410,7 +3416,7 @@ class Ctx:
         self._probe_excluded = set()
         if not accts:
             return
-        why = f"probe is {int(max(s for a, s in stale if a in accts))} s old"
+        why = _probe_why(max(s for a, s in stale if a in accts))
         if self._reprobe is not None:   # an injected re-prober (tests, a custom driver): same fan-out, same halt rules
             res = LR.reprobe_accounts_parallel(lambda a: str(self._reprobe(a, why) or ""), accts,   # type: ignore[misc]
                                                stop_event=threading.Event(), max_workers=len(accts),
@@ -3872,11 +3878,19 @@ def _default_probe_age(db: Optional[str]) -> Callable[[str], Optional[float]]:
         from film_pipeline.agentic import broker
         con = sqlite3.connect(f"file:{Path(db or broker.default_db_path()).as_posix()}?mode=ro", uri=True)
         try:
-            row = con.execute("SELECT probed_at FROM accounts WHERE account_id = ?", (acct,)).fetchone()
+            row = con.execute("SELECT probed_at, quota_mode FROM accounts WHERE account_id = ?", (acct,)).fetchone()
         finally:
             con.close()
-        return None if not row or row[0] is None else max(0.0, time.time() - float(row[0]))
+        if not row:
+            return None
+        if row[0] is None:   # W4 (D19): a probed account never probed is as stale as it gets
+            return math.inf if row[1] == "probed" else None
+        return max(0.0, time.time() - float(row[0]))
     return age
+
+
+def _probe_why(age: float) -> str:
+    return "the account was never probed" if age == math.inf else f"probe is {int(age)} s old"
 
 
 def _machine_halted() -> bool:
@@ -4311,6 +4325,7 @@ def _spec_why(row: Mapping[str, Any]) -> str:
 LANE_REFUSED = "ACCOUNT_NOT_ACTIVE"   # the runner's ``lane_refused`` wave marker (lane_runner._attempt)
 REFUSED_UNSENT_MAX = 2   # WP S (i): refused-before-send refunds per shot before the normal attempt cap applies
 UNDELIVERED_MAX = 2   # ship2-readiness W1: undelivered sends refunded and queued again per item; the next one FLAGS it
+NEVER_PROBED_RETRY_S = 7200.0   # W4: OWNER_POLICY allows one login attempt per account per 2 h
 CHAIN_REFRESH_BACKOFF_S = (5.0, 15.0, 45.0)   # WP S (iv): waits between tries of a refresh that could not start
 HANDOFF_TRIES = 2   # WP SO1: hand-off passes per pick before a shot whose opening will not bind is FLAGGED
 HANDOFF_WORKERS = 4   # parallel read-only describes per pass
