@@ -83,10 +83,10 @@ Creative/business calls are the agent's since 2026-12-02 (OWNER_POLICY item 6). 
 - Auto-resume: scheduled task `filmstudio-resume-after-limit` (every 30 min) resumes sessions stopped on a limit.
 
 ## Runtime and disk
-- `studio-rt-20261203-56` = ship1e runtime (-55 + Download button poll up to 20 s, main 7a922579, rt 6f4c8c46;
-  manifest sha256 b5a0cdd0...). Why: delivered results reported failed after one look at 1.5 s (D49). -55 runs until
-  the next safe stop. -55, -54, -53 retired (on disk); -52, -50 removed; -51 (244816f0).
-- Disk 2026-12-03: D: 10 GB free after the Owner removed retired runtimes -50/-52. Floor 5.4 GB.
+- `studio-rt-20261203-57` = ship1e runtime (-56 + onboarding detector reads inline "User message:" turns, D52 false
+  pending on acc_b55c66c4; main 8bb20a06, rt 079deb48; manifest sha256 445b9efa...). -56 kept the old detector (not
+  used for sends). -56..-53 retired (on disk); -51 (244816f0).
+- Disk 2026-12-03: D: 8.3 GB free (floor 5.4; retired -53..-56 ~1.7 GB each can go after ship1e).
 - Known: `test_gate_sync::test_deliver_syncs_film_json_gates_and_reuses_archive` hangs on main; test_assemble_fast
   golden needs PYTHONPATH=src; C: < 5 GB -> LOW_DISK if TEMP is on C:.
 
