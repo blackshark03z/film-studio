@@ -317,6 +317,7 @@ def lane_bootstrap(muse_film: str | Path, *, cap: str | None = None, film_id: st
 def _lane(args: argparse.Namespace) -> int:
     """``afp-film lane``: S2-lite jobs and intake, synchronous. Exit 0 ok, 1 needs attention, 2 usage, 3 refused/error."""
     stray = [flag for flag, used in (("--reconcile-stale", args.reconcile_stale), ("--operator", args.operator),
+                                     ("--reconcile-not-delivered", args.reconcile_not_delivered),
                                      ("--dry-run", args.dry_run and args.verb != "bootstrap")) if used]
     if stray and args.verb != "intake":   # a silently ignored --dry-run would turn a rehearsal into a real run
         _emit({"ok": False, "code": "USAGE", "reason": f"{', '.join(stray)} applies to 'lane intake' only"})
@@ -385,6 +386,7 @@ def _lane(args: argparse.Namespace) -> int:
                                 reconcile_request_held=args.reconcile_request_held,
                                 reconcile_no_result=args.reconcile_no_result,
                                 reconcile_stale=args.reconcile_stale, stale_operator=args.operator,
+                                reconcile_not_delivered=args.reconcile_not_delivered,
                                 dry_run=args.dry_run,
                                 qc_scope=args.qc_scope, defer_muse_steps=args.defer_muse_steps)
         else:
@@ -984,9 +986,17 @@ def main(argv: list[str] | None = None) -> int:
                          "reached back past the send and shows no task made since it; writes stale_close_audit.json "
                          "first, settles the spend as RECONCILE_STALE and releases the lease; exclusive with the other "
                          "reconcile flags; the live close is disabled until its review has no High finding")
+    ln.add_argument("--reconcile-not-delivered", action="store_true",
+                    help="intake: close a held job whose batch provably never reached Muse: only when EVERY child is "
+                         "held LANE_CUSTODY_AMBIGUOUS and has evidence (a) a VM receipt saying the handoff input is "
+                         "missing, or (b) a dispatch receipt with user_attachment_card false, no result card ever found "
+                         "and a send >= 2 h old; children become NOT_SENT, the film-ledger attempts RESOLVED/NOT_SENT "
+                         "(fenced), the broker children settle at 0 as RECONCILE_NOT_DELIVERED; prints the evidence per "
+                         "child; exclusive with the other reconcile flags")
     ln.add_argument("--operator", default="", help="intake --reconcile-stale: who closes (id, never an e-mail address)")
     ln.add_argument("--dry-run", action="store_true",
-                    help="intake --reconcile-stale: run the gates and decisions on a copy of the jobs DB, change nothing; "
+                    help="intake --reconcile-stale / --reconcile-not-delivered: run the gates and decisions on a copy of "
+                    "the jobs DB, change nothing; "
                     "bootstrap: print the plan and the keyframes_index entries it would write, run and write nothing")
     ht =actions.add_parser("halt", help="machine-wide production halt (any Flow account warning stops ALL sending): "
                                           "status | set --reason | clear --by human:ID|agent:ID --reason [--include-pending]")

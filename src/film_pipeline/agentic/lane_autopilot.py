@@ -1200,9 +1200,13 @@ class Ctx:
         kf = _read_json(self.film_root / "takes" / "jobs" / jd / "kf_check.json", None)
         kf = kf if isinstance(kf, dict) else None
         results = [r for r in ((kf or {}).get("results") or []) if isinstance(r, dict)]
+        uncounted = self._uncounted_shots(jd)
         for i in ids:
             it = self.stills[i]
             if i in held or it["status"] != "PENDING":
+                continue
+            if i in uncounted:
+                self._undelivered("stills", i)
                 continue
             mine = [r for r in results if (r.get("shot_id") or r.get("slot_id")) == i]
             passes = [r for r in mine if str(r.get("verdict") or "").upper() == "PASS"]
@@ -1453,10 +1457,13 @@ class Ctx:
             if wid in it["pending"]:
                 it["pending"].remove(wid)
             it["spec_refused"] = _spec_why(row)
+        uncounted = self._uncounted_shots(jd)   # W1: closed as never delivered by the wave's own intake
         for sid in ids:
             it = self.video[sid]
             if wid in it["pending"]:
                 it["pending"].remove(wid)
+            if sid in uncounted:
+                it["undelivered_wave"] = True
             if meta.get("spare") or (so5 and not it["pending"]):   # WP SO5: the last take back decides
                 it.pop("spare_t1_row", None)
             elif any((self.st["wmeta"].get(w) or {}).get("spare") for w in it["pending"]) or (
@@ -1466,7 +1473,7 @@ class Ctx:
                                          if row.get(k) is not None}, "wave_ids": list(ids)}   # a refusal names its shots
                 if so5 and sid in refused:
                     it["spare_t1_row"]["t1_lane_refused"] = True   # WP SO5: the take 1 was refused before any send
-            it["sent_any"] = it["sent_any"] or (bool(jd) and sid not in refused)
+            it["sent_any"] = it["sent_any"] or (bool(jd) and sid not in refused and sid not in uncounted)
             it["reg_any"] = it["reg_any"] or sid in reg or (bool(jd) and not children)
             if row.get("qc_unverified") and (sid in reg or (bool(jd) and not children)):
                 it["qc_unv_any"] = True   # Codex final H: kept per shot, a sibling variant's later row must not drop it
@@ -1489,6 +1496,10 @@ class Ctx:
             row = rows.get(sid, row_in)
             if sid in held or it["status"] != "PENDING" or it["pending"]:
                 continue   # held / settled / a sibling (variant) wave still in flight: its verdict decides
+            if it.pop("undelivered_wave", False) and not it["sent_any"] and not it.get("done_no_ev"):
+                it.pop("spec_refused", None)
+                self._undelivered("video", sid)
+                continue
             spec_why = it.pop("spec_refused", "")
             if spec_why and not it["sent_any"] and not it.get("done_no_ev"):
                 self._unsent("video", sid, {"state": "FAILED", "reason": spec_why}, all_ids)   # item 5b: never sent
@@ -2659,6 +2670,7 @@ class Ctx:
                 if meta["kind"] == "video":
                     it.update(shot_version=meta["shot_version"], sent_any=False, reg_any=False, qc_unv_any=False)
                     it.pop("spec_refused", None)
+                    it.pop("undelivered_wave", None)
                     if self.takes_on:
                         it.pop("spare_t1_row", None)   # WP SO5: a new attempt; a take 1 row saved before is stale
                     if i in spare_ok.get(wid, ()):
@@ -3170,6 +3182,11 @@ class Ctx:
             if now < h["next_try"]:
                 continue
             self._late_checked.update(k for k in keys if now - st["held"][k]["since"] >= cfg["held_max_wait_s"])
+            # ship2-readiness W1: a job an official command (or the first intake) already closed in every book is
+            # released at once, before any age stop or browser check
+            if self.ls_on and self.custody_clear(jd, st["jobs"].get(jd) or {"slots": sids, "wave": h.get("wave")})[0]:
+                self._release_held(jd, keys)
+                continue
             if now - h["since"] >= cfg["held_max_wait_s"]:
                 if not self.ws_on:
                     self.stop("STOP_HELD", f"{jd} still not clear after {int(now - h['since'])} s", sids)
@@ -3196,6 +3213,11 @@ class Ctx:
                 flag = "--reconcile-late-result"
             elif rc1 == 6 or (rc1 == 3 and aged):
                 flag = "--reconcile-no-result"
+            if self.ls_on and flag in ("--reconcile-late-result", "--reconcile-no-result"):
+                # W1: a batch proven never delivered closes at spend 0 and costs no attempt; anything else refuses
+                # without writing and goes on to the flag chosen above
+                if self._lane(self._intake_argv(jd, "--reconcile-not-delivered"))[0] == 0:
+                    flag = ""
             if flag:
                 self._lane(self._intake_argv(jd, flag))
             info = st["jobs"].get(jd) or {"slots": sids, "wave": h.get("wave")}
@@ -3209,10 +3231,70 @@ class Ctx:
                 if rc1 == 3 and not aged and send is not None:   # discovery ran before send + 2 h: run it once more after
                     st["held"][k]["next_try"] = max(st["held"][k]["next_try"], send + NO_RESULT_MIN_AGE_S + 1)
             if ok:
-                for k in keys:
-                    hk = st["held"].pop(k)
-                    self._consume_reconciled(jd, {**hk, "sid": str(hk.get("sid") or k)})
+                self._release_held(jd, keys)
         self.save()
+
+    def _release_held(self, jd: str, keys: Sequence[str]) -> None:
+        """Custody of ``jd`` is clear in every book: drop its held entries and read each result."""
+        for k in keys:
+            hk = self.st["held"].pop(k)
+            self._consume_reconciled(jd, {**hk, "sid": str(hk.get("sid") or k)})
+
+    def _uncounted_shots(self, jd: str) -> Set[str]:
+        """Shots of job ``jd`` whose every child the books closed as never having reached a render (W1
+        NOT_DELIVERED_PROVEN): their attempt is given back. Read-only; any doubt = the shot is counted."""
+        if not jd or self._job_children is not None:
+            return set()
+        import sqlite3
+        try:
+            from film_pipeline.agentic import lane_intake, lane_jobs
+            con = sqlite3.connect(f"file:{Path(self.cfg['jobs_db'] or lane_jobs.default_jobs_db()).as_posix()}?mode=ro", uri=True)
+            try:
+                rows = con.execute("SELECT c.shot_id, c.state, c.reason FROM children c JOIN jobs j ON j.job_key = "
+                                   "c.job_key WHERE j.job_dir = ?", (jd,)).fetchall()
+            finally:
+                con.close()
+        except Exception:   # noqa: BLE001
+            return set()
+        never = {("NOT_SENT", lane_intake.NOT_DELIVERED)}
+        shots = {str(r[0]) for r in rows}
+        return {s for s in shots if all((str(r[1]), str(r[2])) in never for r in rows if str(r[0]) == s)}
+
+    def _undelivered(self, kind: str, ident: str) -> None:
+        """Give the attempt back (it never counts toward ``max_attempts_per_shot``); an item whose sends keep going
+        undelivered is FLAGGED instead of being sent without end."""
+        it = self.st[kind][ident]
+        n = it["undelivered"] = int(it.get("undelivered") or 0) + 1
+        _refund(it)
+        it["reason"] = "NOT_DELIVERED: nothing reached Muse; the attempt is given back"
+        if n > UNDELIVERED_MAX:
+            self.set_status(kind, ident, "FLAGGED", f"NOT_DELIVERED_REPEATED: {n} sends never reached Muse")
+
+    def _report_orphan_attempts(self) -> None:
+        """W1 (D39): a PENDING_SEND film-ledger attempt whose job is neither held by this run nor still in flight blocks
+        its shot (STOP_HELD in build()). Name each with the command that looks at it; report only, nothing changes."""
+        attempts, why = self._ledger_attempts()
+        if why:
+            return
+        held = {str(h.get("job_dir") or "") for h in self.st["held"].values()}
+        by_job: Dict[str, Set[str]] = {}
+        for a in attempts:
+            jd = str(a.get("batch_id") or "")
+            if a.get("status") == "PENDING_SEND" and jd not in held:
+                by_job.setdefault(jd, set()).add(str(a.get("_shot")))
+        lines: List[str] = []
+        shots: Set[str] = set()
+        for jd, ids in sorted(by_job.items()):
+            state = self._job_state(jd) if jd else ""
+            if state == "ADMITTED" and not _producer_done(self.D, jd, LR._pid_alive):
+                continue   # still in flight
+            flags = () if state == "ADMITTED" else ("--reconcile-not-delivered", "--dry-run")
+            cmd = " ".join(self._intake_argv(jd, *flags)) if jd else "(attempt without a batch id: read the ledger)"
+            lines.append(f"{','.join(sorted(ids))} (job {jd or '?'} {state or 'unknown'}): {cmd}")
+            shots |= ids
+        if lines:
+            self.attention("ORPHAN_ATTEMPT", sorted(shots), "film-ledger attempts PENDING_SEND, not held by this run: "
+                           + "; ".join(lines[:12]))
 
     def _children_states(self, jd: str) -> List[Tuple[str, str]]:
         """(shot_id, child state) of a job from the jobs DB (read-only); [] = unknown (injected reasons, no DB)."""
@@ -3251,6 +3333,10 @@ class Ctx:
         mine = [[s for x, s in self._children_states(j) if x == sid] for j in jds]
         # known NOT registered only when every job of the shot knows its child and none is registered
         known_unregistered = all(mine) and not any(s in REGISTERED for m in mine for s in m)
+        if all(sid in self._uncounted_shots(j) for j in jds) and not (
+                it.get("done_no_ev") or it.get("qc_unv_any") or (kind == "video" and it.get("reg_any"))):
+            self._undelivered(kind, sid)   # W1: nothing was ever rendered; no verdict to read
+            return
         if kind == "stills":
             res = []
             for j in jds:
@@ -3660,6 +3746,7 @@ class Ctx:
             if not bind_checked:
                 # after any in-flight round of a resume is re-intaken, before the first new wave is planned
                 bind_checked = True
+                self._report_orphan_attempts()
                 unbound = self._unbound_at_start()
                 if unbound:
                     self.stop("STOP_FIRST_FRAME_UNBOUND",
@@ -4212,6 +4299,7 @@ def _spec_why(row: Mapping[str, Any]) -> str:
 
 LANE_REFUSED = "ACCOUNT_NOT_ACTIVE"   # the runner's ``lane_refused`` wave marker (lane_runner._attempt)
 REFUSED_UNSENT_MAX = 2   # WP S (i): refused-before-send refunds per shot before the normal attempt cap applies
+UNDELIVERED_MAX = 2   # ship2-readiness W1: undelivered sends refunded and queued again per item; the next one FLAGS it
 CHAIN_REFRESH_BACKOFF_S = (5.0, 15.0, 45.0)   # WP S (iv): waits between tries of a refresh that could not start
 HANDOFF_TRIES = 2   # WP SO1: hand-off passes per pick before a shot whose opening will not bind is FLAGGED
 HANDOFF_WORKERS = 4   # parallel read-only describes per pass
