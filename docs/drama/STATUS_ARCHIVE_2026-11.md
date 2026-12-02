@@ -3,6 +3,120 @@
 Old handoff entries, newest first, text unchanged. 2026-11-29: entries 2026-11-17..29 moved here when STATUS.md
 became a one-page current state. 2026-11-19: entries before 2026-11-17 moved here.
 
+# 2026-12-02 (coordinator) - STATUS.md before the work-plan overwrite (new Muse batch, ship1e blocker 1)
+Updated: 2026-12-02 11:20Z, ship run 1 resuming video on the new Muse batch (10 accounts, proxied, probe renders)
+(D1-D15); fixes merged 244816f0 (lane-stability), runtime -51 ready for ship run 2.
+2026-11-30: Owner suspended the <= 10 wall min/fm target: ship = stable + Owner-approved quality; speed parked.
+2026-12-01: Owner allowed agy (Gemini 4 Neon) as a code worker under the new Antigravity terms (OWNER_POLICY item 5);
+2026-12-02 also as a read-only design consultant (neon-xhigh).
+
+## Goal and finish line
+- Ship = `docs/production/SHIP_STOP_LINE.md` criteria 1+2 on one fresh farmer sample run end to end: (1) stable with
+  no hand edits, (2) passes the creative review with Owner approval of the master. Criterion 3 (speed) SUSPENDED
+  2026-11-30: measured and reported, does not block.
+- Status: NOT met.
+
+## What blocks ship
+1. The ship run itself. Preprod now converges: r5u3 (unattended, flag ON, 2 rounds) ended WARN, S1 0, S2 1, 7/7
+   must_show kept; director gate rules + neighbour table, B009 scope, M8 write fix + 7 mutation-killing tests merged
+   2402d37b. Flag `preprod_patch_per_beat_v1` stays OFF in code, ON per project for the ship run. Running:
+   `ship-run` local_6c463cfa (Sonnet high): fresh full farmer sample in `projects/farmer25_ship1`, new runtime tag,
+   flags/env per `SHIP_RUN_20261201.md`; result + BENCH_SHIP.md, then coordinator creative review, then Owner.
+2. Stable. Slice 2 still needed hand steps: manual `describe_openings`/bind barrier (SO1 `inrun_handoff_v1` is the
+   fix, merged OFF, untested on a real batch), STORY_FACT gate, S052b stuck (approved still refused by video spec
+   `KF_LEAD_FACE_WEAK`, no re-key; s2-fixes merged: precheck at approval, flag OFF, + re-send on refusal). Agent approvals of flagged items are delegated
+   (OWNER_POLICY), not hand edits.
+3. Quality/Owner. No fresh-film master approved yet. Known: identity false rejects on small/turned faces (agent
+   reviews them), S049 age drift, sound not assessed by the agent.
+
+## Waiting on the Owner
+0. (none) Muse accounts: Owner added a new batch of 10 on 2026-12-02 (old 23 deleted earlier; backups
+   `muse-data/accounts.json.bak_purge_20261202`, `~/.afp/lease_pool.backup_purge_20261202.sqlite3`, never commit;
+   old profiles in `muse-data/profiles_purged_20261202/`, 2 GB on C:, deletable on Owner yes). New batch: stored
+   cookie + one of 3 Owner proxies each (4/3/3, proxy only in accounts.json); all 10 log in headless; text-only
+   probe rendered video in 40 s with no region 403. All READY in the store, ACTIVE (muse, video 6) in the lease
+   pool. Ship-run told to resume ship1e.
+1. (none)
+2. farmer25_s3 master v2 review (`projects/farmer25_s3/MASTER_OUTPUT/final_master_1080p.mp4`, 253.2 s, 65/69 shots).
+3. s4 story bible states a Deborah-Andre relation the source does not.
+4. Content Studio (CS) plan, `D:/Content Studio/docs/FILMSTUDIO_HANDOFF_V2.md` §8 (CS 615e2ff):
+   - CS pilot story N2 "Witness Mark" (CS 3f847ae `docs/pilots/N2_st_645573c5a6.md`): rev 4 NOT READY (blind
+     47/70, causal_hole_flag B040-B041). Owner 2026-12-02 "check N2 rồi tiếp tục": one targeted fix round (rev 5,
+     measurement beat for the bolt claim) running in `cs-n2-story`, then stop; result goes to the Owner.
+   - Business call, not decided by the agent: keep publishing SRT-route films (re-made from YouTube videos; YPP
+     inauthentic-content risk) once CS films exist?
+
+## Flag decisions from slice 2 (all flags OFF on main by default)
+- `AFP_PACING_REPROBE_V1`: default ON since the s2-fixes merge (22 s parallel vs 121 s serial, correct results).
+- `AFP_PACING_COOLDOWN_V1`: keep 1; next run 30 s on both accounts, then 15 s on one (SO4 §7). 3 sends of evidence.
+- `AFP_PACING_UPLOAD_POLL_V1`: stay shadow. Probe untrustworthy (done at 3 s floor or ~10.1 s whatever the zip
+  size). Fix first: log matched URL/method/body size, count only a body >= zip size (SO4 §8). Potential ~175 s.
+- `inrun_judge_v1` (SO2): stays OFF. Shadow agreement 1/11. Rubric fixes: still judged as first frame (pre-action),
+  identity "unclear" -> INCONCLUSIVE. Open D1/D2/D8 (WP doc).
+- `identity_verdict_v1` (SO3): stays OFF; v1.4 rescues 4/12 rejects on slice 2, 8 false rejects remain.
+- Must stay OFF: `STALE_LIVE_CLOSE_ENABLED = False` (WP S, Codex stale r1+r2 High); `shot_design_merge_v1` (WP D,
+  6 open defects; R4 `beat_merge` must close them first); `wave_min_fill=1` not applied.
+- Others unchanged: `qc_parallel_v1` 4 High open; `spec_takes_v1` needs an astra pass; `assemble_fast_v1` safe in
+  bench; SO1/SO5/SO6/R1 OFF, untested on a real batch. Open: SO4 §10, SO5 Codex r1 #2/#7 + streaming mean k.
+  Gap WPs: `GAP_CLOSE_PLAN_20261128.md`.
+
+- MERGED 2026-12-01: slice-2 fixes (`WP_SLICE2_FIXES.md`): `still_face_precheck_v1` (OFF), upload-probe evidence
+  (shadow), SO2 rubric so2.2 (judge OFF; replay 2/11 agree, 7 INCONCLUSIVE), `AFP_PACING_REPROBE_V1` default ON
+  (`=0` = off). Open r2: SO2 resumed proposals not re-parsed; precheck shared keyframe_key; all-retired re-probe falls
+  back to all accounts (coordinator-checked: the lane then retires them and STOP_REPROBE ends the run, as serial).
+  599 passed + 1 skipped focused after merge. P3/P2 probe doc merged PARKED (6 sends, `MUSE_P3_P2_PROBE.md`).
+- MERGED 2026-12-01: R5.1 director patch per beat (`WP_R5_PATCH_PER_BEAT.md`, flag `preprod_patch_per_beat_v1`
+  OFF). b5pb2 replay flag ON, STEERED (fix hints in 2 retry prompts): S1 19 -> 5, 0/10 must_show lost, still
+  BLOCKED (the 5 S1 come from review r01, no director round left), preprod 5.04 min/fm (was 4.35). Lens retry now
+  keeps earlier rejections (B012 phone->axis->phone), not measured yet; director retry history not checked; 9 open
+  defects in the WP doc. 3 post-Codex-r2 commits reviewed by the coordinator (flag-gated, no finding).
+- MERGED 2026-12-01: 21bedf7a director retry history + `MAX_ROUNDS = 2`; 1263e15e lens task states the gate rules;
+  a44f88a0 same-field lens merge task + lens must_show gate (`MUST_SHOW_DROPPED`). All flag-gated. 911 passed.
+- MERGED 2026-12-01 2402d37b: R5 director gate rules + neighbour table, B009 scope, M8 write fix (`reused` groups),
+  7 mutation tests. r5u3 WARN S1 0. Open (post-ship): defect 4 (fails closed), lens neighbour table, B021 empty-cast
+  gate, Mediums M7/H2 rest, no Codex pass on the M8 follow-up, B041 S2. `r5-patch` child idle.
+- MERGED 2026-12-02 244816f0: lane stability WP (`WP_LANE_STABILITY_SHIP1.md`), flag `lane_stability_v1` OFF in
+  code (ON per project for ship run 2): per-film autopilot memory + ledger render cap across run_ids, design stills
+  before scene KFs + one re-plan, off-aspect still = 1 technical redo, per-kind video breaker + 403 hold + one probe,
+  dead-holder stale gate 2 h (only once `STALE_LIVE_CLOSE_ENABLED`), `lane bootstrap` one-command setup; unflagged:
+  custody by batch id (D14), build+round one commit / orphan recovery (S8). Codex r2 #1-#8 fixed. 730 passed focused
+  on main. Open: S4 bootstrap unverified on real Muse; broker-only lease child unseen by the take floor; ship1 held
+  leases untouched. Runtime `studio-rt-20261202-51` (244816f0) for ship run 2.
+- Running: `ship-run` local_6c463cfa (see blocker 1), idle at STOP_OUTAGE. SO1 `inrun_handoff_v1` + `still_face_precheck_v1` get their
+  first real use there.
+- agy: code worker (gemini-4-neon-high; -medium for mechanical edits), own worktree, one at a time, no judging,
+  Opus merges; read-only design consultant (neon-xhigh) (OWNER_POLICY item 5). Not assigned as a worker yet.
+- CS + FS: decided 2026-12-02 (CS doc §8): contract import (a), re-sequenced. Now, CS-only, while Muse video is down:
+  N1 done (CS b1d5ce3 `docs/FS_CONSTRAINTS_V1.md`); N2 done NOT READY (CS 3f847ae, waits for Owner, item 4). Open:
+  blind-audit 400 fix only in fork D:\cs_wt_n2 (main needs it); CS pacing counts 10 s/beat (620 s vs 270 s target),
+  real FS ratio unmeasured. FS code (A1-A6) only after ship.
+- Auto-resume: scheduled task `filmstudio-resume-after-limit` (every 30 min) resumes sessions stopped on a usage limit.
+- Next: Muse back -> ship1e master -> coordinator creative review -> Owner; ship run 2 (fresh project, runtime -51,
+  `lane_stability_v1` ON, `lane bootstrap`) for criterion 1 once video works.
+- Parked until after ship: R3, R4, probes P2-P5, upload poll fix, SO2 rubric, cooldown 15 s step.
+- Muse accounts ACTIVE: acc_39d43480, acc_524d3622, acc_731af8bd, acc_7b96073f, acc_7e5b5970, acc_aecf92e2,
+  acc_af885766 (proxy) + 10 new with proxy (acc_b51146c4, acc_1894ead4, acc_03ae220d, acc_abfb37a4, acc_b0e21c54,
+  acc_73e42388, acc_85341674, acc_30f982ab, acc_0b6f17e2, acc_4c93b2b7); 3 s2 leases still held (acc_39d43480, acc_7b96073f, acc_aecf92e2). Slice 2 used acc_524d3622 +
+  acc_731af8bd (weekly 32/35 % before; after not re-probed).
+- Runtime: `studio-rt-20261201-50` (ship1, f46d7e66); `studio-rt-20261202-51` (244816f0, ship run 2); -49 pruned. Disk 2026-12-02 after cleanup: D: 19 GB,
+  C: 17 GB free. Left: D:\film-work\_wt_codex_next9 and _wt_codex_craft-s2 (~570 MB, unregistered; Codex sandbox
+  test dirs deny access). Owner-call (old film media, archives, Muse probe renders): not deleted.
+- Known: `test_gate_sync::test_deliver_syncs_film_json_gates_and_reuses_archive` hangs on main; test_assemble_fast
+  golden needs PYTHONPATH=src; C: < 5 GB -> LOW_DISK if TEMP is on C:.
+
+## How to run and check
+- Tests: `studio test` (focused files with `python -m pytest -q -p no:cacheprovider <files>`).
+- Real sends only through a runtime-tag lane (`studio runtime build|check`), never from the dev tree.
+- Lane: `$RTPY -m film_pipeline.cli lane autopilot --spec <spec.json>`; recipe and phase log in
+  `projects/farmer25_slice2/_review/lane/` (git-ignored).
+- Codex review: `bash ~/.claude/bin/codex-review.sh <repo> <prompt.md> <out.md>`, default reviewer astra high.
+- Evidence (git-ignored): films/<id>/, projects/<id>/ (BENCH_SHIP.md, stage_times.csv, _review/).
+
+## Caps (SHIP_STOP_LINE)
+- 2 preprod director rounds (from 2026-12-01, `SHIP_STOP_LINE.md` caps; code `MAX_ROUNDS = 2` at
+  preprod_director.py:87 since 21bedf7a), 2 attempts per still/take render (preprod answers use
+  the code's MAX_REJECTS + partial accept), 2 Codex rounds per WP.
+
 # 2026-11-30 (coordinator) - STATUS.md before the slice 2 overwrite (stage-opt WPs merged, slice 1 38.4)
 Updated: 2026-11-30, P+S+D merged; slice measured 38.4 wall min/film min (redo 1.94); audit + stage-opt DONE; R0+R2, SO4, R1, SO1, SO3, SO6, SO4c, SO5, SO2 merged (all flags OFF; stage-opt WPs all in).
 

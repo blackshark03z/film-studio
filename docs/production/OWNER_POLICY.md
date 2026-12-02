@@ -126,6 +126,13 @@ The safety rules at the end of this file were NOT removed.
    (Owner, 2026-11-22): do not ask. Ask only about accounts and about how the Owner wants the system to behave.
 5. **Starting a film.** A script the Owner hands over (with or without a brief card) is the authorisation to make
    that film end to end. Making a film nobody asked for still needs the Owner.
+6. **Creative and business calls** (Owner, 2026-12-02: "Không hỏi mình về nghiệp vụ nhé, hãy tự nghiên cứu và
+   thảo luận với gpt sol 6.1 về nghiệp vụ sáng tạo nội dung, làm phim, ..."). Content strategy, which pilot story
+   to develop or deliver, story and dialogue fixes in development, bible facts against the source, take and cut
+   taste: never ask the Owner. Research (sources, pro practice), consult `gpt-6.1-sol`, decide, and record the
+   decision with evidence (example: `BUSINESS_DECISIONS_20261202.md`). This supersedes item 4's "story changes" and
+   the story/dialogue line under "Still reserved". Still the Owner's: publishing, accounts and purchases, accepting
+   the final master.
 
 ## Tell the Owner (and keep going where possible)
 
@@ -142,8 +149,7 @@ The safety rules at the end of this file were NOT removed.
 - `git push` to a new remote, a force push, or making any repository public. (Plain pushes to the existing
   origin are delegated, see below.)
 - Purchases, new accounts, and plan or credit top-ups. (The agent never creates accounts.)
-- Changing the story's meaning (cutting a scene, changing an ending, adding characters), changing dialogue, or
-  changing a locked look.
+- Changing a locked look. (Story meaning and dialogue changes are delegated since 2026-12-02, item 6 above.)
 - Accepting the final master of a film. Technical PASS is not Owner acceptance.
 - Sending on any provider other than Muse, and every Flow spend.
 
