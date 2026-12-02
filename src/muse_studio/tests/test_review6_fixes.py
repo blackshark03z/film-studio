@@ -149,6 +149,9 @@ class _FakeLocator:
     async def fill(self, text):
         self.page.events.append("fill")
 
+    async def inner_text(self, *a, **k):
+        return "You:\n\nready"
+
 
 class _FakeKeyboard:
     def __init__(self, page):

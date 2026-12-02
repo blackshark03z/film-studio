@@ -11,6 +11,7 @@ trên từng profile tài khoản để:
 import asyncio
 import contextlib
 import json
+import math
 import os
 import re
 import time
@@ -26,6 +27,7 @@ try:
     from .batch_packager import BatchPackager, KeyframeItem, ShotItem, compute_sha256
     from .chrome_orphan_guard import kill_orphan_profile_chrome
     from .config import DEFAULT_MUSE_URL
+    from .muse_onboarding import normalize_quotes, onboarding_state, thread_loaded
     from . import muse_rpc
 except ImportError:
     from core import send_halt, stage_timings
@@ -33,6 +35,7 @@ except ImportError:
     from core.batch_packager import BatchPackager, KeyframeItem, ShotItem, compute_sha256
     from core.chrome_orphan_guard import kill_orphan_profile_chrome
     from core.config import DEFAULT_MUSE_URL
+    from core.muse_onboarding import normalize_quotes, onboarding_state, thread_loaded
     from core import muse_rpc
 
 
@@ -85,6 +88,39 @@ def upload_settle_seconds(zip_bytes: int, env: Optional[Dict[str, str]] = None) 
     per_mb = _env_float_at_least(env, UPLOAD_SETTLE_S_PER_MB_ENV, UPLOAD_SETTLE_S_PER_MB)
     cap = _env_float_at_least(env, UPLOAD_SETTLE_MAX_S_ENV, UPLOAD_SETTLE_MAX_S)
     return min(cap, UPLOAD_SETTLE_BASE_S + per_mb * zip_bytes / 1_000_000)
+
+
+# Ship1 D33/D34: wait for the chat thread body to load before attaching the handoff zip.
+THREAD_LOAD_MAX_S = 60.0
+THREAD_LOAD_MIN_S = 5.0
+THREAD_LOAD_POLL_S = 1.0
+THREAD_LOAD_MAX_S_ENV = "AFP_THREAD_LOAD_MAX_S"
+USER_ATTACH_CARD_WINDOW_S = 20.0
+
+_USER_ATTACH_CARD_JS = """(name) => {
+  if (!name) return false;
+  const matches = (s) => !!s && s.includes(name) && (s.includes(', ZIP') || s.includes('\\nZIP'));
+  for (const el of document.querySelectorAll('[role="button"], [aria-label]')) {
+    if (matches(el.getAttribute('aria-label')) || matches(el.innerText)) return true;
+  }
+  const body = (document.body && document.body.innerText) || '';
+  return body.includes(name + ', ZIP') || body.includes(name + '\\nZIP');
+}"""
+
+
+def thread_load_max_seconds(env: Optional[Dict[str, str]] = None) -> float:
+    """Cap in seconds to wait for the Muse thread body to load (default 60, floor 5)."""
+    env = os.environ if env is None else env
+    raw = str(env.get(THREAD_LOAD_MAX_S_ENV, "")).strip()
+    if not raw:
+        return THREAD_LOAD_MAX_S
+    try:
+        v = float(raw)
+    except ValueError:
+        return THREAD_LOAD_MAX_S
+    if not math.isfinite(v):
+        return THREAD_LOAD_MAX_S
+    return v if v > THREAD_LOAD_MIN_S else THREAD_LOAD_MIN_S
 
 
 # WP SO4 (upload poll). `AFP_PACING_UPLOAD_POLL_V1`: unset/0 = the blind sleep above, exactly as before; `shadow` = poll
@@ -857,12 +893,47 @@ class HeadlessMuseClient:
     @staticmethod
     async def _is_chat_ready(page: Page) -> bool:
         try:
-            body_txt = (await page.locator("body").inner_text(timeout=3000) or "").lower()
-            if any(k in body_txt for k in ("what's your name", "choose your", "confirm your birthday", "enter the 6-digit")):
+            body_txt = await page.locator("body").inner_text(timeout=3000) or ""
+            norm_body = normalize_quotes(body_txt)
+            if onboarding_state(body_txt) == "pending":
+                return False
+            if any(k in norm_body for k in ("choose your", "confirm your birthday", "enter the 6-digit")):
                 return False
             box = page.locator('textarea[placeholder*="Message" i], textarea').first
             file_in = page.locator('input[type="file"]').first
             return (await box.count() > 0 and await box.is_visible()) and (await file_in.count() > 0)
+        except Exception:
+            return False
+
+    @staticmethod
+    async def _wait_for_thread_loaded(page: Page, account_id: str, receipt: Dict[str, Any]) -> None:
+        """Poll body inner_text until the chat thread loads or AFP_THREAD_LOAD_MAX_S elapses."""
+        cap_s = thread_load_max_seconds()
+        t0 = time.monotonic()
+        body_txt = ""
+        while True:
+            try:
+                body_txt = await page.locator("body").inner_text(timeout=3000) or ""
+            except Exception:
+                body_txt = ""
+            elapsed = time.monotonic() - t0
+            if thread_loaded(body_txt):
+                receipt["thread_wait_s"] = round(elapsed, 2)
+                return
+            if elapsed >= cap_s:
+                receipt["thread_wait_s"] = round(elapsed, 2)
+                raise SessionInvalidException(
+                    f"THREAD_NOT_LOADED after {elapsed:.1f}s (body_chars={len(body_txt.strip())}) "
+                    f"on account {account_id}"
+                )
+            await asyncio.sleep(min(THREAD_LOAD_POLL_S, max(0.0, cap_s - elapsed)))
+
+    @staticmethod
+    async def _has_user_attachment_card(page: Page, handoff_name: str) -> bool:
+        """Best-effort evidence check for the user's attached zip card after Enter. Never raises."""
+        try:
+            res = await asyncio.wait_for(page.evaluate(_USER_ATTACH_CARD_JS, handoff_name), timeout=2.0)
+            return res is True
         except Exception:
             return False
 
@@ -1140,6 +1211,11 @@ class HeadlessMuseClient:
                         raise SessionInvalidException(f"Không thấy ô chat/upload trên tài khoản {account_id}")
 
                 assert page is not None
+                await self._wait_for_thread_loaded(page, account_id, receipt)
+                if not await self._is_chat_ready(page):
+                    raise SessionInvalidException(
+                        f"Chat not ready after thread load on account {account_id}"
+                    )
                 ph.begin("upload")
                 # 1. Đính kèm file handoff ZIP
                 file_input = page.locator('input[type="file"]').first
@@ -1182,6 +1258,13 @@ class HeadlessMuseClient:
                     _note_chat_url()
                     await self._check_page_errors(page, account_id)
                     await _note_session_id()
+                    if "user_attachment_card" not in receipt:
+                        if await self._has_user_attachment_card(page, receipt["handoff_zip"]):
+                            receipt["user_attachment_card"] = True
+                            write_dispatch_receipt(expected_result_zip.parent, receipt)
+                        elif time.time() - start_t >= USER_ATTACH_CARD_WINDOW_S:
+                            receipt["user_attachment_card"] = False
+                            write_dispatch_receipt(expected_result_zip.parent, receipt)
                     card = await self._find_attachment_card(page, expected_zip_name)
                     if card is not None:
                         found_card = card
