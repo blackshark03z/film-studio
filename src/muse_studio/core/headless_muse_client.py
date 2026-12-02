@@ -1243,6 +1243,9 @@ class HeadlessMuseClient:
                 await box.click()
                 await box.fill(relay_message)
                 await asyncio.sleep(0.8)
+                if receipt.get("thread_wait_timeout") and not await self._is_chat_ready(page):
+                    # The thread loaded during the upload wait and shows an open onboarding question (Codex r2 #2).
+                    raise SessionInvalidException(f"Chat not ready before Enter on account {account_id}")
                 # The one pre-Enter gate: page challenge, machine-wide halt, lease. Nothing awaits between its
                 # synchronous checks and the keystroke.
                 await pre_submit_gate(page, account_id, lease_guard)
