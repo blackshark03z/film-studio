@@ -142,3 +142,47 @@ def test_upload_settle_env_override_only_lengthens():
     for bad in ("", "x", "-5", "1", "nan", "0"):
         assert upload_settle_seconds(mb8, env={"AFP_UPLOAD_SETTLE_S_PER_MB": bad, "AFP_UPLOAD_SETTLE_MAX_S": bad}) == base
     assert upload_settle_seconds(500_000_000, env={"AFP_UPLOAD_SETTLE_MAX_S": "240"}) == 240.0
+
+
+def test_download_button_wait_env_floor_and_default():
+    # ship1 D49: the Download button is polled for, bounded; bad values fall back, tiny values hit the floor.
+    from muse_studio.core.headless_muse_client import download_button_wait_seconds
+    assert download_button_wait_seconds({}) == 20.0
+    assert download_button_wait_seconds({"AFP_DOWNLOAD_BUTTON_WAIT_S": "45"}) == 45.0
+    assert download_button_wait_seconds({"AFP_DOWNLOAD_BUTTON_WAIT_S": "0.1"}) == 2.0
+    assert download_button_wait_seconds({"AFP_DOWNLOAD_BUTTON_WAIT_S": "nan"}) == 20.0
+    assert download_button_wait_seconds({"AFP_DOWNLOAD_BUTTON_WAIT_S": "x"}) == 20.0
+
+
+def test_download_button_appears_late_is_found():
+    import asyncio
+    from muse_studio.core import headless_muse_client as H
+
+    class _Loc:
+        def __init__(self, n):
+            self.n = n
+
+        async def count(self):
+            return self.n
+
+    class _Page:
+        def __init__(self):
+            self.looks = 0
+
+        def get_by_role(self, *a, **k):
+            self.looks += 1
+            return _Loc(1 if self.looks >= 3 else 0)
+
+        def locator(self, sel):
+            return _Loc(0)
+
+    pg = _Page()
+    found = []
+
+    async def run():
+        for _ in range(4):
+            b = await H.HeadlessMuseClient._find_download_button(pg)
+            found.append(b is not None)
+
+    asyncio.run(run())
+    assert found == [False, False, True, True]
