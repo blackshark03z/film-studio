@@ -320,7 +320,8 @@ def test_slate_renderer_netflix_srt_chapters_capcut_and_delivery_kit(tmp_path: P
     assert "00:00:02,800 -->" in srt_entries[0]
     # Exact speech end of SH01: 2.50 + (3.70 - 0.60) = 5.60s -> 00:00:05,600
     sh01_cues = [c for c in i18n_cues if c["shot_id"] == "SH01"]
-    assert abs(sh01_cues[-1]["end_s"] - 5.60) < 0.02
+    # ship2 WP-B timing: speech end + 0.5 s hold, clamped to the next cue (SH02 fallback starts 6.15) minus 2 frames
+    assert abs(sh01_cues[-1]["end_s"] - min(5.60 + 0.5, 6.15 - 2 / 24)) < 0.002
     for block in srt_entries:
         text_lines = block.strip().splitlines()[2:]
         assert 1 <= len(text_lines) <= 2
