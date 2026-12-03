@@ -39,10 +39,10 @@ làm tiếp". Read this file, then `AGENTS.md`, `docs/production/OWNER_POLICY.md
 1. Read `D:/film-work/ship2/RESUME.md` and the tail of `D:/film-work/ship2/defects.md`.
 2. Preprod (if not finished): `preprod auto --audio-mode native_drama --cinematic-cutaways --wave-size 6
    --max-rounds 2` in the project. At each WAIT it prints task files; each needs an answer JSON written from the task
-   text alone. **Policy limit:** OWNER_POLICY item 5 forbids agy/Gemini from preprod answers, judging and story
-   review. A Gemini tech lead may orchestrate, but preprod answers then need the Owner to widen item 5 in writing,
-   or must wait for Claude (`preprod-answerer` subagent, `.claude/agents/`) after the reset. Step only after the
-   answerer has finished + 60 s (S2-D1).
+   text alone. **Owner takeover decision (2026-12-03):** Coordinator = Gemini 4 Carbon (`high`, orchestrates only; never
+   writes preprod answers or judges media itself per OWNER_POLICY item 5); Worker = Codex CLI `gpt-6.2-sol` (`high`) for
+   preprod task answers and bounded code WPs; Reviewer = Codex CLI `gpt-6-astra` (`high`, read-only) for code review and
+   contact-sheet / creative reviews. Step only after the answerer has exited 0 + 60 s file stability (S2-D1).
 3. Lane: `lane accounts onboard --all-new` (already done), `lane bootstrap --muse-film projects/farmer25_ship2
    --from-spec <ship1 template spec in projects/farmer25_ship1/_review/lane/>`, then
    `$RTPY -m film_pipeline.cli lane autopilot --spec <spec>` where `$RTPY` is the python of

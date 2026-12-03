@@ -33,6 +33,13 @@ The Tech Lead may tighten it or record what was done under it.
   hạn credit, hết qouta/ tài khoản dùng được thì báo để nạp thêm. Ưu tiên cao nhất bây giờ là tốc độ hoàn thành
   việc hợp nhất, đưa dự án thành Film studio duy nhất stbale và chạy sản xuất". This lifts the `OWNER_PAUSE`
   production halt of 2026-11-21: real Muse sends (pilot, drills, production) are allowed, with no credit limit.
+- 2026-12-03, on Tech Lead takeover and role assignment: "Bạn đọc handoff dự án tạo ngày 03/12/2026, sau đó tiếp quản
+  với vai trò techlead / Lưu rõ vai trò: Điều phối: gemini 4 carbon high / worker: gọi gpt sol 6.2 high qua codex cli /
+  reviewer: GPT 6 astra high / Tiếp tục điều phối và ship". Gemini 4 Carbon (`high`) acts strictly as Coordinator /
+  Tech Lead (orchestration, pipeline execution, integration; never writes preprod answers or judges media itself per
+  item 5 below); Worker tasks (including preprod task answers and bounded code WPs) run on Codex CLI `-m gpt-6.2-sol
+  -c model_reasoning_effort="high"`; Reviewer tasks (code review, contact-sheet / still / take / scene-row / creative
+  reviews) run read-only on Codex CLI `-m gpt-6-astra -c model_reasoning_effort="high"`.
 
 **Scope (2026-11-21).** This one file governs both projects, AFP (`D:\AI FILM MAKER\AFP-stable`) and Muse
 (`D:\Muse`), as one studio (Film Studio). `D:\Muse\CLAUDE.md` defers to it. Where an older rule in either

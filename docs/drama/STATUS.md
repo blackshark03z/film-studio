@@ -59,14 +59,15 @@ Creative/business calls are the agent's since 2026-12-02 (OWNER_POLICY item 6). 
   default ON. Must stay OFF: `STALE_LIVE_CLOSE_ENABLED`, `shot_design_merge_v1`, `wave_min_fill=1`.
 - First real use in ship1e: SO1 `inrun_handoff_v1`, `still_face_precheck_v1`.
 
-## Sessions
-- Coordinator: the session that took over 2026-12-03 (Opus high; executors report to it by its own session id; local_40f66da6 is the archived previous one). WP-A..D done (subagents; branches `ship2-*` merged).
-- `ship-run` local_6c463cfa: executor of ship run 2 (also ran ship run 1).
-- Idle, archivable: `ship2-ready`, `cs-n2-story`, `lane-stability`, `r5-patch`, `s2-fixes`,
-  `probes-p3p2`, `r3-min`, `cs-handoff-review`.
-- agy: code worker (gemini-4-neon-high) in its own worktree, or read-only consultant (neon-xhigh); OWNER_POLICY
-  item 5. Not assigned.
-- Auto-resume: scheduled task `filmstudio-resume-after-limit` (every 30 min) resumes sessions stopped on a limit.
+## Sessions and role bindings (Owner 2026-12-03)
+- Coordinator (Tech Lead): Gemini 4 Carbon (`high`) in Antigravity (`fb9632a2-313a-4019-92bf-e19c63b7137a`), took over
+  2026-12-03 after Claude weekly limit (~95%). Orchestrates only; never judges media or writes preprod answers directly.
+- Worker: `gpt-6.2-sol` (`high`) via Codex CLI (`codex.exe exec -m gpt-6.2-sol -c model_reasoning_effort="high"`),
+  covering bounded code WPs and `preprod auto` task answers.
+- Reviewer: `gpt-6-astra` (`high`) via Codex CLI (`codex.exe exec -m gpt-6-astra -c model_reasoning_effort="high" -s read-only`
+  and `codex-review.sh <repo> <prompt.md> <out.md> gpt-6-astra high`), covering code review and contact-sheet / creative reviews.
+- Previous Claude sessions (paused on weekly limit until 2026-12-05 22:00Z): coordinator `local_8ecfecd5`, `ship-run` `local_6c463cfa`.
+- Idle, archivable: `ship2-ready`, `cs-n2-story`, `lane-stability`, `r5-patch`, `s2-fixes`, `probes-p3p2`, `r3-min`, `cs-handoff-review`.
 
 ## Runtime and disk
 - `studio-rt-20261203-64` = ship run 2 runtime (main e1f4916c, scan 0 failed); -63 pruned. Counted run `projects/farmer25_ship2d`, script-in 2026-12-03T12:45:47Z (rehearsal on a ship2c copy passed the lens/director finish replay).
