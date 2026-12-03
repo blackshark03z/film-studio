@@ -69,7 +69,7 @@ Creative/business calls are the agent's since 2026-12-02 (OWNER_POLICY item 6). 
 - Auto-resume: scheduled task `filmstudio-resume-after-limit` (every 30 min) resumes sessions stopped on a limit.
 
 ## Runtime and disk
-- `studio-rt-20261203-63` = ship run 2 runtime (main 48ae8cf5, scan 0 failed). -61/-62 can be pruned once the executor is off them.
+- `studio-rt-20261203-63` = ship run 2 runtime (main 48ae8cf5, scan 0 failed). -61/-62 pruned 2026-12-03. Counted run: `projects/farmer25_ship2c`, script-in 11:59:11Z.
   -60 pruned 2026-12-03 (D: 14 GB free). -56/-57/-59 removed 2026-12-03 by `runtime prune --keep 1`.
 - Known: `test_m3_import_boundary` (2) and `test_so3_identity_verdict` (1) fail on main, pre-existing.
 - Known: `test_gate_sync::test_deliver_syncs_film_json_gates_and_reuses_archive` hangs on main; test_assemble_fast
