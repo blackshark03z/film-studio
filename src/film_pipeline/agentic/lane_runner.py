@@ -542,10 +542,12 @@ class _WindowsProducerJob:
         self.api.CloseHandle(self.handle)
 
 
-def _producer_concluded(entry: Mapping[str, Any], alive: Callable[[int], bool]) -> bool:
+def _producer_concluded(entry: Mapping[str, Any], alive: Callable[[int], bool], jobs_db: Optional[Path] = None) -> bool:
     """True when the journalled producer finished its run by itself: its recorded pid is gone, nothing holds its batch
     lock (the Muse producer holds it from before the send until after its last write) and its ``lane_result.json`` for
-    THIS batch is on disk. Nothing of that run can send after that. Anything missing or unreadable: False."""
+    THIS batch is on disk. Nothing of that run can send after that. Anything missing or unreadable: False.
+    ship1 D60: a producer killed before it wrote ``lane_result.json`` can never prove that; the same dead pid and free
+    lock then count when the job was CLOSED by an official command (:func:`_officially_closed`)."""
     pid, jd_path = entry.get("producer_pid"), str(entry.get("jd_path") or "")
     if type(pid) is not int or pid <= 0 or not jd_path or alive(pid):
         return False
@@ -553,20 +555,59 @@ def _producer_concluded(entry: Mapping[str, Any], alive: Callable[[int], bool]) 
     job = Path(jd_path)
     try:
         with LI._stale_batch_hold(job.parent / f".{job.name}.lock"):
-            result = json.loads((job / "lane_result.json").read_text(encoding="utf-8"))
+            try:
+                result = json.loads((job / "lane_result.json").read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                result = None
+            if isinstance(result, dict) and result.get("batch_id") == job.name:
+                return True
+            return result is None and _officially_closed(job, jobs_db)
     except (LI.ReconcileRefused, OSError, ValueError):
         return False
-    return isinstance(result, dict) and result.get("batch_id") == job.name
 
 
-def producer_tree_held(entry: Mapping[str, Any], marker: Path, alive: Callable[[int], bool]) -> bool:
+def _officially_closed(job: Path, jobs_db: Optional[Path] = None) -> bool:
+    """ship1 D60: the AFP job of this job dir is closed for good by an operator's official command: job state FAILED
+    (W2) or NOT_SENT (W1, every child NOT_SENT), broker settled, and EVERY child carries a W2 declared-lost (FAILED_TERMINAL / DECLARED_LOST) or a W1
+    not-delivered (NOT_SENT / NOT_DELIVERED) mark. Both closes refuse while the batch lock is held and need the
+    account gone or proof the batch never reached Muse. Read-only; anything missing or unreadable: False."""
+    import sqlite3
+    from film_pipeline.agentic import lane_intake as LI, lane_jobs
+    try:
+        db = Path(jobs_db) if jobs_db else lane_jobs.default_jobs_db()
+        if not db.is_file():
+            return False
+        con = sqlite3.connect(f"{db.resolve().as_uri()}?mode=ro", uri=True)
+        try:
+            con.row_factory = sqlite3.Row
+            row = con.execute("SELECT job_key, job_dir_path, state, broker_settled FROM jobs WHERE job_dir = ?",
+                              (job.name,)).fetchone()
+            if row is None:
+                return False
+            children = [dict(c) for c in con.execute("SELECT state, reason, evidence FROM children WHERE job_key = ?",
+                                                     (row["job_key"],))]
+        finally:
+            con.close()
+    except (sqlite3.Error, OSError, ValueError, RuntimeError):
+        return False
+    try:
+        same_dir = os.path.normcase(os.path.abspath(str(row["job_dir_path"]))) == os.path.normcase(os.path.abspath(job))
+    except (TypeError, ValueError):
+        return False
+    if not same_dir or row["state"] not in ("FAILED", "NOT_SENT") or row["broker_settled"] != 1 or not children:
+        return False
+    return all(LI._lost_mark(c) is not None or LI._not_delivered_mark(c) is not None for c in children)
+
+
+def producer_tree_held(entry: Mapping[str, Any], marker: Path, alive: Callable[[int], bool],
+                       jobs_db: Optional[Path] = None) -> bool:
     """Whether a speed_t custody entry still holds because a descendant of its producer may be sending. A kill the
     runner SAW fail (``kill_unconfirmed`` or its marker file) always holds. A bare ``tree_unconfirmed`` is only the
     mark written before the producer starts, left behind when the runner died first (Codex r2 R3): it holds until the
     producer is proven to have finished (:func:`_producer_concluded`)."""
     if entry.get("kill_unconfirmed") or marker.exists():
         return True
-    return bool(entry.get("tree_unconfirmed")) and not _producer_concluded(entry, alive)
+    return bool(entry.get("tree_unconfirmed")) and not _producer_concluded(entry, alive, jobs_db)
 
 
 def _kill_tree(pid: int) -> bool:
@@ -1249,6 +1290,15 @@ class LaneRunner:
             self._journal.setdefault(lease_key, {"lease_key": lease_key}).update(fields)
             return self._journal_write()
 
+    def _jobs_db(self) -> Optional[Path]:
+        """ship1 D60 (Codex r1 #2): the jobs DB the intake subprocesses of this runner write (``AFP_STATE_DIR`` of
+        ``self.env``); None = the default of this process."""
+        sd = str(self.env.get("AFP_STATE_DIR") or "").strip()
+        if not sd:
+            return None
+        from film_pipeline.agentic import lane_jobs
+        return Path(sd) / lane_jobs.JOBS_DB_FILENAME
+
     def _unconfirmed_marker(self, lease_key: str) -> Path:
         """Fallback for a ``tree_unconfirmed`` flag the journal could not persist: an empty file a restart also reads."""
         return self.logs / f"tree_unconfirmed-{hashlib.sha1(lease_key.encode('utf-8')).hexdigest()[:16]}.flag"
@@ -1409,7 +1459,7 @@ class LaneRunner:
                 self._hold_account(acct, f"startup custody: producer pid {ppid} of {jd} still running ({lk})")
                 self._custody_jobs.append(self._custody_job(e, lk, jd, f"producer pid {ppid} still running"))
                 continue
-            if self.speed_t and producer_tree_held(e, self._unconfirmed_marker(lk), _pid_alive):
+            if self.speed_t and producer_tree_held(e, self._unconfirmed_marker(lk), _pid_alive, self._jobs_db()):
                 # the previous run could not confirm its producer's process tree stopped: a descendant may still be
                 # sending although the journalled root pid is gone. Held until someone checks and clears the entry.
                 report["held"].append({"lease_key": lk, "account": acct, "job": jd,

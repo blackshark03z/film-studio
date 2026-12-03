@@ -3254,7 +3254,7 @@ class Ctx:
                 return False, "RESERVATION_OPEN"
         except Exception as exc:   # noqa: BLE001 - fail closed
             return False, f"CUSTODY_UNREADABLE:{type(exc).__name__}"
-        if _journal_holds(self.D, jd, LR._pid_alive, producer=getattr(self, "ws_on", False)):
+        if _journal_holds(self.D, jd, LR._pid_alive, producer=getattr(self, "ws_on", False), jobs_db=_custody_jobs_db(self)):
             return False, "CUSTODY_JOURNAL"
         return True, ""
 
@@ -3358,7 +3358,7 @@ class Ctx:
             # WP S (Codex r1 H5): a runner that died before it intook the job (its producer outlived it) leaves it ADMITTED,
             # which no --reconcile-* flag decides. Once the producer is provably gone, run the idempotent plain intake: it
             # never sends; without a lane_result the job lands AMBIGUOUS and the flags below take over.
-            if self._job_state(jd) == "ADMITTED" and _producer_done(self.D, jd, LR._pid_alive):
+            if self._job_state(jd) == "ADMITTED" and _producer_done(self.D, jd, LR._pid_alive, _custody_jobs_db(self)):
                 self._lane(self._intake_argv(jd))
             jobp = self.muse / "jobs" / jd
             rc1, _ = self._lane([self.py, "-m", "muse_studio.pool_runner", "recover-result", str(jobp), "--discover"])
@@ -3455,7 +3455,7 @@ class Ctx:
         shots: Set[str] = set()
         for jd, ids in sorted(by_job.items()):
             state = self._job_state(jd) if jd else ""
-            if state == "ADMITTED" and not _producer_done(self.D, jd, LR._pid_alive):
+            if state == "ADMITTED" and not _producer_done(self.D, jd, LR._pid_alive, _custody_jobs_db(self)):
                 continue   # still in flight
             flags = () if state == "ADMITTED" else ("--reconcile-not-delivered", "--dry-run")
             cmd = " ".join(self._intake_argv(jd, *flags)) if jd else "(attempt without a batch id: read the ledger)"
@@ -4348,7 +4348,8 @@ def _stopped_edit(spec_path: Any, ids: Sequence[str], tag: str, edit: Callable[.
         _drop_lock(lock_fd)
 
 
-def _journal_holds(D: Path, jd: str, alive: Callable[[int], bool], producer: bool = False) -> bool:
+def _journal_holds(D: Path, jd: str, alive: Callable[[int], bool], producer: bool = False,
+                   jobs_db: Optional[Path] = None) -> bool:
     """A runner custody journal of any round still names job ``jd`` (or cannot be read: fail closed). Called only after
     the jobs DB proved the job settled (REGISTERED/FAILED/NOT_SENT, broker settled, no RESERVED reservation): then an
     entry of a runner that is dead is a leftover, not custody. Each round's runner resumes only its own round's journals,
@@ -4367,13 +4368,13 @@ def _journal_holds(D: Path, jd: str, alive: Callable[[int], bool], producer: boo
         own = owner == os.getpid()
         if not own and alive(owner):
             return True
-        if (producer or own) and any(_producer_holds(f.parent, e, alive) for e in doc.get("entries") or []
+        if (producer or own) and any(_producer_holds(f.parent, e, alive, jobs_db) for e in doc.get("entries") or []
                             if isinstance(e, dict) and e.get("jd") == jd):
             return True
     return False
 
 
-def _producer_done(D: Path, jd: str, alive: Callable[[int], bool]) -> bool:
+def _producer_done(D: Path, jd: str, alive: Callable[[int], bool], jobs_db: Optional[Path] = None) -> bool:
     """WP S (Codex r1 H5): a journal names job ``jd`` and nothing it names can still send: every owner is dead (or is
     this process, whose runner has returned), no producer is alive and no producer tree is unconfirmed. Fail closed."""
     named = False
@@ -4387,13 +4388,21 @@ def _producer_done(D: Path, jd: str, alive: Callable[[int], bool]) -> bool:
         owner = doc.get("owner_pid")
         if not isinstance(owner, int) or isinstance(owner, bool) or (owner != os.getpid() and alive(owner)):
             return False
-        if any(_producer_holds(f.parent, e, alive) for e in mine):
+        if any(_producer_holds(f.parent, e, alive, jobs_db) for e in mine):
             return False
         named = True
     return named
 
 
-def _producer_holds(logs: Path, e: Mapping[str, Any], alive: Callable[[int], bool]) -> bool:
+def _custody_jobs_db(ap: Any) -> Optional[Path]:
+    """ship1 D60 (Codex r1 #2): the jobs DB the autopilot's ``_intake_argv`` names (None = the default one)."""
+    cfg = getattr(ap, "cfg", None)
+    db = cfg.get("jobs_db") if isinstance(cfg, Mapping) else None
+    return Path(db) if db else None
+
+
+def _producer_holds(logs: Path, e: Mapping[str, Any], alive: Callable[[int], bool],
+                    jobs_db: Optional[Path] = None) -> bool:
     """WAVE_SCHEDULER_V1 (Codex r1 H1): the dead runner's entry still holds while its producer runs or its producer tree
     is unconfirmed (``lane_runner.producer_tree_held``) - the same checks as LaneRunner's startup resume."""
     ppid = e.get("producer_pid")
@@ -4403,7 +4412,7 @@ def _producer_holds(logs: Path, e: Mapping[str, Any], alive: Callable[[int], boo
     marker = logs / f"tree_unconfirmed-{hashlib.sha1(lk.encode('utf-8')).hexdigest()[:16]}.flag"
     if not lk:   # no lease key names no marker file: the journal flags alone decide
         return bool(e.get("tree_unconfirmed") or e.get("kill_unconfirmed"))
-    return LR.producer_tree_held(e, marker, alive)
+    return LR.producer_tree_held(e, marker, alive, jobs_db)
 
 
 def _never_rerun(row: Mapping[str, Any], fingerprint: Any, planned: Any) -> bool:
