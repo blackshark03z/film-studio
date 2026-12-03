@@ -74,7 +74,7 @@ Creative/business calls are the agent's since 2026-12-02 (OWNER_POLICY item 6). 
   golden needs PYTHONPATH=src; C: < 5 GB -> LOW_DISK if TEMP is on C:.
 
 ## Parked until after ship
-R3, R4, probes P2-P5, upload-poll fix, SO2 rubric + judge, SO3 identity, cooldown 15 s step, `qc_parallel_v1`
+Preprod answer handoff: completion marker / single-writer guard (ship2 S2-D1). R3, R4, probes P2-P5, upload-poll fix, SO2 rubric + judge, SO3 identity, cooldown 15 s step, `qc_parallel_v1`
 (4 High), `spec_takes_v1`, R5 open defects (defect 4, lens neighbour table, B021, M7/H2), CS->FS code A1-A6,
 CS pacing (counts 10 s/beat).
 
