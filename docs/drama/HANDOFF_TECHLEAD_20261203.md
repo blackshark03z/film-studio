@@ -20,7 +20,9 @@ làm tiếp". Read this file, then `AGENTS.md`, `docs/production/OWNER_POLICY.md
     advisory ON a keyframe still failing at the cap is KEPT and recorded `SC_ADVISORY_KEPT`. Preprod WARNs plan-card
     contradictions. `inrun_judge.judge` is fail-closed (absolute image paths, Codex exit code checked).
   - WP-D 8dee7be1: `coverage_variety_v1`: setup-repetition WARN findings per scene go to the director round.
-- Step 5 IN FLIGHT: ship run 2, plan `docs/production/SHIP_RUN2_20261203.md`.
+- Step 5 IN FLIGHT: ship run 2, plan `docs/production/SHIP_RUN2_20261203.md`. UPDATE: first attempt `farmer25_ship2`
+  held at preprod (S2-D2, quoted lines in narration); fixed 97100efa (`quoted_speech_dialogue_v1`), runtime
+  `studio-rt-20261203-62`; the run restarted fresh as `projects/farmer25_ship2b` (use -62 and ship2b below where -61/ship2 are named).
   - Runtime `studio-rt-20261203-61` (tag on main 5071114f, pushed; manifest `D:\film-work\_rt\studio-rt-20261203-61.
     runtime_manifest.json`, sha256 0b6fee0d...; `runtime check` ok; secret scan 0 failed). The only built runtime.
   - Project `projects/farmer25_ship2` (git-ignored), input copied from `projects/farmer25_ship1/input/`.

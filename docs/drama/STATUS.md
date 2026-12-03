@@ -28,9 +28,11 @@ Full tech-lead handoff (any model): `docs/drama/HANDOFF_TECHLEAD_20261203.md`. O
 4. DONE 2026-12-03 (`docs/production/PRE_SHIP2_FIXES.md`): WP-A D61 settled-AMBIGUOUS custody + D70 `max_render_rounds`
    (22847d7c); WP-B SRT 7 s / no overlap + stutter collapse (f803a222); WP-C `still_continuity_v1` + advisory, card
    conflicts, fail-closed shared judge (5071114f); WP-D `coverage_variety_v1` (8dee7be1). Codex: A 1 round, C 2 rounds.
-5. IN FLIGHT: ship run 2, `docs/production/SHIP_RUN2_20261203.md`: project `farmer25_ship2`, runtime -61, ship1 flag
-   set + `dialogue_speech_only_v1`, `still_continuity_v1`, `still_continuity_advisory_v1`, `coverage_variety_v1`;
-   `max_render_rounds` 2; FLAGGED/CAPPED master-path shot = stop and report (no `--allow-missing`).
+5. IN FLIGHT: ship run 2, `docs/production/SHIP_RUN2_20261203.md`. First attempt `farmer25_ship2` held before any
+   send at preprod (S2-D2: 5 quoted source lines put in narration, never voiced). Fixed 97100efa
+   (`quoted_speech_dialogue_v1`); runtime -62; restarted FRESH as `projects/farmer25_ship2b` (ship2 kept as evidence).
+   Flags: ship1 set + `dialogue_speech_only_v1`, `still_continuity_v1` (+ advisory), `coverage_variety_v1`,
+   `quoted_speech_dialogue_v1`; `max_render_rounds` 2; FLAGGED/CAPPED master-path shot = stop and report.
 6. After ship: the parked list below.
 
 ## Waiting on the Owner
@@ -67,7 +69,7 @@ Creative/business calls are the agent's since 2026-12-02 (OWNER_POLICY item 6). 
 - Auto-resume: scheduled task `filmstudio-resume-after-limit` (every 30 min) resumes sessions stopped on a limit.
 
 ## Runtime and disk
-- `studio-rt-20261203-61` = ship run 2 runtime (main 5071114f, manifest sha256 0b6fee0d..., secret scan 0 failed).
+- `studio-rt-20261203-62` = ship run 2b runtime (main 97100efa, scan 0 failed). -61 (5071114f) kept as fallback.
   -60 pruned 2026-12-03 (D: 14 GB free). -56/-57/-59 removed 2026-12-03 by `runtime prune --keep 1`.
 - Known: `test_m3_import_boundary` (2) and `test_so3_identity_verdict` (1) fail on main, pre-existing.
 - Known: `test_gate_sync::test_deliver_syncs_film_json_gates_and_reuses_archive` hangs on main; test_assemble_fast
