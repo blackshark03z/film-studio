@@ -73,3 +73,9 @@ def test_project_flag_read_from_story_bible(tmp_path: Path):
     (tmp_path / "story_bible.json").write_text(json.dumps({"world_rules": {P.QUOTED_SPEECH_FLAG: True}}),
                                                encoding="utf-8")
     assert P._project_flags(tmp_path)["quoted_speech"] is True
+
+
+def test_speech_only_open_quote_after_lead_in_keeps_only_the_line():
+    from muse_studio.core.screenplay_compiler import ScreenplayCompiler as C
+    assert C.speech_only('Then, "Your daddy kept this land with his back.') == "Your daddy kept this land with his back."
+    assert C.speech_only('You can keep it with what God gave you."') == "You can keep it with what God gave you."

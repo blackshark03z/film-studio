@@ -166,6 +166,11 @@ class ScreenplayCompiler:
             return text
         parts: List[str] = []
         first = text[marks[0]]
+        # ship2 S2-D2: one straight quote that OPENS a line split over cues after a prose lead-in ending in "," or
+        # ":" ('Then, "Your daddy kept this land with his back.'): the line is everything after the mark.
+        if (len(marks) == 1 and first == '"' and text[:marks[0]].rstrip().endswith((",", ":"))
+                and text[marks[0] + 1:marks[0] + 2].isalpha()):
+            return re.sub(r"\s+", " ", text[marks[0] + 1:]).strip()
         # a field that starts inside a quote (closing mark first: "...that.\"" or an odd count opening at the end)
         opens_inside = first == "\u201d" or (first == '"' and len(marks) % 2 == 1 and text[:marks[0]].strip() != ""
                                                  and not text.startswith('"'))
