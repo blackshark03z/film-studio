@@ -43,6 +43,7 @@ try:
     from . import gap_g1 as _g1
     from . import muse_io_budget as _mio
     from . import coverage_variety as _cv
+    from . import still_continuity as _sc
     from . import blocking as _blk
     from .screenplay_compiler import ScreenplayCompiler
 except ImportError:  # pragma: no cover - legacy flat import path
@@ -59,6 +60,7 @@ except ImportError:  # pragma: no cover - legacy flat import path
     from core import gap_g1 as _g1
     from core import muse_io_budget as _mio
     from core import coverage_variety as _cv
+    from core import still_continuity as _sc
     from core import blocking as _blk
     from core.screenplay_compiler import ScreenplayCompiler
 
@@ -2008,6 +2010,15 @@ def _cv_rows(bible: Dict[str, Any], beats: List[Dict[str, Any]]) -> List[Dict[st
             for r in _cv.review_rows(beats, bible)]
 
 
+def _scc_rows(bible: Dict[str, Any], manifest: Any) -> List[Dict[str, Any]]:
+    """world_rules.still_continuity_v1 (ship2 WP-C): compiled shot cards that contradict themselves (a mark's side vs
+    the opening's side; a marked / named person not in in_frame and the reverse). WARN; the director model decides."""
+    if not isinstance(manifest, dict):
+        return []
+    return [{**_finding(r["class"], r["severity"], r["beat_id"], r["text"], r["shot_id"]), "fact_ref": r["ref"]}
+            for r in _sc.card_conflicts(manifest, bible)]
+
+
 def _mio_rows(bible: Dict[str, Any], beats: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     """world_rules.muse_io_v1: content-budget numbers per shot type (WARN; the director model decides the fix)."""
     return [{**_finding(r["class"], r["severity"], r["beat_id"], r["text"]), "fact_ref": r["ref"]}
@@ -2138,7 +2149,7 @@ def review_gate(project_dir: Path, audio_mode: str = "native_drama", cinematic_c
     t = time.perf_counter()
     first = (code_checks(beats, bible, manifest, _unsure_segments(project_dir)) + _stale_rows(project_dir, bible, beats)
              + _segment_rows(project_dir, bible, beats) + _set_fact_rows(bible) + _story_rows(bible, beats)
-             + _g1_rows(bible, beats) + _mio_rows(bible, beats) + _cv_rows(bible, beats))
+             + _g1_rows(bible, beats) + _mio_rows(bible, beats) + _cv_rows(bible, beats) + _scc_rows(bible, manifest))
     phases["code_checks_1"] = round(time.perf_counter() - t, 3)
     lens_rows: List[Dict[str, Any]] = []
     if not code_only:
@@ -2260,7 +2271,8 @@ def review_gate(project_dir: Path, audio_mode: str = "native_drama", cinematic_c
     t = time.perf_counter()
     final = (code_checks(beats, bible, final_manifest, _unsure_segments(project_dir)) + _stale_rows(project_dir, bible, beats)
              + _segment_rows(project_dir, bible, beats) + _set_fact_rows(bible) + _story_rows(bible, beats)
-             + _g1_rows(bible, beats) + _mio_rows(bible, beats) + _cv_rows(bible, beats))
+             + _g1_rows(bible, beats) + _mio_rows(bible, beats) + _cv_rows(bible, beats)
+             + _scc_rows(bible, final_manifest))
     phases["code_checks_2"] = round(time.perf_counter() - t, 3)
     def key_of(f: Dict[str, Any]) -> Tuple[Any, ...]:
         # severity is part of the identity: a WARN that turns HARD in the fix round is a new open problem

@@ -317,6 +317,12 @@ def card(shot: Mapping[str, Any], bible: Any, lock: Optional[Mapping[str, str]],
     for cid in (_in_frame(shot) if with_people else []):
         m = marks.get(cid) if isinstance(marks.get(cid), Mapping) else {}
         who.append(f"{nm.get(cid, cid)}" + (f" screen-{m['side']}" if m.get("side") else ""))
+    off = {str(c) for c in (blk.get("off_frame") or [])}
+    for cid in ([str(c) for c in (blk.get("present") or [])] if with_people and who else []):
+        m = marks.get(cid) if isinstance(marks.get(cid), Mapping) else {}
+        if cid not in _in_frame(shot) and cid not in off and m.get("side") in ("left", "right"):
+            # presence_edge: a marked partner neither in nor off frame is drawn partly in frame at that edge (S036)
+            who.append(f"{nm.get(cid, cid)} partly in frame at the screen-{m['side']} edge (shoulder / side of head)")
     locs = {str(x.get("id")): x for x in ((bible or {}).get("locations") or []) if isinstance(x, dict)}
     loc = locs.get(str(shot.get("location"))) or {}
     facts = blk.get("set_facts") if isinstance(blk.get("set_facts"), list) else (loc.get("set_facts") or [])
@@ -335,6 +341,91 @@ def card(shot: Mapping[str, Any], bible: Any, lock: Optional[Mapping[str, str]],
         "not_in_story_yet": pr["not_yet"],
     }
     return {k: v for k, v in out.items() if v not in ("", [], {})}
+
+
+# ---- plan-card contradictions (preprod review, code measures only) -----------------------------------------------------
+_SIDE = r"\bscreen[- ](left|right)\b|\b(left|right) of (?:the )?frame\b|\bframe[- ](left|right)\b"
+_SIDE_RE = re.compile(_SIDE, re.I)
+# a side after a look / turn / move / "from" is a direction, not where the person stands
+_NOT_POSITION_RE = re.compile(r"\b(?:look\w*|gaz\w*|fac(?:e|es|ing)|turn\w*|glanc\w*|star(?:e|es|ing)|eyes?|"
+                              r"toward|towards|aim\w*|point\w*|walk\w*|mov\w*|head(?:s|ing)?|run\w*|exit\w*|"
+                              r"cross\w*|from|lean\w*|reach\w*|step\w*)\b[^,;.]{0,40}?(?:" + _SIDE + ")", re.I)
+
+
+def _name_res(bible: Any) -> Dict[str, "re.Pattern[str]"]:
+    out = {}
+    for c in ((bible or {}).get("characters") or []):
+        if not (isinstance(c, dict) and c.get("id")):
+            continue
+        full = _txt(c.get("name"))
+        words = [w for w in {full, full.split(" ")[0] if full else ""} if w and len(w) > 2]
+        if words:
+            out[str(c["id"])] = re.compile(r"\b(?:" + "|".join(re.escape(w) for w in sorted(words, key=len,
+                                                                                            reverse=True)) + r")\b")
+    return out
+
+
+def opening_sides(text: str, names: Mapping[str, "re.Pattern[str]"]) -> Dict[str, str]:
+    """{character id: "left" | "right"} where the opening PLACES a named person: per clause, a screen side owned by the
+    last name before it (a side after a look / turn / move is a direction and is skipped). A person given both sides
+    is left out."""
+    out: Dict[str, set] = {}
+    for clause in re.split(r"[,;.]", _NOT_POSITION_RE.sub(" ", text or "")):
+        hits = sorted((m.start(), cid) for cid, rx in names.items() for m in rx.finditer(clause))
+        for m in _SIDE_RE.finditer(clause):
+            owner = [cid for pos, cid in hits if pos < m.start()]
+            if owner:
+                out.setdefault(owner[-1], set()).add(next(g for g in m.groups() if g).lower())
+    return {c: next(iter(v)) for c, v in out.items() if len(v) == 1}
+
+
+CARD_SIDE = "CARD_SIDE_CONTRADICTION"
+CARD_PRESENCE = "CARD_PRESENCE_CONTRADICTION"
+
+
+def card_conflicts(manifest: Mapping[str, Any], bible: Any) -> List[Dict[str, Any]]:
+    """WARN rows ``{class, severity, beat_id, shot_id, text, ref}`` for compiled shot cards that contradict themselves
+    (ship1 S027: mark right, opening "at screen-left"; S036: Andre marked and drawn at the edge, the card lists Bryce
+    only). Empty with the flag off. Code measures; the director round decides the fix. Checks: a blocking mark's screen
+    side against the side the opening places the same person; a person marked (not off-frame) or named in the opening
+    who is not in ``in_frame``; a person in ``in_frame`` with no mark."""
+    if not enabled(bible):
+        return []
+    names = _name_res(bible)
+    nm = _names(bible)
+    rows: List[Dict[str, Any]] = []
+    for s in _ordered(manifest):
+        blk = s.get("blocking") if isinstance(s.get("blocking"), Mapping) else None
+        if blk is None or not isinstance(blk.get("in_frame"), list):
+            continue
+        sid, beat = str(s["shot_id"]), s.get("beat_id")
+        in_frame = [str(c) for c in blk["in_frame"]]
+        off = {str(c) for c in (blk.get("off_frame") or [])}
+        marks = blk.get("marks") if isinstance(blk.get("marks"), Mapping) else {}
+        opening = _txt(s.get("opening_state"))
+
+        def row(code: str, tag: str, text: str) -> None:
+            rows.append({"class": code, "severity": "WARN", "beat_id": beat, "shot_id": sid, "text": text,
+                         "ref": f"{code}:{sid}:{tag}"})
+        for cid, side in opening_sides(opening, names).items():
+            m = marks.get(cid) if isinstance(marks.get(cid), Mapping) else {}
+            if m.get("side") in ("left", "right") and m["side"] != side:
+                row(CARD_SIDE, cid, f"{sid}: {nm.get(cid, cid)} is marked screen-{m['side']} but the opening places "
+                    f"them screen-{side}; the still follows one and the continuity judge the other. Make them agree.")
+        for cid in marks:
+            if str(cid) not in in_frame and str(cid) not in off:
+                row(CARD_PRESENCE, f"mark:{cid}", f"{sid}: {nm.get(str(cid), cid)} has a blocking mark but is neither "
+                    f"in_frame nor off_frame (the still may draw them at the edge while the card lists "
+                    f"{', '.join(nm.get(c, c) for c in in_frame) or 'nobody'}). List them or drop the mark.")
+        for cid, rx in names.items():
+            if rx.search(opening) and cid not in in_frame and cid not in off and cid not in marks:
+                row(CARD_PRESENCE, f"opening:{cid}", f"{sid}: the opening names {nm.get(cid, cid)}, who is not in "
+                    f"in_frame. Add them to the shot or take them out of the opening.")
+        for cid in in_frame:
+            if cid not in marks:
+                row(CARD_PRESENCE, f"nomark:{cid}", f"{sid}: {nm.get(cid, cid)} is in in_frame with no blocking mark "
+                    f"(no screen side for the still or the judge).")
+    return rows
 
 
 # ---- rows, windows, stills ---------------------------------------------------------------------------------------------

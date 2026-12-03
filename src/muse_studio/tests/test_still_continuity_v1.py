@@ -414,3 +414,52 @@ def test_video_spec_gate_lets_a_kept_keyframe_through_only_in_advisory_mode(tmp_
     with pytest.raises(LP.LanePlanError) as e:
         LP._still_continuity_gate(proj, ["S3"])
     assert "S3: RESTAGE" in str(e.value)
+
+
+# ---- plan-card contradictions (preprod review WARN rows) ---------------------------------------------------------------
+_CAST = {"characters": [{"id": "A", "name": "Andre Quinn"}, {"id": "B", "name": "Bryce Holden"}]}
+
+
+def _shot(sid, opening, in_frame, marks, present=None, off=None):
+    return {"shot_id": sid, "order": int(sid[1:]), "beat_id": f"B{sid[1:]}", "opening_state": opening,
+            "blocking": {"in_frame": in_frame, "off_frame": off or [], "present": present or in_frame,
+                         "marks": {c: {"side": v} for c, v in marks.items()}}}
+
+
+def test_card_conflicts_find_the_ship1_s027_and_s036_contradictions():
+    bible = {**_CAST, "world_rules": ON}
+    shots = [
+        _shot("S27", "Andre stands at the chrome double doors at screen-left of the gym, eyes looking screen-left.",
+              ["A"], {"A": "right"}),
+        _shot("S36", "Bryce stands screen-left, eyes looking screen-right toward the cameras.", ["B"],
+              {"A": "right", "B": "left"}, present=["A", "B"]),
+        _shot("S40", "Bryce stands screen-left, looking screen-right at Andre.", ["B"], {"A": "right", "B": "left"},
+              present=["A", "B"], off=["A"]),   # an off-frame partner with a mark is normal blocking
+        _shot("S41", "Andre waits by the bench.", ["A", "B"], {"A": "right"}),
+    ]
+    rows = SC.card_conflicts({"shots": shots}, bible)
+    got = sorted((r["shot_id"], r["class"], r["ref"].split(":", 2)[2]) for r in rows)
+    assert got == [("S27", SC.CARD_SIDE, "A"), ("S36", SC.CARD_PRESENCE, "mark:A"),
+                   ("S41", SC.CARD_PRESENCE, "nomark:B")]
+    assert all(r["severity"] == "WARN" for r in rows)
+    assert SC.card_conflicts({"shots": shots}, {**_CAST, "world_rules": {}}) == []   # flag off
+
+
+def test_opening_sides_skip_directions_and_need_one_owner():
+    rx = SC._name_res(_CAST)
+    assert SC.opening_sides("Andre stands screen-right, Bryce screen-left.", rx) == {"A": "right", "B": "left"}
+    assert SC.opening_sides("Andre walks toward screen-left; he turns screen-right.", rx) == {}
+    assert SC.opening_sides("The doors are at screen-left. Andre waits.", rx) == {}
+    c = SC.opening_sides("Andre's shoulder half out of frame at screen-right looking screen-left toward the bag.", rx)
+    assert c == {"A": "right"}
+
+
+def test_an_edge_partner_is_on_the_judge_card_and_in_the_preprod_review():
+    from muse_studio.core import preprod_review as PR
+    s36 = {**_shot("S36", "Bryce stands screen-left.", ["B"], {"A": "right", "B": "left"}, present=["A", "B"]),
+           "characters_present": ["B"], "primary_character_id": "B"}
+    who = SC.card(s36, _CAST, None)["in_frame"]
+    assert who[0] == "Bryce Holden screen-left" and who[1].startswith("Andre Quinn partly in frame at the screen-right")
+    rows = PR._scc_rows({**_CAST, "world_rules": ON}, {"shots": [s36]})
+    assert [(r["class"], r["severity"], r["shot_id"], r["fact_ref"]) for r in rows] == [
+        (SC.CARD_PRESENCE, "WARN", "S36", f"{SC.CARD_PRESENCE}:S36:mark:A")]
