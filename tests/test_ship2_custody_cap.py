@@ -2,6 +2,7 @@
 the real ledger / jobs / broker DBs."""
 from __future__ import annotations
 
+import hashlib
 import json
 import sqlite3
 import sys
@@ -15,6 +16,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from film_pipeline.agentic import lane_autopilot as AP  # noqa: E402
 from film_pipeline.agentic import lane_ledger  # noqa: E402
+from film_pipeline.agentic.lane_jobs import JobStore  # noqa: E402
 # lane_intake binds read_ledger by name at import: import it before any test patches lane_ledger.read_ledger, or the
 # patched lambda leaks into later test files (test_lane_stability_ship1 S5 failed only after this file).
 from film_pipeline.agentic import lane_intake  # noqa: E402,F401
@@ -217,19 +219,74 @@ def test_s2_d4_reject_refusals_leave_all_items_unchanged(tmp_path, monkeypatch, 
     assert w.state() == state and not (run / "approvals.jsonl").exists()
 
 
+@pytest.fixture
+def design_world(tmp_path):
+    w = World(tmp_path, stills=("ANCHOR_A", "ANCHOR_A__turn", "KF_S1"), video=(), needs={}, run_id="r1")
+    _flag_on(w)
+    path = w.muse / "design_stills.json"
+    doc = json.loads(path.read_text(encoding="utf-8"))
+    for item in doc["items"]:
+        if item["shot_id"] == "ANCHOR_A":
+            item["design_kind"] = "anchor"
+        elif item["shot_id"] == "ANCHOR_A__turn":
+            item["design_kind"] = "turnaround"
+    AP._write_json(path, doc)
+    return w
+
+
+def test_s2_d4_turnaround_blocked_by_capped_anchor_allows_keyframes(design_world):
+    w = design_world
+    cfg, error = AP._parse_spec(w.spec)
+    assert not error
+    state = AP._new_state("r1", cfg)
+    state["stills"]["ANCHOR_A"].update(status="CAPPED", reason="KF_CHECK_UNRESOLVED")
+    AP._write_json(w.film / "_autopilot" / "r1" / "autopilot_state.json", state)
+
+    out, _ = w.go()
+
+    turn = w.state()["stills"]["ANCHOR_A__turn"]
+    assert (turn["status"], turn["reason"]) == ("FLAGGED", "STILL_DEP_CAPPED:ANCHOR_A")
+    assert out["code"] != "STOP_DESIGN_REVIEW"
+    assert "DESIGN_INCOMPLETE ANCHOR_A,ANCHOR_A__turn" in w.attention()
+    assert _sent(w, "KF_S1") and not _sent(w, "ANCHOR_A__turn")
+
+
+def test_s2_d4_approving_flagged_anchor_requeues_its_waiting_turnaround(design_world):
+    w = design_world
+    w.still_script["ANCHOR_A"] = ["NOT_RUN"]
+    assert w.go()[0]["code"] == "STOP_DESIGN_REVIEW"
+    turn = w.state()["stills"]["ANCHOR_A__turn"]
+    assert (turn["status"], turn["reason"]) == ("FLAGGED", "STILL_DEP_FLAGGED:ANCHOR_A")
+    take, = (w.film / "stills").glob("ANCHOR_A_*.png")
+
+    out, rc = AP.approve(w.spec_path, [f"ANCHOR_A={take}"], "Anchor matches approved design", muse_cmd=w.muse_cmd)
+
+    assert (out["code"], rc) == ("APPROVED", 0)
+    stills = w.state()["stills"]
+    assert stills["ANCHOR_A"]["status"] == "PASS"
+    turn = stills["ANCHOR_A__turn"]
+    assert (turn["status"], turn["reason"], turn["pending"]) == ("PENDING", "REQUEUE:design dep approved", [])
+    assert w.go()[0]["code"] == "DONE"
+    assert [row["wave"]["ids"] for row in w.sent] == [["ANCHOR_A"], ["ANCHOR_A__turn"], ["KF_S1"]]
+
+
+def _fixture_sha(filename: str) -> str:
+    return hashlib.sha256(filename.encode()).hexdigest()
+
+
 def _world(tmp: Path, *, state="AMBIGUOUS", settled=1, children=(("AMBIGUOUS", ""),), reserved=False,
            attempts=(), zips=(), clips=()):
     jobs, brk, jdir = tmp / "jobs.sqlite3", tmp / "broker.sqlite3", tmp / "jobdir"
     jdir.mkdir()
-    con = sqlite3.connect(jobs)
-    con.execute("CREATE TABLE jobs (job_key TEXT, job_dir TEXT, job_dir_path TEXT, state TEXT, broker_settled INTEGER,"
-                " lease_key TEXT)")
-    con.execute("CREATE TABLE children (job_key TEXT, slot_id TEXT, state TEXT, clip_sha256 TEXT, shot_id TEXT, reason TEXT)")
-    con.execute("INSERT INTO jobs VALUES ('K', 'jd1', ?, ?, ?, 'L1')", (str(jdir), state, settled))
-    for n, (cs, sha) in enumerate(children):
-        con.execute("INSERT INTO children VALUES ('K', ?, ?, ?, ?, '')", (f"S{n}", cs, sha, f"S{n}"))
-    con.commit()
-    con.close()
+    with JobStore(jobs).transaction() as con:
+        con.execute("INSERT INTO jobs (job_key, job_dir, film_id, film_root, muse_film, wave_id, kind, account_id,"
+                    " lease_key, epoch, muse_tag, quality, state, frozen_digest, job_dir_path, created_at, updated_at,"
+                    " broker_settled) VALUES ('K', 'jd1', 'film', ?, ?, 'w', 'stills', 'a', 'L1', 1, 'tag', '', ?, '', ?,"
+                    " '', '', ?)", (str(tmp / "film"), str(tmp / "muse"), state, str(jdir), settled))
+        for n, (cs, sha) in enumerate(children):
+            con.execute("INSERT INTO children (job_key, slot_id, child_key, shot_id, shot_version, take_index,"
+                        " input_digest, request_id, state, clip_sha256, updated_at)"
+                        " VALUES ('K', ?, ?, ?, 1, 1, '', '', ?, ?, '')", (f"slot-{n}", f"child-{n}", f"S{n}", cs, sha))
     con = sqlite3.connect(brk)
     con.execute("CREATE TABLE reservations (lease_key TEXT, state TEXT)")
     if reserved:
@@ -239,28 +296,33 @@ def _world(tmp: Path, *, state="AMBIGUOUS", settled=1, children=(("AMBIGUOUS", "
     for name, members in zips:
         with zipfile.ZipFile(jdir / name, "w") as z:
             for m in members:
-                z.writestr(m, b"x")
+                z.writestr(m, Path(m).name.encode())
     for rel in clips:
         f = jdir / rel
         f.parent.mkdir(parents=True, exist_ok=True)
-        f.write_bytes(b"data")
+        f.write_bytes(f.name.encode())
     (tmp / "D").mkdir()
     return SimpleNamespace(_ledger_attempts=lambda: (list(attempts), ""),
-                           cfg={"jobs_db": str(jobs), "broker_db": str(brk)}, D=tmp / "D", ws_on=False)
+                           cfg={"jobs_db": str(jobs), "broker_db": str(brk)}, D=tmp / "D", ws_on=False,
+                           _job_children=None)
 
 
 def _clear(ctx):
     return AP.Ctx._custody_default(ctx, "jd1", {"wave": "w", "slots": ["S0"]})
 
 
-@pytest.mark.parametrize("child", ["FAILED", "FAILED_TERMINAL", "AMBIGUOUS"])
-def test_s2_d5_settled_incomplete_allows_its_registered_media(tmp_path, child):
-    ctx = _world(tmp_path, state="INCOMPLETE", children=(("REGISTERED", "a"), ("REGISTERED", "b"), (child, "")),
+@pytest.mark.parametrize("state,child", [("INCOMPLETE", "FAILED"), ("INCOMPLETE", "FAILED_TERMINAL"),
+                                         ("INCOMPLETE", "AMBIGUOUS"), ("AMBIGUOUS", "AMBIGUOUS")])
+def test_s2_d5_settled_mixed_job_allows_its_registered_media(tmp_path, state, child):
+    ctx = _world(tmp_path, state=state,
+                 children=((child, ""), ("REGISTERED", _fixture_sha("S0.png")),
+                           ("REGISTERED", f" {_fixture_sha('S1.png').upper()} ")),
                  zips=[("jd1_kf_result.zip", ["S0.png", "output/S1.png", "S2_receipt.json"])],
                  clips=["BATCHES/verified_clips/S0.png"])
     assert _clear(ctx) == (True, "")
 
 
+@pytest.mark.parametrize("state", ["AMBIGUOUS", "INCOMPLETE"])
 @pytest.mark.parametrize("child,sha,zips,clips,expected", [
     ("FAILED", "", ["S2.png"], [], "AMBIGUOUS_RESULT_UNREGISTERED"),
     ("AMBIGUOUS", "sha", [], [], "AMBIGUOUS_RESULT_UNREGISTERED"),
@@ -269,8 +331,9 @@ def test_s2_d5_settled_incomplete_allows_its_registered_media(tmp_path, child):
     ("FAILED", "", [], ["batch/verified_clips/nested/S2.mp4"], "AMBIGUOUS_RESULT_UNREGISTERED"),
     ("ADMITTED", "", [], [], "JOB_NOT_SETTLED"),
 ])
-def test_s2_d5_incomplete_holds_unregistered_media_or_unsettled_children(tmp_path, child, sha, zips, clips, expected):
-    ctx = _world(tmp_path, state="INCOMPLETE", children=(("REGISTERED", "a"), ("REGISTERED", "b"), (child, sha)),
+def test_s2_d5_mixed_job_holds_unregistered_media_or_unsettled_children(tmp_path, state, child, sha, zips, clips, expected):
+    ctx = _world(tmp_path, state=state,
+                 children=(("REGISTERED", _fixture_sha("S0.png")), ("REGISTERED", _fixture_sha("S1.png")), (child, sha)),
                  zips=[("jd1_result.zip", ["S0.png", "S1.png", *zips])], clips=clips)
     assert _clear(ctx) == (False, expected)
 
@@ -279,9 +342,40 @@ def test_s2_d5_incomplete_job_with_no_children_fails_closed(tmp_path):
     assert _clear(_world(tmp_path, state="INCOMPLETE", children=())) == (False, "CUSTODY_UNREADABLE:NoChildren")
 
 
+@pytest.mark.parametrize("state", ["AMBIGUOUS", "INCOMPLETE"])
+@pytest.mark.parametrize("other_bytes", [b"foreign clip", b"registered clip", b""])
+def test_s2_d5_mixed_job_holds_extra_archive_media_under_a_foreign_name(tmp_path, state, other_bytes):
+    sha = hashlib.sha256(b"registered clip").hexdigest()
+    ctx = _world(tmp_path, state=state, children=(("REGISTERED", sha), ("AMBIGUOUS", "")))
+    with zipfile.ZipFile(tmp_path / "jobdir" / "jd1_result.zip", "w", compression=zipfile.ZIP_DEFLATED) as z:
+        z.writestr("S0.mp4", b"registered clip")
+        z.writestr("shot_02.mp4", other_bytes)
+
+    assert _clear(ctx) == (False, "AMBIGUOUS_RESULT_UNREGISTERED")
+
+
+def test_s2_d5_mixed_job_holds_duplicate_verified_clips(tmp_path):
+    sha = _fixture_sha("S0.mp4")
+    ctx = _world(tmp_path, children=(("REGISTERED", sha), ("AMBIGUOUS", "")),
+                 clips=["verified_clips/S0.mp4", "batch/verified_clips/nested/S0.mp4"])
+
+    assert _clear(ctx) == (False, "AMBIGUOUS_RESULT_UNREGISTERED")
+
+
+def test_s2_d4_children_reasons_queries_logical_shot_id_in_jobs_db(tmp_path):
+    ctx = _world(tmp_path, children=(("FAILED_TERMINAL", ""), ("FAILED_TERMINAL", "")))
+    with JobStore(ctx.cfg["jobs_db"]).transaction() as con:
+        con.execute("UPDATE children SET reason = ? WHERE shot_id = 'S0'", ("bad_aspect_ratio",))
+        con.execute("UPDATE children SET reason = ? WHERE shot_id = 'S1'", ("other child",))
+
+    assert AP.Ctx._children_reasons(ctx, "jd1", "S0") == ["bad_aspect_ratio"]
+    assert AP.Ctx._children_reasons(ctx, "jd1", "slot-0") == []
+    assert AP.Ctx._children_reasons(ctx, "other-job", "S0") == []
+
+
 @pytest.mark.parametrize("stored_as_incomplete", [True, False])
 def test_s2_d5_reconcile_consumes_a_settled_mixed_batch_without_waiting(tmp_path, monkeypatch, stored_as_incomplete):
-    children = (("REGISTERED", "a"), ("REGISTERED", "b"), ("FAILED_TERMINAL", ""))
+    children = (("REGISTERED", _fixture_sha("S0.png")), ("REGISTERED", _fixture_sha("S1.png")), ("AMBIGUOUS", ""))
     state = "INCOMPLETE" if stored_as_incomplete else lane_intake._aggregate([s for s, _ in children])
     _world(tmp_path, state=state, children=children,
            zips=[("jd1_result.zip", ["S0.png", "S1.png"])])
