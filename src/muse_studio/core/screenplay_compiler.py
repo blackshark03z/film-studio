@@ -148,6 +148,44 @@ class ScreenplayCompiler:
     SPEECH_START_S = _budget.SPEECH_START_S
     SPEECH_TAIL_S = _budget.SPEECH_TAIL_S
 
+    _QUOTE_CHARS = "\"\u201c\u201d"
+    _SPEECH_VERB_RE = re.compile(r"\b(?:said|says|say|asked|asks|ask|replied|replies|whispered|whispers|shouted|shouts|"
+                                 r"called|calls|added|adds|muttered|mutters|told|tells|answered|answers|cried|cries|"
+                                 r"continued|continues|went on|murmured|murmurs|snapped|snaps|yelled|yells)\b", re.I)
+
+    @classmethod
+    def speech_only(cls, dialogue: str) -> str:
+        """dialogue_speech_only_v1 (ship1 D63): the words a character SAYS in a beat's dialogue field. A field copied
+        from prose keeps its quote marks and attribution (`"I know what I made you promise," she said, "and I know
+        why.`): the model then speaks "she said" and the line check scores that take 0 % WER while the correct take
+        fails. With quote marks present, only the quoted parts are kept (a quote left open at either end of the field
+        runs to that end: a line split across shots); with none, the field is returned as is."""
+        text = str(dialogue or "").strip()
+        marks = [i for i, ch in enumerate(text) if ch in cls._QUOTE_CHARS]
+        if not marks:
+            return text
+        parts: List[str] = []
+        first = text[marks[0]]
+        # a field that starts inside a quote (closing mark first: "...that.\"" or an odd count opening at the end)
+        opens_inside = first == "\u201d" or (first == '"' and len(marks) % 2 == 1 and text[:marks[0]].strip() != ""
+                                                 and not text.startswith('"'))
+        bounds = ([0] if opens_inside else []) + [m + 1 if k % 2 == (1 if opens_inside else 0) else m
+                                                    for k, m in enumerate(marks)]
+        if len(bounds) % 2 == 1:
+            bounds.append(len(text))
+        outside = [text[e:s] for e, s in zip([0] + bounds[1::2], bounds[0::2] + [len(text)])]
+        for gap in outside:   # text outside the quotes must be an attribution ("she said,"), else keep the field
+            words = re.findall(r"[A-Za-z']+", gap)
+            if words and (len(words) > 6 or not cls._SPEECH_VERB_RE.search(gap)):
+                return text
+        for s, e in zip(bounds[0::2], bounds[1::2]):
+            seg = text[s:e].strip()
+            if seg:
+                parts.append(seg)
+        out = " ".join(parts)
+        out = re.sub(r"\s+", " ", out).strip()
+        return re.sub(r",\s*$", ".", out) if out else ""
+
     @classmethod
     def estimate_dialogue_timing(cls, dialogue: str, clip_s: float = 10.0) -> Dict[str, Any]:
         """Estimate spoken length so the prompt window and the fit check follow the actual line."""
@@ -1207,6 +1245,7 @@ class ScreenplayCompiler:
         craft_s2 = (bible.get("world_rules") or {}).get("craft_s2_v1") is True
         silent_mouth_on = (bible.get("world_rules") or {}).get("silent_mouth_v1") is True   # default OFF
         wording_on = (bible.get("world_rules") or {}).get("wording_lint_v1") is True   # default OFF
+        speech_only_on = (bible.get("world_rules") or {}).get("dialogue_speech_only_v1") is True   # default OFF
         ambience_on = _ambience.enabled(bible)   # ambience_lint_v1 (default OFF)
         g1_carry = _g1.emotion_carry(bible, beats) if _g1.enabled(bible) else {}   # gap_g1_v1 (default OFF)
         g1_weather = _g1.scene_weather_map(bible, beats) if _g1.enabled(bible) else None
@@ -1294,6 +1333,8 @@ class ScreenplayCompiler:
                 framing = cls.charge_default_framing(g3_charge, chapter_id) or framing
             is_multi = cls._is_multi_person_shot(framing, chars_present)
             dialogue = b.get("dialogue")
+            if speech_only_on and isinstance(dialogue, str):   # dialogue_speech_only_v1 (ship1 D63)
+                dialogue = cls.speech_only(dialogue) or None
             narration = b.get("narration")
             pre_s, pre_text = cls.pre_action_plan(b, request_10s)
             action_raw = b.get("action_summary") or "Character maintains composed presence in the scene."
