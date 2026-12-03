@@ -54,6 +54,26 @@ def test_d70_a_still_stops_at_two_paid_renders_whatever_max_attempts_says(tmp_pa
     assert not _sent(w, "S1") and _sent(w, "S2")
 
 
+def test_s2_three_paid_rejections_cap_the_next_pick(tmp_path, monkeypatch):
+    w = World(tmp_path, stills=("KF_S1",), video=(), needs={}, run_id="r1",
+              max_render_rounds=2, max_attempts_per_shot=6)
+    _flag_on(w)
+    cfg, error = AP._parse_spec(w.spec)
+    assert not error
+    state = AP._new_state("r1", cfg)
+    state["stills"]["KF_S1"].update(aspect_redos=1, attempts=2, take_index=4)
+    AP._write_json(w.film / "_autopilot" / "r1" / "autopilot_state.json", state)
+    attempts = _paid("KF_S1", 3, why="RESULT_REJECTED")
+    attempts += _paid("KF_S1", 1, why="FAILED_TERMINAL", batch="free")
+    _ledger(monkeypatch, attempts)
+
+    assert AP._paid_renders([{**a, "_shot": a["shot_id"]} for a in attempts], "KF_S1") == 3
+    w.go()
+    still = w.state()["stills"]["KF_S1"]
+    assert (still["status"], still["reason"]) == ("CAPPED", "RENDER_CAP_REACHED: 3 paid renders, cap 3")
+    assert not _sent(w, "KF_S1")
+
+
 def test_d70_raising_max_attempts_never_raises_the_paid_ceiling_only_max_render_rounds_does(tmp_path, monkeypatch):
     w = World(tmp_path, stills=("S1", "S2"), video=(), needs={}, max_attempts_per_shot=99, max_render_rounds=3)
     _flag_on(w)
@@ -268,6 +288,48 @@ def test_s2_d4_approving_flagged_anchor_requeues_its_waiting_turnaround(design_w
     assert (turn["status"], turn["reason"], turn["pending"]) == ("PENDING", "REQUEUE:design dep approved", [])
     assert w.go()[0]["code"] == "DONE"
     assert [row["wave"]["ids"] for row in w.sent] == [["ANCHOR_A"], ["ANCHOR_A__turn"], ["KF_S1"]]
+
+
+@pytest.mark.parametrize("legacy_flag", [False, True])
+def test_s2_rejected_anchor_and_auto_promotion_release_turnaround(design_world, monkeypatch, legacy_flag):
+    w = design_world
+    w.still_script["ANCHOR_A"] = ["NOT_RUN", "PASS"]
+    assert w.go()[0]["code"] == "STOP_DESIGN_REVIEW"
+    turn = w.state()["stills"]["ANCHOR_A__turn"]
+    assert (turn["status"], turn["reason"]) == ("FLAGGED", "STILL_DEP_FLAGGED:ANCHOR_A")
+    _ledger(monkeypatch, _paid("ANCHOR_A", 1))
+
+    out, rc = AP.reject(w.spec_path, ["ANCHOR_A"], "Correct wardrobe")
+
+    assert (out["code"], rc) == ("REJECTED", 0)
+    state = w.state()
+    turn = state["stills"]["ANCHOR_A__turn"]
+    assert (turn["status"], turn["reason"], turn["pending"]) == ("PENDING", "REQUEUE:design dep rejected", [])
+    if legacy_flag:
+        # A run stopped by the previous version can resume with the dependency flag still present.
+        turn.update(status="FLAGGED", reason="STILL_DEP_FLAGGED:ANCHOR_A")
+        AP._write_json(w.film / "_autopilot" / "r1" / "autopilot_state.json", state)
+
+    assert w.go()[0]["code"] == "DONE"
+    assert [row["wave"]["ids"] for row in w.sent] == [["ANCHOR_A"], ["ANCHOR_A"], ["ANCHOR_A__turn"], ["KF_S1"]]
+    assert all(it["status"] == "PASS" for it in w.state()["stills"].values())
+
+
+def test_s2_reject_at_cap_updates_the_turnaround_blocker(design_world, monkeypatch):
+    w = design_world
+    w.still_script["ANCHOR_A"] = ["NOT_RUN"]
+    assert w.go()[0]["code"] == "STOP_DESIGN_REVIEW"
+    _ledger(monkeypatch, _paid("ANCHOR_A", 2))
+
+    out, rc = AP.reject(w.spec_path, ["ANCHOR_A"], "Correct wardrobe")
+
+    assert (out["code"], rc) == ("REJECTED", 0)
+    stills = w.state()["stills"]
+    assert stills["ANCHOR_A"]["status"] == "CAPPED"
+    turn = stills["ANCHOR_A__turn"]
+    assert (turn["status"], turn["reason"]) == ("FLAGGED", "STILL_DEP_CAPPED:ANCHOR_A")
+    assert w.go()[0]["code"] != "STOP_DESIGN_REVIEW"
+    assert _sent(w, "KF_S1") and not _sent(w, "ANCHOR_A__turn")
 
 
 def _fixture_sha(filename: str) -> str:

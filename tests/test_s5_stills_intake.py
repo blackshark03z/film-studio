@@ -117,6 +117,44 @@ def test_clean_stills_run_registers_png_takes(tmp_path):
     assert w.store.find_job(w.job["job_key"])["broker_settled"] == 1
 
 
+@pytest.mark.parametrize("first_verdict", ["PASS", "FAIL"])
+def test_request_held_still_keeps_registered_sibling_verdict(tmp_path, first_verdict):
+    w = stills_world(tmp_path)
+    assert w.check(0, 1)["go"]
+    w.broker.hold_child(w.lease_key, lease_token=w.token, child_key=w.slot(1)["child_key"],
+                        reason="LANE_RESULT_AWAITS_INTAKE")
+    stills_run(w, [write_still(w, 0), write_still(w, 1)])
+    w.write_lane_result([w.lane_child(0), w.lane_child(1)], simulate=False)
+    receipt = w.batch_dir() / "keyframes" / "shot_02_receipt.json"
+    good = receipt.read_bytes()
+    receipt.write_text(json.dumps({**json.loads(good), "status": "unknown"}), encoding="utf-8")
+    checked = []
+
+    def check(_muse, items):
+        checked.append([r["slot_id"] for r in items])
+        rows = [{**r, "verdict": first_verdict if r["slot_id"] == "shot_01" else "PASS"} for r in items]
+        resend = [r["shot_id"] for r in rows if r["verdict"] == "FAIL"]
+        return {"status": "RUN", "results": rows, "resend": resend,
+                "corrections": {i: "Reframe the actor" for i in resend}}
+
+    first = intake(w, kf_checker=check)
+    assert states(w) == {"shot_01": ("REGISTERED", "RESULT_EXACT_EVIDENCE"),
+                         "shot_02": ("AMBIGUOUS", "RECEIPT_STATUS_UNKNOWN")}
+    (old_row,) = first["kf_check"]["results"]
+    assert old_row["verdict"] == first_verdict
+    receipt.write_bytes(good)
+
+    out = intake(w, reconcile_request_held=True, kf_checker=check)
+
+    assert out["ok"] and out["state"] == "REGISTERED" and out["post"]["broker_settled"], out
+    assert checked == [["shot_01"], ["shot_02"]]
+    merged = json.loads(Path(out["kf_check"]["report_path"]).read_text(encoding="utf-8"))
+    assert merged["results"][0] == old_row
+    assert [(r["slot_id"], r["verdict"]) for r in merged["results"]] == [("shot_01", first_verdict), ("shot_02", "PASS")]
+    assert merged["resend"] == first["kf_check"]["resend"]
+    assert merged["corrections"] == first["kf_check"]["corrections"]
+
+
 def test_a_still_that_does_not_match_its_receipt_is_not_registered(tmp_path):
     w = stills_world(tmp_path)
     assert w.check(0, 1)["go"]
@@ -274,7 +312,7 @@ def test_rejected_still_resolves_at_full_spend_and_stays_out_of_takes(rejected_s
         assert [r[0] for r in _audit_rows(w, mark.upper())] == [failure["child_key"]]
     assert (w.film / "takes" / "quarantine" / w.job["job_dir"] / f"{slot}.png").read_bytes() == original
     assert stills_takes(w) == ["S1_v1_t1.png", "S2_v1_t1.png"] and len(list_takes(w.film)) == 2
-    assert attempt_of(w, 2)["reason"] == "FAILED_TERMINAL"
+    assert attempt_of(w, 2)["reason"] == "RESULT_REJECTED"
     assert w.child_row(2)["spent"] == 1.0 and _lease_state(w) == "RELEASED"
     assert w.store.find_job(w.job["job_key"])["broker_settled"] == 1
     assert AP.Ctx.custody_clear(_custody(w), w.job["job_dir"], {}) == (True, "")
@@ -285,6 +323,23 @@ def test_rejected_still_resolves_at_full_spend_and_stays_out_of_takes(rejected_s
         assert Path(first["kf_check"]["report_path"]).read_bytes() == kf_report
     with zipfile.ZipFile(archive) as result:
         assert result.read(member) == original
+
+
+def test_legacy_paid_rejection_counts_using_the_exact_child_evidence(rejected_still_world):
+    w, _ = rejected_still_world
+    assert intake(w)["post"]["broker_settled"]
+    attempts = [attempt_of(w, i) for i in range(3)]
+    attempts[2]["reason"] = "FAILED_TERMINAL"
+    w.write_ledger(attempts)
+
+    rows, error = AP.Ctx._ledger_attempts(_custody(w))
+
+    assert not error and AP._paid_renders(rows, w.slot(2)["shot_id"]) == 1
+    assert attempt_of(w, 2)["reason"] == "FAILED_TERMINAL"
+    attempts[2]["request_id"] = "another-request"
+    w.write_ledger(attempts)
+    rows, error = AP.Ctx._ledger_attempts(_custody(w))
+    assert not error and AP._paid_renders(rows, w.slot(2)["shot_id"]) == 0
 
 
 @pytest.mark.parametrize("problem", ["missing hash", "wrong name", "wrong bytes", "wrong batch hash", "duplicate"])

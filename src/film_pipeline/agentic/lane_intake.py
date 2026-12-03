@@ -69,7 +69,7 @@ from film_pipeline.agentic.broker import SCHEMA_VERSION as BROKER_SCHEMA_VERSION
 from film_pipeline.agentic.broker import default_db_path
 from film_pipeline.agentic.lane_jobs import (NON_BLOCKING_CHILD_STATES, JobStore, _now, add_event, canonical,
                                              project_events_safely, sha256_file)
-from film_pipeline.agentic.lane_ledger import (LedgerAbsent, LedgerError, attempt_digest, attempts_of_batch,
+from film_pipeline.agentic.lane_ledger import (RESULT_REJECTED, LedgerAbsent, LedgerError, attempt_digest, attempts_of_batch,
                                                film_ledger_lock, read_ledger, update_attempts)
 from film_pipeline.agentic.lane_supervisor import stop_all_muse_lanes
 
@@ -2770,8 +2770,10 @@ def decide_child(slot: dict[str, Any], ctx: Context) -> Decision:
     status = attempt.get("status")
     if attempt.get("fenced") is True or attempt.get("result_eligible") is False:
         return ambiguous("LEDGER_ATTEMPT_FENCED_OR_INELIGIBLE")
-    if not (status in RESULT_OK_STATUSES or (status == "RESOLVED" and attempt.get("reason") == "RESULT_RECEIVED")
-            or (status == "RESOLVED" and attempt.get("reason") == "FAILED_TERMINAL" and custody == "FAILED_TERMINAL")):
+    resolved_as = attempt.get("reason") if status == "RESOLVED" else None
+    resolved_failure = resolved_as in ("FAILED_TERMINAL", RESULT_REJECTED)
+    if not (status in RESULT_OK_STATUSES or resolved_as == "RESULT_RECEIVED"
+            or (resolved_failure and custody == "FAILED_TERMINAL")):
         return ambiguous("LEDGER_STATUS_" + str(status))
     if ev.failed_problem:
         return ambiguous("INTEGRITY_LIST_UNREADABLE", detail=ev.failed_problem)
@@ -2830,8 +2832,8 @@ def decide_child(slot: dict[str, Any], ctx: Context) -> Decision:
                 or (entry["__group"] in _FAILED_GROUPS) != (cls == "failed") \
                 or (entry.get("status") is not None and _status_class(entry) != cls):
             return ambiguous("BATCH_RECEIPT_CONTRADICTS_SLOT_RECEIPT")
-    resolved_as = attempt.get("reason") if status == "RESOLVED" else None
-    if (cls == "failed" and resolved_as == "RESULT_RECEIVED") or (cls == "ok" and resolved_as == "FAILED_TERMINAL"):
+    if ((cls == "failed" and resolved_as == "RESULT_RECEIVED") or (cls == "ok" and resolved_failure)
+            or (resolved_as == RESULT_REJECTED and rejected is None)):
         return ambiguous("LEDGER_CONTRADICTS_RECEIPT", ledger_reason=str(resolved_as))
     if cls == "failed":
         if custody != "FAILED_TERMINAL":
@@ -2843,7 +2845,8 @@ def decide_child(slot: dict[str, Any], ctx: Context) -> Decision:
                                  why=f"broker child is final with spent {bro.get('spent')}, expected {expected_spend}")
         d.state, d.reason = "FAILED_TERMINAL", "RECEIPT_EXPLICIT_FAILURE"
         d.evidence["receipt_status"] = str(rec.get("status"))[:40]
-        d.ledger_status, d.ledger_reason = "RESOLVED", "FAILED_TERMINAL"
+        d.ledger_status = "RESOLVED"
+        d.ledger_reason = RESULT_REJECTED if rejected is not None else "FAILED_TERMINAL"
         failed_receipt = {"request_id": slot["request_id"], "receipt_status": d.evidence["receipt_status"],
                           "receipt": receipts[0].relative_to(Path(ctx.job["job_dir_path"])).as_posix()}
         if rejected is not None:
@@ -3471,9 +3474,9 @@ def intake_job(ref: str, *, store: JobStore | None = None, broker_db: Path | str
         for root in (stage_muse, stage_afp):
             shutil.rmtree(root, ignore_errors=True)
     extra: dict[str, Any] = {}
-    if request.get("kind") == "stills" and (not registered_siblings or any(d.clip is not None for d in decisions)):
+    if request.get("kind") == "stills" and (not registered_siblings or any(d.take_id for d in decisions)):
         t_kf = _clock()
-        extra["kf_check"] = _keyframe_check(job, store, afp_root, muse_film, decisions, kf_checker)
+        extra["kf_check"] = _keyframe_check(job, store, afp_root, muse_film, decisions, kf_checker, registered_siblings)
         _intake_timing(muse_film, "intake_kf_check", t_kf, str(extra["kf_check"].get("status") or ""),
                        job=job["job_dir"], resend=len(extra["kf_check"].get("resend") or []))
         if extra["kf_check"]["resend"]:
@@ -3498,10 +3501,12 @@ def intake_job(ref: str, *, store: JobStore | None = None, broker_db: Path | str
 
 
 def _keyframe_check(job: dict[str, Any], store: JobStore, afp_root: Path, muse_film: Path,
-                    decisions: list[Decision], kf_checker: "KfChecker | None") -> dict[str, Any]:
+                    decisions: list[Decision], kf_checker: "KfChecker | None",
+                    registered_siblings: set[str]) -> dict[str, Any]:
     """V5: check the registered keyframes of a stills job; record the verdicts and the resend list (``kf_check.json``
     in the job's AFP evidence dir and a ``KF_CHECK`` event). Never raises: a broken check is NOT_RUN."""
     from film_pipeline.agentic.kf_check import NOT_RUN, check_keyframes
+    from film_pipeline.production.runtime import atomic_json
     items = [{"slot_id": d.slot["slot_id"], "shot_id": d.slot["shot_id"], "take_id": d.take_id,
               "path": str(afp_root / "takes" / _take_file_name(d.slot, d.clip.suffix))}
              for d in decisions if d.state == "REGISTERED" and d.take_id and d.clip is not None]
@@ -3514,9 +3519,10 @@ def _keyframe_check(job: dict[str, Any], store: JobStore, afp_root: Path, muse_f
                "resend": [], "corrections": {}}
     out["checked_at"] = _now()
     path = afp_root / "takes" / "jobs" / job["job_dir"] / "kf_check.json"
+    if registered_siblings:
+        _merge_sibling_keyframes(out, path, registered_siblings - {i["slot_id"] for i in items})
     try:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(json.dumps(out, indent=2, ensure_ascii=False), encoding="utf-8")
+        atomic_json(path, out)
         out["report_path"] = str(path)
     except OSError as exc:
         out["report_error"] = f"{type(exc).__name__}: {exc}"[:200]
@@ -3526,6 +3532,32 @@ def _keyframe_check(job: dict[str, Any], store: JobStore, afp_root: Path, muse_f
     _job_event(store, job, "KF_CHECK", state=out["status"], reason=out.get("reason", ""),
                payload={"verdicts": counts, "resend": out["resend"]})
     return out
+
+
+def _merge_sibling_keyframes(out: dict[str, Any], path: Path, slots: set[str]) -> None:
+    """Carry forward verdicts for siblings already registered by this job."""
+    try:
+        previous = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return
+    if not isinstance(previous, dict) or not isinstance(previous.get("results"), list):
+        return
+    rows = [r for r in previous["results"] if isinstance(r, dict) and isinstance(r.get("slot_id"), str)
+            and r["slot_id"] in slots]
+    if not rows:
+        return
+    out["results"] = rows + (out.get("results") or [])
+    shots = {r["shot_id"] for r in rows if isinstance(r.get("shot_id"), str)}
+    resend = previous.get("resend")
+    if isinstance(resend, list):
+        out["resend"] = sorted(set(out["resend"]) | {s for s in resend if isinstance(s, str) and s in shots})
+    corrections = previous.get("corrections")
+    if isinstance(corrections, dict):
+        out["corrections"] = {**{s: c for s, c in corrections.items() if s in shots}, **out["corrections"]}
+    from studio_face import kf_drift, kf_text
+    for field, summary in (("drift_gate", kf_drift.summary), ("blank_sign", kf_text.summary)):
+        if field in out or field in previous:
+            out[field] = summary(out["results"])
 
 
 def sha256_text_bytes(raw: bytes) -> str:

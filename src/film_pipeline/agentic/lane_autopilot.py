@@ -22,6 +22,7 @@ import threading
 import time
 import zipfile
 from collections import Counter
+from contextlib import closing
 from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
 from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Set, Tuple
@@ -1458,6 +1459,7 @@ class Ctx:
         it.update(promoted=path, redo=False, correction="")
         self.set_status("stills", ident, "PASS", "")
         self.st["metrics"]["still_pass_at"][ident] = self.now()
+        self._release_still_dependents(self.muse, self.stills, "REQUEUE:design dep passed")
         for sid, need in self.cfg["needs"].items():
             sh = self.video.get(sid)
             if sh and ident in need and sh["status"] == "PENDING" and all(self.stills[n]["status"] == "PASS" for n in need) \
@@ -2533,6 +2535,19 @@ class Ctx:
             return False
         return {i: [j for j in d if not reaches(j, i)] for i, d in deps.items()}
 
+    @staticmethod
+    def _release_still_dependents(muse: Path, stills: Mapping[str, Any], reason: str) -> List[str]:
+        flagged = {i for i, it in stills.items()
+                   if it["status"] == "FLAGGED" and str(it.get("reason") or "").startswith("STILL_DEP_FLAGGED:")}
+        if not flagged:
+            return []
+        released = []
+        for i, deps in Ctx._still_deps(muse, stills).items():
+            if i in flagged and deps and all(stills[d]["status"] == "PASS" for d in deps):
+                stills[i].update(status="PENDING", reason=reason, pending=[])
+                released.append(i)
+        return released
+
     # -- take chaining (WP-S3; story_bible world_rules.take_chaining_v1, missing/false = OFF: nothing here runs) --
     def _chain_on(self) -> bool:
         return take_chaining.enabled(_read_json(self.muse / "story_bible.json", {}) or {})
@@ -2661,6 +2676,12 @@ class Ctx:
             for a in e.get("attempts") or []:
                 out.append({**a, "_shot": a.get("shot_id") or ident.get("shot_id"),
                             "_version": a.get("shot_version", ident.get("shot_version"))})
+        legacy = [a for a in out if a.get("status") == "RESOLVED" and a.get("reason") == "FAILED_TERMINAL"
+                  and all(a.get(k) for k in ("batch_id", "slot_id", "request_id", "child_key"))]
+        if legacy:
+            why = _read_legacy_rejected(legacy, _custody_jobs_db(self))
+            if why:
+                return [], why
         return out, ""
 
     def _move_aside(self, ident: str) -> None:
@@ -4675,6 +4696,12 @@ def _stopped_edit(spec_path: Any, ids: Sequence[str], tag: str, edit: Callable[.
 _MEDIA_SUFFIXES = (".mp4", ".mov", ".webm", ".m4v", ".mkv", ".png", ".jpg", ".jpeg", ".webp")
 
 
+def _rejected_clip_sha(evidence: str) -> str:
+    marks = json.loads(evidence or "{}")
+    rejected = marks.get("rejected_clip_sha256") if isinstance(marks, dict) else None
+    return rejected if isinstance(rejected, str) and re.fullmatch(r"[0-9a-f]{64}", rejected) else ""
+
+
 def _unregistered_delivery(directory: str, kids: Sequence[Tuple[str, str, str, str]], *, require_children: bool) -> str:
     """Check verified clips against registered hashes and archives against registered or proven rejected hashes."""
     if require_children and not kids:
@@ -4689,9 +4716,7 @@ def _unregistered_delivery(directory: str, kids: Sequence[Tuple[str, str, str, s
     for _, state, _, evidence in kids:
         if state != "FAILED_TERMINAL":
             continue
-        marks = json.loads(evidence or "{}")
-        rejected = marks.get("rejected_clip_sha256") if isinstance(marks, dict) else None
-        if isinstance(rejected, str) and re.fullmatch(r"[0-9a-f]{64}", rejected):
+        if rejected := _rejected_clip_sha(evidence):
             zip_allowed_shas[rejected] += 1
 
     if not str(directory or "").strip() or not Path(directory).is_dir():
@@ -4840,7 +4865,32 @@ def _made_takes(raw: Mapping[str, Any], ident: str, promoted: str = "") -> List[
 
 
 # -- WP LANE_STABILITY_SHIP1 S1 (world_rules.lane_stability_v1): one memory per film across run_ids --
-PAID_RESOLVED = ("RESULT_RECEIVED", "INELIGIBLE_SPENT", "NO_RESULT_ABANDONED")   # resolved attempts Muse charged
+PAID_RESOLVED = ("RESULT_RECEIVED", lane_ledger.RESULT_REJECTED, "INELIGIBLE_SPENT", "NO_RESULT_ABANDONED")
+
+
+def _read_legacy_rejected(attempts: List[Dict[str, Any]], jobs_db: Optional[Path]) -> str:
+    """Older intake wrote FAILED_TERMINAL even when the exact child carried paid rejection evidence."""
+    import sqlite3
+
+    from film_pipeline.agentic.lane_jobs import default_jobs_db
+
+    db = jobs_db or default_jobs_db()
+    if not db.is_file():
+        return ""
+    try:
+        with closing(sqlite3.connect(f"{db.resolve().as_uri()}?mode=ro", uri=True)) as con:
+            for a in attempts:
+                row = con.execute(
+                    "SELECT c.evidence FROM jobs j JOIN children c ON c.job_key = j.job_key "
+                    "WHERE j.job_dir = ? AND c.slot_id = ? AND c.request_id = ? AND c.child_key = ? "
+                    "AND c.state = 'FAILED_TERMINAL'",
+                    (a["batch_id"], a["slot_id"], a["request_id"], a["child_key"]),
+                ).fetchone()
+                if row and _rejected_clip_sha(row[0]):
+                    a["reason"] = lane_ledger.RESULT_REJECTED
+    except (OSError, ValueError, sqlite3.Error) as exc:
+        return f"cannot read legacy rejection evidence: {exc}"[:200]
+    return ""
 
 
 def _ls_flag(base: Mapping[str, Any]) -> bool:
@@ -4893,7 +4943,7 @@ def _park(st: Dict[str, Any], fresh: Mapping[str, Any]) -> None:
 
 def _paid_renders(attempts: Sequence[Mapping[str, Any]], ident: str) -> int:
     """S1 ledger backstop: Muse renders charged to ``ident`` over every run and shot version, one per physical slot
-    (batch, take). NOT_SENT and FAILED_TERMINAL (e.g. a 403) are no render."""
+    (batch, take). A rejected delivery still counts."""
     slots = set()
     for a in attempts:
         if a.get("_shot") != ident:
@@ -5108,6 +5158,19 @@ def reject(spec_path: Any, raw_ids: Sequence[str], why: str, *, signed: str = AG
             item_kind = "still" if kind == "stills" else "take"
             rows.append({"at": ctx.iso(), "id": i, "kind": item_kind, "verdict": "REJECT", "why": why, "signed": signed})
             done.append({"id": i, "kind": item_kind, "status": it["status"]})
+        rejected_stills = st["stills"].keys() & kinds.keys()
+        if rejected_stills:
+            for sid, deps in ctx._still_deps(ctx.muse, st["stills"]).items():
+                dep = st["stills"][sid]
+                reason = str(dep.get("reason") or "")
+                if dep["status"] != "FLAGGED" or not reason.startswith("STILL_DEP_FLAGGED:"):
+                    continue
+                if any(st["stills"][d]["status"] == "PENDING" for d in rejected_stills.intersection(deps)):
+                    dep.update(status="PENDING", reason="REQUEUE:design dep rejected", pending=[])
+                else:
+                    blocker = reason.removeprefix("STILL_DEP_FLAGGED:")
+                    if blocker in rejected_stills and blocker in deps and st["stills"][blocker]["status"] == "CAPPED":
+                        dep["reason"] = f"STILL_DEP_CAPPED:{blocker}"
         with open(D / "approvals.jsonl", "a", encoding="utf-8") as fh:
             for row in rows:
                 fh.write(json.dumps(row) + "\n")
@@ -5184,12 +5247,8 @@ def approve(spec_path: Any, pairs: Sequence[str], why: str, *, signed: str = AGE
                 st["video"][i].update(status="PASS", reason=f"AGENT_REVIEW_PASS:{why}"[:200], pending=[])
             done.append({"id": i, "kind": "still" if still else "take"})
         if st["stills"].keys() & items.keys():
-            for sid, deps in Ctx._still_deps(Path(muse), st["stills"]).items():
-                s = st["stills"][sid]
-                if (deps and s["status"] == "FLAGGED" and str(s.get("reason") or "").startswith("STILL_DEP_FLAGGED:")
-                        and all(st["stills"][d]["status"] == "PASS" for d in deps)):
-                    s.update(status="PENDING", reason="REQUEUE:design dep approved", pending=[])
-                    done.append({"id": sid, "kind": "still", "requeued": True})
+            for sid in Ctx._release_still_dependents(Path(muse), st["stills"], "REQUEUE:design dep approved"):
+                done.append({"id": sid, "kind": "still", "requeued": True})
         for sid, need in cfg["needs"].items():
             v = st["video"].get(sid)
             if (v and sid not in items and v["status"] in ("FLAGGED", "CAPPED")
