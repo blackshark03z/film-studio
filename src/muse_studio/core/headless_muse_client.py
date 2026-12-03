@@ -1448,12 +1448,12 @@ class HeadlessMuseClient:
 
     async def _rpc_fallback_attempt(self, page: Any, expected_result_zip: Path, expected_zip_name: str,
                                     account_id: Optional[str], halt_gate: Callable[[], Any]) -> bool:
-        """I2 (a): the result card is open but shows no Download button. Read the result zip through the page's own
+        """I2 (a): the open result card yielded no download. Read the result zip through the page's own
         read-only RPC instead, only when its identity is proven (docs/muse/I2_NOTES.md s2.1):
         the batch's dispatch receipt names this zip and its handoff zip; exactly one Muse session carries that handoff
         upload; that session has exactly one assistant file that is exactly this zip in its workspace; the bytes have
-        the announced size and are a valid ZIP. Returns True once the zip is in place. Returns False (the caller raises
-        its own "no Download button" error) on any failed proof, RPC failure or bad bytes, and then writes nothing.
+        the announced size and are a valid ZIP. Returns True once the zip is in place. Returns False on any failed
+        proof, RPC failure or bad bytes, leaving the caller to report the download error.
         A challenge or a machine-wide halt is never swallowed: it raises as on the button path.
         Kill switch: MUSE_RPC_DOWNLOAD_FALLBACK=0."""
         if os.environ.get("MUSE_RPC_DOWNLOAD_FALLBACK", "1").strip() == "0":
@@ -1585,6 +1585,7 @@ class HeadlessMuseClient:
             raise GenerationFailedException(f"Tìm thấy thẻ {expected_zip_name} nhưng không thấy nút Download")
 
         await _halt_gate()
+        download = None
         try:
             async with page.expect_download(timeout=90000) as download_info:
                 await dl_btn.first.click(force=True)
@@ -1604,9 +1605,12 @@ class HeadlessMuseClient:
                     f"File tải về {expected_result_zip} bị rỗng hoặc không phải ZIP hợp lệ")
         except (BlockedException, QuotaExceededException):
             raise
-        except Exception:
+        except Exception as exc:
             # a challenge page served as the "download" (or in place of it) is a block, not a plain failure
             await self._check_page_errors(page, account_id)
+            if download is None and (isinstance(exc, asyncio.TimeoutError) or "Timeout" in type(exc).__name__):
+                if await self._rpc_fallback_download(page, expected_result_zip, expected_zip_name, account_id, _halt_gate):
+                    return expected_result_zip
             raise
         return expected_result_zip
 

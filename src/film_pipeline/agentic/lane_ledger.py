@@ -40,6 +40,7 @@ LOCK_TIMEOUT_S = 30.0
 
 # the statuses of §5 / §10; BLOCKING ones keep the shot version closed to every other wave
 BLOCKING_STATUSES = ("PENDING_SEND", "UNCONFIRMED", "EXPIRED_NEEDS_RECONCILE", "RESULT_CORRUPT", "AMBIGUOUS")
+RESULT_REJECTED = "RESULT_REJECTED"  # a paid delivery that failed intake and was never registered
 
 
 class LedgerError(Exception):

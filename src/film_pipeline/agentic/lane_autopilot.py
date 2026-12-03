@@ -21,14 +21,16 @@ import sys
 import threading
 import time
 import zipfile
+from collections import Counter
+from contextlib import closing
 from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
-from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Set, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Set, Tuple
 
 from film_pipeline.agentic import lane_ledger
 from film_pipeline.agentic import lane_runner as LR
 from film_pipeline.agentic.causal_repair import CausalRepairRouter
-from film_pipeline.agentic.lane_jobs import MAX_SLOTS as SLOTS_MAX
+from film_pipeline.agentic.lane_jobs import MAX_SLOTS as SLOTS_MAX, NON_BLOCKING_CHILD_STATES, sha256_file
 from film_pipeline.agentic import spec_takes as SP
 from film_pipeline.agentic import takes_policy as TP
 from film_pipeline.agentic import wave_scheduler as WS
@@ -92,8 +94,9 @@ RESTAGE_TEXT = "Keep the same framing and shot size; match each character's face
 SC_KEPT = "SC_ADVISORY_KEPT"   # WP-C advisory mode: a keyframe that did not PASS, sent to video with the reason
 SC_JUDGE_TRIES = 2   # WP-C: a scene whose continuity judge gave no verdict twice has its unjudged stills FLAGGED
 REQUEST_HELD_REASONS = ("REQUEST_MODIFIED_OR_MISSING", "RECEIPT_IDENTITY_MISMATCH:slot_id",
-                        "RECEIPT_STATUS_UNKNOWN", "BATCH_RECEIPT_MALFORMED")
+                        "RECEIPT_STATUS_UNKNOWN", "BATCH_RECEIPT_MALFORMED", "LANE_RECEIPT_DISAGREE")
 REQUEST_HELD_SETTLED_SIBLING = ("FAILED_TERMINAL", "RECEIPT_EXPLICIT_FAILURE")
+REQUEST_HELD_REGISTERED_SIBLING = ("REGISTERED", "RESULT_EXACT_EVIDENCE")
 NO_RESULT_MIN_AGE_S = 7200.0
 MEDIA_EXT = (".mp4", ".mov", ".png", ".jpg", ".jpeg", ".webp")
 _lstat = os.lstat   # indirection: tests simulate a junction by replacing it
@@ -1129,6 +1132,8 @@ class Ctx:
                 jd = str(job.get("job_dir") or "")
                 for sid in ids:
                     self._hold(jd, sid, wid, meta["kind"], now)
+                    if self.ls_on and job.get("settled"):
+                        self.st["held"][f"{jd}|{sid}"]["next_try"] = now
                 if ids and not jd:
                     self.stop("STOP_HELD", "held with no job dir known", sorted(ids))
                 held.update(ids)
@@ -1454,6 +1459,7 @@ class Ctx:
         it.update(promoted=path, redo=False, correction="")
         self.set_status("stills", ident, "PASS", "")
         self.st["metrics"]["still_pass_at"][ident] = self.now()
+        self._release_still_dependents(self.muse, self.stills, "REQUEUE:design dep passed")
         for sid, need in self.cfg["needs"].items():
             sh = self.video.get(sid)
             if sh and ident in need and sh["status"] == "PENDING" and all(self.stills[n]["status"] == "PASS" for n in need) \
@@ -1487,7 +1493,8 @@ class Ctx:
 
     def _approval_rows(self) -> List[Dict[str, Any]]:
         try:
-            return [json.loads(ln) for ln in self._approvals().read_text(encoding="utf-8").splitlines() if ln.strip()]
+            rows = [json.loads(ln) for ln in self._approvals().read_text(encoding="utf-8").splitlines() if ln.strip()]
+            return [r for r in rows if isinstance(r, dict) and r.get("verdict", "PASS") == "PASS"]
         except (OSError, ValueError):
             return []
 
@@ -1794,7 +1801,7 @@ class Ctx:
         s = [i for i, it in self.stills.items() if it["status"] == "PENDING" and not it["pending"] and i not in held
              and not it.get("promote_owed")]
         s = [i for i in s if self._review_gate(i)]   # GATE_WP: scene keyframes wait for the preprod review
-        sdeps = self._still_deps()   # item 5d: a view waits for its character's anchor / its ref still to PASS
+        sdeps = self._still_deps(self.muse, self.stills)   # item 5d: views wait for their anchor and refs
         if sdeps:
             ready = []
             for i in s:
@@ -2489,15 +2496,16 @@ class Ctx:
         _write_json(path, pin)
         return ["--handoff-pin", str(path)]
 
-    def _still_deps(self) -> Dict[str, List[str]]:
+    @staticmethod
+    def _still_deps(muse: Path, still_ids: Iterable[str]) -> Dict[str, List[str]]:
         """{still: stills of this run it needs PASSed first} (item 5d). A turnaround ``<ANCHOR>__<view>`` needs
         ``<ANCHOR>``; an ``extra_refs`` path that is another still's design target needs that still. Ids outside this
         run are ignored (their image is already on disk). Edges on a cycle are dropped (never a deadlock)."""
         try:
-            items = _load_design_items(self.muse)
+            items = _load_design_items(muse)
         except Exception:   # noqa: BLE001 - no design file / unreadable: no ordering (today's behaviour)
             return {}
-        mine = set(self.stills)
+        mine = set(still_ids)
         by_target = {str(it.get("design_target") or "").replace("\\", "/"): i for i, it in items.items()
                      if i in mine and isinstance(it, Mapping)}
         deps: Dict[str, List[str]] = {}
@@ -2526,6 +2534,19 @@ class Ctx:
                         todo.append(y)
             return False
         return {i: [j for j in d if not reaches(j, i)] for i, d in deps.items()}
+
+    @staticmethod
+    def _release_still_dependents(muse: Path, stills: Mapping[str, Any], reason: str) -> List[str]:
+        flagged = {i for i, it in stills.items()
+                   if it["status"] == "FLAGGED" and str(it.get("reason") or "").startswith("STILL_DEP_FLAGGED:")}
+        if not flagged:
+            return []
+        released = []
+        for i, deps in Ctx._still_deps(muse, stills).items():
+            if i in flagged and deps and all(stills[d]["status"] == "PASS" for d in deps):
+                stills[i].update(status="PENDING", reason=reason, pending=[])
+                released.append(i)
+        return released
 
     # -- take chaining (WP-S3; story_bible world_rules.take_chaining_v1, missing/false = OFF: nothing here runs) --
     def _chain_on(self) -> bool:
@@ -2655,6 +2676,12 @@ class Ctx:
             for a in e.get("attempts") or []:
                 out.append({**a, "_shot": a.get("shot_id") or ident.get("shot_id"),
                             "_version": a.get("shot_version", ident.get("shot_version"))})
+        legacy = [a for a in out if a.get("status") == "RESOLVED" and a.get("reason") == "FAILED_TERMINAL"
+                  and all(a.get(k) for k in ("batch_id", "slot_id", "request_id", "child_key"))]
+        if legacy:
+            why = _read_legacy_rejected(legacy, _custody_jobs_db(self))
+            if why:
+                return [], why
         return out, ""
 
     def _move_aside(self, ident: str) -> None:
@@ -2686,12 +2713,18 @@ class Ctx:
         return {i for i in self.stills
                 if i.startswith("KF_") and (items.get(i) or {}).get("design_kind", "plate") == "plate"}
 
+    def _design_needs_review(self, ident: str) -> bool:
+        still = self.stills[ident]
+        return still["status"] == "FLAGGED" and not str(still.get("reason") or "").startswith("STILL_DEP_CAPPED:")
+
     def _design_phase(self, s: List[str]) -> List[str]:
         """S2 (D2/D7): while any other still of the run (anchor, turnaround, plate, prop) is PENDING, scene keyframes
         are not picked: in ship1 30 KF stills went out with no reference inputs. Once the design stills are settled
         and any of them PASSed since the last re-plan, ``lane-design plan`` runs once (no scene keyframe in flight)
-        so the scene prompts use the promoted refs; items it adds (turnarounds) join the run PENDING. A FLAGGED /
-        CAPPED design still never blocks (attention DESIGN_INCOMPLETE). Three failed re-plans stop STOP_DESIGN_REPLAN."""
+        so the scene prompts use the promoted refs; items it adds (turnarounds) join the run PENDING. When the in-run
+        judge is off, FLAGGED design stills need agent review before scene keyframes can be sent unless blocked by a
+        capped dependency. Capped design stills and their blocked dependents raise DESIGN_INCOMPLETE and let keyframes
+        proceed. Three failed re-plans stop STOP_DESIGN_REPLAN."""
         scenes = self._scene_kf_ids()
         design = [i for i in self.stills if i not in scenes]
         dr = self.st.setdefault("design_replan", {"sig": "", "fails": 0, "attn": False})
@@ -2715,6 +2748,8 @@ class Ctx:
             if added:
                 return rest + added   # their deps (the anchors) are settled: the design phase goes on with them
         bad = sorted(i for i in design if self.stills[i]["status"] in ("FLAGGED", "CAPPED"))
+        if not self.judge_on and any(self._design_needs_review(i) for i in bad):
+            return rest
         if bad and not dr["attn"]:
             dr["attn"] = True
             self.attention("DESIGN_INCOMPLETE", bad, "scene keyframes go with the design refs that exist")
@@ -3464,7 +3499,7 @@ class Ctx:
 
     def _custody_default(self, jd: str, info: Mapping[str, Any]) -> Tuple[bool, str]:
         """Read-only. Not clear on any doubt: ledger attempt blocking, job not REGISTERED/FAILED/NOT_SENT (or AMBIGUOUS
-        with no unregistered delivered result) + broker-settled, a RESERVED broker reservation of the job's lease, a
+        or INCOMPLETE with no unregistered delivered result) + broker-settled, a RESERVED reservation of the job's lease, a
         custody journal entry naming the job."""
         import sqlite3
         attempts, why = self._ledger_attempts()
@@ -3487,15 +3522,21 @@ class Ctx:
             bdb = Path(self.cfg["broker_db"] or broker.default_db_path())
             con = sqlite3.connect(f"file:{jdb.as_posix()}?mode=ro", uri=True)
             try:
+                con.execute("BEGIN")   # read the job and its children from the same snapshot
                 job = con.execute("SELECT state, broker_settled, lease_key FROM jobs WHERE job_dir = ?", (jd,)).fetchone()
+                if job is None or job[0] not in ("REGISTERED", "FAILED", "NOT_SENT", "AMBIGUOUS", "INCOMPLETE"):
+                    return False, "JOB_NOT_SETTLED"
+                if int(job[1]) != 1:
+                    return False, "UNSETTLED"
+                mixed_custody = job[0] in ("AMBIGUOUS", "INCOMPLETE")
+                if mixed_custody:
+                    key, directory = con.execute("SELECT job_key, job_dir_path FROM jobs WHERE job_dir = ?", (jd,)).fetchone()
+                    kids = con.execute("SELECT slot_id, state, clip_sha256, evidence FROM children WHERE job_key = ?",
+                                       (key,)).fetchall()
             finally:
                 con.close()
-            if job is None or job[0] not in ("REGISTERED", "FAILED", "NOT_SENT", "AMBIGUOUS"):
-                return False, "JOB_NOT_SETTLED"
-            if int(job[1]) != 1:
-                return False, "UNSETTLED"
-            if job[0] == "AMBIGUOUS":   # ship2 D61: settled-but-AMBIGUOUS is clear only when no delivered result is unregistered
-                code = _ambiguous_unregistered(jdb, jd)
+            if mixed_custody:
+                code = _unregistered_delivery(directory, kids, require_children=job[0] == "INCOMPLETE")
                 if code:
                     return False, code
             con = sqlite3.connect(f"file:{bdb.as_posix()}?mode=ro", uri=True)
@@ -3536,7 +3577,8 @@ class Ctx:
         except Exception:   # noqa: BLE001
             return ""
 
-    def _children_reasons(self, jd: str) -> List[str]:
+    def _children_reasons(self, jd: str, sid: str) -> List[str]:
+        """Read reasons for the logical shot ID, which may differ from the provider slot ID."""
         if self._job_children is not None:
             return [str(r) for _, r in self._job_children(jd)]
         import sqlite3
@@ -3545,31 +3587,56 @@ class Ctx:
             con = sqlite3.connect(f"file:{Path(self.cfg['jobs_db'] or lane_jobs.default_jobs_db()).as_posix()}?mode=ro", uri=True)
             try:
                 return [r[0] for r in con.execute(
-                    "SELECT c.reason FROM children c JOIN jobs j ON j.job_key = c.job_key WHERE j.job_dir = ?", (jd,))]
+                    "SELECT c.reason FROM children c JOIN jobs j ON j.job_key = c.job_key "
+                    "WHERE j.job_dir = ? AND c.shot_id = ?", (jd, sid))]
             finally:
                 con.close()
         except Exception:   # noqa: BLE001
             return []
 
+    def _reconciled_aspect_failure(self, jd: str, sid: str) -> str:
+        reasons = self._children_reasons(jd, sid)
+        result = _read_json(self.muse / "jobs" / jd / "lane_result.json", {})
+        if isinstance(result, dict):
+            for key in ("children", "failed_shots"):
+                reasons.extend(r.get("reason") for r in result.get(key) or [] if isinstance(r, dict)
+                               and (r.get("shot_id") or r.get("slot_id")) == sid)
+            if {i for i, _ in self._children_states(jd)} == {sid}:
+                reasons.append(result.get("reason"))
+        for reason in reasons:
+            why = str(reason or "")
+            low = why.lower()
+            if "bad_aspect_ratio" in low or ("expected" in low and "(16:9)" in low):
+                return why
+            for w, h in re.findall(r"\b(\d{2,5})[x×](\d{2,5})\b", low):
+                if int(h) and abs(int(w) / int(h) - ASPECT_TARGET) > ASPECT_TOL:
+                    return why
+        return ""
+
     def _request_held_eligible(self, jd: str) -> bool:
         """True iff intake's ``--reconcile-request-held`` gate accepts ``jd``: at least one AMBIGUOUS child held for a
-        ``REQUEST_HELD_REASONS`` code (no take_id) and every other child either eligible or an already-settled
-        ``FAILED_TERMINAL / RECEIPT_EXPLICIT_FAILURE`` sibling."""
+        ``REQUEST_HELD_REASONS`` code (no take_id) and every other child either eligible or already decided by normal intake."""
+        def _eligible(rows: Sequence[Sequence[Any]]) -> bool:
+            def _is_held(r: Sequence[Any]) -> bool:
+                return r[0] == "AMBIGUOUS" and r[1] in REQUEST_HELD_REASONS and not r[2]
+
+            def _is_decided(r: Sequence[Any]) -> bool:
+                return (((r[0], r[1]) == REQUEST_HELD_SETTLED_SIBLING and not r[2])
+                        or ((r[0], r[1]) == REQUEST_HELD_REGISTERED_SIBLING and bool(r[2])))
+
+            return any(_is_held(r) for r in rows) and all(_is_held(r) or _is_decided(r) for r in rows)
+
         if self._job_children is not None:
             rows = list(self._job_children(jd))
             if not rows:
                 return False
             if len(rows[0]) >= 3:
-                def _is_held(r: Sequence[Any]) -> bool:
-                    return str(r[0]) == "AMBIGUOUS" and str(r[1]) in REQUEST_HELD_REASONS and not r[2]
-
-                def _is_settled_fail(r: Sequence[Any]) -> bool:
-                    return (str(r[0]), str(r[1])) == REQUEST_HELD_SETTLED_SIBLING and not r[2]
-
-                return any(_is_held(r) for r in rows) and all(_is_held(r) or _is_settled_fail(r) for r in rows)
+                return _eligible(rows)
             reasons = [str(r[1]) for r in rows]
             return (any(r in REQUEST_HELD_REASONS for r in reasons)
-                    and all(r in REQUEST_HELD_REASONS or r == REQUEST_HELD_SETTLED_SIBLING[1] for r in reasons))
+                    and all(r in REQUEST_HELD_REASONS
+                            or r in (REQUEST_HELD_SETTLED_SIBLING[1], REQUEST_HELD_REGISTERED_SIBLING[1])
+                            for r in reasons))
         import sqlite3
         try:
             from film_pipeline.agentic import lane_jobs
@@ -3582,15 +3649,7 @@ class Ctx:
                 con.close()
         except Exception:   # noqa: BLE001
             return False
-        if not rows:
-            return False
-        def _db_held(r: Sequence[Any]) -> bool:
-            return r[0] == "AMBIGUOUS" and r[1] in REQUEST_HELD_REASONS and not r[2]
-
-        def _db_settled_fail(r: Sequence[Any]) -> bool:
-            return (r[0], r[1]) == REQUEST_HELD_SETTLED_SIBLING and not r[2]
-
-        return any(_db_held(r) for r in rows) and all(_db_held(r) or _db_settled_fail(r) for r in rows)
+        return _eligible(rows)
 
     def reconcile_held(self) -> None:
         st, cfg = self.st, self.cfg
@@ -3778,14 +3837,28 @@ class Ctx:
             for j in jds:
                 kf = _read_json(self.film_root / "takes" / "jobs" / j / "kf_check.json", None)
                 res += [r for r in ((kf or {}).get("results") or []) if isinstance(r, dict)] if isinstance(kf, dict) else []
-            passes = [r for r in res if (r.get("shot_id") or r.get("slot_id")) == sid
-                      and str(r.get("verdict") or "").upper() == "PASS"]
+            mine = [r for r in res if (r.get("shot_id") or r.get("slot_id")) == sid]
+            if self.ls_on:
+                off = [self._take_aspect(r) for r in mine if r.get("path")]
+                if not off:
+                    takes = ((int(m.group(1)), p) for p in (self.film_root / "takes").glob(f"{sid}_v*_t*.*")
+                             if p.suffix.lower() in (".png", ".jpg", ".jpeg", ".webp") and (m := _TAKE_NO.search(p.name)))
+                    _, latest = max(takes, default=(0, None))
+                    if latest is not None:
+                        off = [_off_aspect(latest)]
+                if off and all(off) and self._aspect_redo(sid, off[-1]):
+                    return
+            passes = [r for r in mine if str(r.get("verdict") or "").upper() == "PASS"]
             if passes:
                 self._promote(sid, passes[-1])
             elif known_unregistered:
+                if self.ls_on:
+                    why = next((r for j in jds if (r := self._reconciled_aspect_failure(j, sid))), "")
+                    if why and self._aspect_redo(sid, why):
+                        return
                 if not (outage and self._outage_refund("stills", sid)):
                     self._retry_or_cap("stills", sid, "RECONCILED_NOT_REGISTERED")
-            elif drift := self._drift_redraw(sid, [r for r in res if (r.get("shot_id") or r.get("slot_id")) == sid]):
+            elif drift := self._drift_redraw(sid, mine):
                 # take_drift_gate_v1: the redraw the drift verdict asked for survives a crash between intake and here
                 self._retry_or_cap("stills", sid, drift)
             else:
@@ -4252,6 +4325,13 @@ class Ctx:
                             return
                     self.sleep(cfg["reconcile_settle_s"])
                     continue
+                if self.ls_on and not self.judge_on and not self._inflight():
+                    scenes = self._scene_kf_ids()
+                    flagged_design = sorted(i for i in self.stills if i not in scenes and self._design_needs_review(i))
+                    if flagged_design and any(self.stills[i]["status"] == "PENDING" for i in scenes):
+                        self.stop("STOP_DESIGN_REVIEW", "design stills await agent review (--approve / --reject): "
+                                  + ",".join(flagged_design), flagged_design)
+                        return
                 if self.final_audit():
                     continue
                 if self._faulted():
@@ -4555,7 +4635,7 @@ def request_pause(spec_path: Any, why: str = "", *, clock: Callable[[], float] =
 def _stopped_edit(spec_path: Any, ids: Sequence[str], tag: str, edit: Callable[..., Any], *,
                   pid_alive: Optional[Callable[[int], bool]], clock: Callable[[], float],
                   run_wide: Optional[Tuple[str, str]] = None) -> Tuple[Dict[str, Any], int]:
-    """Run ``edit(st, raw, cfg, D, wanted)`` on the state of a stopped run under the autopilot lock (requeue / approve;
+    """Run ``edit(st, raw, cfg, D, wanted)`` on the state of a stopped run under the autopilot lock (requeue / review;
     ``run_wide=(code, key)`` = an edit that names no item, e.g. reset-breaker).
 
     Refused while the autopilot runs (exit 3 AUTOPILOT_RUNNING), with a round in flight (exit 3 ROUND_IN_FLIGHT) or for
@@ -4606,7 +4686,8 @@ def _stopped_edit(spec_path: Any, ids: Sequence[str], tag: str, edit: Callable[.
         stamp = datetime.fromtimestamp(clock(), tz=timezone.utc).strftime("%Y%m%dT%H%M%SZ")
         _write_json(D / f"autopilot_state.pre_{tag}_{stamp}.json", before)
         _write_json(D / "autopilot_state.json", st)
-        code, key = run_wide or (f"{tag.upper()}D", f"{tag}d")
+        edited = tag + ("d" if tag.endswith("e") else "ed")
+        code, key = run_wide or (edited.upper(), edited)
         return {"ok": True, "code": code, "run_id": cfg["run_id"], key: done}, 0
     finally:
         _drop_lock(lock_fd)
@@ -4615,45 +4696,62 @@ def _stopped_edit(spec_path: Any, ids: Sequence[str], tag: str, edit: Callable[.
 _MEDIA_SUFFIXES = (".mp4", ".mov", ".webm", ".m4v", ".mkv", ".png", ".jpg", ".jpeg", ".webp")
 
 
-def _ambiguous_unregistered(jobs_db: Path, jd: str) -> str:
-    """ship2 D61: "" when job ``jd`` (AMBIGUOUS, broker-settled) holds no delivered result that was never registered, else
-    AMBIGUOUS_RESULT_UNREGISTERED (or CUSTODY_UNREADABLE:<why>, fail closed). Delivered = a child that is not REGISTERED
-    but has a clip_sha256, or a media file under ``verified_clips/``, or a ``*result.zip`` that holds media (a receipt-only
-    zip is the lane's empty answer, not a delivery). Read-only."""
-    import sqlite3
-    import zipfile
-    try:
-        con = sqlite3.connect(f"file:{Path(jobs_db).as_posix()}?mode=ro", uri=True)
-        try:
-            job = con.execute("SELECT job_key, job_dir_path FROM jobs WHERE job_dir = ?", (jd,)).fetchone()
-            if job is None:
-                return "CUSTODY_UNREADABLE:JobMissing"
-            kids = con.execute("SELECT state, clip_sha256 FROM children WHERE job_key = ?", (job[0],)).fetchall()
-        finally:
-            con.close()
-        if any(k[0] != "REGISTERED" and str(k[1] or "").strip() for k in kids):
-            return "AMBIGUOUS_RESULT_UNREGISTERED"
-        root = Path(str(job[1] or ""))
-        if not str(job[1] or "").strip() or not root.is_dir():
-            return "CUSTODY_UNREADABLE:JobDirMissing"
-        def _fail(err: OSError) -> None:
-            raise err   # an unreadable directory is not proof of "nothing delivered"
+def _rejected_clip_sha(evidence: str) -> str:
+    marks = json.loads(evidence or "{}")
+    rejected = marks.get("rejected_clip_sha256") if isinstance(marks, dict) else None
+    return rejected if isinstance(rejected, str) and re.fullmatch(r"[0-9a-f]{64}", rejected) else ""
 
-        for dirpath, _dirs, files in os.walk(root, onerror=_fail):
-            in_clips = "verified_clips" in Path(dirpath).relative_to(root).parts
-            for name in files:
-                low, f = name.lower(), Path(dirpath) / name
-                if in_clips and low.endswith(_MEDIA_SUFFIXES) and f.stat().st_size > 0:
+
+def _unregistered_delivery(directory: str, kids: Sequence[Tuple[str, str, str, str]], *, require_children: bool) -> str:
+    """Check verified clips against registered hashes and archives against registered or proven rejected hashes."""
+    if require_children and not kids:
+        return "CUSTODY_UNREADABLE:NoChildren"
+    if any(state not in (*NON_BLOCKING_CHILD_STATES, "FAILED", "AMBIGUOUS") for _, state, _, _ in kids):
+        return "JOB_NOT_SETTLED"
+    if any(state != "REGISTERED" and str(sha or "").strip() for _, state, sha, _ in kids):
+        return "AMBIGUOUS_RESULT_UNREGISTERED"
+    reg_shas = Counter(str(sha).strip().lower() for _, state, sha, _ in kids
+                       if state == "REGISTERED" and str(sha or "").strip())
+    zip_allowed_shas = reg_shas.copy()
+    for _, state, _, evidence in kids:
+        if state != "FAILED_TERMINAL":
+            continue
+        if rejected := _rejected_clip_sha(evidence):
+            zip_allowed_shas[rejected] += 1
+
+    if not str(directory or "").strip() or not Path(directory).is_dir():
+        return "CUSTODY_UNREADABLE:JobDirMissing"
+    root = Path(directory)
+
+    def fail(err: OSError) -> None:
+        raise err   # an unreadable directory does not establish that nothing was delivered
+
+    clip_shas: Counter[str] = Counter()
+    for dirpath, _, files in os.walk(root, onerror=fail):
+        in_clips = "verified_clips" in Path(dirpath).relative_to(root).as_posix().casefold().split("/")
+        for name in files:
+            low, path = name.lower(), Path(dirpath) / name
+            if in_clips and low.endswith(_MEDIA_SUFFIXES) and path.stat().st_size > 0:
+                sha = sha256_file(path)
+                clip_shas[sha] += 1
+                if clip_shas[sha] > reg_shas[sha]:
                     return "AMBIGUOUS_RESULT_UNREGISTERED"
-                if low.endswith("result.zip"):
-                    try:
-                        with zipfile.ZipFile(f) as z:
-                            if any(n.lower().endswith(_MEDIA_SUFFIXES) for n in z.namelist()):
+            if low.endswith("result.zip"):
+                zip_shas: Counter[str] = Counter()
+                try:
+                    with zipfile.ZipFile(path) as archive:
+                        for member in archive.infolist():
+                            if not member.filename.lower().endswith(_MEDIA_SUFFIXES):
+                                continue
+                            if not member.file_size:
                                 return "AMBIGUOUS_RESULT_UNREGISTERED"
-                    except (zipfile.BadZipFile, OSError):
-                        return "AMBIGUOUS_RESULT_UNREGISTERED"   # a zip that cannot be read is not proof of "nothing"
-    except Exception as exc:   # noqa: BLE001 - fail closed
-        return f"CUSTODY_UNREADABLE:{type(exc).__name__}"
+                            with archive.open(member) as media:
+                                sha = hashlib.file_digest(media, "sha256").hexdigest()
+                            zip_shas[sha] += 1
+                            if zip_shas[sha] > zip_allowed_shas[sha]:
+                                return "AMBIGUOUS_RESULT_UNREGISTERED"
+                except (zipfile.BadZipFile, OSError):
+                    return "AMBIGUOUS_RESULT_UNREGISTERED"
     return ""
 
 
@@ -4767,7 +4865,32 @@ def _made_takes(raw: Mapping[str, Any], ident: str, promoted: str = "") -> List[
 
 
 # -- WP LANE_STABILITY_SHIP1 S1 (world_rules.lane_stability_v1): one memory per film across run_ids --
-PAID_RESOLVED = ("RESULT_RECEIVED", "INELIGIBLE_SPENT", "NO_RESULT_ABANDONED")   # resolved attempts Muse charged
+PAID_RESOLVED = ("RESULT_RECEIVED", lane_ledger.RESULT_REJECTED, "INELIGIBLE_SPENT", "NO_RESULT_ABANDONED")
+
+
+def _read_legacy_rejected(attempts: List[Dict[str, Any]], jobs_db: Optional[Path]) -> str:
+    """Older intake wrote FAILED_TERMINAL even when the exact child carried paid rejection evidence."""
+    import sqlite3
+
+    from film_pipeline.agentic.lane_jobs import default_jobs_db
+
+    db = jobs_db or default_jobs_db()
+    if not db.is_file():
+        return ""
+    try:
+        with closing(sqlite3.connect(f"{db.resolve().as_uri()}?mode=ro", uri=True)) as con:
+            for a in attempts:
+                row = con.execute(
+                    "SELECT c.evidence FROM jobs j JOIN children c ON c.job_key = j.job_key "
+                    "WHERE j.job_dir = ? AND c.slot_id = ? AND c.request_id = ? AND c.child_key = ? "
+                    "AND c.state = 'FAILED_TERMINAL'",
+                    (a["batch_id"], a["slot_id"], a["request_id"], a["child_key"]),
+                ).fetchone()
+                if row and _rejected_clip_sha(row[0]):
+                    a["reason"] = lane_ledger.RESULT_REJECTED
+    except (OSError, ValueError, sqlite3.Error) as exc:
+        return f"cannot read legacy rejection evidence: {exc}"[:200]
+    return ""
 
 
 def _ls_flag(base: Mapping[str, Any]) -> bool:
@@ -4820,7 +4943,7 @@ def _park(st: Dict[str, Any], fresh: Mapping[str, Any]) -> None:
 
 def _paid_renders(attempts: Sequence[Mapping[str, Any]], ident: str) -> int:
     """S1 ledger backstop: Muse renders charged to ``ident`` over every run and shot version, one per physical slot
-    (batch, take). NOT_SENT and FAILED_TERMINAL (e.g. a 403) are no render."""
+    (batch, take). A rejected delivery still counts."""
     slots = set()
     for a in attempts:
         if a.get("_shot") != ident:
@@ -4997,6 +5120,66 @@ def _batch_clip(muse: str, ident: str, take: Path) -> Path:
     return take
 
 
+def reject(spec_path: Any, raw_ids: Sequence[str], why: str, *, signed: str = AGENT_SIGNED,
+           pid_alive: Optional[Callable[[int], bool]] = None,
+           clock: Callable[[], float] = time.time) -> Tuple[Dict[str, Any], int]:
+    """Record a signed rejection and requeue flagged items that have paid renders left."""
+    if not why.strip():
+        return {"ok": False, "code": "USAGE", "reason": "reject needs --why (the review evidence)"}, 2
+
+    def edit(st: Dict[str, Any], raw: Mapping[str, Any], cfg: Dict[str, Any], D: Path, wanted: List[str]) -> Any:
+        kinds = {i: "stills" if i in st["stills"] else "video" for i in wanted}
+        refused = {i: st[kind][i]["status"] for i, kind in kinds.items() if st[kind][i]["status"] != "FLAGGED"}
+        if refused:
+            return {"ok": False, "code": "NOT_FLAGGED", "items": refused, "reason": "reject requires FLAGGED items"}, 2
+        ctx = Ctx(cfg, dict(raw), D, st, run_round=LR.run_plan, muse_cmd=_default_cmd, lane_cmd=_default_cmd,
+                  sleep=time.sleep, clock=clock, free_bytes=lambda p: shutil.disk_usage(p).free,
+                  custody_check=None, probe_age=None, reprobe=None, job_children=None)
+        attempts, error = ctx._ledger_attempts()
+        if error:
+            return {"ok": False, "code": "LEDGER_UNREADABLE", "reason": error}, 1
+        rows, done = [], []
+        for i, kind in kinds.items():
+            it = st[kind][i]
+            it["pending"] = []
+            if _paid_renders(attempts, i) >= ctx._render_ceiling(kind, i):
+                it.update(status="CAPPED", reason=f"RENDER_CAP_AFTER_REJECT:{why}"[:200])
+            else:
+                # The explicit review authorizes a correction attempt within the paid ceiling.
+                it.update(status="PENDING", reason=f"AGENT_REVIEW_REJECT:{why}"[:200],
+                          attempts=min(int(it.get("attempts") or 0), ctx.max_attempts - 1))
+                if kind == "stills":
+                    it.update(redo=True, correction=f"Review reject fix: {why}"[:400],
+                              take_index=max([int(it.get("take_index") or 0)]
+                                             + _made_takes(raw, i, it.get("promoted") or "")) + 1)
+                else:
+                    it["rejected"] = True
+                    it.setdefault("take_corrections", {})["agent_review"] = f"Review reject fix: {why}"[:400]
+            item_kind = "still" if kind == "stills" else "take"
+            rows.append({"at": ctx.iso(), "id": i, "kind": item_kind, "verdict": "REJECT", "why": why, "signed": signed})
+            done.append({"id": i, "kind": item_kind, "status": it["status"]})
+        rejected_stills = st["stills"].keys() & kinds.keys()
+        if rejected_stills:
+            for sid, deps in ctx._still_deps(ctx.muse, st["stills"]).items():
+                dep = st["stills"][sid]
+                reason = str(dep.get("reason") or "")
+                if dep["status"] != "FLAGGED" or not reason.startswith("STILL_DEP_FLAGGED:"):
+                    continue
+                if any(st["stills"][d]["status"] == "PENDING" for d in rejected_stills.intersection(deps)):
+                    dep.update(status="PENDING", reason="REQUEUE:design dep rejected", pending=[])
+                else:
+                    blocker = reason.removeprefix("STILL_DEP_FLAGGED:")
+                    if blocker in rejected_stills and blocker in deps and st["stills"][blocker]["status"] == "CAPPED":
+                        dep["reason"] = f"STILL_DEP_CAPPED:{blocker}"
+        with open(D / "approvals.jsonl", "a", encoding="utf-8") as fh:
+            for row in rows:
+                fh.write(json.dumps(row) + "\n")
+        return done
+
+    ids = [i for arg in raw_ids for i in arg.split(",")]
+    return _stopped_edit(spec_path, ids, "reject", edit, pid_alive=pid_alive, clock=clock)
+
+
 def approve(spec_path: Any, pairs: Sequence[str], why: str, *, signed: str = AGENT_SIGNED,
             muse_cmd: Optional[Callable[[List[str]], Tuple[int, str]]] = None,
             pid_alive: Optional[Callable[[int], bool]] = None,
@@ -5005,7 +5188,7 @@ def approve(spec_path: Any, pairs: Sequence[str], why: str, *, signed: str = AGE
 
     A still ``KF_X=<take png>`` is promoted through ``muse_studio.cli lane-design <P> promote``; a shot ``S1=<clip>``
     through ``muse_studio.cli promote-take <P> S1 <clip> --allow-qc-reject --why``. Each gets a signed approvals.jsonl
-    row and PASS; a shot that waited only on approved stills (STILL_FLAGGED / STILL_CAPPED) goes back to PENDING.
+    row and PASS; dependent stills and shots can go back to PENDING when their required stills have passed.
     Replaces the hand state surgery of AP1 r5/r6. A failed promote stops before any state change (exit 1).
     """
     if not why.strip():
@@ -5063,6 +5246,9 @@ def approve(spec_path: Any, pairs: Sequence[str], why: str, *, signed: str = AGE
             else:
                 st["video"][i].update(status="PASS", reason=f"AGENT_REVIEW_PASS:{why}"[:200], pending=[])
             done.append({"id": i, "kind": "still" if still else "take"})
+        if st["stills"].keys() & items.keys():
+            for sid in Ctx._release_still_dependents(Path(muse), st["stills"], "REQUEUE:design dep approved"):
+                done.append({"id": sid, "kind": "still", "requeued": True})
         for sid, need in cfg["needs"].items():
             v = st["video"].get(sid)
             if (v and sid not in items and v["status"] in ("FLAGGED", "CAPPED")
@@ -5137,8 +5323,8 @@ def run_autopilot(spec_path: Any, *, run_round: Optional[Callable[..., Tuple[Dic
         _drop_lock(lock_fd)
 
 
-# no child CLI on a wrong runtime / untrusted state; no audit (it copies winning clips) once the disk floor stopped the run
-WS_NO_STOP_AUDIT = ("STOP_RUNTIME_MISMATCH", "STOP_RUNTIME", "STATE_PREDATES_F2", "STOP_DISK")
+# No final audit on a wrong runtime, untrusted state, low disk, or while the design review gate is waiting.
+WS_NO_STOP_AUDIT = ("STOP_RUNTIME_MISMATCH", "STOP_RUNTIME", "STATE_PREDATES_F2", "STOP_DISK", "STOP_DESIGN_REVIEW")
 
 
 def _write_wall_breakdown(ctx: "Ctx", started_at: float) -> None:

@@ -2,6 +2,7 @@
 the real ledger / jobs / broker DBs."""
 from __future__ import annotations
 
+import hashlib
 import json
 import sqlite3
 import sys
@@ -15,6 +16,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from film_pipeline.agentic import lane_autopilot as AP  # noqa: E402
 from film_pipeline.agentic import lane_ledger  # noqa: E402
+from film_pipeline.agentic.lane_jobs import JobStore  # noqa: E402
 # lane_intake binds read_ledger by name at import: import it before any test patches lane_ledger.read_ledger, or the
 # patched lambda leaks into later test files (test_lane_stability_ship1 S5 failed only after this file).
 from film_pipeline.agentic import lane_intake  # noqa: E402,F401
@@ -50,6 +52,26 @@ def test_d70_a_still_stops_at_two_paid_renders_whatever_max_attempts_says(tmp_pa
     st = w.state()["stills"]
     assert st["S1"]["status"] == "CAPPED" and st["S1"]["reason"].startswith("RENDER_CAP_REACHED: 2 paid renders, cap 2")
     assert not _sent(w, "S1") and _sent(w, "S2")
+
+
+def test_s2_three_paid_rejections_cap_the_next_pick(tmp_path, monkeypatch):
+    w = World(tmp_path, stills=("KF_S1",), video=(), needs={}, run_id="r1",
+              max_render_rounds=2, max_attempts_per_shot=6)
+    _flag_on(w)
+    cfg, error = AP._parse_spec(w.spec)
+    assert not error
+    state = AP._new_state("r1", cfg)
+    state["stills"]["KF_S1"].update(aspect_redos=1, attempts=2, take_index=4)
+    AP._write_json(w.film / "_autopilot" / "r1" / "autopilot_state.json", state)
+    attempts = _paid("KF_S1", 3, why="RESULT_REJECTED")
+    attempts += _paid("KF_S1", 1, why="FAILED_TERMINAL", batch="free")
+    _ledger(monkeypatch, attempts)
+
+    assert AP._paid_renders([{**a, "_shot": a["shot_id"]} for a in attempts], "KF_S1") == 3
+    w.go()
+    still = w.state()["stills"]["KF_S1"]
+    assert (still["status"], still["reason"]) == ("CAPPED", "RENDER_CAP_REACHED: 3 paid renders, cap 3")
+    assert not _sent(w, "KF_S1")
 
 
 def test_d70_raising_max_attempts_never_raises_the_paid_ceiling_only_max_render_rounds_does(tmp_path, monkeypatch):
@@ -139,19 +161,194 @@ def test_d70_the_ceiling_is_rounds_times_the_items_own_takes(tmp_path):
 
 
 # ---------------------------------------------------------------- D61: settled AMBIGUOUS custody
+def test_s2_d4_cli_reject_requeues_or_caps_and_records_signed_evidence(tmp_path, monkeypatch, capsys):
+    from film_pipeline.cli import main
+
+    w = World(tmp_path, stills=("CHAR_A", "CHAR_B"), video=("V1",), needs={}, run_id="r1",
+              max_render_rounds=2, variants=False)
+    _flag_on(w)
+    cfg, error = AP._parse_spec(w.spec)
+    assert not error
+    state = AP._new_state("r1", cfg)
+    state["stills"]["CHAR_A"].update(status="FLAGGED", take_index=2, aspect_redos=1, attempts=1)
+    state["stills"]["CHAR_B"].update(status="FLAGGED", take_index=2, attempts=2)
+    state["video"]["V1"].update(status="FLAGGED", take_corrections={"earlier": "Keep prior context"})
+    run = w.film / "_autopilot" / "r1"
+    AP._write_json(run / "autopilot_state.json", state)
+    AP._write_json(w.spec_path, w.spec)
+    take = w.film / "takes" / "CHAR_A_v1_t4.png"
+    take.parent.mkdir()
+    take.touch()
+    _ledger(monkeypatch, _paid("CHAR_A", 2) + _paid("CHAR_B", 2))
+    why = "Keep the wardrobe consistent"
+    assert main(["lane", "autopilot", "--spec", str(w.spec_path), "--reject", "CHAR_A,CHAR_B",
+                 "--reject", "V1", "--why", why]) == 0
+    assert json.loads(capsys.readouterr().out)["code"] == "REJECTED"
+    state = w.state()
+    a, b = state["stills"]["CHAR_A"], state["stills"]["CHAR_B"]
+    assert (a["status"], a["redo"], a["take_index"], a["attempts"]) == ("PENDING", True, 5, 1)
+    assert a["correction"] == f"Review reject fix: {why}" and not a["pending"]
+    assert b["status"] == "CAPPED" and b["reason"] == f"RENDER_CAP_AFTER_REJECT:{why}" and not b["pending"]
+    video = state["video"]["V1"]
+    assert video["status"] == "PENDING" and video["rejected"]
+    assert video["take_corrections"] == {"earlier": "Keep prior context", "agent_review": f"Review reject fix: {why}"}
+    approvals = run / "approvals.jsonl"
+    rows = [json.loads(line) for line in approvals.read_text(encoding="utf-8").splitlines()]
+    assert [(r["id"], r["kind"]) for r in rows] == [("CHAR_A", "still"), ("CHAR_B", "still"), ("V1", "take")]
+    assert all(r["verdict"] == "REJECT" and r["why"] == why and r["signed"] == AP.AGENT_SIGNED and r["at"] for r in rows)
+    assert AP.Ctx._approval_rows(SimpleNamespace(_approvals=lambda: approvals)) == []
+
+
+def test_s2_d4_reject_allows_a_correction_at_the_attempt_limit_with_paid_room(tmp_path, monkeypatch):
+    w = World(tmp_path, stills=("CHAR_A", "KF_S1"), video=(), needs={}, run_id="r1", max_attempts_per_shot=1)
+    _flag_on(w)
+    w.still_script["CHAR_A"] = ["NOT_RUN", "PASS"]
+    assert w.go()[0]["code"] == "STOP_DESIGN_REVIEW"
+    _ledger(monkeypatch, _paid("CHAR_A", 1))
+    out, rc = AP.reject(w.spec_path, ["CHAR_A"], "Correct wardrobe")
+    assert (out["code"], rc) == ("REJECTED", 0)
+    out, rc = w.go()
+    assert (out["code"], rc) == ("DONE", 0)
+    assert [row["wave"]["ids"] for row in w.sent] == [["CHAR_A"], ["CHAR_A"], ["KF_S1"]]
+    assert w.state()["stills"]["CHAR_A"]["take_index"] == 2
+
+
+@pytest.mark.parametrize("other,why,ledger_error,expected", [
+    ("PASS", "review", False, ("NOT_FLAGGED", 2)),
+    ("PENDING", "review", False, ("NOT_FLAGGED", 2)),
+    ("CAPPED", "review", False, ("NOT_FLAGGED", 2)),
+    ("FLAGGED", "  ", False, ("USAGE", 2)),
+    ("FLAGGED", "review", True, ("LEDGER_UNREADABLE", 1)),
+])
+def test_s2_d4_reject_refusals_leave_all_items_unchanged(tmp_path, monkeypatch, other, why, ledger_error, expected):
+    w = World(tmp_path, stills=("S1", "S2"), video=(), needs={}, run_id="r1")
+    cfg, error = AP._parse_spec(w.spec)
+    assert not error
+    state = AP._new_state("r1", cfg)
+    state["stills"]["S1"]["status"] = "FLAGGED"
+    state["stills"]["S2"]["status"] = other
+    run = w.film / "_autopilot" / "r1"
+    AP._write_json(run / "autopilot_state.json", state)
+    AP._write_json(w.spec_path, w.spec)
+    if ledger_error:
+        def bad_ledger(_):
+            raise lane_ledger.LedgerError("corrupt")
+        monkeypatch.setattr(lane_ledger, "read_ledger", bad_ledger)
+    out, rc = AP.reject(w.spec_path, ["S1", "S2"], why)
+    assert (out["code"], rc) == expected
+    assert w.state() == state and not (run / "approvals.jsonl").exists()
+
+
+@pytest.fixture
+def design_world(tmp_path):
+    w = World(tmp_path, stills=("ANCHOR_A", "ANCHOR_A__turn", "KF_S1"), video=(), needs={}, run_id="r1")
+    _flag_on(w)
+    path = w.muse / "design_stills.json"
+    doc = json.loads(path.read_text(encoding="utf-8"))
+    for item in doc["items"]:
+        if item["shot_id"] == "ANCHOR_A":
+            item["design_kind"] = "anchor"
+        elif item["shot_id"] == "ANCHOR_A__turn":
+            item["design_kind"] = "turnaround"
+    AP._write_json(path, doc)
+    return w
+
+
+def test_s2_d4_turnaround_blocked_by_capped_anchor_allows_keyframes(design_world):
+    w = design_world
+    cfg, error = AP._parse_spec(w.spec)
+    assert not error
+    state = AP._new_state("r1", cfg)
+    state["stills"]["ANCHOR_A"].update(status="CAPPED", reason="KF_CHECK_UNRESOLVED")
+    AP._write_json(w.film / "_autopilot" / "r1" / "autopilot_state.json", state)
+
+    out, _ = w.go()
+
+    turn = w.state()["stills"]["ANCHOR_A__turn"]
+    assert (turn["status"], turn["reason"]) == ("FLAGGED", "STILL_DEP_CAPPED:ANCHOR_A")
+    assert out["code"] != "STOP_DESIGN_REVIEW"
+    assert "DESIGN_INCOMPLETE ANCHOR_A,ANCHOR_A__turn" in w.attention()
+    assert _sent(w, "KF_S1") and not _sent(w, "ANCHOR_A__turn")
+
+
+def test_s2_d4_approving_flagged_anchor_requeues_its_waiting_turnaround(design_world):
+    w = design_world
+    w.still_script["ANCHOR_A"] = ["NOT_RUN"]
+    assert w.go()[0]["code"] == "STOP_DESIGN_REVIEW"
+    turn = w.state()["stills"]["ANCHOR_A__turn"]
+    assert (turn["status"], turn["reason"]) == ("FLAGGED", "STILL_DEP_FLAGGED:ANCHOR_A")
+    take, = (w.film / "stills").glob("ANCHOR_A_*.png")
+
+    out, rc = AP.approve(w.spec_path, [f"ANCHOR_A={take}"], "Anchor matches approved design", muse_cmd=w.muse_cmd)
+
+    assert (out["code"], rc) == ("APPROVED", 0)
+    stills = w.state()["stills"]
+    assert stills["ANCHOR_A"]["status"] == "PASS"
+    turn = stills["ANCHOR_A__turn"]
+    assert (turn["status"], turn["reason"], turn["pending"]) == ("PENDING", "REQUEUE:design dep approved", [])
+    assert w.go()[0]["code"] == "DONE"
+    assert [row["wave"]["ids"] for row in w.sent] == [["ANCHOR_A"], ["ANCHOR_A__turn"], ["KF_S1"]]
+
+
+@pytest.mark.parametrize("legacy_flag", [False, True])
+def test_s2_rejected_anchor_and_auto_promotion_release_turnaround(design_world, monkeypatch, legacy_flag):
+    w = design_world
+    w.still_script["ANCHOR_A"] = ["NOT_RUN", "PASS"]
+    assert w.go()[0]["code"] == "STOP_DESIGN_REVIEW"
+    turn = w.state()["stills"]["ANCHOR_A__turn"]
+    assert (turn["status"], turn["reason"]) == ("FLAGGED", "STILL_DEP_FLAGGED:ANCHOR_A")
+    _ledger(monkeypatch, _paid("ANCHOR_A", 1))
+
+    out, rc = AP.reject(w.spec_path, ["ANCHOR_A"], "Correct wardrobe")
+
+    assert (out["code"], rc) == ("REJECTED", 0)
+    state = w.state()
+    turn = state["stills"]["ANCHOR_A__turn"]
+    assert (turn["status"], turn["reason"], turn["pending"]) == ("PENDING", "REQUEUE:design dep rejected", [])
+    if legacy_flag:
+        # A run stopped by the previous version can resume with the dependency flag still present.
+        turn.update(status="FLAGGED", reason="STILL_DEP_FLAGGED:ANCHOR_A")
+        AP._write_json(w.film / "_autopilot" / "r1" / "autopilot_state.json", state)
+
+    assert w.go()[0]["code"] == "DONE"
+    assert [row["wave"]["ids"] for row in w.sent] == [["ANCHOR_A"], ["ANCHOR_A"], ["ANCHOR_A__turn"], ["KF_S1"]]
+    assert all(it["status"] == "PASS" for it in w.state()["stills"].values())
+
+
+def test_s2_reject_at_cap_updates_the_turnaround_blocker(design_world, monkeypatch):
+    w = design_world
+    w.still_script["ANCHOR_A"] = ["NOT_RUN"]
+    assert w.go()[0]["code"] == "STOP_DESIGN_REVIEW"
+    _ledger(monkeypatch, _paid("ANCHOR_A", 2))
+
+    out, rc = AP.reject(w.spec_path, ["ANCHOR_A"], "Correct wardrobe")
+
+    assert (out["code"], rc) == ("REJECTED", 0)
+    stills = w.state()["stills"]
+    assert stills["ANCHOR_A"]["status"] == "CAPPED"
+    turn = stills["ANCHOR_A__turn"]
+    assert (turn["status"], turn["reason"]) == ("FLAGGED", "STILL_DEP_CAPPED:ANCHOR_A")
+    assert w.go()[0]["code"] != "STOP_DESIGN_REVIEW"
+    assert _sent(w, "KF_S1") and not _sent(w, "ANCHOR_A__turn")
+
+
+def _fixture_sha(filename: str) -> str:
+    return hashlib.sha256(filename.encode()).hexdigest()
+
+
 def _world(tmp: Path, *, state="AMBIGUOUS", settled=1, children=(("AMBIGUOUS", ""),), reserved=False,
            attempts=(), zips=(), clips=()):
     jobs, brk, jdir = tmp / "jobs.sqlite3", tmp / "broker.sqlite3", tmp / "jobdir"
     jdir.mkdir()
-    con = sqlite3.connect(jobs)
-    con.execute("CREATE TABLE jobs (job_key TEXT, job_dir TEXT, job_dir_path TEXT, state TEXT, broker_settled INTEGER,"
-                " lease_key TEXT)")
-    con.execute("CREATE TABLE children (job_key TEXT, slot_id TEXT, state TEXT, clip_sha256 TEXT)")
-    con.execute("INSERT INTO jobs VALUES ('K', 'jd1', ?, ?, ?, 'L1')", (str(jdir), state, settled))
-    for n, (cs, sha) in enumerate(children):
-        con.execute("INSERT INTO children VALUES ('K', ?, ?, ?)", (f"S{n}", cs, sha))
-    con.commit()
-    con.close()
+    with JobStore(jobs).transaction() as con:
+        con.execute("INSERT INTO jobs (job_key, job_dir, film_id, film_root, muse_film, wave_id, kind, account_id,"
+                    " lease_key, epoch, muse_tag, quality, state, frozen_digest, job_dir_path, created_at, updated_at,"
+                    " broker_settled) VALUES ('K', 'jd1', 'film', ?, ?, 'w', 'stills', 'a', 'L1', 1, 'tag', '', ?, '', ?,"
+                    " '', '', ?)", (str(tmp / "film"), str(tmp / "muse"), state, str(jdir), settled))
+        for n, (cs, sha) in enumerate(children):
+            con.execute("INSERT INTO children (job_key, slot_id, child_key, shot_id, shot_version, take_index,"
+                        " input_digest, request_id, state, clip_sha256, updated_at)"
+                        " VALUES ('K', ?, ?, ?, 1, 1, '', '', ?, ?, '')", (f"slot-{n}", f"child-{n}", f"S{n}", cs, sha))
     con = sqlite3.connect(brk)
     con.execute("CREATE TABLE reservations (lease_key TEXT, state TEXT)")
     if reserved:
@@ -161,18 +358,141 @@ def _world(tmp: Path, *, state="AMBIGUOUS", settled=1, children=(("AMBIGUOUS", "
     for name, members in zips:
         with zipfile.ZipFile(jdir / name, "w") as z:
             for m in members:
-                z.writestr(m, b"x")
+                z.writestr(m, Path(m).name.encode())
     for rel in clips:
         f = jdir / rel
         f.parent.mkdir(parents=True, exist_ok=True)
-        f.write_bytes(b"data")
+        f.write_bytes(f.name.encode())
     (tmp / "D").mkdir()
     return SimpleNamespace(_ledger_attempts=lambda: (list(attempts), ""),
-                           cfg={"jobs_db": str(jobs), "broker_db": str(brk)}, D=tmp / "D", ws_on=False)
+                           cfg={"jobs_db": str(jobs), "broker_db": str(brk)}, D=tmp / "D", ws_on=False,
+                           _job_children=None)
 
 
 def _clear(ctx):
     return AP.Ctx._custody_default(ctx, "jd1", {"wave": "w", "slots": ["S0"]})
+
+
+@pytest.mark.parametrize("state", ["AMBIGUOUS", "INCOMPLETE"])
+def test_mixed_custody_allows_proven_rejected_bytes_only_in_the_archive(tmp_path, state):
+    name = "PROP_PHONE__sheet.png"
+    archive = "jd1_kf_result.zip"
+    ctx = _world(tmp_path, state=state, children=(("REGISTERED", _fixture_sha("S0.png")), ("AMBIGUOUS", "")),
+                 zips=[(archive, ["keyframes/S0.png", f"keyframes/{name}"])])
+    assert _clear(ctx) == (False, "AMBIGUOUS_RESULT_UNREGISTERED")
+    with JobStore(ctx.cfg["jobs_db"]).transaction() as con:
+        con.execute("UPDATE children SET state = 'FAILED_TERMINAL', evidence = ? WHERE slot_id = 'slot-1'",
+                    (json.dumps({"rejected_clip_sha256": _fixture_sha(name)}),))
+    assert _clear(ctx) == (True, "")
+
+    with zipfile.ZipFile(tmp_path / "jobdir" / archive, "a") as result:
+        result.writestr(f"extra/{name}", name.encode())
+    assert _clear(ctx) == (False, "AMBIGUOUS_RESULT_UNREGISTERED")
+
+    with zipfile.ZipFile(tmp_path / "jobdir" / archive, "w") as result:
+        result.writestr(f"keyframes/{name}", name.encode())
+    verified = tmp_path / "jobdir" / "verified_clips"
+    verified.mkdir()
+    (verified / name).write_bytes(name.encode())
+    assert _clear(ctx) == (False, "AMBIGUOUS_RESULT_UNREGISTERED")
+
+
+@pytest.mark.parametrize("state,child", [("INCOMPLETE", "FAILED"), ("INCOMPLETE", "FAILED_TERMINAL"),
+                                         ("INCOMPLETE", "AMBIGUOUS"), ("AMBIGUOUS", "AMBIGUOUS")])
+def test_s2_d5_settled_mixed_job_allows_its_registered_media(tmp_path, state, child):
+    ctx = _world(tmp_path, state=state,
+                 children=((child, ""), ("REGISTERED", _fixture_sha("S0.png")),
+                           ("REGISTERED", f" {_fixture_sha('S1.png').upper()} ")),
+                 zips=[("jd1_kf_result.zip", ["S0.png", "output/S1.png", "S2_receipt.json"])],
+                 clips=["BATCHES/verified_clips/S0.png"])
+    assert _clear(ctx) == (True, "")
+
+
+@pytest.mark.parametrize("state", ["AMBIGUOUS", "INCOMPLETE"])
+@pytest.mark.parametrize("child,sha,zips,clips,expected", [
+    ("FAILED", "", ["S2.png"], [], "AMBIGUOUS_RESULT_UNREGISTERED"),
+    ("AMBIGUOUS", "sha", [], [], "AMBIGUOUS_RESULT_UNREGISTERED"),
+    ("FAILED_TERMINAL", "sha", [], [], "AMBIGUOUS_RESULT_UNREGISTERED"),
+    ("AMBIGUOUS", "", ["keyframes/S2/other.PNG"], [], "AMBIGUOUS_RESULT_UNREGISTERED"),
+    ("FAILED", "", [], ["batch/verified_clips/nested/S2.mp4"], "AMBIGUOUS_RESULT_UNREGISTERED"),
+    ("ADMITTED", "", [], [], "JOB_NOT_SETTLED"),
+])
+def test_s2_d5_mixed_job_holds_unregistered_media_or_unsettled_children(tmp_path, state, child, sha, zips, clips, expected):
+    ctx = _world(tmp_path, state=state,
+                 children=(("REGISTERED", _fixture_sha("S0.png")), ("REGISTERED", _fixture_sha("S1.png")), (child, sha)),
+                 zips=[("jd1_result.zip", ["S0.png", "S1.png", *zips])], clips=clips)
+    assert _clear(ctx) == (False, expected)
+
+
+def test_s2_d5_incomplete_job_with_no_children_fails_closed(tmp_path):
+    assert _clear(_world(tmp_path, state="INCOMPLETE", children=())) == (False, "CUSTODY_UNREADABLE:NoChildren")
+
+
+@pytest.mark.parametrize("state", ["AMBIGUOUS", "INCOMPLETE"])
+@pytest.mark.parametrize("other_bytes", [b"foreign clip", b"registered clip", b""])
+def test_s2_d5_mixed_job_holds_extra_archive_media_under_a_foreign_name(tmp_path, state, other_bytes):
+    sha = hashlib.sha256(b"registered clip").hexdigest()
+    ctx = _world(tmp_path, state=state, children=(("REGISTERED", sha), ("AMBIGUOUS", "")))
+    with zipfile.ZipFile(tmp_path / "jobdir" / "jd1_result.zip", "w", compression=zipfile.ZIP_DEFLATED) as z:
+        z.writestr("S0.mp4", b"registered clip")
+        z.writestr("shot_02.mp4", other_bytes)
+
+    assert _clear(ctx) == (False, "AMBIGUOUS_RESULT_UNREGISTERED")
+
+
+def test_s2_d5_mixed_job_holds_duplicate_verified_clips(tmp_path):
+    sha = _fixture_sha("S0.mp4")
+    ctx = _world(tmp_path, children=(("REGISTERED", sha), ("AMBIGUOUS", "")),
+                 clips=["verified_clips/S0.mp4", "batch/verified_clips/nested/S0.mp4"])
+
+    assert _clear(ctx) == (False, "AMBIGUOUS_RESULT_UNREGISTERED")
+
+
+def test_s2_d4_children_reasons_queries_logical_shot_id_in_jobs_db(tmp_path):
+    ctx = _world(tmp_path, children=(("FAILED_TERMINAL", ""), ("FAILED_TERMINAL", "")))
+    with JobStore(ctx.cfg["jobs_db"]).transaction() as con:
+        con.execute("UPDATE children SET reason = ? WHERE shot_id = 'S0'", ("bad_aspect_ratio",))
+        con.execute("UPDATE children SET reason = ? WHERE shot_id = 'S1'", ("other child",))
+
+    assert AP.Ctx._children_reasons(ctx, "jd1", "S0") == ["bad_aspect_ratio"]
+    assert AP.Ctx._children_reasons(ctx, "jd1", "slot-0") == []
+    assert AP.Ctx._children_reasons(ctx, "other-job", "S0") == []
+
+
+@pytest.mark.parametrize("stored_as_incomplete", [True, False])
+def test_s2_d5_reconcile_consumes_a_settled_mixed_batch_without_waiting(tmp_path, monkeypatch, stored_as_incomplete):
+    children = (("REGISTERED", _fixture_sha("S0.png")), ("REGISTERED", _fixture_sha("S1.png")), ("AMBIGUOUS", ""))
+    state = "INCOMPLETE" if stored_as_incomplete else lane_intake._aggregate([s for s, _ in children])
+    _world(tmp_path, state=state, children=children,
+           zips=[("jd1_result.zip", ["S0.png", "S1.png"])])
+    w = World(tmp_path, stills=("S0", "S1", "S2"), video=(), needs={}, wave_size=3)
+    _flag_on(w)
+    run = w.exec_wave
+
+    def wave(wd):
+        if w.sent:
+            return run(wd)
+        row = run(wd)
+        job = w.film / "takes" / "jobs" / row["job_dir"]
+        job.rename(job.with_name("jd1"))
+        check = job.with_name("jd1") / "kf_check.json"
+        kf = json.loads(check.read_text(encoding="utf-8"))
+        kf["results"] = [r for r in kf["results"] if r["shot_id"] != "S2"]
+        AP._write_json(check, kf)
+        row.update(job_dir="jd1", custody_jobs=[{"job_dir": "jd1", "ids": wd["ids"], "settled": True}])
+        return row
+
+    w.exec_wave = wave
+    real_clear = AP.Ctx._custody_default
+    # The retry completes on the fake runner. Only the recovered job has real custody fixtures.
+    def clear(self, jd, info):
+        return real_clear(self, jd, info) if jd == "jd1" else (True, "")
+
+    monkeypatch.setattr(AP.Ctx, "_custody_default", clear)
+    out, rc = w.go(custody_check=None)
+    assert (out["code"], rc) == ("DONE", 0)
+    assert [row["wave"]["ids"] for row in w.sent] == [["S0", "S1", "S2"], ["S2"]]
+    assert not w.clock.sleeps and not out["held"] and not w.lane_calls
 
 
 def test_d61_a_settled_ambiguous_job_with_every_ledger_attempt_resolved_is_clear(tmp_path):

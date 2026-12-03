@@ -461,6 +461,48 @@ def test_s3_a_second_off_aspect_take_counts_as_a_quality_attempt(tmp_path, monke
     assert len(_stills_sent(w, "S1")) == 3 and it["status"] == "CAPPED" and it["aspect_redos"] == 1
 
 
+@pytest.mark.parametrize("evidence", ["kf_check", "latest_take", "child_reason", "lane_result"])
+def test_s2_d4_reconciled_aspect_miss_refunds_one_attempt(tmp_path, monkeypatch, evidence):
+    from PIL import Image
+
+    w = World(tmp_path, stills=("S1",), video=(), needs={}, max_attempts_per_shot=1)
+    _flag_on(w)
+    unregistered = evidence in ("child_reason", "lane_result")
+    child_state = "FAILED_TERMINAL" if unregistered else "REGISTERED"
+    monkeypatch.setattr(AP.Ctx, "_children_states", lambda self, jd: [("S1", child_state)])
+    monkeypatch.setattr(AP.Ctx, "_children_reasons", lambda self, jd, sid:
+                        ["1920x1280, expected 1920x1080 (16:9)"] if evidence == "child_reason" else [])
+    run_wave = w.exec_wave
+
+    def run(wave):
+        row = run_wave(wave)
+        if _take(wave) == 2:
+            item = w.state()["stills"]["S1"]
+            assert (item["status"], item["attempts"], item["take_index"], item["aspect_redos"]) == ("PENDING", 1, 2, 1)
+            return row
+        jd = row["job_dir"]
+        job = w.film / "takes" / "jobs" / jd
+        check = job / "kf_check.json"
+        check.unlink()
+        if evidence in ("kf_check", "latest_take"):
+            take = w.film / "takes" / "S1_v1_t1.png"
+            Image.new("RGB", (1920, 1280)).save(take)
+            if evidence == "kf_check":
+                AP._write_json(check, {"results": [{"shot_id": "S1", "path": str(take), "verdict": "FAIL"}]})
+        elif evidence == "lane_result":
+            AP._write_json(w.muse / "jobs" / jd / "lane_result.json", {"children": [
+                {"slot_id": "S1", "custody": "FAILED_TERMINAL", "reason": "BAD_ASPECT_RATIO: 1920x1280"}
+            ]})
+        row.update(custody_jobs=[{"job_dir": jd, "ids": ["S1"], "settled": True}])
+        return row
+
+    w.exec_wave = run
+    out, rc = w.go()
+    assert [_take(wave) for wave in _stills_sent(w, "S1")] == [1, 2]
+    assert out["code"] == "DONE" and rc == 0
+    assert not w.lane_calls
+
+
 def test_s3_promote_bad_aspect_goes_through_the_same_redo(tmp_path):
     w = World(tmp_path, stills=("S1",), video=(), needs={}, max_attempts_per_shot=1)
     _flag_on(w)
@@ -615,6 +657,25 @@ def test_s2_a_design_still_the_render_cap_takes_does_not_strand_the_keyframes(tm
     w.go()
     st = w.state()
     assert st["stills"]["ANCHOR_A"]["status"] == "CAPPED" and _stills_sent(w, "KF_S1")
+
+
+@pytest.mark.parametrize("flag", [True, False])
+def test_s2_d4_flagged_design_stills_stop_before_sending_keyframes(tmp_path, flag):
+    w = World(tmp_path, stills=("CHAR_A", "LOC_SHED__master_plate", "KF_S1"), video=(), needs={}, wave_size=8)
+    if flag:
+        _flag_on(w)
+    w.still_script["CHAR_A"] = ["NOT_RUN"]
+    w.still_script["LOC_SHED__master_plate"] = ["UNVERIFIED_BY_DESIGN"]
+    out, rc = w.go()
+    assert w.state()["stills"]["CHAR_A"]["status"] == "FLAGGED"
+    if flag:
+        assert (out["code"], rc) == ("STOP_DESIGN_REVIEW", 1)
+        assert out["stop_reason"].endswith("CHAR_A,LOC_SHED__master_plate")
+        assert _still_waves(w) == [["CHAR_A", "LOC_SHED__master_plate"]]
+        assert out["items"]["stills"]["KF_S1"] == "PENDING"
+        assert out["final_audit"] is None
+    else:
+        assert _stills_sent(w, "KF_S1")
 
 
 def test_s2_a_failing_replan_stops_after_three_tries_and_sends_no_keyframe(tmp_path):
