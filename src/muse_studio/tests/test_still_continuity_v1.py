@@ -377,3 +377,25 @@ def test_the_shot_s_compiled_time_of_day_wins():
     shots = [{"shot_id": "A", "order": 1, "location": "P", "time_of_day": "dawn",
               "opening_state": "Night falls on the porch."}]
     assert SC.time_locks({"shots": shots}, {})["A"] == {"time_of_day": "dawn", "source": "authored"}
+
+
+def test_codex_judge_sends_the_sheet_by_absolute_path_and_a_blind_answer_is_no_verdict(tmp_path, monkeypatch):
+    """Replay round 2: a relative project dir sent a relative sheet path to Codex (temp cwd): it saw no image and
+    still answered RESTAGE for every tile."""
+    import subprocess
+    from muse_studio.core import take_chaining as tc
+    monkeypatch.setattr(tc, "_codex_exe", lambda: "codex.exe")
+    seen = {}
+
+    def run(cmd, **kw):
+        seen["i"] = cmd[cmd.index("-i") + 1]
+        Path(kw["cwd"], "out.txt").write_text('{"error": "no image"}', encoding="utf-8")
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+    monkeypatch.setattr(subprocess, "run", run)
+    img = rf.png(tmp_path / "sheet.png", seed=1)
+    monkeypatch.chdir(tmp_path)
+    raw = SC.codex_judge("p", image=Path("sheet.png"))
+    assert Path(seen["i"]).is_absolute() and Path(seen["i"]) == img
+    assert SC.parse(raw, ["S1"]) == {}
+    assert SC.codex_judge("p", image=Path("missing.png")) is None
+    assert "no image" in SC.build_prompt(["S1"], {"S1": {}}, None)

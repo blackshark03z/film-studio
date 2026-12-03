@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
 import time
 from datetime import datetime, timezone
@@ -442,7 +443,8 @@ For every JUDGED tile compare the image with ITS card below and with the tile be
 Each check is "ok", "fail" (you can see the contradiction) or "unclear" (the image cannot show it). A difference the
 cards themselves author is not a failure.
 
-Answer with ONE JSON object and nothing else:
+If no contact sheet image is attached or you cannot see it, answer exactly {{"error": "no image"}} and judge nothing.
+Otherwise answer with ONE JSON object and nothing else:
 {{"tiles": {{"<shot id>": {{"verdict": "PASS" or "RESTAGE", "checks": {{{checks}}}, "reason": "<for RESTAGE: one sentence naming what is wrong and what the redrawn still must show; empty for PASS>"}}}}}}
 List every judged shot id exactly once: {judged}. PASS only when every check is "ok".
 
@@ -536,6 +538,10 @@ def codex_judge(prompt: str, image: Optional[Path] = None, timeout: int = TIMEOU
     from .take_chaining import _codex_exe
     flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
     try:
+        if image is not None:   # Codex runs in a temp cwd: a relative sheet path would reach it as no image at all
+            image = Path(os.path.abspath(image))
+            if not image.is_file():
+                return None
         exe = _codex_exe()
         if not exe:
             return None
@@ -615,7 +621,7 @@ def judge_scene(project: Path, scene: str, *, only: Optional[Sequence[str]] = No
     call per window; each settled tile is recorded bound to its window. Returns {"ok", "code", "scene", "shots": {id:
     {"status", "reason"}}, "calls"}: code JUDGED (every tile got a verdict), PARTIAL / NO_VERDICT (some / all tiles got
     none: their status is NO_VERDICT and any old record of them is dropped), NOTHING_TO_JUDGE, UNKNOWN_SCENE, FLAG_OFF."""
-    project = Path(project)
+    project = Path(os.path.abspath(project))
     manifest, bible = _load(project)
     if not enabled(bible):
         return {"ok": False, "code": "FLAG_OFF", "reason": f"world_rules.{FLAG} is not true"}
