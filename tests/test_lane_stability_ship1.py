@@ -345,15 +345,15 @@ def test_s1_a_new_run_id_continues_the_films_run_no_third_render_no_reused_take(
 
 
 def test_s1_the_takes_policy_never_sends_past_the_ledger_render_cap(tmp_path):
-    # Codex r2 #1: _render_cap checks two slots, but an UNKNOWN shot wants three takes; with max_attempts_per_shot=1
-    # (cap 2 renders) the build sent three.
+    # Codex r2 #1 / ship2 D70: the ceiling is max_render_rounds x the item's own takes (UNKNOWN: 3), no longer
+    # max_attempts_per_shot x 2; the first round sends its three takes (<= ceiling 6).
     import so5_scenario as S
     w = World(tmp_path, stills=(), video=("V3",), needs={}, wave_size=3, max_attempts_per_shot=1)
     S.rate(w, {"V3": ("UNKNOWN", 3, "")})
     S.rules(w, {"takes_policy_v1": True, "lane_stability_v1": True})
     S.logical_verdicts(w)
     w.go()
-    assert sum(1 for x in S.video_sends(w) if "V3" in x["ids"]) == 2
+    assert sum(1 for x in S.video_sends(w) if "V3" in x["ids"]) == 3
 
 
 def test_s1_the_ledger_caps_an_item_the_state_has_forgotten(tmp_path, monkeypatch):
