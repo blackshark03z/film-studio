@@ -25,8 +25,9 @@ Full previous STATUS (flag notes, merged WPs, old account list): archive entry 2
    handoff: commands, open limits). W8 + Codex round-2 fixes had no third Codex round (cap); Opus read W8.
 4. Ship run 2 for criterion 1: fresh project, runtime rebuilt from main (needs cbdaf9b0 + step 3; -51 at 244816f0
    lacks both), `lane_stability_v1` ON, `preprod_patch_per_beat_v1` ON per project, `lane bootstrap`, no hand edits.
-   Before it: fix D60 (an official close DECLARED_LOST / NOT_DELIVERED of a job with no lane_result never releases
-   its runner custody entry `tree_unconfirmed`; `lane_runner._producer_concluded`), with a Codex round.
+   D60 root fix DONE 289bbff8 (official close releases a `tree_unconfirmed` custody entry; Codex astra r1 3 Medium
+   fixed). Before ship run 2 still: D61 `lane autopilot --pause` never fires while old jobs stay AMBIGUOUS (ship1e
+   had 13); rebuild the runtime from main after it.
 5. After ship: the parked list below.
 
 ## Waiting on the Owner
@@ -59,7 +60,8 @@ Creative/business calls are the agent's since 2026-12-02 (OWNER_POLICY item 6). 
   (backup `story_bible.pre_lane_stability_20261203.json`). D56 f142 W8 reclassify + `--reconcile-late-result`,
   cacd/e1b7 `--declare-lost` (coordinator, official commands). D57 runtime -57 -> -59. D58 `_sent_designs` counted
   never-delivered jobs as sent (S009/S026 CHAIN_REF_NOT_APPLIED), fixed ebbfdef5. D59 runtime -59 -> -60.
-  D60 cacd entry removed by hand from `round_6/runner_custody.8080.json` (backup .pre_d60_20261203).
+  D60 cacd entry removed by hand from `round_6/runner_custody.8080.json` (backup .pre_d60_20261203). D61 pause on -59
+  could not fire (13 old AMBIGUOUS jobs); waited for the run to stop by itself.
 
 ## Flags (all OFF on main by default)
 - Ship run 2 turns ON per project: `lane_stability_v1`, `preprod_patch_per_beat_v1`. `AFP_PACING_REPROBE_V1` is
