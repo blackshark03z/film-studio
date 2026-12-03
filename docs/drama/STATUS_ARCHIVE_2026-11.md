@@ -3,6 +3,35 @@
 Old handoff entries, newest first, text unchanged. 2026-11-29: entries 2026-11-17..29 moved here when STATUS.md
 became a one-page current state. 2026-11-19: entries before 2026-11-17 moved here.
 
+# 2026-12-03 (coordinator) - moved from STATUS when ship run 1 finished
+
+
+## Hand edits on ship1e (criterion 1 defects)
+- D18 max_attempts_per_shot 4 -> 6 (ship-run). D19 coordinator re-probe of the new accounts. D20 breaker reset in
+  `autopilot_state.json` (backup `autopilot_state.pre_breaker_reset_20261202.json`). D21 broker refusals counted dead.
+  D22 runtime switched -50 -> -52 mid-run (hand-patched -50 broke its manifest). D23 48 items requeued by hand (run u).
+  D24-D27: runtime -53 (settle env overrides), requeues of not-delivered/lost items, lease release (ship-run).
+  D28-D54: closes, requeues, runtimes -54..-57 (ship-run log). D55 `lane_stability_v1` ON in the ship1 bible
+  (backup `story_bible.pre_lane_stability_20261203.json`). D56 f142 W8 reclassify + `--reconcile-late-result`,
+  cacd/e1b7 `--declare-lost` (coordinator, official commands). D57 runtime -57 -> -59. D58 `_sent_designs` counted
+  never-delivered jobs as sent (S009/S026 CHAIN_REF_NOT_APPLIED), fixed ebbfdef5. D59 runtime -59 -> -60.
+  D60 cacd entry removed by hand from `round_6/runner_custody.8080.json` (backup .pre_d60_20261203). D61 pause on -59
+  could not fire (13 old AMBIGUOUS jobs); waited for the run to stop by itself.
+
+## Decisions 2026-12-02 (`docs/production/BUSINESS_DECISIONS_20261202.md`)
+- N2 "Witness Mark" approved as the CS->FS route pilot; B029 note fixed (main rev 3 READY 49/70, CS 73ae3b9); delivery + A5/A6 after ship;
+  cast for the channel at A5.
+- SRT-route films (farmer) = internal benchmarks only, not published (YouTube inauthentic-content policy).
+- s4 bible FACT_ANDRE_PROMISE fixed to the source (Deborah is Andre's mother); s4 derived files not regenerated.
+
+- Working: `ship-run` (plan step 1). Autopilot rt60 stopped 2026-12-03 01:42Z: video 45 PASS / 20 FLAGGED / 1 CAPPED,
+  stills 55 PASS / 7 CAPPED / 3 FLAGGED. D58 verified (S009/S026 chained and sent). Coordinator calls: 12 delegated
+  take approvals, one bound S026 resend (D64, last render), then a labelled PARTIAL master 58/66 (`--allow-missing`;
+  missing S028-S033 behind held stills job 5a9e, S050/S052) for the plan-step-2 creative review.
+- Onboarding/attach fix merged on main ab6ddfe4 (agy 4105a973 + Opus fixes after 2 Codex rounds): state-based
+  onboarding detect (both prompt variants), wait for thread load before attach, `user_attachment_card` receipt.
+  Tag -54 from d2536b45 + these commits only if ship1e's first wave still loses zips; else it ships in ship run 2.
+
 # 2026-12-02 (coordinator) - STATUS.md before the work-plan overwrite (new Muse batch, ship1e blocker 1)
 Updated: 2026-12-02 11:20Z, ship run 1 resuming video on the new Muse batch (10 accounts, proxied, probe renders)
 (D1-D15); fixes merged 244816f0 (lane-stability), runtime -51 ready for ship run 2.

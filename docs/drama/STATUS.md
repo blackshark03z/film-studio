@@ -38,12 +38,6 @@ Creative/business calls are the agent's since 2026-12-02 (OWNER_POLICY item 6). 
 2. Optional: view the farmer25_s3 master v2 (`projects/farmer25_s3/MASTER_OUTPUT/final_master_1080p.mp4`).
 3. Optional: delete old Muse profiles `muse-data/profiles_purged_20261202/` (2 GB on C:).
 
-## Decisions 2026-12-02 (`docs/production/BUSINESS_DECISIONS_20261202.md`)
-- N2 "Witness Mark" approved as the CS->FS route pilot; B029 note fixed (main rev 3 READY 49/70, CS 73ae3b9); delivery + A5/A6 after ship;
-  cast for the channel at A5.
-- SRT-route films (farmer) = internal benchmarks only, not published (YouTube inauthentic-content policy).
-- s4 bible FACT_ANDRE_PROMISE fixed to the source (Deborah is Andre's mother); s4 derived files not regenerated.
-
 ## Muse accounts
 - 10 accounts from the Owner batch of 2026-12-02, each on one of 3 Owner proxies (4/3/3; proxy only in
   accounts.json, never in docs). All READY, re-probed 2026-12-02 by the official path (accounts-verify -> lane
@@ -53,17 +47,8 @@ Creative/business calls are the agent's since 2026-12-02 (OWNER_POLICY item 6). 
 - Quota reader fixed cbdaf9b0 (Settings dialog renders Usage late: wait for "% used"); shipped in runtime -52 (D22).
   The server-action fast path still finds no action id (falls back to the dialog).
 
-## Hand edits on ship1e (criterion 1 defects)
-- D18 max_attempts_per_shot 4 -> 6 (ship-run). D19 coordinator re-probe of the new accounts. D20 breaker reset in
-  `autopilot_state.json` (backup `autopilot_state.pre_breaker_reset_20261202.json`). D21 broker refusals counted dead.
-  D22 runtime switched -50 -> -52 mid-run (hand-patched -50 broke its manifest). D23 48 items requeued by hand (run u).
-  D24-D27: runtime -53 (settle env overrides), requeues of not-delivered/lost items, lease release (ship-run).
-  D28-D54: closes, requeues, runtimes -54..-57 (ship-run log). D55 `lane_stability_v1` ON in the ship1 bible
-  (backup `story_bible.pre_lane_stability_20261203.json`). D56 f142 W8 reclassify + `--reconcile-late-result`,
-  cacd/e1b7 `--declare-lost` (coordinator, official commands). D57 runtime -57 -> -59. D58 `_sent_designs` counted
-  never-delivered jobs as sent (S009/S026 CHAIN_REF_NOT_APPLIED), fixed ebbfdef5. D59 runtime -59 -> -60.
-  D60 cacd entry removed by hand from `round_6/runner_custody.8080.json` (backup .pre_d60_20261203). D61 pause on -59
-  could not fire (13 old AMBIGUOUS jobs); waited for the run to stop by itself.
+## Hand edits on ship1e
+- D1-D71 in `D:/film-work/ship1/defects.md`; summary in `docs/production/SHIP_RUN_20261201.md`.
 
 ## Flags (all OFF on main by default)
 - Ship run 2 turns ON per project: `lane_stability_v1`, `preprod_patch_per_beat_v1`, `dialogue_speech_only_v1`. `AFP_PACING_REPROBE_V1` is
@@ -71,13 +56,7 @@ Creative/business calls are the agent's since 2026-12-02 (OWNER_POLICY item 6). 
 - First real use in ship1e: SO1 `inrun_handoff_v1`, `still_face_precheck_v1`.
 
 ## Sessions
-- Working: `ship-run` (plan step 1). Autopilot rt60 stopped 2026-12-03 01:42Z: video 45 PASS / 20 FLAGGED / 1 CAPPED,
-  stills 55 PASS / 7 CAPPED / 3 FLAGGED. D58 verified (S009/S026 chained and sent). Coordinator calls: 12 delegated
-  take approvals, one bound S026 resend (D64, last render), then a labelled PARTIAL master 58/66 (`--allow-missing`;
-  missing S028-S033 behind held stills job 5a9e, S050/S052) for the plan-step-2 creative review.
-- Onboarding/attach fix merged on main ab6ddfe4 (agy 4105a973 + Opus fixes after 2 Codex rounds): state-based
-  onboarding detect (both prompt variants), wait for thread load before attach, `user_attachment_card` receipt.
-  Tag -54 from d2536b45 + these commits only if ship1e's first wave still loses zips; else it ships in ship run 2.
+- `ship-run` local_6c463cfa: ship run 1 done (partial master); idle, archivable after ship run 2 starts.
 - Done, idle, archivable: `ship2-ready`, `cs-n2-story`, `lane-stability`, `r5-patch`,
   `s2-fixes`, `probes-p3p2`, `r3-min`, `cs-handoff-review`.
 - agy: code worker (gemini-4-neon-high) in its own worktree, or read-only consultant (neon-xhigh); OWNER_POLICY
