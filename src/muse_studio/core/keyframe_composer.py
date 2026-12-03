@@ -634,6 +634,10 @@ class KeyframeComposer:
         insert_on = ((bible.get("world_rules") or {}).get("insert_still_v1")) is True   # default OFF: authored inserts keep the old path
         blank_sign_on = ((bible.get("world_rules") or {}).get("blank_sign_v1")) is True  # default OFF: no blank-sign clause
         view_gate_on = ((bible.get("world_rules") or {}).get("view_gate_v1")) is True  # default OFF: any codex view is a ref
+        sc_locks = None   # still_continuity_v1 (WP-C, default OFF): scene time of day, wardrobe, prop holder in every KF
+        if ((bible.get("world_rules") or {}).get("still_continuity_v1")) is True:
+            from muse_studio.core import still_continuity as _sc
+            sc_locks = _sc.time_locks(manifest, bible)
         visual_style = bible.get("world_rules", {}).get(
             "visual_style",
             "cinematic photorealistic 35mm film, realistic lighting"
@@ -1004,11 +1008,15 @@ class KeyframeComposer:
                 setting_clause = f"Setting: {loc_desc}."
             # blank_sign_v1 (AP1 S501): a sign / screen / paper without a story text stays blank, never gibberish letters
             blank_sign = (_kf_text.CLAUSE if blank_sign_on and _kf_text.needs_clause(shot, loc_desc, set_str) else "")
+            sc_clause = ""
+            if sc_locks is not None:   # one "Continuity lock" sentence; an insert / empty set gets no wardrobe
+                sc_clause = _sc.still_clause(shot, bible, sc_locks.get(str(shot.get("shot_id"))), people=not (
+                    state_insert or rest_insert or empty_scene or (authored_insert and not insert_hand)))
             prompt = (
                 f"16:9 widescreen cinematic film still, {framing_p}, {visual_style}. {kf_cinema_str} {ref_label} "
                 f"{setting_clause} {set_str} "
                 f"{subject_desc} "
-                f"{scene_context} "
+                f"{scene_context} {sc_clause} "
                 f"{anatomy_note}Realistic lighting matching the environment. "
                 f"Strictly NO text, NO subtitles, NO captions, NO watermarks, NO logos, nobody looks into the lens. {blank_sign}"
             )
