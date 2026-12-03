@@ -42,6 +42,7 @@ try:
     from . import a1_fields as _a1
     from . import gap_g1 as _g1
     from . import muse_io_budget as _mio
+    from . import coverage_variety as _cv
     from . import blocking as _blk
     from .screenplay_compiler import ScreenplayCompiler
 except ImportError:  # pragma: no cover - legacy flat import path
@@ -57,6 +58,7 @@ except ImportError:  # pragma: no cover - legacy flat import path
     from core import a1_fields as _a1
     from core import gap_g1 as _g1
     from core import muse_io_budget as _mio
+    from core import coverage_variety as _cv
     from core import blocking as _blk
     from core.screenplay_compiler import ScreenplayCompiler
 
@@ -1963,7 +1965,8 @@ def _checks_version(bible: Dict[str, Any]) -> str:
     except ImportError:  # pragma: no cover - legacy flat import path
         from core import blocking as _blk
     changed = (s1_enabled(bible) or _addr.enabled(bible) or _blk.edge_enabled(bible) or _stale.enabled(bible)
-               or _sfguard.enabled(bible) or _a1.enabled(bible) or _g1.enabled(bible) or _mio.enabled(bible))
+               or _sfguard.enabled(bible) or _a1.enabled(bible) or _g1.enabled(bible) or _mio.enabled(bible)
+               or _cv.enabled(bible))
     version = CHECKS_VERSION_S1 if changed else CHECKS_VERSION
     return version + "+gap-g7/1" if (bible.get("world_rules") or {}).get("gap_g7_v1") is True else version
 
@@ -1997,6 +2000,12 @@ def _g1_rows(bible: Dict[str, Any], beats: List[Dict[str, Any]]) -> List[Dict[st
     BODY_ACTION_MULTI_BLOW and the vehicle / animal ledger findings are HARD (on-screen defects), the rest WARN."""
     return [{**_finding(r["class"], r["severity"], r["beat_id"], r["text"]), "fact_ref": r["ref"]}
             for r in _g1.review_rows(beats, bible)]
+
+
+def _cv_rows(bible: Dict[str, Any], beats: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """world_rules.coverage_variety_v1: setup-repetition numbers per scene (WARN; the director model decides the fix)."""
+    return [{**_finding(r["class"], r["severity"], r["beat_id"], r["text"]), "fact_ref": r["ref"]}
+            for r in _cv.review_rows(beats, bible)]
 
 
 def _mio_rows(bible: Dict[str, Any], beats: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
@@ -2129,7 +2138,7 @@ def review_gate(project_dir: Path, audio_mode: str = "native_drama", cinematic_c
     t = time.perf_counter()
     first = (code_checks(beats, bible, manifest, _unsure_segments(project_dir)) + _stale_rows(project_dir, bible, beats)
              + _segment_rows(project_dir, bible, beats) + _set_fact_rows(bible) + _story_rows(bible, beats)
-             + _g1_rows(bible, beats) + _mio_rows(bible, beats))
+             + _g1_rows(bible, beats) + _mio_rows(bible, beats) + _cv_rows(bible, beats))
     phases["code_checks_1"] = round(time.perf_counter() - t, 3)
     lens_rows: List[Dict[str, Any]] = []
     if not code_only:
@@ -2251,7 +2260,7 @@ def review_gate(project_dir: Path, audio_mode: str = "native_drama", cinematic_c
     t = time.perf_counter()
     final = (code_checks(beats, bible, final_manifest, _unsure_segments(project_dir)) + _stale_rows(project_dir, bible, beats)
              + _segment_rows(project_dir, bible, beats) + _set_fact_rows(bible) + _story_rows(bible, beats)
-             + _g1_rows(bible, beats) + _mio_rows(bible, beats))
+             + _g1_rows(bible, beats) + _mio_rows(bible, beats) + _cv_rows(bible, beats))
     phases["code_checks_2"] = round(time.perf_counter() - t, 3)
     def key_of(f: Dict[str, Any]) -> Tuple[Any, ...]:
         # severity is part of the identity: a WARN that turns HARD in the fix round is a new open problem
