@@ -26,7 +26,7 @@ from studio_face.characters import view_stem
 
 try:
     from .design_check import WaveInFlightError, load_shots, outstanding_wave_conflicts, render_fingerprint, resolve_paths
-    from . import framing_gate, kf_face_check, kf_staging, scene_row_review, still_presence
+    from . import framing_gate, kf_face_check, kf_staging, scene_row_review, still_continuity, still_presence
     from .design_stills import DESIGN_STILLS_NAME, NAME_RE, load_design_items, validate_item
     from .film_ledger_lock import film_ledger_lock
     from .job_dir import video_prompt
@@ -34,7 +34,7 @@ try:
 except ImportError:  # dual-import fallback (muse_studio dir on sys.path)
     from core.design_check import (WaveInFlightError, load_shots, outstanding_wave_conflicts, render_fingerprint,
                                    resolve_paths)
-    from core import framing_gate, kf_face_check, kf_staging, scene_row_review, still_presence
+    from core import framing_gate, kf_face_check, kf_staging, scene_row_review, still_continuity, still_presence
     from core.design_stills import DESIGN_STILLS_NAME, NAME_RE, load_design_items, validate_item
     from core.film_ledger_lock import film_ledger_lock
     from core.job_dir import video_prompt
@@ -370,6 +370,9 @@ def spec(project: Path, *, kind: str, ids: Iterable[str], film_root: Path, wave_
         g8 = _g8_gate(project, shots, ids)
         if g8:
             result["gap_g8"] = g8
+        sc = _still_continuity_gate(project, ids)
+        if sc:
+            result["still_continuity"] = sc
         result["face_warnings"] = [kf_staging.format_finding(f) for f in findings]
         result["face_check"] = {k: summary.get(k) for k in ("checked", "weak", "skipped", "unmeasured", "not_required")}
         result["strict_face"] = bool(strict_face)
@@ -408,6 +411,32 @@ def _g8_gate(project: Path, shots: Mapping[str, Any], ids: Sequence[str]) -> Opt
     return {"presence": {k: psum.get(k) for k in ("checked", "hard", "unknown", "skipped")},
             "presence_unknown": {sid: r.get("unknown") for sid, r in (psum.get("rows") or {}).items() if r.get("unknown")},
             "still_rows": {k: v["status"] for k, v in rows.items()}}
+
+
+def _still_continuity_gate(project: Path, ids: Sequence[str]) -> Optional[Dict[str, Any]]:
+    """WP-C (``world_rules.still_continuity_v1``, default OFF -> None, the spec is byte-identical): a video shot goes out
+    only with a current PASS of the still-continuity judge on its keyframe (``STILL_CONTINUITY.json`` bound to the
+    window's still bytes). RESTAGE, UNCLEAR, STALE, unjudged or no still: refused, naming each shot. The autopilot only
+    picks judged shots; this is the backstop for every other path (requeue, repair, a hand-built spec). A bible that
+    exists but cannot be read may hold the flag: refused (fail closed), never treated as OFF."""
+    try:
+        bible = _read_json(project / BIBLE_NAME, "BIBLE_INVALID")
+    except LanePlanError as exc:
+        if (project / BIBLE_NAME).exists():
+            raise LanePlanError("STILL_CONTINUITY_UNCHECKED", f"{', '.join(ids)}: {exc}"[:600]) from None
+        return None
+    if not still_continuity.enabled(bible):
+        return None
+    try:
+        manifest = _read_json(project / MANIFEST_NAME, "MANIFEST_INVALID")
+        blocked = still_continuity.video_block(project, manifest, bible, list(ids))
+    except Exception as exc:  # noqa: BLE001 - what cannot be checked is not a PASS
+        raise LanePlanError("STILL_CONTINUITY_UNCHECKED", f"{', '.join(ids)}: {type(exc).__name__}: {exc}"[:600]) from None
+    if blocked:
+        raise LanePlanError("STILL_CONTINUITY_NOT_PASSED", "; ".join(
+            f"{sid}: {why}" for sid, why in blocked.items())[:600]
+            + " | fix: the autopilot judges the scene's keyframe row (python -m muse_studio.core.still_continuity judge)")
+    return {"passed": len(ids)}
 
 
 def _face_check(project: Path, shots: Mapping[str, Any], ids: Sequence[str], strict: bool):
