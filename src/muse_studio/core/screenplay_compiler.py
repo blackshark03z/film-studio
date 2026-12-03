@@ -173,7 +173,12 @@ class ScreenplayCompiler:
                                                     for k, m in enumerate(marks)]
         if len(bounds) % 2 == 1:
             bounds.append(len(text))
-        outside = [text[e:s] for e, s in zip([0] + bounds[1::2], bounds[0::2] + [len(text)])]
+        # D71: one quote closing the field after a prose lead-in ending in "," or ":" ("Then, \"...\"",
+        # "He sat ... and asked, \"...\"") is the line; the lead-in is narration of any length.
+        if (not opens_inside and len(marks) == 2 and not text[marks[1] + 1:].strip(" .!?")
+                and text[:marks[0]].rstrip().endswith((",", ":"))):
+            return re.sub(r"\s+", " ", text[marks[0] + 1:marks[1]]).strip()
+        outside =[text[e:s] for e, s in zip([0] + bounds[1::2], bounds[0::2] + [len(text)])]
         for gap in outside:   # text outside the quotes must be an attribution ("she said,"), else keep the field
             words = re.findall(r"[A-Za-z']+", gap)
             if words and (len(words) > 6 or not cls._SPEECH_VERB_RE.search(gap)):

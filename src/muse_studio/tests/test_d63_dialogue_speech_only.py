@@ -17,6 +17,14 @@ S009 = '"I know what I made you promise," she said, "and I know why.'
     ("“Yes,” she said, “now.”", "Yes, now."),
     ('"Run!"', "Run!"),
     ("No quotes at all.", "No quotes at all."),
+    # D71: prose lead-in before one closing quote (real ship1 S007, S015, S051, S055 fields)
+    ('Then, "Your daddy kept this land with his back. You can keep it with what God gave you."',
+     "Your daddy kept this land with his back. You can keep it with what God gave you."),
+    ('He sat on Andre\'s porch steps with red eyes and asked, "Uncle Andre, are we nothing?"',
+     "Uncle Andre, are we nothing?"),
+    ('Then, quietly, "So, you\'ve decided."', "So, you've decided."),
+    ('He exhaled slow and whispered to himself, "Lord have mercy on that boy, Holden."',
+     "Lord have mercy on that boy, Holden."),
 ])
 def test_speech_only_keeps_the_spoken_words(field, spoken):
     assert C.speech_only(field) == spoken
