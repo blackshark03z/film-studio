@@ -311,6 +311,30 @@ def _clear(ctx):
     return AP.Ctx._custody_default(ctx, "jd1", {"wave": "w", "slots": ["S0"]})
 
 
+@pytest.mark.parametrize("state", ["AMBIGUOUS", "INCOMPLETE"])
+def test_mixed_custody_allows_proven_rejected_bytes_only_in_the_archive(tmp_path, state):
+    name = "PROP_PHONE__sheet.png"
+    archive = "jd1_kf_result.zip"
+    ctx = _world(tmp_path, state=state, children=(("REGISTERED", _fixture_sha("S0.png")), ("AMBIGUOUS", "")),
+                 zips=[(archive, ["keyframes/S0.png", f"keyframes/{name}"])])
+    assert _clear(ctx) == (False, "AMBIGUOUS_RESULT_UNREGISTERED")
+    with JobStore(ctx.cfg["jobs_db"]).transaction() as con:
+        con.execute("UPDATE children SET state = 'FAILED_TERMINAL', evidence = ? WHERE slot_id = 'slot-1'",
+                    (json.dumps({"rejected_clip_sha256": _fixture_sha(name)}),))
+    assert _clear(ctx) == (True, "")
+
+    with zipfile.ZipFile(tmp_path / "jobdir" / archive, "a") as result:
+        result.writestr(f"extra/{name}", name.encode())
+    assert _clear(ctx) == (False, "AMBIGUOUS_RESULT_UNREGISTERED")
+
+    with zipfile.ZipFile(tmp_path / "jobdir" / archive, "w") as result:
+        result.writestr(f"keyframes/{name}", name.encode())
+    verified = tmp_path / "jobdir" / "verified_clips"
+    verified.mkdir()
+    (verified / name).write_bytes(name.encode())
+    assert _clear(ctx) == (False, "AMBIGUOUS_RESULT_UNREGISTERED")
+
+
 @pytest.mark.parametrize("state,child", [("INCOMPLETE", "FAILED"), ("INCOMPLETE", "FAILED_TERMINAL"),
                                          ("INCOMPLETE", "AMBIGUOUS"), ("AMBIGUOUS", "AMBIGUOUS")])
 def test_s2_d5_settled_mixed_job_allows_its_registered_media(tmp_path, state, child):

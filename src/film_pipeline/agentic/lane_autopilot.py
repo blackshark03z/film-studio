@@ -93,8 +93,9 @@ RESTAGE_TEXT = "Keep the same framing and shot size; match each character's face
 SC_KEPT = "SC_ADVISORY_KEPT"   # WP-C advisory mode: a keyframe that did not PASS, sent to video with the reason
 SC_JUDGE_TRIES = 2   # WP-C: a scene whose continuity judge gave no verdict twice has its unjudged stills FLAGGED
 REQUEST_HELD_REASONS = ("REQUEST_MODIFIED_OR_MISSING", "RECEIPT_IDENTITY_MISMATCH:slot_id",
-                        "RECEIPT_STATUS_UNKNOWN", "BATCH_RECEIPT_MALFORMED")
+                        "RECEIPT_STATUS_UNKNOWN", "BATCH_RECEIPT_MALFORMED", "LANE_RECEIPT_DISAGREE")
 REQUEST_HELD_SETTLED_SIBLING = ("FAILED_TERMINAL", "RECEIPT_EXPLICIT_FAILURE")
+REQUEST_HELD_REGISTERED_SIBLING = ("REGISTERED", "RESULT_EXACT_EVIDENCE")
 NO_RESULT_MIN_AGE_S = 7200.0
 MEDIA_EXT = (".mp4", ".mov", ".png", ".jpg", ".jpeg", ".webp")
 _lstat = os.lstat   # indirection: tests simulate a junction by replacing it
@@ -3509,7 +3510,8 @@ class Ctx:
                 mixed_custody = job[0] in ("AMBIGUOUS", "INCOMPLETE")
                 if mixed_custody:
                     key, directory = con.execute("SELECT job_key, job_dir_path FROM jobs WHERE job_dir = ?", (jd,)).fetchone()
-                    kids = con.execute("SELECT slot_id, state, clip_sha256 FROM children WHERE job_key = ?", (key,)).fetchall()
+                    kids = con.execute("SELECT slot_id, state, clip_sha256, evidence FROM children WHERE job_key = ?",
+                                       (key,)).fetchall()
             finally:
                 con.close()
             if mixed_custody:
@@ -3592,23 +3594,28 @@ class Ctx:
 
     def _request_held_eligible(self, jd: str) -> bool:
         """True iff intake's ``--reconcile-request-held`` gate accepts ``jd``: at least one AMBIGUOUS child held for a
-        ``REQUEST_HELD_REASONS`` code (no take_id) and every other child either eligible or an already-settled
-        ``FAILED_TERMINAL / RECEIPT_EXPLICIT_FAILURE`` sibling."""
+        ``REQUEST_HELD_REASONS`` code (no take_id) and every other child either eligible or already decided by normal intake."""
+        def _eligible(rows: Sequence[Sequence[Any]]) -> bool:
+            def _is_held(r: Sequence[Any]) -> bool:
+                return r[0] == "AMBIGUOUS" and r[1] in REQUEST_HELD_REASONS and not r[2]
+
+            def _is_decided(r: Sequence[Any]) -> bool:
+                return (((r[0], r[1]) == REQUEST_HELD_SETTLED_SIBLING and not r[2])
+                        or ((r[0], r[1]) == REQUEST_HELD_REGISTERED_SIBLING and bool(r[2])))
+
+            return any(_is_held(r) for r in rows) and all(_is_held(r) or _is_decided(r) for r in rows)
+
         if self._job_children is not None:
             rows = list(self._job_children(jd))
             if not rows:
                 return False
             if len(rows[0]) >= 3:
-                def _is_held(r: Sequence[Any]) -> bool:
-                    return str(r[0]) == "AMBIGUOUS" and str(r[1]) in REQUEST_HELD_REASONS and not r[2]
-
-                def _is_settled_fail(r: Sequence[Any]) -> bool:
-                    return (str(r[0]), str(r[1])) == REQUEST_HELD_SETTLED_SIBLING and not r[2]
-
-                return any(_is_held(r) for r in rows) and all(_is_held(r) or _is_settled_fail(r) for r in rows)
+                return _eligible(rows)
             reasons = [str(r[1]) for r in rows]
             return (any(r in REQUEST_HELD_REASONS for r in reasons)
-                    and all(r in REQUEST_HELD_REASONS or r == REQUEST_HELD_SETTLED_SIBLING[1] for r in reasons))
+                    and all(r in REQUEST_HELD_REASONS
+                            or r in (REQUEST_HELD_SETTLED_SIBLING[1], REQUEST_HELD_REGISTERED_SIBLING[1])
+                            for r in reasons))
         import sqlite3
         try:
             from film_pipeline.agentic import lane_jobs
@@ -3621,15 +3628,7 @@ class Ctx:
                 con.close()
         except Exception:   # noqa: BLE001
             return False
-        if not rows:
-            return False
-        def _db_held(r: Sequence[Any]) -> bool:
-            return r[0] == "AMBIGUOUS" and r[1] in REQUEST_HELD_REASONS and not r[2]
-
-        def _db_settled_fail(r: Sequence[Any]) -> bool:
-            return (r[0], r[1]) == REQUEST_HELD_SETTLED_SIBLING and not r[2]
-
-        return any(_db_held(r) for r in rows) and all(_db_held(r) or _db_settled_fail(r) for r in rows)
+        return _eligible(rows)
 
     def reconcile_held(self) -> None:
         st, cfg = self.st, self.cfg
@@ -4676,16 +4675,24 @@ def _stopped_edit(spec_path: Any, ids: Sequence[str], tag: str, edit: Callable[.
 _MEDIA_SUFFIXES = (".mp4", ".mov", ".webm", ".m4v", ".mkv", ".png", ".jpg", ".jpeg", ".webp")
 
 
-def _unregistered_delivery(directory: str, kids: Sequence[Tuple[str, str, str]], *, require_children: bool) -> str:
-    """Check mixed-job delivery evidence against registered hashes, independently for clips and each archive."""
+def _unregistered_delivery(directory: str, kids: Sequence[Tuple[str, str, str, str]], *, require_children: bool) -> str:
+    """Check verified clips against registered hashes and archives against registered or proven rejected hashes."""
     if require_children and not kids:
         return "CUSTODY_UNREADABLE:NoChildren"
-    if any(state not in (*NON_BLOCKING_CHILD_STATES, "FAILED", "AMBIGUOUS") for _, state, _ in kids):
+    if any(state not in (*NON_BLOCKING_CHILD_STATES, "FAILED", "AMBIGUOUS") for _, state, _, _ in kids):
         return "JOB_NOT_SETTLED"
-    if any(state != "REGISTERED" and str(sha or "").strip() for _, state, sha in kids):
+    if any(state != "REGISTERED" and str(sha or "").strip() for _, state, sha, _ in kids):
         return "AMBIGUOUS_RESULT_UNREGISTERED"
-    reg_shas = Counter(str(sha).strip().lower() for _, state, sha in kids
+    reg_shas = Counter(str(sha).strip().lower() for _, state, sha, _ in kids
                        if state == "REGISTERED" and str(sha or "").strip())
+    zip_allowed_shas = reg_shas.copy()
+    for _, state, _, evidence in kids:
+        if state != "FAILED_TERMINAL":
+            continue
+        marks = json.loads(evidence or "{}")
+        rejected = marks.get("rejected_clip_sha256") if isinstance(marks, dict) else None
+        if isinstance(rejected, str) and re.fullmatch(r"[0-9a-f]{64}", rejected):
+            zip_allowed_shas[rejected] += 1
 
     if not str(directory or "").strip() or not Path(directory).is_dir():
         return "CUSTODY_UNREADABLE:JobDirMissing"
@@ -4716,7 +4723,7 @@ def _unregistered_delivery(directory: str, kids: Sequence[Tuple[str, str, str]],
                             with archive.open(member) as media:
                                 sha = hashlib.file_digest(media, "sha256").hexdigest()
                             zip_shas[sha] += 1
-                            if zip_shas[sha] > reg_shas[sha]:
+                            if zip_shas[sha] > zip_allowed_shas[sha]:
                                 return "AMBIGUOUS_RESULT_UNREGISTERED"
                 except (zipfile.BadZipFile, OSError):
                     return "AMBIGUOUS_RESULT_UNREGISTERED"
