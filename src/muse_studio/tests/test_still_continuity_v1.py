@@ -399,3 +399,18 @@ def test_codex_judge_sends_the_sheet_by_absolute_path_and_a_blind_answer_is_no_v
     assert SC.parse(raw, ["S1"]) == {}
     assert SC.codex_judge("p", image=Path("missing.png")) is None
     assert "no image" in SC.build_prompt(["S1"], {"S1": {}}, None)
+
+
+def test_video_spec_gate_lets_a_kept_keyframe_through_only_in_advisory_mode(tmp_path):
+    proj = _project(tmp_path, rules={"still_continuity_v1": True, "still_continuity_advisory_v1": True})
+    SC.judge_scene(proj, "LOC_ARENA", runner=Runner({"S3": _tile("RESTAGE", "daylight in a night barn", time="fail")}))
+    with pytest.raises(LP.LanePlanError):
+        LP._still_continuity_gate(proj, ["S3"])
+    assert SC.main(["keep", str(proj), "--shots", "S3", "--cause", "AT_CAP", "--reason", "daylight in a night barn"]) == 0
+    assert LP._still_continuity_gate(proj, ["S1", "S3"]) == {"passed": 2}
+    bible = json.loads((proj / "story_bible.json").read_text(encoding="utf-8"))
+    bible["world_rules"]["still_continuity_advisory_v1"] = False   # strict again: the record is ignored
+    (proj / "story_bible.json").write_text(json.dumps(bible), encoding="utf-8")
+    with pytest.raises(LP.LanePlanError) as e:
+        LP._still_continuity_gate(proj, ["S3"])
+    assert "S3: RESTAGE" in str(e.value)

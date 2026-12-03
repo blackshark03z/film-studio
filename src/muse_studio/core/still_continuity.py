@@ -31,6 +31,8 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Set, Tuple
 
 FLAG = "still_continuity_v1"
+ADVISORY_FLAG = "still_continuity_advisory_v1"
+KEPT = "SC_ADVISORY_KEPT"
 VERDICT_FILE = "STILL_CONTINUITY.json"
 SHEET_DIR = "STILL_CONTINUITY"
 VERSION = 1
@@ -48,6 +50,14 @@ def enabled(bible: Any) -> bool:
     """JSON ``true`` only at ``world_rules.still_continuity_v1``."""
     rules = bible.get("world_rules") if isinstance(bible, Mapping) else None
     return isinstance(rules, Mapping) and rules.get(FLAG) is True
+
+
+def advisory(bible: Any) -> bool:
+    """``world_rules.still_continuity_advisory_v1`` (JSON ``true`` only, meaningful only with ``still_continuity_v1``):
+    a keyframe the judge does not PASS (RESTAGE at its cap, UNCLEAR, no verdict twice) is KEPT (``keep``) and goes to
+    video with the reason reported, instead of FLAGGED."""
+    rules = bible.get("world_rules") if isinstance(bible, Mapping) else None
+    return enabled(bible) and isinstance(rules, Mapping) and rules.get(ADVISORY_FLAG) is True
 
 
 def _txt(v: Any) -> str:
@@ -586,8 +596,11 @@ def check(project: Path, manifest: Mapping[str, Any], bible: Any,
           only: Optional[Sequence[str]] = None) -> Dict[str, Any]:
     """{"rows": [{"scene", "shots"}], "shots": {id: {"status", "why", "scene"}}} for every shot that has a still: PASS |
     RESTAGE | UNCLEAR (a current recorded verdict), STALE (recorded for another window or other still bytes) or
-    UNJUDGED. Nothing is written. A shot without a still on disk is absent (its still is not made yet)."""
-    rec = _read(Path(project) / VERDICT_FILE).get("shots") or {}
+    UNJUDGED; advisory mode: SC_ADVISORY_KEPT for a shot not PASS whose current still was ``keep``-ed. Nothing is
+    written. A shot without a still on disk is absent (its still is not made yet)."""
+    doc = _read(Path(project) / VERDICT_FILE)
+    rec = doc.get("shots") or {}
+    kept = (doc.get("kept") or {}) if advisory(bible) else {}
     rws = rows(project, manifest, bible, only)
     by_id = {str(s["shot_id"]): s for s in _ordered(manifest)}
     locks, beats = time_locks(manifest, bible), row_beats(manifest, bible)
@@ -611,7 +624,36 @@ def check(project: Path, manifest: Mapping[str, Any], bible: Any,
                                   "scene": r["scene"]}
                 else:
                     shots[sid] = {"status": str(v["verdict"]), "why": _txt(v.get("reason"))[:300], "scene": r["scene"]}
+                k = kept.get(sid) if isinstance(kept.get(sid), dict) else None
+                if (k is not None and shots[sid]["status"] != "PASS"
+                        and k.get("still_sha256") == bind["still_sha256"].get(sid)):
+                    shots[sid] = {"status": KEPT, "why": f"{k.get('cause')}: {_txt(k.get('reason'))}"[:300],
+                                  "scene": r["scene"]}
     return {"rows": [{"scene": r["scene"], "shots": r["shots"]} for r in rws], "shots": shots}
+
+
+def keep(project: Path, ids: Sequence[str], reason: str, cause: str) -> Dict[str, Any]:
+    """Advisory mode: record the CURRENT keyframe of each listed shot as SC_ADVISORY_KEPT (bound to its still bytes; a
+    redrawn still is no longer kept). Refused (nothing written) unless ``advisory``."""
+    project = Path(os.path.abspath(project))
+    manifest, bible = _load(project)
+    if not advisory(bible):
+        return {"ok": False, "code": "ADVISORY_OFF"}
+    stills: Dict[str, Path] = {}
+    for r in rows(project, manifest, bible):
+        stills.update(r["stills"])
+    missing = [i for i in ids if i not in stills]
+    if missing:
+        return {"ok": False, "code": "NO_STILL", "missing": missing}
+    path = project / VERDICT_FILE
+    data = _read(path)
+    data.setdefault("kept", {})
+    for sid in ids:
+        data["kept"][sid] = {"cause": str(cause)[:40], "reason": _txt(reason)[:400], "still_sha256": _sha(stills[sid]),
+                             "at": _now()}
+    data["version"] = VERSION
+    _write(path, data)
+    return {"ok": True, "code": "KEPT", "kept": list(ids)}
 
 
 def judge_scene(project: Path, scene: str, *, only: Optional[Sequence[str]] = None,
@@ -638,7 +680,7 @@ def judge_scene(project: Path, scene: str, *, only: Optional[Sequence[str]] = No
     result: Dict[str, Dict[str, Any]] = {}
     calls = asked = 0
     for w_i, win in enumerate(row["windows"]):
-        if not force and all(cur.get(s, {}).get("status") in VERDICTS for s in win["judged"]):
+        if not force and all(cur.get(s, {}).get("status") in VERDICTS + (KEPT,) for s in win["judged"]):
             result.update({s: {"status": cur[s]["status"], "reason": cur[s]["why"]} for s in win["judged"]})
             continue
         asked += 1
@@ -698,16 +740,17 @@ def judge_scene(project: Path, scene: str, *, only: Optional[Sequence[str]] = No
 
 def video_block(project: Path, manifest: Mapping[str, Any], bible: Any, ids: Sequence[str]) -> Dict[str, str]:
     """{shot id: why} for the listed video shots that may NOT be sent: no still on disk, or a continuity status other
-    than a current PASS. {} when the flag is off."""
+    than a current PASS (advisory mode: or SC_ADVISORY_KEPT). {} when the flag is off."""
     if not enabled(bible):
         return {}
     st = check(project, manifest, bible)["shots"]
+    ok = ("PASS", KEPT) if advisory(bible) else ("PASS",)
     out: Dict[str, str] = {}
     for sid in ids:
         s = st.get(sid)
         if s is None:
             out[sid] = "no keyframe still on disk to judge"
-        elif s["status"] != "PASS":
+        elif s["status"] not in ok:
             out[sid] = f"{s['status']}: {s['why']}"[:200]
     return out
 
@@ -725,6 +768,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     j.add_argument("--shots", default="", help="comma-separated shot ids to restrict the row to (replay)")
     j.add_argument("--force", action="store_true", help="judge every window even when its verdicts are current")
     j.add_argument("--timeout", type=int, default=TIMEOUT_S)
+    k = sub.add_parser("keep", help="advisory mode: keep the current keyframes of shots that did not PASS")
+    k.add_argument("project_dir")
+    k.add_argument("--shots", required=True)
+    k.add_argument("--cause", required=True)
+    k.add_argument("--reason", default="")
     a = ap.parse_args(argv)
     only = [s.strip() for s in a.shots.split(",") if s.strip()] or None
     try:
@@ -732,6 +780,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             manifest, bible = _load(Path(a.project_dir))
             res = ({"ok": True, "code": "OK", **check(Path(a.project_dir), manifest, bible, only)} if enabled(bible)
                    else {"ok": False, "code": "FLAG_OFF"})
+        elif a.cmd == "keep":
+            res = keep(Path(a.project_dir), only or [], a.reason, a.cause)
         else:
             res = judge_scene(Path(a.project_dir), a.scene, only=only, timeout=a.timeout, force=a.force)
     except Exception as exc:   # noqa: BLE001 - unreadable evidence = no verdict; the caller holds the video

@@ -183,7 +183,7 @@ def _ctx(**over: Any) -> SimpleNamespace:
     c = SimpleNamespace(
         stills={"S1": {"status": "PASS", "attempts": 1, "take_index": 1, "redo": False, "correction": "", "reason": ""}},
         video={"V1": {"status": "PENDING", "pending": []}}, cfg={"needs": {"V1": ["S1"]}}, max_attempts=2,
-        ls_on=True, st={"stop": ""}, flagged=flagged)
+        ls_on=True, st={"stop": ""}, flagged=flagged, sc_adv=False)
 
     def set_status(kind, ident, status, reason=""):
         c.stills[ident].update(status=status, reason=reason)
@@ -244,3 +244,68 @@ def test_a_still_redrawn_on_disk_changes_the_memo_key(tmp_path, monkeypatch):
     tgt = w.muse / "assets" / "setups" / "S1.png"
     tgt.write_bytes(tgt.read_bytes() + b"x")
     assert AP.Ctx._sc_sig(ctx, ["V1"]) != before
+
+
+# ---- advisory mode (still_continuity_advisory_v1): kept, recorded, sent ------------------------------------------------
+ADV = {"still_continuity_v1": True, "still_continuity_advisory_v1": True}
+
+
+def test_advisory_restage_redraws_then_at_the_cap_keeps_the_keyframe_and_sends_the_video(tmp_path, monkeypatch):
+    why = "golden-hour light after the blue night of the shot before"
+    w = CWorld(tmp_path, monkeypatch, flags=ADV, max_attempts_per_shot=2,
+               verdicts={"V2": [tile("RESTAGE", why, time="fail"), tile("RESTAGE", why, time="fail")]})
+    out, code = w.go()
+    st = w.state()
+    assert sum(1 for x in w.waves() if x["kind"] == "stills" and "S2" in x["ids"]) == 2   # one redraw, inside the cap
+    assert st["stills"]["S2"]["status"] == "PASS" and out["items"]["video"] == {"V1": "PASS", "V2": "PASS"}
+    assert w.video_sent("V2") == 1
+    kept = st["still_continuity"]["advisory_kept"]
+    assert list(kept) == ["V2"] and kept["V2"]["cause"] == "AT_CAP" and why in kept["V2"]["reason"]
+    assert out["still_continuity_advisory"]["count"] == 1 and out["still_continuity_advisory"]["ids"] == ["V2"]
+    assert "SC_ADVISORY_KEPT" in w.attention() and "SC_ADVISORY_SUMMARY" in w.attention()
+    m, b = SC._load(w.muse)
+    assert SC.check(w.muse, m, b)["shots"]["V2"]["status"] == SC.KEPT
+    assert SC.video_block(w.muse, m, b, ["V1", "V2"]) == {}   # the spec gate lets a kept keyframe through
+
+
+def test_advisory_judge_error_twice_keeps_and_sends(tmp_path, monkeypatch):
+    w = CWorld(tmp_path, monkeypatch, flags=ADV)
+    w.raw = lambda p: None
+    out, code = w.go()
+    st = w.state()
+    assert len(w.codex_calls) == 2
+    assert {st["stills"][s]["status"] for s in ("S1", "S2")} == {"PASS"}
+    assert w.video_sent("V1") == 1 and w.video_sent("V2") == 1
+    assert {v["cause"] for v in st["still_continuity"]["advisory_kept"].values()} == {"NO_VERDICT"}
+    assert out["still_continuity_advisory"]["ids"] == ["V1", "V2"] and not st["stop"]
+
+
+def test_advisory_flag_alone_or_not_json_true_changes_nothing(tmp_path, monkeypatch):
+    w = CWorld(tmp_path, monkeypatch, flags={"still_continuity_v1": True, "still_continuity_advisory_v1": "true"},
+               verdicts={"V2": [tile("RESTAGE", "side flip", opening="fail")]}, max_attempts_per_shot=1)
+    out, code = w.go()
+    assert w.state()["stills"]["S2"]["status"] == "FLAGGED" and w.video_sent("V2") == 0   # strict
+    assert "still_continuity_advisory" not in out
+    m, b = SC._load(w.muse)
+    assert SC.keep(w.muse, ["V2"], "x", "AT_CAP")["code"] == "ADVISORY_OFF"
+
+
+def test_a_kept_keyframe_redrawn_later_is_no_longer_kept(tmp_path, monkeypatch):
+    w = CWorld(tmp_path, monkeypatch, flags=ADV, max_attempts_per_shot=1,
+               verdicts={"V2": [tile("RESTAGE", "side flip", opening="fail")]})
+    w.go()
+    m, b = SC._load(w.muse)
+    assert SC.check(w.muse, m, b)["shots"]["V2"]["status"] == SC.KEPT
+    tgt = w.muse / "assets" / "setups" / "S2.png"
+    tgt.write_bytes(tgt.read_bytes() + b"x")
+    assert SC.check(w.muse, m, b)["shots"]["V2"]["status"] == "STALE"
+
+
+def test_advisory_restage_refused_by_the_render_cap_keeps_the_current_keyframe():
+    def cap(s, v):
+        c.stills[s[0]].update(status="CAPPED", reason="RENDER_CAP_REACHED: 2 paid renders, cap 2")
+        return [], []
+    c = _ctx(sc_adv=True)
+    c._render_cap = cap
+    assert AP.Ctx._sc_restage(c, "S1", "V1", "side flip").startswith("AT_CAP (RENDER_CAP_REACHED")
+    assert (c.stills["S1"]["status"], c.stills["S1"]["take_index"], c.stills["S1"]["redo"]) == ("PASS", 1, False)

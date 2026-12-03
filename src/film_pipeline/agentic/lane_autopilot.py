@@ -89,6 +89,7 @@ DEFECT_MAP = {"FACE_IDENTITY_DRIFT": "IDENTITY_DRIFT", "CAMERA_DRIFT": "CAMERA_I
 MISSING_REASONS = ("MISSING", "MISSING_CLIP", "STALE_RENDER", "INTEGRITY_FAILED")
 REGISTERED = ("RESULT", "REGISTERED")
 RESTAGE_TEXT = "Keep the same framing and shot size; match each character's face to their reference portrait."
+SC_KEPT = "SC_ADVISORY_KEPT"   # WP-C advisory mode: a keyframe that did not PASS, sent to video with the reason
 SC_JUDGE_TRIES = 2   # WP-C: a scene whose continuity judge gave no verdict twice has its unjudged stills FLAGGED
 REQUEST_HELD_REASONS = ("REQUEST_MODIFIED_OR_MISSING", "RECEIPT_IDENTITY_MISMATCH:slot_id",
                         "RECEIPT_STATUS_UNKNOWN", "BATCH_RECEIPT_MALFORMED")
@@ -707,6 +708,9 @@ class Ctx:
         # WP-C (world_rules.still_continuity_v1; OFF = nothing changes): a scene's video waits for a model judge PASS of
         # its keyframe row; a RESTAGE redraws the still through the redo route under the render cap
         self.sc_on = isinstance(_rules, Mapping) and _rules.get("still_continuity_v1") is True
+        # still_continuity_advisory_v1: a keyframe that does not PASS by its cap / after two judge misses is KEPT
+        # (recorded, reported, sent to video) instead of FLAGGED
+        self.sc_adv = self.sc_on and _rules.get("still_continuity_advisory_v1") is True
         self._sc_memo: Optional[Tuple[str, Set[str]]] = None
         self._vprobe_now = False   # S6: the next build is that probe (one shot, one take, no variant, no spare)
         if self.ls_on:
@@ -1979,7 +1983,7 @@ class Ctx:
             live = [x for x in ids if needs[x] and all(self.stills[n]["status"] == "PASS" for n in needs[x])]
             got = {x: dict(shots.get(x) or {}) for x in live}
             scene = str(row.get("scene") or "")
-            if any(got[x].get("status") not in ("PASS", "RESTAGE", "UNCLEAR") for x in live):
+            if any(got[x].get("status") not in ("PASS", "RESTAGE", "UNCLEAR", SC_KEPT) for x in live):
                 code, out = self._sc_judge(scene)
                 if self.run_fault:
                     return set(cand), False
@@ -1988,29 +1992,55 @@ class Ctx:
                         got[x] = {"status": out[x].get("status"), "why": out[x].get("reason")}
                 if code == "JUDGED":
                     errors.pop(scene, None)
-            missing = [x for x in live if got[x].get("status") not in ("PASS", "RESTAGE", "UNCLEAR")]
+            missing = [x for x in live if got[x].get("status") not in ("PASS", "RESTAGE", "UNCLEAR", SC_KEPT)]
             if missing:
                 errors[scene] = int(errors.get(scene) or 0) + 1
                 if errors[scene] < SC_JUDGE_TRIES:
                     again = True   # asked once more on the next pick
                 else:
                     for x in missing:
+                        why = f"{got[x].get('why') or got[x].get('status') or 'unjudged'}"
+                        if self._sc_keep(x, "NO_VERDICT", why):
+                            got[x] = {"status": SC_KEPT, "why": why}
+                            continue
                         for n in needs[x]:
-                            self.set_status("stills", n, "FLAGGED", f"STILL_CONTINUITY_NO_VERDICT: {x}: "
-                                            f"{got[x].get('why') or got[x].get('status') or 'unjudged'}"[:200])
+                            self.set_status("stills", n, "FLAGGED", f"STILL_CONTINUITY_NO_VERDICT: {x}: {why}"[:200])
             for x in live:
                 why = str(got[x].get("why") or "")
                 if got[x].get("status") == "RESTAGE":
-                    for n in needs[x]:
-                        self._sc_restage(n, x, why)
+                    causes = [c for c in (self._sc_restage(n, x, why) for n in needs[x]) if c]
+                    # advisory: kept once no still of the shot is being redrawn (else judged again after the redraw)
+                    if causes and all(self.stills[n]["status"] == "PASS" for n in needs[x]):
+                        if self._sc_keep(x, causes[0], why):
+                            got[x] = {"status": SC_KEPT, "why": why}
+                        else:   # the keep was not recorded: strict (fail closed)
+                            for n in needs[x]:
+                                self.set_status("stills", n, "FLAGGED", f"STILL_CONTINUITY_{causes[0]}: {x}: {why}"[:200])
                 elif got[x].get("status") == "UNCLEAR":
+                    if self._sc_keep(x, "UNCLEAR", why):
+                        got[x] = {"status": SC_KEPT, "why": why}
+                        continue
                     for n in needs[x]:
                         self.set_status("stills", n, "FLAGGED", f"STILL_CONTINUITY_UNCLEAR: {x}: {why}"[:200])
             if self.st["stop"]:
                 return set(cand), False
-            if any(got[x].get("status") != "PASS" for x in live):
+            if any(got[x].get("status") not in (("PASS", SC_KEPT) if self.sc_adv else ("PASS",)) for x in live):
                 hold.update(waiting)   # the row goes out together, after its re-judge
         return hold, again
+
+    def _sc_keep(self, sid: str, cause: str, why: str) -> bool:
+        """Advisory mode only: the current keyframe of ``sid`` goes to video; recorded in Muse (the spec gate reads it)
+        and in the state / attention / final report. False (strict path) when off or when Muse did not record it."""
+        if not self.sc_adv:
+            return False
+        rc, txt = self._muse([self.py, "-m", "muse_studio.core.still_continuity", "keep", str(self.muse),
+                              "--shots", sid, "--cause", cause, "--reason", why[:300]])
+        if self.run_fault or _json_out(txt).get("code") != "KEPT":
+            return False
+        kept = self.st.setdefault("still_continuity", {"errors": {}}).setdefault("advisory_kept", {})
+        kept[sid] = {"status": SC_KEPT, "cause": cause, "reason": why[:200], "at": self.iso()}
+        self.attention(SC_KEPT, [sid], f"{cause}: {why}")
+        return True
 
     def _sc_judge(self, scene: str) -> Tuple[str, Dict[str, Any]]:
         rc, txt = self._muse([self.py, "-m", "muse_studio.core.still_continuity", "judge", str(self.muse),
@@ -2022,25 +2052,37 @@ class Ctx:
                                                "shots": dict(out), "reason": str(res.get("reason") or "")[:300]})
         return code, dict(out)
 
-    def _sc_restage(self, ident: str, sid: str, why: str) -> None:
+    def _sc_restage(self, ident: str, sid: str, why: str) -> Optional[str]:
         """A keyframe the continuity judge sent back is redrawn through the still redo route with the reason on its
         prompt, inside the attempt cap and the render cap. At a cap, or once a take of a shot using it exists, it is
-        FLAGGED with the reason (reported, never sent to video)."""
+        FLAGGED with the reason (reported, never sent to video); advisory mode: it stays PASS and the cause is returned
+        (the caller keeps it)."""
         it = self.stills[ident]
         if it["status"] != "PASS":
-            return   # already restaged / flagged this pick (a still shared by two shots)
+            return None   # already restaged / flagged this pick (a still shared by two shots)
         users = [x for x, need in self.cfg["needs"].items() if ident in need and x in self.video]
         if any(self.video[x]["status"] == "PASS" or self.video[x]["pending"] for x in users):
+            if self.sc_adv:
+                return "RESTAGE_AFTER_VIDEO"
             self.set_status("stills", ident, "FLAGGED", f"STILL_CONTINUITY_RESTAGE_AFTER_VIDEO: {sid}: {why}"[:200])
-            return
+            return None
         if it["attempts"] >= self.max_attempts:
+            if self.sc_adv:
+                return "AT_CAP"
             self.set_status("stills", ident, "FLAGGED", f"STILL_CONTINUITY_AT_CAP: {sid}: {why}"[:200])
-            return
+            return None
+        before = dict(it)
         it.update(status="PENDING", redo=True, correction=f"Continuity fix: {why}"[:400],
                   reason=f"STILL_CONTINUITY_RESTAGE: {sid}: {why}"[:200])
         it["take_index"] += 1
         if self.ls_on and not self._render_cap([ident], [])[0] and not self.st["stop"]:
+            if self.sc_adv:   # the render ceiling: the current keyframe is the best there will be
+                capped = it["reason"]
+                it.clear()
+                it.update(before)
+                return f"AT_CAP ({capped})"[:120]
             self.set_status("stills", ident, "FLAGGED", f"STILL_CONTINUITY_AT_CAP: {sid}: {why} ({it['reason']})"[:200])
+        return None
 
     # -- WP SO2 in-run judge (world_rules.inrun_judge_v1 + inrun_handoff_v1; OFF = none of this runs) --
     def _judge_candidate(self, ident: str, rows: Sequence[Mapping[str, Any]]) -> None:
@@ -5179,10 +5221,17 @@ def _run(cfg, base, raw, rid, D, run_round, muse_cmd, lane_cmd, sleep, clock, fr
                          if why_open else ""))
     elif code == "DONE":
         ctx.attention("DONE", [], f"{sum(len(k) for k in items.values())} items PASS; final audit rc {fa.get('rc')}")
+    kept_rows = (st.get("still_continuity") or {}).get("advisory_kept") or {}
+    sc_kept = {"count": len(kept_rows), "ids": sorted(kept_rows),
+               "why": {k: f"{v.get('cause')}: {v.get('reason')}"[:200] for k, v in kept_rows.items()}} if kept_rows else {}
+    if sc_kept:
+        ctx.attention("SC_ADVISORY_SUMMARY", sc_kept["ids"], f"{sc_kept['count']} keyframes sent to video without a "
+                      f"continuity PASS (still_continuity_advisory_v1); reasons in autopilot_state.json")
     ctx.save()
     out = {"ok": code == "DONE", "code": code, "run_id": rid, "state_path": str(D / "autopilot_state.json"),
            "rounds": st["round"], "sends": st["sends"], "items": items, "final_audit_rc": fa.get("rc"),
            "final_audit": fa or None, "held": sorted(ctx._held_ids()), "custody_open": not_clear,
            **({"custody_why": why_open} if why_open else {}),   # S7: only when custody is open (output unchanged otherwise)
+           **({"still_continuity_advisory": sc_kept} if sc_kept else {}),   # WP-C advisory (output unchanged otherwise)
            "stop_reason": st.get("stop_reason", ""), "attention": str(ctx.attn_path)}
     return out, 0 if code == "DONE" else 1
