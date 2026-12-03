@@ -1150,3 +1150,12 @@ def test_the_default_runner_needs_codex_exit_code_zero(tmp_path, monkeypatch, rc
     sheet = _dummy_sheet(tmp_path / "s.jpg")
     p = J.judge("still", "S1", sheet, {"card": "c"}, {"kind": "still", "item": "S1"})
     assert p["status"] == status and Path(sent["i"]).is_absolute()
+
+
+def test_a_still_sheet_with_an_unreadable_still_is_refused(tmp_path):
+    """Codex r2 #3: compose draws an "unreadable" tile and saves a valid JPEG: the still itself must decode."""
+    bad = tmp_path / "still.png"
+    bad.write_bytes(b"not an image")
+    with pytest.raises(ValueError, match="SHEET_TILE_UNREADABLE: STILL"):
+        J.still_sheet(bad, {}, tmp_path / "sheet.jpg")
+    assert not (tmp_path / "sheet.jpg").exists()

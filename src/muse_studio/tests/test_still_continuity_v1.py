@@ -458,8 +458,28 @@ def test_an_edge_partner_is_on_the_judge_card_and_in_the_preprod_review():
     from muse_studio.core import preprod_review as PR
     s36 = {**_shot("S36", "Bryce stands screen-left.", ["B"], {"A": "right", "B": "left"}, present=["A", "B"]),
            "characters_present": ["B"], "primary_character_id": "B"}
-    who = SC.card(s36, _CAST, None)["in_frame"]
-    assert who[0] == "Bryce Holden screen-left" and who[1].startswith("Andre Quinn partly in frame at the screen-right")
-    rows = PR._scc_rows({**_CAST, "world_rules": ON}, {"shots": [s36]})
+    rows = PR._scc_rows({**_CAST, "world_rules": ON}, {"shots": [s36]})   # a mark nobody declared
     assert [(r["class"], r["severity"], r["shot_id"], r["fact_ref"]) for r in rows] == [
         (SC.CARD_PRESENCE, "WARN", "S36", f"{SC.CARD_PRESENCE}:S36:mark:A")]
+    # ship1 S036 as compiled: Andre is a declared presence_edge partner -> on the judge card, no WARN
+    s36["blocking"].update(edge=["A"], edge_side={"A": "right"})
+    who = SC.card(s36, _CAST, None)["in_frame"]
+    assert who[0] == "Bryce Holden screen-left" and who[1].startswith("Andre Quinn partly in frame at the screen-right")
+    assert PR._scc_rows({**_CAST, "world_rules": ON}, {"shots": [s36]}) == []
+
+
+
+def test_a_judge_that_says_it_is_blind_or_only_unclear_never_passes_or_redraws():
+    ids = ["S1"]
+    assert SC.parse(json.dumps({"error": "no image", "tiles": {"S1": _tile()}}), ids) == {}
+    got = SC.parse(_ans({"S1": _tile("RESTAGE", "cannot see the gloves", wardrobe="unclear")}), ids)
+    assert got["S1"]["verdict"] == "UNCLEAR"
+
+
+def test_keep_refuses_a_still_other_than_the_one_judged(tmp_path):
+    proj = _project(tmp_path, rules={"still_continuity_v1": True, "still_continuity_advisory_v1": True})
+    m, b = SC._load(proj)
+    sha = SC.check(proj, m, b)["shots"]["S2"]["sha"]
+    rf.png(proj / "assets" / "setups" / "KF_S2.png", seed=42)
+    assert SC.keep(proj, ["S2"], "x", "UNCLEAR", expect={"S2": sha})["code"] == "STILL_CHANGED"
+    assert SC.keep(proj, ["S2"], "x", "UNCLEAR", expect={"S2": SC.check(proj, m, b)["shots"]["S2"]["sha"]})["ok"]

@@ -1947,7 +1947,7 @@ class Ctx:
                 fs = None
             return [fs.st_mtime_ns, fs.st_size] if fs is not None else []
         return json.dumps([list(cand), [[n, it["status"], it["take_index"], bool(it["pending"]), disk(n)]
-                                        for n, it in sorted(self.stills.items())]])
+                                        for n, it in sorted(self.stills.items())], sorted(self._held_ids())])
 
     def _sc_rows(self, cand: List[str]) -> Tuple[Set[str], bool]:
         rc, txt = self._muse([self.py, "-m", "muse_studio.core.still_continuity", "check", str(self.muse)])
@@ -1971,6 +1971,7 @@ class Ctx:
         errors = sc["errors"]
         hold: Set[str] = set()
         again = False
+        settled = ("PASS", "RESTAGE", "UNCLEAR", SC_KEPT)
         for row in res.get("rows") or []:
             ids = [x for x in (row.get("shots") or []) if x in self.video]
             waiting = [x for x in ids if x in cand]
@@ -1980,67 +1981,88 @@ class Ctx:
             if any(self.stills[n]["status"] == "PENDING" or self.stills[n]["pending"] for x in ids for n in needs[x]):
                 hold.update(waiting)   # judged once every still of the scene is made
                 continue
-            live = [x for x in ids if needs[x] and all(self.stills[n]["status"] == "PASS" for n in needs[x])]
+            # a shot whose keyframe is on disk but is no still item of this run is judged too (the spec gate checks it)
+            live = [x for x in ids if all(self.stills[n]["status"] == "PASS" for n in needs[x])
+                    and (needs[x] or x in shots)]
             got = {x: dict(shots.get(x) or {}) for x in live}
             scene = str(row.get("scene") or "")
-            if any(got[x].get("status") not in ("PASS", "RESTAGE", "UNCLEAR", SC_KEPT) for x in live):
+            for x in live:   # a keep Muse holds but this state does not (resume after a crash): reported all the same
+                if got[x].get("status") == SC_KEPT:
+                    self._sc_note_kept(x, str(got[x].get("why") or "").split(":", 1)[0], str(got[x].get("why") or ""),
+                                       str(got[x].get("sha") or ""))
+            if any(got[x].get("status") not in settled for x in live):
                 code, out = self._sc_judge(scene)
                 if self.run_fault:
                     return set(cand), False
                 for x in live:
                     if isinstance(out.get(x), Mapping):
-                        got[x] = {"status": out[x].get("status"), "why": out[x].get("reason")}
+                        got[x] = {"status": out[x].get("status"), "why": out[x].get("reason"),
+                                  "sha": out[x].get("sha") or got[x].get("sha")}
                 if code == "JUDGED":
                     errors.pop(scene, None)
-            missing = [x for x in live if got[x].get("status") not in ("PASS", "RESTAGE", "UNCLEAR", SC_KEPT)]
+            missing = [x for x in live if got[x].get("status") not in settled]
             if missing:
                 errors[scene] = int(errors.get(scene) or 0) + 1
                 if errors[scene] < SC_JUDGE_TRIES:
                     again = True   # asked once more on the next pick
                 else:
+                    errors.pop(scene, None)   # settled now: a later still of the scene gets its own two asks
                     for x in missing:
                         why = f"{got[x].get('why') or got[x].get('status') or 'unjudged'}"
-                        if self._sc_keep(x, "NO_VERDICT", why):
+                        if self._sc_keep(x, "NO_VERDICT", why, str(got[x].get("sha") or "")):
                             got[x] = {"status": SC_KEPT, "why": why}
-                            continue
-                        for n in needs[x]:
-                            self.set_status("stills", n, "FLAGGED", f"STILL_CONTINUITY_NO_VERDICT: {x}: {why}"[:200])
+                        else:
+                            self._sc_fail(x, needs[x], "NO_VERDICT", why)
             for x in live:
                 why = str(got[x].get("why") or "")
                 if got[x].get("status") == "RESTAGE":
-                    causes = [c for c in (self._sc_restage(n, x, why) for n in needs[x]) if c]
-                    # advisory: kept once no still of the shot is being redrawn (else judged again after the redraw)
+                    causes = [c for c in (self._sc_restage(n, x, why) for n in needs[x]) if c] if needs[x] \
+                        else ["NO_REDRAW_ROUTE"]   # no still item of this run to redraw
+                    # kept / failed once no still of the shot is being redrawn (else judged again after the redraw)
                     if causes and all(self.stills[n]["status"] == "PASS" for n in needs[x]):
-                        if self._sc_keep(x, causes[0], why):
+                        if self._sc_keep(x, causes[0], why, str(got[x].get("sha") or "")):
                             got[x] = {"status": SC_KEPT, "why": why}
-                        else:   # the keep was not recorded: strict (fail closed)
-                            for n in needs[x]:
-                                self.set_status("stills", n, "FLAGGED", f"STILL_CONTINUITY_{causes[0]}: {x}: {why}"[:200])
+                        else:   # strict, or the keep was not recorded (fail closed)
+                            self._sc_fail(x, needs[x], causes[0].split(" ")[0], why)
                 elif got[x].get("status") == "UNCLEAR":
-                    if self._sc_keep(x, "UNCLEAR", why):
+                    if self._sc_keep(x, "UNCLEAR", why, str(got[x].get("sha") or "")):
                         got[x] = {"status": SC_KEPT, "why": why}
-                        continue
-                    for n in needs[x]:
-                        self.set_status("stills", n, "FLAGGED", f"STILL_CONTINUITY_UNCLEAR: {x}: {why}"[:200])
+                    else:
+                        self._sc_fail(x, needs[x], "UNCLEAR", why)
             if self.st["stop"]:
                 return set(cand), False
             if any(got[x].get("status") not in (("PASS", SC_KEPT) if self.sc_adv else ("PASS",)) for x in live):
                 hold.update(waiting)   # the row goes out together, after its re-judge
         return hold, again
 
-    def _sc_keep(self, sid: str, cause: str, why: str) -> bool:
-        """Advisory mode only: the current keyframe of ``sid`` goes to video; recorded in Muse (the spec gate reads it)
-        and in the state / attention / final report. False (strict path) when off or when Muse did not record it."""
-        if not self.sc_adv:
+    def _sc_fail(self, sid: str, needs: Sequence[str], code: str, why: str) -> None:
+        """Strict end of a keyframe that did not PASS: its stills FLAGGED; with no still item of this run, the video."""
+        text = f"STILL_CONTINUITY_{code}: {sid}: {why}"[:200]
+        for n in needs:
+            if self.stills[n]["status"] == "PASS":
+                self.set_status("stills", n, "FLAGGED", text)
+        if not needs and self.video[sid]["status"] == "PENDING":
+            self.set_status("video", sid, "FLAGGED", text)
+
+    def _sc_keep(self, sid: str, cause: str, why: str, sha: str) -> bool:
+        """Advisory mode only: the keyframe of ``sid`` the decision was made on (``sha``) goes to video; recorded in Muse
+        (the spec gate reads it, a changed still is refused) and in the state / attention / final report. False (strict
+        path) when off, without a SHA, or when Muse did not record it."""
+        if not self.sc_adv or not sha:
             return False
         rc, txt = self._muse([self.py, "-m", "muse_studio.core.still_continuity", "keep", str(self.muse),
-                              "--shots", sid, "--cause", cause, "--reason", why[:300]])
+                              "--shots", sid, "--cause", cause, "--reason", why[:300], "--expect-sha", sha])
         if self.run_fault or _json_out(txt).get("code") != "KEPT":
             return False
-        kept = self.st.setdefault("still_continuity", {"errors": {}}).setdefault("advisory_kept", {})
-        kept[sid] = {"status": SC_KEPT, "cause": cause, "reason": why[:200], "at": self.iso()}
-        self.attention(SC_KEPT, [sid], f"{cause}: {why}")
+        self._sc_note_kept(sid, cause, why, sha)
         return True
+
+    def _sc_note_kept(self, sid: str, cause: str, why: str, sha: str) -> None:
+        kept = self.st.setdefault("still_continuity", {"errors": {}}).setdefault("advisory_kept", {})
+        if (kept.get(sid) or {}).get("sha") == sha and sha:
+            return
+        kept[sid] = {"status": SC_KEPT, "cause": cause[:40], "reason": why[:200], "sha": sha, "at": self.iso()}
+        self.attention(SC_KEPT, [sid], f"{cause}: {why}")
 
     def _sc_judge(self, scene: str) -> Tuple[str, Dict[str, Any]]:
         rc, txt = self._muse([self.py, "-m", "muse_studio.core.still_continuity", "judge", str(self.muse),
@@ -2061,6 +2083,8 @@ class Ctx:
         if it["status"] != "PASS":
             return None   # already restaged / flagged this pick (a still shared by two shots)
         users = [x for x, need in self.cfg["needs"].items() if ident in need and x in self.video]
+        if set(users) & self._held_ids():
+            return None   # a take of a shot using it is still in custody: decided after its reconcile (row held)
         if any(self.video[x]["status"] == "PASS" or self.video[x]["pending"] for x in users):
             if self.sc_adv:
                 return "RESTAGE_AFTER_VIDEO"
@@ -2075,7 +2099,8 @@ class Ctx:
         it.update(status="PENDING", redo=True, correction=f"Continuity fix: {why}"[:400],
                   reason=f"STILL_CONTINUITY_RESTAGE: {sid}: {why}"[:200])
         it["take_index"] += 1
-        if self.ls_on and not self._render_cap([ident], [])[0] and not self.st["stop"]:
+        # the film-ledger ceiling holds for every continuity redraw, lane_stability_v1 or not (WP-A D70)
+        if not self._render_cap([ident], [])[0] and not self.st["stop"]:
             if self.sc_adv:   # the render ceiling: the current keyframe is the best there will be
                 capped = it["reason"]
                 it.clear()

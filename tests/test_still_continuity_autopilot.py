@@ -154,7 +154,7 @@ def test_a_judge_error_is_no_pass_flags_the_stills_after_one_more_ask_and_never_
     assert all(st["stills"][s]["reason"].startswith("STILL_CONTINUITY_NO_VERDICT") for s in ("S1", "S2"))
     assert w.video_sent("V1") == 0 and w.video_sent("V2") == 0
     assert not st["stop"] and not str(out["code"]).startswith("STOP")
-    assert st["still_continuity"]["errors"]
+    assert st["still_continuity"]["errors"] == {}   # settled: a later still of the scene gets its own two asks
 
 
 def test_unclear_flags_the_still_without_a_redraw(tmp_path, monkeypatch):
@@ -183,7 +183,7 @@ def _ctx(**over: Any) -> SimpleNamespace:
     c = SimpleNamespace(
         stills={"S1": {"status": "PASS", "attempts": 1, "take_index": 1, "redo": False, "correction": "", "reason": ""}},
         video={"V1": {"status": "PENDING", "pending": []}}, cfg={"needs": {"V1": ["S1"]}}, max_attempts=2,
-        ls_on=True, st={"stop": ""}, flagged=flagged, sc_adv=False)
+        ls_on=True, st={"stop": ""}, flagged=flagged, sc_adv=False, _held_ids=lambda: set())
 
     def set_status(kind, ident, status, reason=""):
         c.stills[ident].update(status=status, reason=reason)
@@ -239,7 +239,8 @@ def test_a_failing_check_is_asked_once_more_then_the_ready_video_is_flagged_neve
 def test_a_still_redrawn_on_disk_changes_the_memo_key(tmp_path, monkeypatch):
     w = CWorld(tmp_path, monkeypatch)
     w.go()
-    ctx = SimpleNamespace(muse=w.muse, stills={"S1": {"status": "PASS", "take_index": 1, "pending": []}})
+    ctx = SimpleNamespace(muse=w.muse, stills={"S1": {"status": "PASS", "take_index": 1, "pending": []}},
+                          _held_ids=lambda: set())
     before = AP.Ctx._sc_sig(ctx, ["V1"])
     tgt = w.muse / "assets" / "setups" / "S1.png"
     tgt.write_bytes(tgt.read_bytes() + b"x")
@@ -309,3 +310,59 @@ def test_advisory_restage_refused_by_the_render_cap_keeps_the_current_keyframe()
     c._render_cap = cap
     assert AP.Ctx._sc_restage(c, "S1", "V1", "side flip").startswith("AT_CAP (RENDER_CAP_REACHED")
     assert (c.stills["S1"]["status"], c.stills["S1"]["take_index"], c.stills["S1"]["redo"]) == ("PASS", 1, False)
+
+
+def test_restage_waits_while_a_take_using_the_still_is_in_custody():
+    c = _ctx(_render_cap=lambda s, v: (list(s), list(v)), _held_ids=lambda: {"V1"})
+    assert AP.Ctx._sc_restage(c, "S1", "V1", "side flip") is None
+    assert (c.stills["S1"]["status"], c.stills["S1"]["take_index"]) == ("PASS", 1)   # not moved aside
+
+
+def test_the_render_cap_applies_to_a_continuity_redraw_without_lane_stability():
+    calls = []
+
+    def cap(s, v):
+        calls.append(list(s))
+        c.stills[s[0]].update(status="CAPPED", reason="RENDER_CAP_REACHED: 2 paid renders, cap 2")
+        return [], []
+    c = _ctx(ls_on=False)
+    c._render_cap = cap
+    AP.Ctx._sc_restage(c, "S1", "V1", "side flip")
+    assert calls == [["S1"]] and c.stills["S1"]["status"] == "FLAGGED"
+
+
+def test_a_kept_keyframe_found_in_muse_on_resume_is_reported(tmp_path, monkeypatch):
+    """Codex r2 #6: Muse recorded the keep, the process died before its state was saved: the resumed run reports it."""
+    w = CWorld(tmp_path, monkeypatch, flags=ADV, max_attempts_per_shot=1,
+               verdicts={"V2": [tile("RESTAGE", "side flip", opening="fail")]})
+    real = AP.Ctx._sc_note_kept
+    monkeypatch.setattr(AP.Ctx, "_sc_note_kept", lambda self, *a: None)   # the state write is lost
+    w.go()
+    assert "advisory_kept" not in w.state()["still_continuity"]
+    monkeypatch.setattr(AP.Ctx, "_sc_note_kept", real)
+    st = w.state()
+    st["video"]["V2"].update(status="PENDING", pending=[])   # V2 not sent yet when the process died
+    (w.film / "_autopilot" / "r1" / "autopilot_state.json").write_text(json.dumps(st), encoding="utf-8")
+    out, code = w.go()
+    kept = w.state()["still_continuity"]["advisory_kept"]
+    assert kept["V2"]["cause"] == "AT_CAP" and kept["V2"]["sha"] and out["still_continuity_advisory"]["ids"] == ["V2"]
+
+
+@pytest.mark.parametrize("flags,sent", [(ON, 0), (ADV, 1)])
+def test_a_keyframe_with_no_still_item_of_the_run_is_judged_not_skipped(tmp_path, monkeypatch, flags, sent):
+    """Codex r2 #7: V2's keyframe is on disk but no still item of this run makes it (needs = [])."""
+    from PIL import Image
+    w = CWorld(tmp_path, monkeypatch, flags=flags, stills=("S1",), video=("V1", "V2"), needs={"V1": ["S1"], "V2": []},
+               verdicts={"V2": [tile("RESTAGE", "side flip", opening="fail")]})
+    Image.new("RGB", (32, 18), (9, 99, 199)).save(w.muse / "assets" / "setups" / "EXT.png", format="PNG")
+    doc = json.loads((w.muse / "shots_manifest.json").read_text(encoding="utf-8"))
+    doc["shots"][1]["first_frame_path"] = "assets/setups/EXT.png"
+    (w.muse / "shots_manifest.json").write_text(json.dumps(doc), encoding="utf-8")
+    out, code = w.go()
+    st = w.state()
+    assert w.judge_calls() >= 1 and w.video_sent("V2") == sent
+    if not sent:
+        assert st["video"]["V2"]["status"] == "FLAGGED"
+        assert st["video"]["V2"]["reason"].startswith("STILL_CONTINUITY_NO_REDRAW_ROUTE: V2: side flip")
+    else:
+        assert st["still_continuity"]["advisory_kept"]["V2"]["cause"] == "NO_REDRAW_ROUTE"

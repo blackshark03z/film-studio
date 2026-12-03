@@ -301,8 +301,18 @@ def _anchor_tiles(anchors: Mapping[str, Path]) -> List[Tuple[Any, str]]:
     return [(_open(Path(p)), f"ANCHOR {name.replace('CHAR_', '')[:14]}") for name, p in anchors.items()]
 
 
+def _evidence(tiles: Sequence[Tuple[Any, str]]) -> None:
+    """A judged tile that does not decode is no evidence: no sheet, no call (an "unreadable" tile still reads as a
+    sheet, and a blind judge still answers)."""
+    bad = [label for im, label in tiles if im is None]
+    if bad:
+        raise ValueError(f"SHEET_TILE_UNREADABLE: {', '.join(bad)[:120]}")
+
+
 def still_sheet(still: Path, anchors: Mapping[str, Path], out: Path) -> Path:
-    return compose([[(_open(still), "STILL")], _anchor_tiles(anchors)] if anchors else [[(_open(still), "STILL")]], out)
+    tile = [(_open(still), "STILL")]
+    _evidence(tile)
+    return compose([tile, _anchor_tiles(anchors)] if anchors else [tile], out)
 
 
 def take_sheet(clip: Path, trim: Sequence[float], anchors: Mapping[str, Path], out: Path, *,
@@ -312,6 +322,7 @@ def take_sheet(clip: Path, trim: Sequence[float], anchors: Mapping[str, Path], o
     head = _anchor_tiles(anchors) + ([(_open(keyframe), "KF")] if keyframe else [])
     if head:
         rows.append(head)
+    _evidence([(im, f"t={t:.2f}") for t, im in frames])
     rows += [[(im, f"t={t:.2f}") for t, im in frames[:3]], [(im, f"t={t:.2f}") for t, im in frames[3:]]]
     if crops:
         faces = [(c, f"face t={t:.2f}") for t, im in frames if im is not None for c in face_crops(im)[:1]]
@@ -329,6 +340,7 @@ def row_sheet(items: Sequence[Mapping[str, Any]], out: Path) -> Path:
         ts = [a + EDGE_S, (a + b) / 2, max(a + EDGE_S, b - EDGE_S)]
         fr = frames_at(Path(it["clip"]), ts)
         rows.append([(im, f"{it['shot_id']} {tag} t={t:.2f}") for (t, im), tag in zip(fr, ("IN", "MID", "OUT"))])
+        _evidence(rows[-1])
     return compose(rows, out)
 
 

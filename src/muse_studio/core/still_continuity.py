@@ -317,12 +317,14 @@ def card(shot: Mapping[str, Any], bible: Any, lock: Optional[Mapping[str, str]],
     for cid in (_in_frame(shot) if with_people else []):
         m = marks.get(cid) if isinstance(marks.get(cid), Mapping) else {}
         who.append(f"{nm.get(cid, cid)}" + (f" screen-{m['side']}" if m.get("side") else ""))
-    off = {str(c) for c in (blk.get("off_frame") or [])}
-    for cid in ([str(c) for c in (blk.get("present") or [])] if with_people and who else []):
+    edge_side = blk.get("edge_side") if isinstance(blk.get("edge_side"), Mapping) else {}
+    for cid in ([str(c) for c in (blk.get("edge") or [])] if with_people and who else []):
+        # presence_edge_v1: the compiler draws this partner partly in frame at an edge (ship1 S036: a card without
+        # them made the judge RESTAGE a correct still)
         m = marks.get(cid) if isinstance(marks.get(cid), Mapping) else {}
-        if cid not in _in_frame(shot) and cid not in off and m.get("side") in ("left", "right"):
-            # presence_edge: a marked partner neither in nor off frame is drawn partly in frame at that edge (S036)
-            who.append(f"{nm.get(cid, cid)} partly in frame at the screen-{m['side']} edge (shoulder / side of head)")
+        side = edge_side.get(cid) or m.get("side")
+        who.append(f"{nm.get(cid, cid)} partly in frame at the " + (f"screen-{side} " if side else "")
+                   + "edge (shoulder / side of head)")
     locs = {str(x.get("id")): x for x in ((bible or {}).get("locations") or []) if isinstance(x, dict)}
     loc = locs.get(str(shot.get("location"))) or {}
     facts = blk.get("set_facts") if isinstance(blk.get("set_facts"), list) else (loc.get("set_facts") or [])
@@ -400,7 +402,7 @@ def card_conflicts(manifest: Mapping[str, Any], bible: Any) -> List[Dict[str, An
             continue
         sid, beat = str(s["shot_id"]), s.get("beat_id")
         in_frame = [str(c) for c in blk["in_frame"]]
-        off = {str(c) for c in (blk.get("off_frame") or [])}
+        off = {str(c) for c in (blk.get("off_frame") or [])} | {str(c) for c in (blk.get("edge") or [])}
         marks = blk.get("marks") if isinstance(blk.get("marks"), Mapping) else {}
         opening = _txt(s.get("opening_state"))
 
@@ -414,8 +416,8 @@ def card_conflicts(manifest: Mapping[str, Any], bible: Any) -> List[Dict[str, An
                     f"them screen-{side}; the still follows one and the continuity judge the other. Make them agree.")
         for cid in marks:
             if str(cid) not in in_frame and str(cid) not in off:
-                row(CARD_PRESENCE, f"mark:{cid}", f"{sid}: {nm.get(str(cid), cid)} has a blocking mark but is neither "
-                    f"in_frame nor off_frame (the still may draw them at the edge while the card lists "
+                row(CARD_PRESENCE, f"mark:{cid}", f"{sid}: {nm.get(str(cid), cid)} has a blocking mark but is not in "
+                    f"in_frame, off_frame or edge (the still may draw them at the edge while the card lists "
                     f"{', '.join(nm.get(c, c) for c in in_frame) or 'nobody'}). List them or drop the mark.")
         for cid, rx in names.items():
             if rx.search(opening) and cid not in in_frame and cid not in off and cid not in marks:
@@ -586,7 +588,9 @@ def parse(text: Optional[str], judged: Sequence[str]) -> Dict[str, Dict[str, Any
         obj = json.loads(s, object_pairs_hook=_no_dup)
     except ValueError:
         return {}
-    tiles = obj.get("tiles") if isinstance(obj, dict) else None
+    if not isinstance(obj, dict) or set(obj) != {"tiles"}:
+        return {}   # e.g. {"error": "no image"} next to tiles: a judge that says it is blind settles nothing
+    tiles = obj.get("tiles")
     if not isinstance(tiles, dict) or any(k not in judged for k in tiles):
         return {}   # an id that was not asked for: the answer is not about this sheet
     out: Dict[str, Dict[str, Any]] = {}
@@ -606,12 +610,12 @@ def parse(text: Optional[str], judged: Sequence[str]) -> Dict[str, Dict[str, Any
         failed = [c for c, v in norm.items() if v == "fail"]
         if extra and verdict == "PASS" and not failed:
             continue   # a check outside the rubric that is not "ok": no PASS on an answer we cannot read whole
-        if verdict == "RESTAGE" or failed:
+        unclear = any(v == "unclear" for v in norm.values())
+        if failed or (verdict == "RESTAGE" and not unclear):
             if not reason:
                 continue   # a redraw must know what to fix
-            out[sid] = {"verdict": "RESTAGE", "checks": norm, "reason": reason,
-                        "failed": failed or [c for c, v in norm.items() if v != "ok"]}
-        elif any(v == "unclear" for v in norm.values()):
+            out[sid] = {"verdict": "RESTAGE", "checks": norm, "reason": reason, "failed": failed}
+        elif unclear:   # nothing seen to fail: no redraw is paid for a check the image cannot show
             out[sid] = {"verdict": "UNCLEAR", "checks": norm, "failed": [],
                         "reason": reason or "unclear: " + ", ".join(c for c, v in norm.items() if v == "unclear")}
         else:
@@ -698,15 +702,17 @@ def check(project: Path, manifest: Mapping[str, Any], bible: Any,
                                   "scene": r["scene"]}
                 else:
                     shots[sid] = {"status": str(v["verdict"]), "why": _txt(v.get("reason"))[:300], "scene": r["scene"]}
+                shots[sid]["sha"] = bind["still_sha256"].get(sid, "")
                 k = kept.get(sid) if isinstance(kept.get(sid), dict) else None
                 if (k is not None and shots[sid]["status"] != "PASS"
                         and k.get("still_sha256") == bind["still_sha256"].get(sid)):
                     shots[sid] = {"status": KEPT, "why": f"{k.get('cause')}: {_txt(k.get('reason'))}"[:300],
-                                  "scene": r["scene"]}
+                                  "scene": r["scene"], "sha": bind["still_sha256"].get(sid, "")}
     return {"rows": [{"scene": r["scene"], "shots": r["shots"]} for r in rws], "shots": shots}
 
 
-def keep(project: Path, ids: Sequence[str], reason: str, cause: str) -> Dict[str, Any]:
+def keep(project: Path, ids: Sequence[str], reason: str, cause: str,
+         expect: Optional[Mapping[str, str]] = None) -> Dict[str, Any]:
     """Advisory mode: record the CURRENT keyframe of each listed shot as SC_ADVISORY_KEPT (bound to its still bytes; a
     redrawn still is no longer kept). Refused (nothing written) unless ``advisory``."""
     project = Path(os.path.abspath(project))
@@ -719,11 +725,15 @@ def keep(project: Path, ids: Sequence[str], reason: str, cause: str) -> Dict[str
     missing = [i for i in ids if i not in stills]
     if missing:
         return {"ok": False, "code": "NO_STILL", "missing": missing}
+    shas = {i: _sha(stills[i]) for i in ids}
+    moved = [i for i in ids if expect is not None and expect.get(i) != shas[i]]
+    if moved:   # the decision was made on other bytes: never keep a still nobody looked at
+        return {"ok": False, "code": "STILL_CHANGED", "changed": moved}
     path = project / VERDICT_FILE
     data = _read(path)
     data.setdefault("kept", {})
     for sid in ids:
-        data["kept"][sid] = {"cause": str(cause)[:40], "reason": _txt(reason)[:400], "still_sha256": _sha(stills[sid]),
+        data["kept"][sid] = {"cause": str(cause)[:40], "reason": _txt(reason)[:400], "still_sha256": shas[sid],
                              "at": _now()}
     data["version"] = VERSION
     _write(path, data)
@@ -755,7 +765,8 @@ def judge_scene(project: Path, scene: str, *, only: Optional[Sequence[str]] = No
     calls = asked = 0
     for w_i, win in enumerate(row["windows"]):
         if not force and all(cur.get(s, {}).get("status") in VERDICTS + (KEPT,) for s in win["judged"]):
-            result.update({s: {"status": cur[s]["status"], "reason": cur[s]["why"]} for s in win["judged"]})
+            result.update({s: {"status": cur[s]["status"], "reason": cur[s]["why"], "sha": cur[s].get("sha", "")}
+                           for s in win["judged"]})
             continue
         asked += 1
         bind = _binding(win, row["stills"])
@@ -792,12 +803,12 @@ def judge_scene(project: Path, scene: str, *, only: Optional[Sequence[str]] = No
         for sid in win["judged"]:
             g = got.get(sid)
             if g is None:
-                result[sid] = {"status": "NO_VERDICT", "reason": why_none}
+                result[sid] = {"status": "NO_VERDICT", "reason": why_none, "sha": bind["still_sha256"].get(sid, "")}
                 data["shots"].pop(sid, None)   # an old verdict never stands in for a failed judge call
                 continue
             data["shots"][sid] = {"verdict": g["verdict"], "reason": g["reason"], "checks": g["checks"],
                                   "failed": g["failed"], "scene": scene, **bind, **stamp}
-            result[sid] = {"status": g["verdict"], "reason": g["reason"]}
+            result[sid] = {"status": g["verdict"], "reason": g["reason"], "sha": bind["still_sha256"].get(sid, "")}
         data["version"] = VERSION
         _write(path, data)
     if not asked:
@@ -847,6 +858,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     k.add_argument("--shots", required=True)
     k.add_argument("--cause", required=True)
     k.add_argument("--reason", default="")
+    k.add_argument("--expect-sha", default="", help="the still SHA-256 the decision was made on (one shot)")
     a = ap.parse_args(argv)
     only = [s.strip() for s in a.shots.split(",") if s.strip()] or None
     try:
@@ -855,7 +867,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             res = ({"ok": True, "code": "OK", **check(Path(a.project_dir), manifest, bible, only)} if enabled(bible)
                    else {"ok": False, "code": "FLAG_OFF"})
         elif a.cmd == "keep":
-            res = keep(Path(a.project_dir), only or [], a.reason, a.cause)
+            ids = only or []
+            res = keep(Path(a.project_dir), ids, a.reason, a.cause,
+                       expect={ids[0]: a.expect_sha} if a.expect_sha and len(ids) == 1 else None)
         else:
             res = judge_scene(Path(a.project_dir), a.scene, only=only, timeout=a.timeout, force=a.force)
     except Exception as exc:   # noqa: BLE001 - unreadable evidence = no verdict; the caller holds the video
