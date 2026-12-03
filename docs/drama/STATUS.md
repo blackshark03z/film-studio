@@ -30,7 +30,7 @@ Full tech-lead handoff (any model): `docs/drama/HANDOFF_TECHLEAD_20261203.md`. O
    conflicts, fail-closed shared judge (5071114f); WP-D `coverage_variety_v1` (8dee7be1). Codex: A 1 round, C 2 rounds.
 5. IN FLIGHT: ship run 2, `docs/production/SHIP_RUN2_20261203.md`. First attempt `farmer25_ship2` held before any
    send at preprod (S2-D2: 5 quoted source lines put in narration, never voiced). Fixed 97100efa
-   (`quoted_speech_dialogue_v1`) + 48ae8cf5 (speech_only open-quote lead-in); runtime -63; restarted FRESH (ship2b/ship2c, see RESUME.md).
+   (`quoted_speech_dialogue_v1`) + 48ae8cf5 (speech_only lead-in) + e1f4916c (S2-D3 token addressee in patch replay); runtime -64; counted run restarts FRESH as `farmer25_ship2d` after a rehearsal on a ship2c copy (ship2b/2c kept as evidence).
    Flags: ship1 set + `dialogue_speech_only_v1`, `still_continuity_v1` (+ advisory), `coverage_variety_v1`,
    `quoted_speech_dialogue_v1`; `max_render_rounds` 2; FLAGGED/CAPPED master-path shot = stop and report.
 6. After ship: the parked list below.
@@ -69,7 +69,7 @@ Creative/business calls are the agent's since 2026-12-02 (OWNER_POLICY item 6). 
 - Auto-resume: scheduled task `filmstudio-resume-after-limit` (every 30 min) resumes sessions stopped on a limit.
 
 ## Runtime and disk
-- `studio-rt-20261203-63` = ship run 2 runtime (main 48ae8cf5, scan 0 failed). -61/-62 pruned 2026-12-03. Counted run: `projects/farmer25_ship2c`, script-in 11:59:11Z.
+- `studio-rt-20261203-64` = ship run 2 runtime (main e1f4916c, scan 0 failed); -63 prunable once the executor is off it.
   -60 pruned 2026-12-03 (D: 14 GB free). -56/-57/-59 removed 2026-12-03 by `runtime prune --keep 1`.
 - Known: `test_m3_import_boundary` (2) and `test_so3_identity_verdict` (1) fail on main, pre-existing.
 - Known: `test_gate_sync::test_deliver_syncs_film_json_gates_and_reuses_archive` hangs on main; test_assemble_fast

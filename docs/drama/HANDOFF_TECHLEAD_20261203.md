@@ -22,7 +22,7 @@ làm tiếp". Read this file, then `AGENTS.md`, `docs/production/OWNER_POLICY.md
   - WP-D 8dee7be1: `coverage_variety_v1`: setup-repetition WARN findings per scene go to the director round.
 - Step 5 IN FLIGHT: ship run 2, plan `docs/production/SHIP_RUN2_20261203.md`. UPDATE: first attempt `farmer25_ship2`
   held at preprod (S2-D2, quoted lines in narration); fixed 97100efa (`quoted_speech_dialogue_v1`), runtime
-  `studio-rt-20261203-63` (main 48ae8cf5, also fixes speech_only for an opening quote after a lead-in); the run restarts fresh on -63 (project name in `D:/film-work/ship2/RESUME.md`; use it and -63 below where -61/ship2 are named).
+  `studio-rt-20261203-63` (-63 48ae8cf5 speech_only lead-in; -64 e1f4916c token addressee in patch replay, S2-D3); the run restarts fresh on -64 (project name in `D:/film-work/ship2/RESUME.md`; use it and -64 below where -61/ship2 are named).
   - Runtime `studio-rt-20261203-61` (tag on main 5071114f, pushed; manifest `D:\film-work\_rt\studio-rt-20261203-61.
     runtime_manifest.json`, sha256 0b6fee0d...; `runtime check` ok; secret scan 0 failed). The only built runtime.
   - Project `projects/farmer25_ship2` (git-ignored), input copied from `projects/farmer25_ship1/input/`.
