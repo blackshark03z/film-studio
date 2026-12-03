@@ -78,7 +78,7 @@ Creative/business calls are the agent's since 2026-12-02 (OWNER_POLICY item 6). 
 ## Runtime and disk
 - `studio-rt-20261203-59` = ship1e runtime from now (main d5c20c74 = W1-W8 + test fixture fix for the runtime secret
   scan; manifest sha256 caed4a65...). Also the ship run 2 base. -57 (rt 079deb48) and -56 kept as fallback.
-  -58 tag (c5bccba9) failed the secret scan: half-built worktree `_rt/studio-rt-20261203-58` can go.
+  -58 tag (c5bccba9) failed the secret scan; its half-built worktree is removed.
   -50..-55 deleted 2026-12-03 (Owner OK); manifests stay in `_rt/`.
 - Disk 2026-12-03: D: ~12 GB free with -59 built (floor 5.4).
 - Known: `test_gate_sync::test_deliver_syncs_film_json_gates_and_reuses_archive` hangs on main; test_assemble_fast
