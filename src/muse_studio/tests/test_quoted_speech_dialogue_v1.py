@@ -79,3 +79,14 @@ def test_speech_only_open_quote_after_lead_in_keeps_only_the_line():
     from muse_studio.core.screenplay_compiler import ScreenplayCompiler as C
     assert C.speech_only('Then, "Your daddy kept this land with his back.') == "Your daddy kept this land with his back."
     assert C.speech_only('You can keep it with what God gave you."') == "You can keep it with what God gave you."
+
+
+def test_patch_set_accepts_token_addressee_with_visible_listener():
+    """ship2 S2-D3: a CROWD addressee with listener_anchor VISIBLE is valid at chunk time; a set op must not fail on it."""
+    import pytest
+    from muse_studio.core import preprod_director as D
+    b = {"beat_id": "B035", "characters_present": ["CHAR_BRYCE"], "addressee": "CROWD", "listener_anchor": "VISIBLE"}
+    D._set_fields(b, {}, {"characters": [{"id": "CHAR_BRYCE", "name": "Bryce"}]})
+    b2 = {"beat_id": "B036", "characters_present": ["CHAR_BRYCE"], "addressee": "CHAR_ANDRE", "listener_anchor": "VISIBLE"}
+    with pytest.raises(D.PatchError):
+        D._set_fields(b2, {}, {"characters": [{"id": "CHAR_BRYCE", "name": "Bryce"}]})

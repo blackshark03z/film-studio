@@ -731,7 +731,10 @@ def _set_fields(b: Dict[str, Any], fields: Any, bible: Mapping[str, Any]) -> Non
             b.pop("addressee", None)
         else:
             b[k] = nv
-    if b.get("addressee") and b["addressee"] not in (b.get("characters_present") or []) \
+    # a token addressee (CROWD, SELF, PHONE:<who>, ...) is no bible character: the chunk check accepts it with
+    # VISIBLE, so the patch replay must too (ship2 S2-D3: B035 CROWD + VISIBLE failed every set op at finish)
+    if b.get("addressee") and not P.addr_mod.is_token(b["addressee"]) \
+            and b["addressee"] not in (b.get("characters_present") or []) \
             and b.get("listener_anchor") == "VISIBLE":
         raise PatchError(f"{b['beat_id']}: listener_anchor VISIBLE but the addressee is not in characters_present")
     if b.get("dialogue") and b.get("speaker"):
