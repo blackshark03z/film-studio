@@ -28,11 +28,12 @@ Full tech-lead handoff (any model): `docs/drama/HANDOFF_TECHLEAD_20261203.md`. O
 4. DONE 2026-12-03 (`docs/production/PRE_SHIP2_FIXES.md`): WP-A D61 settled-AMBIGUOUS custody + D70 `max_render_rounds`
    (22847d7c); WP-B SRT 7 s / no overlap + stutter collapse (f803a222); WP-C `still_continuity_v1` + advisory, card
    conflicts, fail-closed shared judge (5071114f); WP-D `coverage_variety_v1` (8dee7be1). Codex: A 1 round, C 2 rounds.
-5. IN FLIGHT: ship run 2, `docs/production/SHIP_RUN2_20261203.md`. First attempt `farmer25_ship2` held before any
-   send at preprod (S2-D2: 5 quoted source lines put in narration, never voiced). Fixed 97100efa
-   (`quoted_speech_dialogue_v1`) + 48ae8cf5 (speech_only lead-in) + e1f4916c (S2-D3 token addressee in patch replay); runtime -64; counted run restarts FRESH as `farmer25_ship2d` after a rehearsal on a ship2c copy (ship2b/2c kept as evidence).
+5. IN FLIGHT: ship run 2, `docs/production/SHIP_RUN2_20261203.md`. Counted run `projects/farmer25_ship2d` on runtime
+   `studio-rt-20261203-64` (main e1f4916c): preprod DONE at step 20 (`exit 7` WARN, open S1=0, S2=5; 16 dialogue shots
+   verified, 0 hand edits); `lane bootstrap` OK (103 stills, 77 video shots); `lane autopilot` IN FLIGHT across 10 Muse
+   accounts (`max_render_rounds` 2, `max_attempts_per_shot` 3; FLAGGED/CAPPED master-path shot = stop and report).
    Flags: ship1 set + `dialogue_speech_only_v1`, `still_continuity_v1` (+ advisory), `coverage_variety_v1`,
-   `quoted_speech_dialogue_v1`; `max_render_rounds` 2; FLAGGED/CAPPED master-path shot = stop and report.
+   `quoted_speech_dialogue_v1`. Earlier attempts `ship2`/`2b`/`2c` kept as read-only evidence.
 6. After ship: the parked list below.
 
 ## Waiting on the Owner
