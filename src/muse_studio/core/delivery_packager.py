@@ -246,6 +246,12 @@ class DeliveryPackager:
             lines.append(cur)
         return lines
 
+    SRT_MAX_S = 7.0
+    SRT_MIN_S = 5.0 / 6.0
+    SRT_GAP_S = 2.0 / 24.0
+    SRT_HOLD_S = 0.5
+    SRT_MAX_CPS = 20.0
+
     @classmethod
     def build_srt_entries(
         cls,
@@ -264,6 +270,7 @@ class DeliveryPackager:
         srt_blocks: List[str] = []
         i18n_cues: List[Dict[str, Any]] = []
         cue_idx = 1
+        pending: List[Dict[str, Any]] = []
 
         for item in timeline_shots:
             raw_text = str(
@@ -355,28 +362,60 @@ class DeliveryPackager:
                     groups.append((c_txt, cursor, c_end))
                     cursor = c_end
 
+            word_timed = bool(words and src_tokens)
             for grp_text, g_st, g_en in groups:
                 lines = cls._wrap_lines_42(grp_text, max_chars=max_line_chars)[:max_lines]
                 if not lines:
                     continue
-                g_en = max(g_st + 0.20, g_en)
-                st_srt = cls.format_srt_time(g_st)
-                en_srt = cls.format_srt_time(g_en)
-                formatted_body = "\n".join(lines)
-                srt_blocks.append(f"{cue_idx}\n{st_srt} --> {en_srt}\n{formatted_body}\n")
-                i18n_cues.append({
-                    "cue_id": cue_idx,
-                    "shot_id": sid,
-                    "speaker": speaker or None,
-                    "start_s": round(g_st, 3),
-                    "end_s": round(g_en, 3),
-                    "start_srt": st_srt,
-                    "end_srt": en_srt,
-                    "source_text": grp_text,
-                    "formatted_lines": lines,
-                    "translations": {},
+                pending.append({
+                    "sid": sid, "speaker": speaker, "prefix": speaker_prefix, "text": grp_text, "lines": lines,
+                    "st": g_st, "en": max(g_st + 0.20, g_en), "word_timed": word_timed,
                 })
-                cue_idx += 1
+
+        # Cue timing (Netflix English style): never overlap (across shots too), max 7 s, min 5/6 s when the gap
+        # allows, 2-frame gap, reading speed <= 20 chars/s (extend into free gap; else warn).
+        pending.sort(key=lambda c: c["st"])   # stable: equal starts keep timeline order
+        for k, c in enumerate(pending):
+            limit = (pending[k + 1]["st"] - cls.SRT_GAP_S) if k + 1 < len(pending) else None
+            body = c["text"][len(c["prefix"]):] if c["prefix"] and c["text"].startswith(c["prefix"]) else c["text"]
+            chars = len(" ".join(body.split()))
+            target = c["en"] + (cls.SRT_HOLD_S if c["word_timed"] else 0.0)
+            target = max(target, c["st"] + max(cls.SRT_MIN_S, chars / cls.SRT_MAX_CPS))
+            end = min(target, c["st"] + cls.SRT_MAX_S)
+            if limit is not None:
+                end = min(end, limit)
+            warns: List[str] = []
+            if end < c["st"] + 0.04:
+                end = c["st"] + 0.04
+                warns.append("OVERLAP_FORCED")
+            if chars / max(end - c["st"], 1e-6) > cls.SRT_MAX_CPS + 1e-9:
+                cps = chars / max(end - c["st"], 1e-6)
+                warns.append(f"CPS_OVER_{cps:.1f}")
+            c["en"] = end
+            c["warnings"] = warns
+
+        for c in pending:
+            g_st, g_en, grp_text, lines = c["st"], c["en"], c["text"], c["lines"]
+            st_srt = cls.format_srt_time(g_st)
+            en_srt = cls.format_srt_time(g_en)
+            formatted_body = "\n".join(lines)
+            srt_blocks.append(f"{cue_idx}\n{st_srt} --> {en_srt}\n{formatted_body}\n")
+            cue = {
+                "cue_id": cue_idx,
+                "shot_id": c["sid"],
+                "speaker": c["speaker"] or None,
+                "start_s": round(g_st, 3),
+                "end_s": round(g_en, 3),
+                "start_srt": st_srt,
+                "end_srt": en_srt,
+                "source_text": grp_text,
+                "formatted_lines": lines,
+                "translations": {},
+            }
+            if c["warnings"]:
+                cue["timing_warnings"] = c["warnings"]
+            i18n_cues.append(cue)
+            cue_idx += 1
 
         return srt_blocks, i18n_cues
 

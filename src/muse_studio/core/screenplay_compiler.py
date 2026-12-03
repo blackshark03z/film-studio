@@ -191,6 +191,26 @@ class ScreenplayCompiler:
         out = re.sub(r"\s+", " ", out).strip()
         return re.sub(r",\s*$", ".", out) if out else ""
 
+    _REPEAT_WORD_RE = re.compile(r"\b([^\W\d_][\w']*)(\s+)\1(?![\w'])", re.I)
+
+    @classmethod
+    def collapse_repeated_words(cls, text: str) -> Tuple[str, List[str]]:
+        """dialogue_speech_only_v1 (ship2 D66): an exact immediately repeated word in a spoken line ("And if if this
+        farm boy") is a source-script typo, collapsed to one (first spelling kept). Tokens must be equal ignoring case
+        and separated by whitespace only: "no, no" stays. Returns (text, ["if if", ...] one entry per collapse)."""
+        changes: List[str] = []
+
+        def _one(m: "re.Match[str]") -> str:
+            changes.append(f"{m.group(1)} {m.group(1)}".lower())
+            return m.group(1)
+
+        out = text
+        while True:
+            new = cls._REPEAT_WORD_RE.sub(_one, out)
+            if new == out:
+                return out, changes
+            out = new
+
     @classmethod
     def estimate_dialogue_timing(cls, dialogue: str, clip_s: float = 10.0) -> Dict[str, Any]:
         """Estimate spoken length so the prompt window and the fit check follow the actual line."""
@@ -1340,6 +1360,10 @@ class ScreenplayCompiler:
             dialogue = b.get("dialogue")
             if speech_only_on and isinstance(dialogue, str):   # dialogue_speech_only_v1 (ship1 D63)
                 dialogue = cls.speech_only(dialogue) or None
+                if dialogue:
+                    dialogue, _rep = cls.collapse_repeated_words(dialogue)
+                    for _r in _rep:
+                        causal_warnings.append(f"SPEECH_REPEAT_COLLAPSED ({beat_id}): '{_r}' became '{_r.split()[0]}'")
             narration = b.get("narration")
             pre_s, pre_text = cls.pre_action_plan(b, request_10s)
             action_raw = b.get("action_summary") or "Character maintains composed presence in the scene."

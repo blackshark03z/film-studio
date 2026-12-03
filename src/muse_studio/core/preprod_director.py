@@ -60,6 +60,7 @@ try:
     from . import a1_fields as _a1
     from . import gap_g1 as _g1
     from . import muse_io_budget as _mio
+    from . import coverage_variety as _cv
 except ImportError:  # pragma: no cover - legacy flat import path
     from core import preprod as P
     from core import preprod_review as R
@@ -71,6 +72,7 @@ except ImportError:  # pragma: no cover - legacy flat import path
     from core import a1_fields as _a1
     from core import gap_g1 as _g1
     from core import muse_io_budget as _mio
+    from core import coverage_variety as _cv
 
 from studio_face import readable_insert as _ri
 
@@ -1859,6 +1861,8 @@ def write_director_task(project_dir: Path, rnd: int, findings: Sequence[Mapping[
         lines += ["", *_g1.task_lines(bible)]
     if _mio.enabled(bible):
         lines += ["", *_mio.task_lines(bible)]
+    if _cv.enabled(bible) and any(f.get("class") in _cv.CODES for f in findings):
+        lines += ["", *_cv.task_lines(bible)]
     if rejected:
         lines += ["", f"## Your previous answer was REJECTED ({len(rejected)} errors, all listed) - fix every one "
                   "and answer again", ""]

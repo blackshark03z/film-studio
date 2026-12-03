@@ -57,7 +57,7 @@ AP_KEYS = ("stills", "video", "needs", "wave_size", "max_attempts_per_shot", "ma
            "stills_spec_args", "video_spec_args", "run_id", "streaming", "variants", "variant_daily_cap", "breaker_n",
            "probe_interval_s", "probe_interval_max_s", "max_probes", "quota_probe_s", "max_quota_wait_s", "cleanup",
            "disk_margin_gb", "max_disk_wait_s", "reconcile_settle_s", "held_max_wait_s", "jobs_db", "broker_db",
-           "pull", "retry_variants", "allow_unrated", "allow_open_review", "wave_min_fill")
+           "pull", "retry_variants", "allow_unrated", "allow_open_review", "wave_min_fill", "max_render_rounds")
 PLAN_OWN_KEYS = ("waves", "logs_dir", "resume", "qc_scope", "qc_async", "spec_prune")
 # what every autopilot round plan forces (R2: no in-runner resend, no canary split; every resend is an autopilot attempt)
 KF_DRIFT_CODES = ("KF_SIZE_DRIFT", "KF_LIGHT_DRIFT")   # take_drift_gate_v1 reasons of a FAILed keyframe (kf_check.json)
@@ -550,6 +550,7 @@ def _parse_spec(raw: Any) -> Tuple[Dict[str, Any], str]:
         cfg["needs"] = {k: list(dict.fromkeys(v)) for k, v in needs.items()}
         cfg["wave_size"] = num("wave_size", 6, 1, True)
         cfg["max_attempts_per_shot"] = num("max_attempts_per_shot", 3, 1, True)
+        cfg["max_render_rounds"] = num("max_render_rounds", 2, 1, True)   # ship2 D70: paid send rounds per item
         cfg["max_sends"] = num("max_sends", 0, 1, True, required=True)
         cfg["max_rounds"] = num("max_rounds", 10, 1, True)
         cfg["variant_daily_cap"] = num("variant_daily_cap", 200, 0, True)
@@ -1842,23 +1843,46 @@ class Ctx:
             return s, v
         return (s, []) if s else ([], v)
 
+    def _item_takes(self, kind: str, ident: str) -> int:
+        """Takes one send round of ``ident`` carries: a still 1; a video its own takes_policy count (RED sends none, so
+        at least 1 here), else the global parallel slots (variants / retry twin / spec spare); a SPEC_TAKES spare makes
+        any shot two."""
+        if kind == "stills":
+            return 1
+        rejected = bool(self.video[ident]["rejected"])
+        if self.takes_on:
+            level = self.rating(ident)[0]
+            dialogue = bool(str((self._beat_file(MANIFEST_FILE).get(ident) or {}).get("dialogue") or "").strip())
+            k = max(1, TP.wanted(level, dialogue, rejected))
+            spare = self.spec_on and level != "AMBER"   # _spare_eligible: AMBER never gets a spare
+        else:
+            k = 2 if (self.cfg["variants"] or (self.cfg["retry_variants"] and rejected)) else 1
+            spare = self.spec_on
+        return max(k, 2) if spare else k
+
+    def _render_ceiling(self, kind: str, ident: str) -> int:
+        """ship2 D70: paid renders one item may ever get = ``max_render_rounds`` x its takes per round (SHIP_STOP_LINE: two
+        paid send rounds per still / take). A still's first technical aspect redo is outside the cap (recorded in
+        ``aspect_redos``); later ones count. ``max_attempts_per_shot`` only budgets unpaid failures, never this."""
+        it = self.st[kind][ident]
+        extra = min(int(it.get("aspect_redos") or 0), ASPECT_REDO_MAX) if kind == "stills" else 0
+        return int(self.cfg["max_render_rounds"]) * self._item_takes(kind, ident) + extra
+
     def _render_cap(self, s: List[str], v: List[str]) -> Tuple[List[str], List[str]]:
-        """S1 ledger backstop (D4/D15): whatever the state says, no item gets a render past its cap, counted from the
-        film ledger over every run and shot version. Stills: max_attempts_per_shot + its technical aspect redos (S3);
-        video: max_attempts_per_shot x the takes one attempt may carry."""
+        """S1 ledger backstop (D4/D15, D70): whatever the state says, no item gets a render past its ceiling, counted from
+        the film ledger over every run and shot version (see ``_render_ceiling``)."""
         attempts, why = self._ledger_attempts()
         if why:
             self.stop("STOP_HELD", f"render cap: the film ledger is unreadable ({why})", s + v)
             return [], []
-        vslots = 2 if (self.cfg["variants"] or self.cfg["retry_variants"] or self.takes_on or self.spec_on) else 1
         keep: Tuple[List[str], List[str]] = ([], [])
         for kind, ids, out in (("stills", s, keep[0]), ("video", v, keep[1])):
             for i in ids:
-                it = self.st[kind][i]
-                slots = 1 if kind == "stills" else vslots
-                ceiling = self.max_attempts * slots + (int(it.get("aspect_redos") or 0) if kind == "stills" else 0)
+                slots = self._item_takes(kind, i)
+                ceiling = self._render_ceiling(kind, i)
                 paid = _paid_renders(attempts, i)
-                if paid + slots > ceiling:
+                # takes policy: the build trims the takes to the room left, so any room at all keeps the shot
+                if paid + (1 if self.takes_on and kind == "video" else slots) > ceiling:
                     self.set_status(kind, i, "CAPPED", f"RENDER_CAP_REACHED: {paid} paid renders, cap {ceiling}")
                 else:
                     out.append(i)
@@ -2765,6 +2789,16 @@ class Ctx:
         accounts free now; the waves are packed over them (balanced, never empty). None = chunks of the cap (today)."""
         st, cfg = self.st, self.cfg
         attempts, why = self._ledger_attempts()
+        if self.ls_on and why and (stills or videos):   # ship2 D70: no send, still or video, on an unreadable ledger
+            self.stop("STOP_HELD", f"custody unknown: the film ledger is unreadable ({why})", stills + videos)
+            return [], "AUTOPILOT_STOP: STOP_HELD"
+        if self.ls_on and (stills or videos):   # ship2 D70: the ceiling again on the ledger read now (replan-added items)
+            stills, videos = self._render_cap(stills, videos)
+            if st["stop"]:
+                return [], "AUTOPILOT_STOP: " + st["stop"]
+            if not (stills or videos):
+                self.save()
+                return [], ""
         if videos:
             if why:
                 self.stop("STOP_HELD", f"custody unknown: the film ledger is unreadable ({why})", videos)
@@ -2851,7 +2885,7 @@ class Ctx:
             takes = self._takes_for(videos, min(cfg["variant_daily_cap"] - self._variants_today(attempts), left - n))
             if self.ls_on:   # S1 (Codex r2 #1): the takes policy never sends past the ledger render cap
                 for x in takes:
-                    takes[x] = max(1, min(takes[x], self.max_attempts * 2 - _paid_renders(attempts, x)))
+                    takes[x] = max(1, min(takes[x], self._render_ceiling("video", x) - _paid_renders(attempts, x)))
             variants = [x for x in videos if takes[x] > 1]
         extra = sum(takes.values()) - len(takes) if takes else len(variants)   # sends beyond one per id
         rnd = st["round"]
@@ -3049,6 +3083,7 @@ class Ctx:
             ver = it["shot_version"]
             if (it["status"] != "PENDING" or it["pending"] != [wid] or sid in held or it.get("done_no_ev")
                     or it["attempts"] >= self.max_attempts
+                    or (self.ls_on and _paid_renders(attempts, sid) + 1 > self._render_ceiling("video", sid))   # D70
                     or _design_fingerprint(self.muse, sid) != it.get("sent_fingerprint")
                     or (self.handoff_on and not (it.get("handoff_pin") or {}).get("base_sha256"))
                     or (self.takes_on and (self._rating_block(sid) or self.rating(sid)[0] == "AMBER"))   # WP SO5
@@ -3361,8 +3396,9 @@ class Ctx:
         return self._custody_default(jd, info)
 
     def _custody_default(self, jd: str, info: Mapping[str, Any]) -> Tuple[bool, str]:
-        """Read-only. Not clear on any doubt: ledger attempt blocking, job not REGISTERED/FAILED+settled, a RESERVED broker
-        reservation of the job's lease, a custody journal entry naming the job."""
+        """Read-only. Not clear on any doubt: ledger attempt blocking, job not REGISTERED/FAILED/NOT_SENT (or AMBIGUOUS
+        with no unregistered delivered result) + broker-settled, a RESERVED broker reservation of the job's lease, a
+        custody journal entry naming the job."""
         import sqlite3
         attempts, why = self._ledger_attempts()
         if why:
@@ -3387,10 +3423,14 @@ class Ctx:
                 job = con.execute("SELECT state, broker_settled, lease_key FROM jobs WHERE job_dir = ?", (jd,)).fetchone()
             finally:
                 con.close()
-            if job is None or job[0] not in ("REGISTERED", "FAILED", "NOT_SENT"):
+            if job is None or job[0] not in ("REGISTERED", "FAILED", "NOT_SENT", "AMBIGUOUS"):
                 return False, "JOB_NOT_SETTLED"
             if int(job[1]) != 1:
                 return False, "UNSETTLED"
+            if job[0] == "AMBIGUOUS":   # ship2 D61: settled-but-AMBIGUOUS is clear only when no delivered result is unregistered
+                code = _ambiguous_unregistered(jdb, jd)
+                if code:
+                    return False, code
             con = sqlite3.connect(f"file:{bdb.as_posix()}?mode=ro", uri=True)
             try:
                 held = con.execute("SELECT 1 FROM reservations WHERE lease_key = ? AND state = 'RESERVED' LIMIT 1",
@@ -3404,6 +3444,16 @@ class Ctx:
         if _journal_holds(self.D, jd, LR._pid_alive, producer=getattr(self, "ws_on", False), jobs_db=_custody_jobs_db(self)):
             return False, "CUSTODY_JOURNAL"
         return True, ""
+
+    def custody_open(self) -> Dict[str, str]:
+        """{job dir: why} of every job of this run whose custody is not clear. The one predicate behind both the pause
+        gate (``pause_if_safe``) and the final audit's CUSTODY_OPEN (ship2 D61)."""
+        out: Dict[str, str] = {}
+        for jd, info in self.st["jobs"].items():
+            ok, why = self.custody_clear(jd, info)
+            if not ok:
+                out[jd] = why
+        return out
 
     def _job_state(self, jd: str) -> str:
         """The jobs-DB state of job dir ``jd``, read-only ("" = unknown)."""
@@ -4005,7 +4055,7 @@ class Ctx:
         request = _read_json(path)
         if not isinstance(request, dict) or self.st["current"] or self.st["held"] or self._inflight():
             return False
-        if any(not self.custody_clear(jd, info)[0] for jd, info in self.st["jobs"].items()):
+        if self.custody_open():
             return False
         self.stop("STOP_PAUSED", f"pause requested: {request.get('why') or 'operator request'}")
         path.unlink(missing_ok=True)
@@ -4493,6 +4543,51 @@ def _stopped_edit(spec_path: Any, ids: Sequence[str], tag: str, edit: Callable[.
         return {"ok": True, "code": code, "run_id": cfg["run_id"], key: done}, 0
     finally:
         _drop_lock(lock_fd)
+
+
+_MEDIA_SUFFIXES = (".mp4", ".mov", ".webm", ".m4v", ".mkv", ".png", ".jpg", ".jpeg", ".webp")
+
+
+def _ambiguous_unregistered(jobs_db: Path, jd: str) -> str:
+    """ship2 D61: "" when job ``jd`` (AMBIGUOUS, broker-settled) holds no delivered result that was never registered, else
+    AMBIGUOUS_RESULT_UNREGISTERED (or CUSTODY_UNREADABLE:<why>, fail closed). Delivered = a child that is not REGISTERED
+    but has a clip_sha256, or a media file under ``verified_clips/``, or a ``*result.zip`` that holds media (a receipt-only
+    zip is the lane's empty answer, not a delivery). Read-only."""
+    import sqlite3
+    import zipfile
+    try:
+        con = sqlite3.connect(f"file:{Path(jobs_db).as_posix()}?mode=ro", uri=True)
+        try:
+            job = con.execute("SELECT job_key, job_dir_path FROM jobs WHERE job_dir = ?", (jd,)).fetchone()
+            if job is None:
+                return "CUSTODY_UNREADABLE:JobMissing"
+            kids = con.execute("SELECT state, clip_sha256 FROM children WHERE job_key = ?", (job[0],)).fetchall()
+        finally:
+            con.close()
+        if any(k[0] != "REGISTERED" and str(k[1] or "").strip() for k in kids):
+            return "AMBIGUOUS_RESULT_UNREGISTERED"
+        root = Path(str(job[1] or ""))
+        if not str(job[1] or "").strip() or not root.is_dir():
+            return "CUSTODY_UNREADABLE:JobDirMissing"
+        def _fail(err: OSError) -> None:
+            raise err   # an unreadable directory is not proof of "nothing delivered"
+
+        for dirpath, _dirs, files in os.walk(root, onerror=_fail):
+            in_clips = "verified_clips" in Path(dirpath).relative_to(root).parts
+            for name in files:
+                low, f = name.lower(), Path(dirpath) / name
+                if in_clips and low.endswith(_MEDIA_SUFFIXES) and f.stat().st_size > 0:
+                    return "AMBIGUOUS_RESULT_UNREGISTERED"
+                if low.endswith("result.zip"):
+                    try:
+                        with zipfile.ZipFile(f) as z:
+                            if any(n.lower().endswith(_MEDIA_SUFFIXES) for n in z.namelist()):
+                                return "AMBIGUOUS_RESULT_UNREGISTERED"
+                    except (zipfile.BadZipFile, OSError):
+                        return "AMBIGUOUS_RESULT_UNREGISTERED"   # a zip that cannot be read is not proof of "nothing"
+    except Exception as exc:   # noqa: BLE001 - fail closed
+        return f"CUSTODY_UNREADABLE:{type(exc).__name__}"
+    return ""
 
 
 def _journal_holds(D: Path, jd: str, alive: Callable[[int], bool], producer: bool = False,
@@ -5067,11 +5162,8 @@ def _run(cfg, base, raw, rid, D, run_round, muse_cmd, lane_cmd, sleep, clock, fr
     not_clear: List[str] = []
     why_open: Dict[str, str] = {}   # S7 (D14): the reason each job is not clear, so CUSTODY_OPEN names its cause
     if not st["stop"]:
-        for jd, info in st["jobs"].items():
-            ok, why = ctx.custody_clear(jd, info)
-            if not ok:
-                not_clear.append(jd)
-                why_open[jd] = why
+        why_open = ctx.custody_open()
+        not_clear = list(why_open)
     all_pass = all(v == "PASS" for k in items.values() for v in k.values())
     audit_ok = (fa.get("rc") == 0 and not fa.get("scoped") and not fa.get("regressed")) or not st["video"] \
         or not any(v == "PASS" for v in items["video"].values())

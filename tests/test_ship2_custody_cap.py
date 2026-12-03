@@ -1,0 +1,308 @@
+"""ship2 WP-A (D70 render ceiling, D61 settled-AMBIGUOUS custody): fakes and tmp dirs only, no Muse, no network, never
+the real ledger / jobs / broker DBs."""
+from __future__ import annotations
+
+import json
+import sqlite3
+import sys
+import zipfile
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from film_pipeline.agentic import lane_autopilot as AP  # noqa: E402
+from film_pipeline.agentic import lane_ledger  # noqa: E402
+# lane_intake binds read_ledger by name at import: import it before any test patches lane_ledger.read_ledger, or the
+# patched lambda leaks into later test files (test_lane_stability_ship1 S5 failed only after this file).
+from film_pipeline.agentic import lane_intake  # noqa: E402,F401
+from test_s1_autopilot import World  # noqa: E402
+import so5_scenario as S  # noqa: E402
+
+
+# ---------------------------------------------------------------- D70: the paid-render ceiling
+def _paid(shot, n, *, status="RESOLVED", why="RESULT_RECEIVED", batch="b"):
+    return [{"shot_id": shot, "take_index": t, "batch_id": f"{batch}{t}", "status": status, "reason": why}
+            for t in range(1, n + 1)]
+
+
+def _ledger(monkeypatch, attempts):
+    led = {"entries": [{"take_identity": {"shot_id": a["shot_id"], "shot_version": 1}, "attempts": [a]}
+                       for a in attempts]}
+    monkeypatch.setattr(lane_ledger, "read_ledger", lambda muse: led)
+
+
+def _flag_on(w, **more):
+    S.rules(w, {"lane_stability_v1": True, **more})
+
+
+def _sent(w, i):
+    return [s["wave"] for s in w.sent if i in s["wave"]["ids"]]
+
+
+def test_d70_a_still_stops_at_two_paid_renders_whatever_max_attempts_says(tmp_path, monkeypatch):
+    w = World(tmp_path, stills=("S1", "S2"), video=(), needs={}, max_attempts_per_shot=6)
+    _flag_on(w)
+    _ledger(monkeypatch, _paid("S1", 2) + _paid("S2", 1))
+    w.go()
+    st = w.state()["stills"]
+    assert st["S1"]["status"] == "CAPPED" and st["S1"]["reason"].startswith("RENDER_CAP_REACHED: 2 paid renders, cap 2")
+    assert not _sent(w, "S1") and _sent(w, "S2")
+
+
+def test_d70_raising_max_attempts_never_raises_the_paid_ceiling_only_max_render_rounds_does(tmp_path, monkeypatch):
+    w = World(tmp_path, stills=("S1", "S2"), video=(), needs={}, max_attempts_per_shot=99, max_render_rounds=3)
+    _flag_on(w)
+    _ledger(monkeypatch, _paid("S1", 2) + _paid("S2", 3))
+    w.go()
+    assert _sent(w, "S1")                                    # 3 rounds: a third paid render is allowed
+    assert w.state()["stills"]["S2"]["status"] == "CAPPED"   # 3 paid = 3 rounds, however many attempts are left
+
+
+def test_d70_max_render_rounds_is_validated():
+    base = {"film_root": "x", "muse_film": "x", "muse_tag": "t", "python": "p", "accounts": ["A"], "stills": ["S1"],
+            "video": [], "needs": {}, "max_sends": 5}
+    cfg, why = AP._parse_spec({**base})
+    assert not why and cfg["max_render_rounds"] == 2
+    assert AP._parse_spec({**base, "max_render_rounds": 0})[1]
+
+
+def test_d70_each_video_item_has_its_own_ceiling_from_its_takes(tmp_path, monkeypatch):
+    # takes policy: GREEN = 1 take per round (ceiling 2), UNKNOWN = 3 (ceiling 6): same paid count, different verdict
+    w = World(tmp_path, stills=(), video=("V1", "V3"), needs={}, wave_size=3)
+    S.rate(w, {"V1": ("GREEN", 1, ""), "V3": ("UNKNOWN", 3, "")})
+    S.rules(w, {"takes_policy_v1": True, "lane_stability_v1": True})
+    _ledger(monkeypatch, _paid("V1", 2) + _paid("V3", 2))
+    w.go()
+    st = w.state()["video"]
+    assert st["V1"]["status"] == "CAPPED" and st["V1"]["reason"].startswith("RENDER_CAP_REACHED: 2 paid renders, cap 2")
+    assert not _sent(w, "V1") and _sent(w, "V3")
+
+
+def test_d70_a_video_without_takes_policy_is_capped_at_rounds_times_its_slots(tmp_path, monkeypatch):
+    w = World(tmp_path, stills=(), video=("V1", "V2"), needs={}, max_attempts_per_shot=6, variants=True)
+    _flag_on(w)
+    _ledger(monkeypatch, _paid("V1", 3) + _paid("V2", 2))   # 2 parallel slots x 2 rounds = 4; a round needs 2 free
+    w.go()
+    st = w.state()["video"]
+    assert st["V1"]["status"] == "CAPPED" and not _sent(w, "V1")
+    assert _sent(w, "V2")
+
+
+def test_d70_a_requeue_and_a_new_run_id_cannot_send_past_the_ceiling(tmp_path, monkeypatch):
+    w = World(tmp_path, stills=("S1",), video=(), needs={}, max_attempts_per_shot=6, run_id="r1")
+    _flag_on(w)
+    _ledger(monkeypatch, _paid("S1", 2))
+    w.go()
+    assert w.state()["stills"]["S1"]["status"] == "CAPPED"
+    w.spec_path.write_text(json.dumps(w.spec), encoding="utf-8")
+    out, rc = AP.requeue(w.spec_path, ["S1"], "design fixed")
+    assert rc == 0, out
+    w.go()
+    assert not _sent(w, "S1") and w.state()["stills"]["S1"]["status"] == "CAPPED"
+    w.spec["run_id"] = "r2"
+    w.go(run_id="r2")
+    assert not _sent(w, "S1")
+
+
+def test_d70_unpaid_failures_and_outage_refunds_never_count_toward_the_ceiling(tmp_path, monkeypatch):
+    w = World(tmp_path, stills=("S1",), video=(), needs={}, max_attempts_per_shot=6)
+    _flag_on(w)
+    unpaid = (_paid("S1", 1) + _paid("S1", 3, status="RESOLVED", why="NOT_SENT", batch="n")
+              + _paid("S1", 3, status="FAILED_TERMINAL", why="RECEIPT_EXPLICIT_FAILURE", batch="f"))
+    _ledger(monkeypatch, unpaid)
+    assert AP._paid_renders([{**a, "_shot": a["shot_id"]} for a in unpaid], "S1") == 1
+    w.go()
+    assert _sent(w, "S1")   # 1 paid of 2: one more round is allowed
+
+
+def test_d70_an_unreadable_ledger_stops_and_sends_nothing(tmp_path, monkeypatch):
+    w = World(tmp_path, stills=("S1",), video=("V1",), needs={"V1": ["S1"]})
+    _flag_on(w)
+
+    def boom(muse):
+        raise lane_ledger.LedgerError("corrupt")
+    monkeypatch.setattr(lane_ledger, "read_ledger", boom)
+    out, _ = w.go()
+    assert out["code"] == "STOP_HELD" and not w.sent
+
+
+def test_d70_the_ceiling_is_rounds_times_the_items_own_takes(tmp_path):
+    ctx = SimpleNamespace(cfg={"max_render_rounds": 2, "variants": False, "retry_variants": False}, takes_on=False,
+                          spec_on=True, st={"video": {"V": {}}, "stills": {"S": {"aspect_redos": 3}}},
+                          video={"V": {"rejected": []}})
+    ctx._item_takes = lambda kind, i: AP.Ctx._item_takes(ctx, kind, i)
+    assert AP.Ctx._render_ceiling(ctx, "video", "V") == 4      # SPEC_TAKES makes every shot two takes a round
+    assert AP.Ctx._render_ceiling(ctx, "stills", "S") == 2 + 1  # one technical aspect redo is outside the cap, no more
+
+
+# ---------------------------------------------------------------- D61: settled AMBIGUOUS custody
+def _world(tmp: Path, *, state="AMBIGUOUS", settled=1, children=(("AMBIGUOUS", ""),), reserved=False,
+           attempts=(), zips=(), clips=()):
+    jobs, brk, jdir = tmp / "jobs.sqlite3", tmp / "broker.sqlite3", tmp / "jobdir"
+    jdir.mkdir()
+    con = sqlite3.connect(jobs)
+    con.execute("CREATE TABLE jobs (job_key TEXT, job_dir TEXT, job_dir_path TEXT, state TEXT, broker_settled INTEGER,"
+                " lease_key TEXT)")
+    con.execute("CREATE TABLE children (job_key TEXT, slot_id TEXT, state TEXT, clip_sha256 TEXT)")
+    con.execute("INSERT INTO jobs VALUES ('K', 'jd1', ?, ?, ?, 'L1')", (str(jdir), state, settled))
+    for n, (cs, sha) in enumerate(children):
+        con.execute("INSERT INTO children VALUES ('K', ?, ?, ?)", (f"S{n}", cs, sha))
+    con.commit()
+    con.close()
+    con = sqlite3.connect(brk)
+    con.execute("CREATE TABLE reservations (lease_key TEXT, state TEXT)")
+    if reserved:
+        con.execute("INSERT INTO reservations VALUES ('L1', 'RESERVED')")
+    con.commit()
+    con.close()
+    for name, members in zips:
+        with zipfile.ZipFile(jdir / name, "w") as z:
+            for m in members:
+                z.writestr(m, b"x")
+    for rel in clips:
+        f = jdir / rel
+        f.parent.mkdir(parents=True, exist_ok=True)
+        f.write_bytes(b"data")
+    (tmp / "D").mkdir()
+    return SimpleNamespace(_ledger_attempts=lambda: (list(attempts), ""),
+                           cfg={"jobs_db": str(jobs), "broker_db": str(brk)}, D=tmp / "D", ws_on=False)
+
+
+def _clear(ctx):
+    return AP.Ctx._custody_default(ctx, "jd1", {"wave": "w", "slots": ["S0"]})
+
+
+def test_d61_a_settled_ambiguous_job_with_every_ledger_attempt_resolved_is_clear(tmp_path):
+    ctx = _world(tmp_path, attempts=[{"batch_id": "jd1", "_shot": "S0", "status": "RESOLVED", "reason": "NOT_SENT"}],
+                 zips=[("jd1_result.zip", ["receipt.json"])], clips=["verified_clips/S0_receipt.json"])
+    assert _clear(ctx) == (True, "")
+
+
+@pytest.mark.parametrize("kw", [
+    {"children": (("AMBIGUOUS", "abc123"),)},                       # a child with a clip hash that is not REGISTERED
+    {"clips": ["BATCHES/verified_clips/S0.mp4"]},                    # a verified clip on disk
+    {"zips": [("jd1_result.zip", ["S0.mp4"])]},                      # a result zip that holds the clip
+    {"zips": [("jd1_kf_result.zip", ["KF_S0.png"])]},                # a stills result zip
+])
+def test_d61_an_unregistered_delivered_result_is_not_clear(tmp_path, kw):
+    assert _clear(_world(tmp_path, **kw)) == (False, "AMBIGUOUS_RESULT_UNREGISTERED")
+
+
+def test_d61_a_corrupt_result_zip_is_not_clear(tmp_path):
+    ctx = _world(tmp_path)
+    (tmp_path / "jobdir" / "x_result.zip").write_bytes(b"not a zip")
+    assert _clear(ctx) == (False, "AMBIGUOUS_RESULT_UNREGISTERED")
+
+
+def test_d61_registered_child_with_a_clip_hash_does_not_block_a_registered_job(tmp_path):
+    ctx = _world(tmp_path, state="REGISTERED", children=(("REGISTERED", "abc"),), clips=["verified_clips/S0.mp4"])
+    assert _clear(ctx) == (True, "")   # only AMBIGUOUS jobs get the delivered-result check
+
+
+@pytest.mark.parametrize("kw,expect", [
+    ({"attempts": [{"batch_id": "jd1", "_shot": "S0", "status": "PENDING_SEND"}]}, "LEDGER_BLOCKING"),   # 5a9ea04152ca type
+    ({"reserved": True}, "RESERVATION_OPEN"),                                                              # 64fc7573c672 type
+    ({"settled": 0}, "UNSETTLED"),
+    ({"state": "QUEUED"}, "JOB_NOT_SETTLED"),
+])
+def test_d61_the_other_holds_stay(tmp_path, kw, expect):
+    assert _clear(_world(tmp_path, **kw)) == (False, expect)
+
+
+def test_d61_a_custody_journal_hold_stays(tmp_path, monkeypatch):
+    monkeypatch.setattr(AP, "_journal_holds", lambda *a, **k: True)
+    assert _clear(_world(tmp_path)) == (False, "CUSTODY_JOURNAL")
+
+
+def test_d61_pause_and_final_audit_share_one_predicate(tmp_path):
+    seen = []
+
+    def clear(jd, info):
+        seen.append(jd)
+        return (jd != "j2", "AMBIGUOUS_RESULT_UNREGISTERED")
+    ctx = SimpleNamespace(st={"jobs": {"j1": {}, "j2": {}}, "current": None, "held": [], "stop": ""}, D=tmp_path,
+                          custody_clear=clear, _inflight=lambda: False, stop=lambda *a, **k: seen.append("STOP"))
+    ctx.custody_open = lambda: AP.Ctx.custody_open(ctx)
+    (tmp_path / "autopilot_pause.json").write_text(json.dumps({"time": 1, "why": "t"}), encoding="utf-8")
+    assert AP.Ctx.pause_if_safe(ctx) is False and "STOP" not in seen   # j2 holds the pause
+    assert ctx.custody_open() == {"j2": "AMBIGUOUS_RESULT_UNREGISTERED"}
+    clear2 = lambda jd, info: (True, "")   # noqa: E731
+    ctx.custody_clear = clear2
+    assert AP.Ctx.pause_if_safe(ctx) is True and "STOP" in seen
+
+
+def test_d61_the_final_audit_reports_the_new_code_as_custody_open(tmp_path):
+    w = World(tmp_path, stills=("S1",), video=(), needs={})
+    w.custody = lambda jd, info: (False, "AMBIGUOUS_RESULT_UNREGISTERED")
+    out, rc = w.go()
+    assert out["code"] == "CUSTODY_OPEN" and rc == 1
+    assert set(out["custody_why"].values()) == {"AMBIGUOUS_RESULT_UNREGISTERED"}
+
+
+# ---------------------------------------------------------------- Codex round 1 fixes
+def test_d70_build_stops_on_an_unreadable_ledger_even_for_a_stills_only_wave(tmp_path):
+    w = World(tmp_path, stills=("S1",), video=(), needs={})
+    _flag_on(w)
+    ctx = AP.Ctx.__new__(AP.Ctx)
+    # drive build() through a real run: the first (pick) read works, the second (build) read fails
+    calls = {"n": 0}
+    real = AP.Ctx._ledger_attempts
+
+    def flaky(self):
+        calls["n"] += 1
+        return ([], "corrupt") if calls["n"] >= 2 else real(self)
+    AP.Ctx._ledger_attempts = flaky
+    try:
+        out, _ = w.go()
+    finally:
+        AP.Ctx._ledger_attempts = real
+    assert out["code"] == "STOP_HELD" and not w.sent
+
+
+def test_d70_build_applies_the_ceiling_again_to_what_pick_let_through(tmp_path, monkeypatch):
+    w = World(tmp_path, stills=("S1",), video=(), needs={})
+    _flag_on(w)
+    _ledger(monkeypatch, _paid("S1", 2))
+    orig = AP.Ctx._render_cap
+    seen = {"n": 0}
+
+    def pick_blind(self, s, v):   # the first call (pick) lets everything through, as for an item added after the pick
+        seen["n"] += 1
+        return (s, v) if seen["n"] == 1 else orig(self, s, v)
+    monkeypatch.setattr(AP.Ctx, "_render_cap", pick_blind)
+    w.go()
+    assert not _sent(w, "S1") and w.state()["stills"]["S1"]["status"] == "CAPPED"
+
+
+def test_d70_a_takes_policy_shot_with_room_left_is_trimmed_not_capped(tmp_path, monkeypatch):
+    w = World(tmp_path, stills=(), video=("V3",), needs={}, wave_size=3)
+    S.rate(w, {"V3": ("UNKNOWN", 3, "")})
+    S.rules(w, {"takes_policy_v1": True, "lane_stability_v1": True})
+    S.logical_verdicts(w)
+    _ledger(monkeypatch, _paid("V3", 4))   # ceiling 6: two renders left
+    w.go()
+    assert sum(len(x["takes"]) and sum(1 for _ in [0]) for x in S.video_sends(w) if "V3" in x["ids"]) == 2
+
+
+def test_d70_spec_spare_does_not_raise_the_ceiling_of_an_amber_shot():
+    ctx = SimpleNamespace(cfg={"max_render_rounds": 2, "variants": False, "retry_variants": True}, takes_on=True,
+                          spec_on=True, st={"video": {"V": {"rejected": []}}, "stills": {}}, video={"V": {"rejected": []}},
+                          rating=lambda i: ("AMBER", 1, ""), _beat_file=lambda f: {})
+    ctx._item_takes = lambda kind, i: AP.Ctx._item_takes(ctx, kind, i)
+    assert AP.Ctx._render_ceiling(ctx, "video", "V") == 2   # one take a round: no spare for AMBER
+
+
+def test_d61_an_unreadable_job_dir_or_nested_verified_clip_is_not_clear(tmp_path, monkeypatch):
+    assert _clear(_world(tmp_path, clips=["verified_clips/sub/S0.mp4"])) == (False, "AMBIGUOUS_RESULT_UNREGISTERED")
+    t2 = tmp_path / "b"
+    t2.mkdir()
+    ctx = _world(t2)
+
+    def deny(*a, **k):
+        raise PermissionError("denied")
+    monkeypatch.setattr(AP.os, "scandir", deny)
+    ok, why = _clear(ctx)
+    assert not ok and why.startswith("CUSTODY_UNREADABLE")
