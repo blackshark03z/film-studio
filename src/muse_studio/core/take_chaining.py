@@ -879,6 +879,28 @@ def _in_flight(project: Path) -> set:
     return out
 
 
+def _finished_without_clip(job_dir: Path) -> set:
+    """Slot ids of a FINISHED job (``lane_result.json`` with a children list) that hold no take: the child is not
+    RESULT and no ``<slot_id>.mp4`` exists anywhere under the job dir (ship1 D58: a batch Muse never received, e.g.
+    ``missing_input`` or SUBMITTED_NO_RESULT, froze its shots' design forever). An unreadable result or one without a
+    children list frees nothing. A late result that arrives after a re-design is refused by the intake (D29b)."""
+    try:
+        children = _read_json(job_dir / "lane_result.json").get("children")
+    except (OSError, ValueError, AttributeError):
+        return set()
+    if not isinstance(children, list):
+        return set()
+    clips = {p.stem for p in job_dir.rglob("*.mp4")}
+    out: set = set()
+    for child in children:
+        if not isinstance(child, dict) or not child.get("slot_id"):
+            continue
+        sid = str(child["slot_id"])
+        if child.get("custody") != "RESULT" and sid not in clips:
+            out.add(sid)
+    return out
+
+
 def _sent_designs(project: Path, shots: List[Dict[str, Any]]) -> set:
     """Shots with a job slot (any state, finished or not) whose ``input_digest`` equals the shot's current render
     fingerprint, or a QC-audited take (``per_shot_qc`` fingerprint / candidates) of that fingerprint: a take of this exact design exists or is coming, and QC may accept it at any time (the QC writer takes
@@ -889,8 +911,11 @@ def _sent_designs(project: Path, shots: List[Dict[str, Any]]) -> set:
             slots = _read_json(request).get("slots")
         except (OSError, ValueError, AttributeError):
             continue
+        dead = _finished_without_clip(request.parent)
         for slot in slots if isinstance(slots, list) else []:
             if isinstance(slot, dict) and slot.get("shot_id") and slot.get("input_digest"):
+                if str(slot.get("slot_id") or slot["shot_id"]) in dead:
+                    continue
                 digests.setdefault(str(slot["shot_id"]), set()).add(str(slot["input_digest"]))
     # takes QC has already seen (legacy takes without a job dir included): their own recorded fingerprints
     for sid, entry in _qc_entries(project).items():

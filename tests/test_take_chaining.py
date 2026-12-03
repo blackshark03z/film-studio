@@ -776,6 +776,39 @@ def test_refresh_never_changes_a_shot_whose_current_design_has_a_take(tmp_path):
     assert (tmp_path / "shots_manifest.json").read_bytes() == text
 
 
+def _finished_job(tmp_path, sid, job, custody, clip=False):
+    _sent_job(tmp_path, sid, job=job, result=False)
+    jd = tmp_path / "jobs" / job
+    (jd / "lane_result.json").write_text(json.dumps({"children": [
+        {"slot_id": sid, "custody": custody, "reason": "SUBMITTED_NO_RESULT"}]}), encoding="utf-8")
+    if clip:
+        (jd / "BATCHES_V2" / job / "verified_clips").mkdir(parents=True)
+        (jd / "BATCHES_V2" / job / "verified_clips" / f"{sid}.mp4").write_bytes(b"x")
+
+
+def test_a_finished_job_that_never_held_a_take_does_not_freeze_the_design(tmp_path):
+    # ship1 D58: S009 / S026 stayed CHAIN_REF_NOT_APPLIED because never-delivered batches counted as "take sent".
+    write_film(tmp_path, two_shots())
+    accept(tmp_path, "S1")
+    _finished_job(tmp_path, "S2", "J1", "AMBIGUOUS")
+    _finished_job(tmp_path, "S2", "J2", "FAILED_TERMINAL")
+    assert tc._sent_designs(tmp_path, read_manifest(tmp_path)["shots"]) == set()
+    summary = tc.refresh(tmp_path, extractor=Extractor())
+    assert summary["applied"] == ["S2"] and summary["skipped_take_sent"] == []
+
+
+def test_a_finished_job_with_a_clip_or_a_result_still_freezes_the_design(tmp_path):
+    write_film(tmp_path, two_shots())
+    accept(tmp_path, "S1")
+    _finished_job(tmp_path, "S2", "J1", "AMBIGUOUS", clip=True)  # f142 shape: held, clip on disk
+    assert tc._sent_designs(tmp_path, read_manifest(tmp_path)["shots"]) == {"S2"}
+    _finished_job(tmp_path, "S2", "J2", "RESULT")
+    (tmp_path / "jobs" / "J1" / "BATCHES_V2" / "J1" / "verified_clips" / "S2.mp4").unlink()
+    assert tc._sent_designs(tmp_path, read_manifest(tmp_path)["shots"]) == {"S2"}
+    (tmp_path / "jobs" / "J2" / "lane_result.json").write_text("not json", encoding="utf-8")
+    assert tc._sent_designs(tmp_path, read_manifest(tmp_path)["shots"]) == {"S2"}  # unreadable = still sent
+
+
 def test_annotate_freezes_a_shot_whose_current_design_has_a_take(tmp_path):
     raw = [shot(1), shot(2)]
     write_film(tmp_path, raw, annotate=False)  # flag OFF era
