@@ -27,7 +27,7 @@ from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Mapping, Optional, Tuple
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Set, Tuple
 
 try:
     from . import dialogue_budget
@@ -671,12 +671,42 @@ def _project_flags(project_dir: Path) -> Dict[str, bool]:
         old = json.loads((Path(project_dir) / "story_bible.json").read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return {"persona": False, "addressee": False, "set_facts_guard": False, "a1": False, "craft_s2": False,
-                "g1": False}
+                "g1": False, "quoted_speech": False}
     rules = old.get("world_rules") if isinstance(old, dict) else None
     return {"persona": persona_mod.enabled(old), "addressee": addr_mod.enabled(old),
             "set_facts_guard": set_facts_guard.enabled(old), "a1": a1_fields.enabled(old),
             "craft_s2": isinstance(rules, dict) and rules.get("craft_s2_v1") is True,
-            "g1": _g1.enabled(old)}
+            "g1": _g1.enabled(old),
+            "quoted_speech": isinstance(rules, dict) and rules.get(QUOTED_SPEECH_FLAG) is True}
+
+
+# -- world_rules.quoted_speech_dialogue_v1 (ship2 S2-D2): a quoted spoken line of the source never ends up only in
+# narration (native_drama never voices narration, so the line would vanish from the film). OFF = nothing changes. --
+QUOTED_SPEECH_FLAG = "quoted_speech_dialogue_v1"
+_QUOTED_SPEECH_RULES = (
+    "\n- QUOTED SPEECH IS DIALOGUE: every segment marked [QUOTED SPEECH] below holds a character's spoken words (in"
+    " quotes, or the continuation of an open quote). Put it in `dialogue` of a beat whose `speaker` is the character"
+    " who says it, never in `narration`. A narrated lead-in in the same segment (\"she said\", \"Then, quietly,\") is"
+    " fine: the compiler keeps only the quoted words. Split the beat if needed. A quoted line in narration is"
+    " rejected, unless no on-screen character can say it (e.g. reported words of someone who is not in the bible):"
+    " then add `\"quoted_speech_waiver\": {\"<segment id>\": \"<why>\"}` to that beat.\n")
+
+
+def quoted_speech_ids(segments: Sequence[Dict[str, Any]]) -> Set[str]:
+    """Ids of text segments that carry quoted speech: a double quote mark (straight or curly) in the text, or a
+    segment that starts while a quote opened in an earlier segment is still open (a line split over cues)."""
+    out: Set[str] = set()
+    open_q = False
+    for seg in segments:
+        if seg.get("kind") == "sound":
+            continue
+        text = str(seg.get("text") or "")
+        marks = [c for c in text if c in '"“”']
+        if marks or open_q:
+            out.add(str(seg.get("id")))
+        for c in marks:
+            open_q = True if c == "“" else False if c == "”" else not open_q
+    return out
 
 
 _SEED_CONTENT_KEYS = ("characters", "locations", "props_ledger", "must_show", "chapters", "treatment")
@@ -733,7 +763,8 @@ def _write_bible_task(pdir: Path, segments: List[Dict[str, Any]], chapters: List
 
 def _write_chunk_task(pdir: Path, chunk: Dict[str, Any], seg_by_id: Dict[str, Dict[str, Any]],
                       ordered_ids: List[str], bible_answer: Path, answer_path: Path, schema_path: Path,
-                      addressee: bool = False, a1: bool = False, craft_s2: bool = False) -> Path:
+                      addressee: bool = False, a1: bool = False, craft_s2: bool = False,
+                      quoted: Optional[Set[str]] = None) -> Path:
     first = ordered_ids.index(chunk["segment_ids"][0])
     last = ordered_ids.index(chunk["segment_ids"][-1])
     before = [seg_by_id[i] for i in ordered_ids[max(0, first - 5):first]]
@@ -747,6 +778,8 @@ def _write_chunk_task(pdir: Path, chunk: Dict[str, Any], seg_by_id: Dict[str, Di
         rules += _CRAFT_S2_RULES
     if a1:
         rules += a1_fields.CHUNK_RULES
+    if quoted is not None:
+        rules += _QUOTED_SPEECH_RULES
     shape = ', "scenes": [...]' if a1 else ""
     lines = [
         f"# Pre-production task: beats for {chunk['chunk_id']} ({chunk['chapter_id']} \"{chunk['chapter_title']}\")",
@@ -767,7 +800,8 @@ def _write_chunk_task(pdir: Path, chunk: Dict[str, Any], seg_by_id: Dict[str, Di
         "```",
         "SEGMENTS (use every id exactly once)",
         "```",
-        *[_seg_line(seg_by_id[i]) for i in chunk["segment_ids"]],
+        *[_seg_line(seg_by_id[i]) + (" [QUOTED SPEECH]" if quoted is not None and i in quoted else "")
+          for i in chunk["segment_ids"]],
         "```",
         "CONTEXT AFTER (read-only)",
         "```",
@@ -806,7 +840,8 @@ def _materialize(project_dir: Path, pdir: Path, segments: List[Dict[str, Any]], 
         ans = answers / f"{ch['chunk_id']}.json"
         ch["task"] = str(_write_chunk_task(pdir, ch, seg_by_id, ordered, bible_answer, ans,
                                            schemas / "chunk.schema.json", addressee=flags["addressee"],
-                                           a1=flags["a1"], craft_s2=flags["craft_s2"]))
+                                           a1=flags["a1"], craft_s2=flags["craft_s2"],
+                                           quoted=quoted_speech_ids(segments) if flags["quoted_speech"] else None))
         ch["answer"] = str(ans)
     return chunks, bible_task
 
@@ -1344,7 +1379,7 @@ def validate_bible(ans: Any, chapters: List[Dict[str, Any]]) -> Tuple[List[str],
 
 
 def validate_chunk(ans: Any, chunk: Dict[str, Any], seg_by_id: Dict[str, Dict[str, Any]],
-                   bible: Dict[str, Any]) -> Tuple[List[str], List[str]]:
+                   bible: Dict[str, Any], quoted: Optional[Set[str]] = None) -> Tuple[List[str], List[str]]:
     """Structural + semantic checks of one chunk answer. Any error rejects the chunk (re-run it only)."""
     errors: List[str] = []
     warnings: List[str] = []
@@ -1411,6 +1446,14 @@ def validate_chunk(ans: Any, chunk: Dict[str, Any], seg_by_id: Dict[str, Dict[st
                     errors.append(f"{tag}: {sid} is text, not a sound segment")
                 if field != "sound" and kind == "sound":
                     errors.append(f"{tag}: {sid} is a sound segment; put it in `sound`")
+        if quoted:   # quoted_speech_dialogue_v1 (ship2 S2-D2)
+            waiver = b.get("quoted_speech_waiver") if isinstance(b.get("quoted_speech_waiver"), dict) else {}
+            for sid in lists["narration"]:
+                if sid in quoted and _nonempty_str(waiver.get(sid)):
+                    warnings.append(f"{tag}: QUOTED_SPEECH_WAIVED {sid}: {str(waiver[sid])[:120]}")
+                elif sid in quoted:
+                    errors.append(f"{tag}: QUOTED_SPEECH_IN_NARRATION {sid}: a quoted spoken line goes in `dialogue` "
+                                  "with its speaker (a narrated lead-in in the same segment is fine)")
         ids = sorted((x for x in lists["dialogue"] + lists["narration"] + lists["sound"] if x in order),
                      key=order.get)
         used.extend(ids)
@@ -1502,6 +1545,7 @@ def validate_answers(project_dir: Path) -> Dict[str, Any]:
             result["ok"].append("bible")
         result["warnings"].extend(w)
     bible_ok = "bible" in result["ok"]
+    quoted = quoted_speech_ids(segments) if _project_flags(project_dir)["quoted_speech"] else None
     for ch in man["chunks"]:
         ans, err = _load_answer(resolve_preprod_path(project_dir, ch["answer"]))
         if err == "missing":
@@ -1512,7 +1556,7 @@ def validate_answers(project_dir: Path) -> Dict[str, Any]:
             continue
         if not bible_ok:
             continue
-        e, w = validate_chunk(ans, ch, seg_by_id, bible)
+        e, w = validate_chunk(ans, ch, seg_by_id, bible, quoted=quoted)
         if e:
             result["rejected"][ch["chunk_id"]] = e
         else:
