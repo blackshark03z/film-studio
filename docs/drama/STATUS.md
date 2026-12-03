@@ -27,8 +27,8 @@ Full previous STATUS (flag notes, merged WPs, old account list): archive entry 2
    lacks both), `lane_stability_v1` ON, `preprod_patch_per_beat_v1` ON per project, `lane bootstrap`, no hand edits.
    D60 root fix DONE 289bbff8 (official close releases a `tree_unconfirmed` custody entry; Codex astra r1 3 Medium
    fixed). Before ship run 2 still: D61 AMBIGUOUS jobs with broker_settled=1 end every run CUSTODY_OPEN and block
-   `--pause` (ship1e had 13); D63 spoken attribution ("she said") inside a dialogue field passes WER and rejects the
-   correct take (S009; `spoken_stage_direction` missed it). Rebuild the runtime from main after both.
+   `--pause` (ship1e had 13). D63 DONE (flag `dialogue_speech_only_v1`, turn ON for ship run 2): a prose dialogue
+   field compiles to its quoted words only. Rebuild the runtime from main after D61.
 5. After ship: the parked list below.
 
 ## Waiting on the Owner
@@ -65,7 +65,7 @@ Creative/business calls are the agent's since 2026-12-02 (OWNER_POLICY item 6). 
   could not fire (13 old AMBIGUOUS jobs); waited for the run to stop by itself.
 
 ## Flags (all OFF on main by default)
-- Ship run 2 turns ON per project: `lane_stability_v1`, `preprod_patch_per_beat_v1`. `AFP_PACING_REPROBE_V1` is
+- Ship run 2 turns ON per project: `lane_stability_v1`, `preprod_patch_per_beat_v1`, `dialogue_speech_only_v1`. `AFP_PACING_REPROBE_V1` is
   default ON. Must stay OFF: `STALE_LIVE_CLOSE_ENABLED`, `shot_design_merge_v1`, `wave_min_fill=1`.
 - First real use in ship1e: SO1 `inrun_handoff_v1`, `still_face_precheck_v1`.
 
