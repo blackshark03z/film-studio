@@ -541,31 +541,14 @@ def sheet(win: Mapping[str, Any], stills: Mapping[str, Path], out: Path) -> Path
 
 
 def codex_judge(prompt: str, image: Optional[Path] = None, timeout: int = TIMEOUT_S) -> Optional[str]:
-    """One read-only Codex exec with the sheet: its last message, or None unless the CLI exits 0 (a quota / auth /
-    model error that still leaves a last message is no answer). Never raises."""
-    import subprocess
-    import tempfile
-    from .take_chaining import _codex_exe
-    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-    try:
-        if image is not None:   # Codex runs in a temp cwd: a relative sheet path would reach it as no image at all
-            image = Path(os.path.abspath(image))
-            if not image.is_file():
-                return None
-        exe = _codex_exe()
-        if not exe:
+    """One read-only Codex exec with the sheet (absolute path; a missing sheet is no call): its last message, or None
+    unless the CLI exits 0 (a quota / auth / model error that still leaves a last message is no answer)."""
+    from .take_chaining import codex_text
+    if image is not None:
+        image = Path(os.path.abspath(image))
+        if not image.is_file():
             return None
-        with tempfile.TemporaryDirectory(prefix="still_continuity_") as tmp_name:
-            out = Path(tmp_name) / "out.txt"
-            cmd = [exe, "exec", "--skip-git-repo-check", "-s", "read-only", "--color", "never"]
-            cmd += ["-i", str(image)] if image is not None else []
-            done = subprocess.run(cmd + ["-o", str(out), "-"], input=prompt, capture_output=True, text=True,
-                                  encoding="utf-8", timeout=timeout, cwd=tmp_name, creationflags=flags)
-            if done.returncode != 0 or not out.is_file():
-                return None
-            return out.read_text(encoding="utf-8")
-    except Exception:   # noqa: BLE001
-        return None
+    return codex_text(prompt, image=image, timeout=timeout, require_rc0=True)
 
 
 def _read(path: Path) -> Dict[str, Any]:

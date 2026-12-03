@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
 import time
 from datetime import datetime, timezone
@@ -404,18 +405,27 @@ def judge(kind: str, item: str, sheet: Path, facts: Mapping[str, Any], bound: Ma
     """One Codex call on one item. Always returns a proposal; ``verdict`` is None when the call failed, timed out or its
     output was not the strict JSON (the item then stays FLAGGED / INCONCLUSIVE). Never raises on a runner failure."""
     if runner is None:
-        from .take_chaining import codex_text as runner   # read-only sandbox, Codex only
+        from .take_chaining import codex_text   # read-only sandbox, Codex only; a non-zero exit is no verdict
+
+        def runner(p: str, image: Optional[Path] = None, timeout: int = TIMEOUT_S) -> Optional[str]:
+            return codex_text(p, image=image, timeout=timeout, require_rc0=True)
     prompt = build_prompt(kind, item, facts)
+    img = Path(os.path.abspath(sheet))   # never a relative path: Codex runs in a temp cwd and would see no image
     # the sheet is hashed BEFORE the call and again after it: a sheet rewritten while Codex reads it is no verdict
-    sheet_sha = sha256_file(Path(sheet)) if Path(sheet).is_file() else ""
+    sheet_sha = sha256_file(img) if img.is_file() else ""
+    refused = "" if sheet_sha else "SHEET_MISSING"
+    if sheet_sha and _open(img) is None:
+        refused = "SHEET_UNREADABLE"   # a sheet that does not decode is never sent (a blind judge still answers)
     t0 = time.monotonic()
-    try:
-        raw = runner(prompt, image=Path(sheet), timeout=timeout)
-    except Exception:   # noqa: BLE001 - a runner error is "no verdict"
-        raw = None
+    raw: Optional[str] = None
+    if not refused:
+        try:
+            raw = runner(prompt, image=img, timeout=timeout)
+        except Exception:   # noqa: BLE001 - a runner error is "no verdict"
+            raw = None
     latency = round(time.monotonic() - t0, 1)
-    got = parse(raw, kind)
-    changed = (sha256_file(Path(sheet)) if Path(sheet).is_file() else "") != sheet_sha or not sheet_sha
+    got = parse(raw, kind) if not refused else None
+    changed = not refused and (sha256_file(img) if img.is_file() else "") != sheet_sha
     if changed:
         got = None
     return {
@@ -425,7 +435,8 @@ def judge(kind: str, item: str, sheet: Path, facts: Mapping[str, Any], bound: Ma
         "checks": got["checks"] if got else {},
         "evidence": got["evidence"] if got else "",
         **({"forced_reject": True} if got and got.get("forced_reject") else {}),
-        "reason": "" if got else ("SHEET_CHANGED" if changed else "CODEX_NO_OUTPUT" if not raw else "UNPARSEABLE"),
+        "reason": "" if got else (refused or ("SHEET_CHANGED" if changed else "CODEX_NO_OUTPUT" if not raw
+                                              else "UNPARSEABLE")),
         "latency_s": latency,
         "bound": {**dict(bound), "sheet_sha256": sheet_sha},
         "judge": {"model": codex_model(), "prompt_version": PROMPT_VERSION, "prompt_sha256": prompt_sha(prompt)},

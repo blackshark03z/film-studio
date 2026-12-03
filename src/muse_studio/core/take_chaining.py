@@ -1213,8 +1213,11 @@ def _codex_exe() -> Optional[str]:
     return exe if exe and Path(exe).is_file() else None
 
 
-def codex_text(prompt: str, image: Optional[Path] = None, timeout: int = 600) -> Optional[str]:
-    """One read-only Codex exec (optional image input): its last message, or None on any failure. Never raises."""
+def codex_text(prompt: str, image: Optional[Path] = None, timeout: int = 600, *,
+               require_rc0: bool = False) -> Optional[str]:
+    """One read-only Codex exec (optional image input): its last message, or None on any failure. Never raises. The
+    image goes by absolute path (Codex runs in a temp cwd: a relative path would reach it as no image at all).
+    ``require_rc0``: a non-zero exit (quota, auth, model error) is None even when a last message was written."""
     flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
     try:
         exe = _codex_exe()
@@ -1223,9 +1226,11 @@ def codex_text(prompt: str, image: Optional[Path] = None, timeout: int = 600) ->
         with tempfile.TemporaryDirectory(prefix="codex_text_") as tmp_name:
             out = Path(tmp_name) / "out.txt"
             cmd = [exe, "exec", "--skip-git-repo-check", "-s", "read-only", "--color", "never"]
-            cmd += ["-i", str(image)] if image is not None else []
-            subprocess.run(cmd + ["-o", str(out), "-"], input=prompt, capture_output=True, text=True,
-                           encoding="utf-8", timeout=timeout, cwd=tmp_name, creationflags=flags)
+            cmd += ["-i", os.path.abspath(str(image))] if image is not None else []
+            done = subprocess.run(cmd + ["-o", str(out), "-"], input=prompt, capture_output=True, text=True,
+                                  encoding="utf-8", timeout=timeout, cwd=tmp_name, creationflags=flags)
+            if require_rc0 and done.returncode != 0:
+                return None
             return out.read_text(encoding="utf-8") if out.is_file() else None
     except Exception:
         return None

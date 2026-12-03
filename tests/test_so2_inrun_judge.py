@@ -47,7 +47,9 @@ def answer(kind: str, verdict: str = "PASS", value: str = "ok", evidence: str = 
 def _dummy_sheet(out: Path) -> Path:
     out = Path(out)
     out.parent.mkdir(parents=True, exist_ok=True)
-    out.write_bytes(b"sheet:" + out.name.encode())
+    from PIL import Image   # a real image: the judge never sends a sheet that does not decode
+    h = hashlib.sha256(out.name.encode()).digest()
+    Image.new("RGB", (32, 18), (h[0], h[1], h[2])).save(out, format="PNG")
     return out
 
 
@@ -69,8 +71,7 @@ def sheets(monkeypatch):
 
 # ---- 1. the judge call: a Codex error, timeout or garbage is never a PASS ----------------------------------------------
 def _call(tmp_path, runner) -> Dict[str, Any]:
-    sheet = tmp_path / "s.jpg"
-    sheet.write_bytes(b"x")
+    sheet = _dummy_sheet(tmp_path / "s.jpg")
     return J.judge("still", "S1", sheet, {"card": "c"}, {"kind": "still", "item": "S1", "take_sha256": "a" * 64},
                    runner=runner)
 
@@ -208,7 +209,7 @@ class JWorld(HWorld):
                 return k
         return "still"
 
-    def _codex(self, prompt, image=None, timeout=0):
+    def _codex(self, prompt, image=None, timeout=0, **_kw):
         self.codex_calls.append(prompt)
         return self.codex(prompt, image=image, timeout=timeout)
 
@@ -595,9 +596,10 @@ def test_r2_2_a_sheet_rewritten_during_the_codex_call_is_no_verdict(tmp_path):
     def run(prompt, image=None, timeout=0):
         Path(image).write_bytes(b"another sheet")
         return answer("still")
+    before = _sha(_dummy_sheet(tmp_path / "s.jpg"))
     p = _call(tmp_path, run)
     assert (p["status"], p["verdict"], p["reason"]) == ("NO_VERDICT", None, "SHEET_CHANGED")
-    assert p["bound"]["sheet_sha256"] == hashlib.sha256(b"x").hexdigest()   # the bytes before the call
+    assert p["bound"]["sheet_sha256"] == before   # the bytes before the call
     assert J.bound_ok(p, kind="still", item="S1", take_sha256="a" * 64)[0] is False
     ok = _call(tmp_path, lambda *a, **k: answer("still"))
     assert ok["status"] == "OK" and ok["bound"]["sheet_sha256"] == _sha(tmp_path / "s.jpg")
@@ -788,7 +790,7 @@ def test_judge_is_codex_only_and_read_only():
         # an import, a call or a quoted command/path of Gemini / agy (the docstring may name them as forbidden)
         assert not re.search(r"(import|from)\s+\S*(gemini|agy)|(gemini|agy|antigravity)\w*\(|['\"/](gemini|agy)",
                              text, re.I)
-    assert "from .take_chaining import codex_text as runner" in src
+    assert "from .take_chaining import codex_text" in src and "require_rc0=True" in src
     assert '"-s", "read-only"' in inspect.getsource(tc.codex_text)
     assert AP.JUDGE_SIGNED == "agent:tech-lead (delegated by owner-khoikk03, OWNER_POLICY.md)"
     assert not re.search(r"\.approve\(|\.requeue\(", ap)
@@ -1112,3 +1114,39 @@ def test_s2_shot_card_carries_the_opening_state_only_when_the_shot_has_one():
     assert "opening" not in J.shot_card(base).lower()
     card = J.shot_card({**base, "opening_state": "A stands at the left of frame, hat in hand"})
     assert "opening: A stands at the left of frame, hat in hand" in card
+
+
+# ---- ship2 WP-C follow-up: a blind judge is no verdict -----------------------------------------------------------------
+def test_the_sheet_goes_to_the_runner_by_absolute_path(tmp_path, monkeypatch):
+    seen = []
+    _dummy_sheet(tmp_path / "rel" / "s.jpg")
+    monkeypatch.chdir(tmp_path)
+    p = J.judge("still", "S1", Path("rel/s.jpg"), {"card": "c"}, {"kind": "still", "item": "S1"},
+                runner=lambda prompt, image=None, timeout=0: seen.append(image) or answer("still"))
+    assert p["status"] == "OK" and Path(seen[0]).is_absolute() and Path(seen[0]) == tmp_path / "rel" / "s.jpg"
+
+
+@pytest.mark.parametrize("make,code", [(lambda p: None, "SHEET_MISSING"),
+                                        (lambda p: p.write_bytes(b"not an image"), "SHEET_UNREADABLE")])
+def test_a_missing_or_undecodable_sheet_is_no_verdict_without_a_call(tmp_path, make, code):
+    calls = []
+    sheet = tmp_path / "s.jpg"
+    make(sheet)
+    p = J.judge("still", "S1", sheet, {"card": "c"}, {"kind": "still", "item": "S1"},
+                runner=lambda *a, **k: calls.append(1) or answer("still"))
+    assert (p["status"], p["verdict"], p["reason"]) == ("NO_VERDICT", None, code) and not calls
+
+
+@pytest.mark.parametrize("rc,status", [(1, "NO_VERDICT"), (0, "OK")])
+def test_the_default_runner_needs_codex_exit_code_zero(tmp_path, monkeypatch, rc, status):
+    monkeypatch.setattr(tc, "_codex_exe", lambda: "codex.exe")
+    sent = {}
+
+    def run(cmd, **kw):
+        sent["i"] = cmd[cmd.index("-i") + 1]
+        Path(kw["cwd"], "out.txt").write_text(answer("still"), encoding="utf-8")
+        return subprocess.CompletedProcess(cmd, rc, "", "")
+    monkeypatch.setattr(subprocess, "run", run)
+    sheet = _dummy_sheet(tmp_path / "s.jpg")
+    p = J.judge("still", "S1", sheet, {"card": "c"}, {"kind": "still", "item": "S1"})
+    assert p["status"] == status and Path(sent["i"]).is_absolute()
