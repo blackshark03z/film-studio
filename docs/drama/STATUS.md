@@ -8,7 +8,7 @@ Rules for this file:
 
 Updated: 2026-12-03, step 4 DONE (WP-A..D merged, main 5071114f); runtime `studio-rt-20261203-61` built.
 Step 5 (ship run 2) handed to the executor per `docs/production/SHIP_RUN2_20261203.md`.
-Full previous STATUS (flag notes, merged WPs, old account list): archive entry 2026-12-02.
+Full tech-lead handoff (any model): `docs/drama/HANDOFF_TECHLEAD_20261203.md`. Older history: archive 2026-12-02.
 
 ## Goal
 - Ship = `docs/production/SHIP_STOP_LINE.md` criteria 1+2 on one fresh farmer sample run end to end: (1) stable with
