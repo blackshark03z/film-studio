@@ -57,7 +57,7 @@ class _Playwright:
 
 def _login(tmp_path: Path, monkeypatch, body: str, ready: bool):
     mgr, ids = _make_accounts(tmp_path, 1)
-    mgr.update_account(ids[0], email="someone@example.invalid", raw_cookie="")
+    mgr.update_account(ids[0], email="someone@example.com", raw_cookie="")
     page = _Page(body)
     sync_api = pytest.importorskip("playwright.sync_api")
     monkeypatch.setattr(sync_api, "sync_playwright", lambda: _Playwright(page))
@@ -92,7 +92,7 @@ def test_cookie_only_login_never_reads_mail_and_never_passes_a_pending_onboardin
 ])
 def test_accounts_onboard_prints_one_json_line_without_personal_fields(tmp_path, monkeypatch, capsys, result, rc):
     mgr, ids = _make_accounts(tmp_path, 1)
-    mgr.update_account(ids[0], email="someone@example.invalid")
+    mgr.update_account(ids[0], email="someone@example.com")
     seen = {}
 
     def login(aid, *a, **k):
@@ -106,4 +106,4 @@ def test_accounts_onboard_prints_one_json_line_without_personal_fields(tmp_path,
     out = capsys.readouterr().out
     doc = json.loads([line for line in out.splitlines() if line.startswith("{")][-1])
     assert doc["account_id"] == ids[0] and doc["status"] == result["status"]
-    assert "example.invalid" not in out and seen == {"cookies_only": True}
+    assert "example.com" not in out and seen == {"cookies_only": True}
