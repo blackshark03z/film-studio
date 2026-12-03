@@ -250,21 +250,28 @@ def props(shot: Mapping[str, Any], bible: Any, beats: Optional[Set[str]] = None)
     return {"states": states, "looks": looks, "not_yet": not_yet}
 
 
-def people(shot: Mapping[str, Any]) -> bool:
-    """False for a still drawn without anybody (an insert at rest, a state insert, an insert without a hand, an empty
-    set): its card / clause names no cast and no wardrobe."""
+def people(shot: Mapping[str, Any], bible: Any = None) -> bool:
+    """False for a still the keyframe composer draws without anybody (the same test as its clause: a state insert, a
+    prop insert at rest, an empty set, an authored insert without a hand under ``insert_still_v1``): its card names no
+    cast and no wardrobe."""
+    from .keyframe_composer import _HAND_RE, _NO_HAND_RE
+    from .kf_staging import is_insert_item
+    rules = (bible or {}).get("world_rules") if isinstance(bible, Mapping) else None
+    insert_on = isinstance(rules, Mapping) and rules.get("insert_still_v1") is True
     stage = shot.get("staging") if isinstance(shot.get("staging"), Mapping) else {}
-    if stage.get("kind") == "state_insert":
-        return False
-    if shot.get("cutaway_type") == "prop_insert" and shot.get("prop_at_rest"):
-        return False
-    if not _in_frame(shot) and not shot.get("primary_character_id"):
-        return False
-    said = f"{_txt(shot.get('opening_state'))} {_txt(shot.get('action_summary'))}".lower()
-    if _txt(shot.get("framing")).lower().startswith("insert") and not shot.get("cutaway_type") \
-            and not re.search(r"\b(hand|hands|finger|fingers|fist|palm|grip|grips|holds|holding)\b", said):
-        return False
-    return True
+    state_insert = stage.get("kind") == "state_insert"
+    source_action = stage.get("kind") == "source_action"
+    prop_insert = shot.get("cutaway_type") == "prop_insert"
+    rest_insert = bool(isinstance(shot.get("blocking"), Mapping) and shot.get("prop_at_rest") and prop_insert
+                       and not state_insert and not source_action)
+    authored_insert = bool(insert_on and not (prop_insert or state_insert or source_action)
+                           and is_insert_item(dict(shot)))
+    primary = shot.get("primary_character_id")
+    said = _NO_HAND_RE.sub(" ", f"{shot.get('opening_state') or ''} {shot.get('action_summary') or ''}")
+    insert_hand = bool(authored_insert and primary and _HAND_RE.search(said))
+    empty = (not shot.get("characters_present") and not primary and not state_insert and not prop_insert
+             and not authored_insert)
+    return not (state_insert or rest_insert or empty or (authored_insert and not insert_hand))
 
 
 def still_clause(shot: Mapping[str, Any], bible: Any, lock: Optional[Mapping[str, str]], people: bool = True,
@@ -295,7 +302,7 @@ def card(shot: Mapping[str, Any], bible: Any, lock: Optional[Mapping[str, str]],
     blk = shot.get("blocking") if isinstance(shot.get("blocking"), Mapping) else {}
     marks = blk.get("marks") if isinstance(blk.get("marks"), Mapping) else {}
     who = []
-    with_people = people(shot)
+    with_people = people(shot, bible)
     for cid in (_in_frame(shot) if with_people else []):
         m = marks.get(cid) if isinstance(marks.get(cid), Mapping) else {}
         who.append(f"{nm.get(cid, cid)}" + (f" screen-{m['side']}" if m.get("side") else ""))
@@ -305,7 +312,7 @@ def card(shot: Mapping[str, Any], bible: Any, lock: Optional[Mapping[str, str]],
     pr = props(shot, bible, beats)
     out = {
         "framing": _txt(shot.get("framing")),
-        "in_frame": who or ["nobody (no person is drawn)"],
+        "in_frame": who or (["nobody"] if with_people or not _in_frame(shot) else []),
         "opening": _txt(shot.get("opening_state")),
         "action": _txt(shot.get("action_summary")),
         "place": _txt(shot.get("location_name")) or _txt(loc.get("name")) or str(shot.get("location") or ""),

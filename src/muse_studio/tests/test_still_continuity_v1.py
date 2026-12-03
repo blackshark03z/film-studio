@@ -367,9 +367,10 @@ def test_card_wardrobe_is_the_primary_s_resolved_one_and_an_insert_has_no_cast()
             "framing": "Medium Shot", "wardrobe_resolved": "grey tank top",
             "continuity": {"characters": {"A": {"wardrobe": "denim shirt"}}}}
     assert SC.card(shot, bible, None)["wardrobe"] == {"Andre": "grey tank top"}
-    rest = {**shot, "cutaway_type": "prop_insert", "prop_at_rest": True}
-    c = SC.card(rest, bible, None)
-    assert "wardrobe" not in c and c["in_frame"] == ["nobody (no person is drawn)"]
+    rest = {**shot, "cutaway_type": "prop_insert", "prop_at_rest": True, "blocking": {"in_frame": ["A"]}}
+    c = SC.card(rest, bible, None)   # the composer's test: a prop insert at rest is drawn without a hand
+    assert "wardrobe" not in c and "in_frame" not in c
+    assert SC.card({**shot, "characters_present": [], "primary_character_id": None}, bible, None)["in_frame"] == ["nobody"]
 
 
 def test_the_shot_s_compiled_time_of_day_wins():
