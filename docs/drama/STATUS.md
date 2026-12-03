@@ -28,23 +28,18 @@ Full tech-lead handoff (any model): `docs/drama/HANDOFF_TECHLEAD_20261203.md`. O
 4. DONE 2026-12-03 (`docs/production/PRE_SHIP2_FIXES.md`): WP-A D61 settled-AMBIGUOUS custody + D70 `max_render_rounds`
    (22847d7c); WP-B SRT 7 s / no overlap + stutter collapse (f803a222); WP-C `still_continuity_v1` + advisory, card
    conflicts, fail-closed shared judge (5071114f); WP-D `coverage_variety_v1` (8dee7be1). Codex: A 1 round, C 2 rounds.
-5. BLOCKED ON CODEX CREDITS: ship run 2 (`docs/production/SHIP_RUN2_20261203.md`). `projects/farmer25_ship2d` (-64)
-   passed preprod (`step 20`, `exit 7` WARN, `open S1=0`, 16 dialogue shots verified) and rendered 25/26 design stills,
-   uncovering pipeline bugs S2-D4 (`_design_phase` unreferenced `KF_*` + reconciled 3:2 redo + `--reject`), S2-D5
-   (`lane_intake.py:2853` `LANE_RECEIPT_DISAGREE` quarantining lease on 3:2 PNG + mixed-batch custody), and S2-D6
-   (`_download_from_card` timeout RPC fallback). WP `fix/ship2-d4-d5-d6` (`D:/film-work/_wt_codex_s2_d456`, HEAD `0cf2cc3e`,
-   313 tests PASS, Round 1 `gpt-6-astra` findings fixed) paused at Round 2 review + `LANE_RECEIPT_DISAGREE` fix when
-   Codex CLI reported `Your workspace is out of credits`. Resume immediately once Owner refills/switches Codex credits.
+5. IN FLIGHT: ship run 2 (`docs/production/SHIP_RUN2_20261203.md`). Fixed S2-D4 (`STOP_DESIGN_REVIEW`, `--reject`,
+   reconciled 3:2 redo), S2-D5 (`lane_intake` rejected-clip quarantine + mixed custody), and S2-D6 (`_download_from_card`
+   timeout RPC fallback) on `main` (`9f1af0d8`, Reviewer `gpt-6-astra` High `VERDICT: PASS`, 540 tests PASS); built
+   `studio-rt-20261203-65` (`-64` pruned) and released `8a6c671141c0` lease. Counted run restarted FRESH as
+   `projects/farmer25_ship2e` on `-65` (`ship2`..`ship2d` kept as read-only evidence).
 6. After ship: the parked list below.
 
 ## Waiting on the Owner
-Creative/business calls are the agent's since 2026-12-02 (OWNER_POLICY item 6). Actions needed:
-1. **BLOCKER (2026-12-03 22:48 local):** Codex CLI workspace is out of credits (`ERROR: Your workspace is out of credits`).
-   Refill or switch Codex account/workspace so Worker (`gpt-6.2-sol`), Reviewer (`gpt-6-astra`), and `still_continuity_v1`
-   judge can continue.
-2. Optional: view the ship1e review-only partial master (path in plan step 1); acceptance waits for ship run 2.
-3. Optional: view the farmer25_s3 master v2 (`projects/farmer25_s3/MASTER_OUTPUT/final_master_1080p.mp4`).
-4. Optional: delete old Muse profiles `muse-data/profiles_purged_20261202/` (2 GB on C:).
+Creative/business calls are the agent's since 2026-12-02 (OWNER_POLICY item 6). Only actions remain:
+1. Optional: view the ship1e review-only partial master (path in plan step 1); acceptance waits for ship run 2.
+2. Optional: view the farmer25_s3 master v2 (`projects/farmer25_s3/MASTER_OUTPUT/final_master_1080p.mp4`).
+3. Optional: delete old Muse profiles `muse-data/profiles_purged_20261202/` (2 GB on C:).
 
 ## Muse accounts
 - 10 accounts from the Owner batch of 2026-12-02, each on one of 3 Owner proxies (4/3/3; proxy only in
@@ -75,7 +70,7 @@ Creative/business calls are the agent's since 2026-12-02 (OWNER_POLICY item 6). 
 - Idle, archivable: `ship2-ready`, `cs-n2-story`, `lane-stability`, `r5-patch`, `s2-fixes`, `probes-p3p2`, `r3-min`, `cs-handoff-review`.
 
 ## Runtime and disk
-- `studio-rt-20261203-64` = ship run 2 runtime (main e1f4916c, scan 0 failed); -63 pruned. Counted run `projects/farmer25_ship2d`, script-in 2026-12-03T12:45:47Z (rehearsal on a ship2c copy passed the lens/director finish replay).
+- `studio-rt-20261203-65` = ship run 2 runtime (main 9f1af0d8, scan 0 failed); -64 pruned. Counted run `projects/farmer25_ship2e`.
   -60 pruned 2026-12-03 (D: 14 GB free). -56/-57/-59 removed 2026-12-03 by `runtime prune --keep 1`.
 - Known: `test_m3_import_boundary` (2) and `test_so3_identity_verdict` (1) fail on main, pre-existing.
 - Known: `test_gate_sync::test_deliver_syncs_film_json_gates_and_reuses_archive` hangs on main; test_assemble_fast
