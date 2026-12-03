@@ -638,6 +638,7 @@ class KeyframeComposer:
         if ((bible.get("world_rules") or {}).get("still_continuity_v1")) is True:
             from muse_studio.core import still_continuity as _sc
             sc_locks = _sc.time_locks(manifest, bible)
+            sc_beats = _sc.row_beats(manifest, bible)
         visual_style = bible.get("world_rules", {}).get(
             "visual_style",
             "cinematic photorealistic 35mm film, realistic lighting"
@@ -1011,7 +1012,8 @@ class KeyframeComposer:
             sc_clause = ""
             if sc_locks is not None:   # one "Continuity lock" sentence; an insert / empty set gets no wardrobe
                 sc_clause = _sc.still_clause(shot, bible, sc_locks.get(str(shot.get("shot_id"))), people=not (
-                    state_insert or rest_insert or empty_scene or (authored_insert and not insert_hand)))
+                    state_insert or rest_insert or empty_scene or (authored_insert and not insert_hand)),
+                    beats=sc_beats.get(str(shot.get("shot_id"))))
             prompt = (
                 f"16:9 widescreen cinematic film still, {framing_p}, {visual_style}. {kf_cinema_str} {ref_label} "
                 f"{setting_clause} {set_str} "

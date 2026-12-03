@@ -272,3 +272,107 @@ def test_a_chained_shot_is_judged_on_its_own_keyframe_not_on_the_take_frame(tmp_
     assert SC.rows(proj, m, b)[0]["stills"]["S2"] == proj / "assets" / "setups" / "KF_S2.png"
     assert {v["status"] for v in SC.check(proj, m, b)["shots"].values()} == {"PASS"}   # the chain refresh is no re-judge
     assert LP._still_continuity_gate(proj, ["S2"]) == {"passed": 1}
+
+
+# ---- review round 1 (Codex) fixes -------------------------------------------------------------------------------------
+def test_a_verdict_is_bound_to_the_cards_it_was_given_on(tmp_path):
+    proj = _project(tmp_path)
+    SC.judge_scene(proj, "LOC_ARENA", runner=Runner())
+    doc = json.loads((proj / "shots_manifest.json").read_text(encoding="utf-8"))
+    doc["shots"][1]["action_summary"] = "Andre drives away in the truck."   # the card changed, the stills did not
+    (proj / "shots_manifest.json").write_text(json.dumps(doc), encoding="utf-8")
+    m, b = SC._load(proj)
+    assert {v["status"] for v in SC.check(proj, m, b)["shots"].values()} == {"STALE"}
+    rec = json.loads((proj / SC.VERDICT_FILE).read_text(encoding="utf-8"))["shots"]["S2"]
+    assert rec["scene"] == "LOC_ARENA" and rec["ctx"] is None and rec["judged"] == ["S1", "S2", "S3"]
+
+
+def test_an_undecodable_tile_is_no_verdict_without_a_call(tmp_path):
+    proj = _project(tmp_path)
+    (proj / "assets" / "setups" / "KF_S2.png").write_bytes(b"not a png")
+    r = Runner()
+    res = SC.judge_scene(proj, "LOC_ARENA", runner=r)
+    assert not r.calls and res["ok"] is False and res["code"] == "NO_VERDICT"
+    assert res["shots"]["S1"]["reason"].startswith("TILE_UNREADABLE: S2")
+
+
+def test_an_extra_check_that_is_not_ok_is_no_pass():
+    t = _tile()
+    t["checks"]["lighting"] = "fail"
+    assert SC.parse(_ans({"S1": t}), ["S1"]) == {}
+    t["checks"]["lighting"] = "ok"
+    assert SC.parse(_ans({"S1": t}), ["S1"])["S1"]["verdict"] == "PASS"
+
+
+def test_codex_judge_needs_exit_code_zero(tmp_path, monkeypatch):
+    import subprocess
+    from muse_studio.core import take_chaining as tc
+    monkeypatch.setattr(tc, "_codex_exe", lambda: "codex.exe")
+    rc = {"v": 1}
+
+    def run(cmd, **kw):
+        Path(kw["cwd"], "out.txt").write_text('{"tiles": {}}', encoding="utf-8")
+        return subprocess.CompletedProcess(cmd, rc["v"], "", "quota")
+    monkeypatch.setattr(subprocess, "run", run)
+    assert SC.codex_judge("p", image=None) is None
+    rc["v"] = 0
+    assert SC.codex_judge("p", image=None) == '{"tiles": {}}'
+
+
+def test_video_spec_refuses_when_the_bible_exists_but_cannot_be_read(tmp_path):
+    proj = _project(tmp_path)
+    (proj / "story_bible.json").write_text("{broken", encoding="utf-8")
+    with pytest.raises(LP.LanePlanError) as e:
+        LP._still_continuity_gate(proj, ["S1"])
+    assert e.value.code == "STILL_CONTINUITY_UNCHECKED"
+    (proj / "story_bible.json").unlink()
+    assert LP._still_continuity_gate(proj, ["S1"]) is None
+
+
+def test_a_still_path_outside_the_film_is_no_still(tmp_path):
+    proj = _project(tmp_path)
+    rf.png(tmp_path / "outside.png", seed=3)
+    doc = json.loads((proj / "shots_manifest.json").read_text(encoding="utf-8"))
+    doc["shots"][0]["first_frame_path"] = "../outside.png"
+    (proj / "shots_manifest.json").write_text(json.dumps(doc), encoding="utf-8")
+    m, b = SC._load(proj)
+    assert "S1" not in SC.rows(proj, m, b)[0]["stills"]
+
+
+def test_props_use_the_opening_state_of_this_scene_with_their_look():
+    """ship1 S008: the ledger entry of B008 is the END of the beat (mug resting on the step); the keyframe is the
+    first frame (mug in Andre's hands, state_in). state_in carries every prop film-wide: a prop of another scene that
+    the shot does not name is left out."""
+    bible = {"characters": [{"id": "A", "name": "Andre"}],
+             "props_ledger": [
+                 {"id": "MUG", "name": "Coffee mug", "keywords": ["mug"], "description": "A chipped white ceramic mug. Hot.",
+                  "state_tracking": {"B7": "in Andre's hands", "B8": "resting on the step"}},
+                 {"id": "BELT", "name": "Title belt", "keywords": ["belt"], "description": "A gold belt.",
+                  "state_tracking": {"B30": "on Bryce's shoulder"}}]}
+    shot = {"shot_id": "S8", "beat_id": "B8", "characters_present": ["A"], "primary_character_id": "A",
+            "opening_state": "Andre on the step.",
+            "state_in": {"MUG": "steaming, in Andre's hands", "BELT": "slung over Bryce's shoulder"}}
+    pr = SC.props(shot, bible, beats={"B7", "B8"})
+    assert pr["states"] == ["Coffee mug: steaming, in Andre's hands"]
+    assert pr["looks"] == {"Coffee mug": "A chipped white ceramic mug"}
+    named = {**shot, "action_summary": "Andre looks at the belt."}
+    assert "Title belt: slung over Bryce's shoulder" in SC.props(named, bible, beats={"B7", "B8"})["states"]
+    c = SC.card(shot, bible, {"time_of_day": "night"}, {"B7", "B8"})
+    assert c["props"] == ["Coffee mug: steaming, in Andre's hands"] and c["prop_looks"]["Coffee mug"]
+
+
+def test_card_wardrobe_is_the_primary_s_resolved_one_and_an_insert_has_no_cast():
+    bible = {"characters": [{"id": "A", "name": "Andre"}]}
+    shot = {"shot_id": "S1", "beat_id": "B1", "characters_present": ["A"], "primary_character_id": "A",
+            "framing": "Medium Shot", "wardrobe_resolved": "grey tank top",
+            "continuity": {"characters": {"A": {"wardrobe": "denim shirt"}}}}
+    assert SC.card(shot, bible, None)["wardrobe"] == {"Andre": "grey tank top"}
+    rest = {**shot, "cutaway_type": "prop_insert", "prop_at_rest": True}
+    c = SC.card(rest, bible, None)
+    assert "wardrobe" not in c and c["in_frame"] == ["nobody (no person is drawn)"]
+
+
+def test_the_shot_s_compiled_time_of_day_wins():
+    shots = [{"shot_id": "A", "order": 1, "location": "P", "time_of_day": "dawn",
+              "opening_state": "Night falls on the porch."}]
+    assert SC.time_locks({"shots": shots}, {})["A"] == {"time_of_day": "dawn", "source": "authored"}

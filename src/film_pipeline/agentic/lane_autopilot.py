@@ -1907,17 +1907,40 @@ class Ctx:
         return hold
 
     def _sc_sig(self, cand: Sequence[str]) -> str:
-        return json.dumps([list(cand), [[n, it["status"], it["take_index"], bool(it["pending"])]
+        try:
+            items = _load_design_items(self.muse)
+        except Exception:   # noqa: BLE001 - no known targets: the statuses alone key the memo
+            items = {}
+
+        def disk(n: str) -> List[int]:   # a still redrawn outside this run (same status / take) is a new memo key
+            try:
+                fs = (self.muse / items[n]["design_target"]).stat() if n in items else None
+            except OSError:
+                fs = None
+            return [fs.st_mtime_ns, fs.st_size] if fs is not None else []
+        return json.dumps([list(cand), [[n, it["status"], it["take_index"], bool(it["pending"]), disk(n)]
                                         for n, it in sorted(self.stills.items())]])
 
     def _sc_rows(self, cand: List[str]) -> Tuple[Set[str], bool]:
         rc, txt = self._muse([self.py, "-m", "muse_studio.core.still_continuity", "check", str(self.muse)])
         res = _json_out(txt)
+        sc = self.st.setdefault("still_continuity", {"errors": {}})
         if self._faulted() or res.get("code") != "OK":
-            self.attention("STILL_CONTINUITY", [], f"check failed ({res.get('code') or f'rc={rc}'}): video held")
+            why = f"{res.get('code') or f'rc={rc}'}: {str(res.get('reason') or '')[:120]}".rstrip(": ")
+            self.attention("STILL_CONTINUITY", [], f"check failed ({why}): video held")
+            if self._faulted():
+                return set(cand), False
+            sc["check_errors"] = int(sc.get("check_errors") or 0) + 1
+            if sc["check_errors"] < SC_JUDGE_TRIES:
+                return set(cand), True   # asked once more now
+            for x in cand:   # bounded: a shot whose stills are all settled is FLAGGED, never held forever
+                need = [n for n in self.cfg["needs"].get(x, []) if n in self.stills]
+                if not any(self.stills[n]["status"] == "PENDING" or self.stills[n]["pending"] for n in need):
+                    self.set_status("video", x, "FLAGGED", f"STILL_CONTINUITY_CHECK_FAILED: {why}"[:200])
             return set(cand), False
+        sc.pop("check_errors", None)
         shots = res.get("shots") if isinstance(res.get("shots"), Mapping) else {}
-        errors = self.st.setdefault("still_continuity", {"errors": {}})["errors"]
+        errors = sc["errors"]
         hold: Set[str] = set()
         again = False
         for row in res.get("rows") or []:

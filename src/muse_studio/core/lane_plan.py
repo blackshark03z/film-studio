@@ -417,10 +417,13 @@ def _still_continuity_gate(project: Path, ids: Sequence[str]) -> Optional[Dict[s
     """WP-C (``world_rules.still_continuity_v1``, default OFF -> None, the spec is byte-identical): a video shot goes out
     only with a current PASS of the still-continuity judge on its keyframe (``STILL_CONTINUITY.json`` bound to the
     window's still bytes). RESTAGE, UNCLEAR, STALE, unjudged or no still: refused, naming each shot. The autopilot only
-    picks judged shots; this is the backstop for every other path (requeue, repair, a hand-built spec)."""
+    picks judged shots; this is the backstop for every other path (requeue, repair, a hand-built spec). A bible that
+    exists but cannot be read may hold the flag: refused (fail closed), never treated as OFF."""
     try:
         bible = _read_json(project / BIBLE_NAME, "BIBLE_INVALID")
-    except LanePlanError:
+    except LanePlanError as exc:
+        if (project / BIBLE_NAME).exists():
+            raise LanePlanError("STILL_CONTINUITY_UNCHECKED", f"{', '.join(ids)}: {exc}"[:600]) from None
         return None
     if not still_continuity.enabled(bible):
         return None

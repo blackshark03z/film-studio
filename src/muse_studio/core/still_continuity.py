@@ -27,13 +27,13 @@ import re
 import time
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Set, Tuple
 
 FLAG = "still_continuity_v1"
 VERDICT_FILE = "STILL_CONTINUITY.json"
 SHEET_DIR = "STILL_CONTINUITY"
 VERSION = 1
-PROMPT_VERSION = "sc1"
+PROMPT_VERSION = "sc2"
 CHECKS = ("opening", "action", "time", "wardrobe", "props", "place", "framing")
 CHECK_VALUES = ("ok", "fail", "unclear")
 VERDICTS = ("PASS", "RESTAGE", "UNCLEAR")     # recorded; NO_VERDICT is never recorded
@@ -72,13 +72,15 @@ def _ordered(manifest: Mapping[str, Any]) -> List[Dict[str, Any]]:
 
 
 def _authored_tod(shot: Mapping[str, Any]) -> Optional[str]:
-    """The time of day this shot AUTHORS: its ``time_of_day_lock``, else a time word in its opening / action, else in its
-    authored weather. Lighting moods and the location's description are not authored per scene (D66: the porch's
-    "low amber evening or early-morning light" and a "warm low sun" mood turned a night scene into golden hour)."""
+    """The time of day this shot AUTHORS: its compiled ``time_of_day`` (the beat's own, ``location_graph``), else its
+    ``time_of_day_lock``, else a time word in its opening / action, else in its authored weather. Lighting moods and the
+    location's description are not authored per scene (D66: the porch's "low amber evening or early-morning light" and
+    a "warm low sun" mood turned a night scene into golden hour)."""
     from .take_chaining import _keyword_tod
-    lock = _txt(shot.get("time_of_day_lock"))
-    if lock:
-        return lock
+    for key in ("time_of_day", "time_of_day_lock"):
+        lock = _txt(shot.get(key))
+        if lock:
+            return lock
     for key in ("opening_state", "action_summary", "authored_weather"):
         word = _keyword_tod(_txt(shot.get(key)))
         if word:
@@ -122,18 +124,21 @@ def _names(bible: Any) -> Dict[str, str]:
 
 
 def wardrobe(shot: Mapping[str, Any], bible: Any) -> Dict[str, str]:
-    """{character id: what they wear in this shot} for the people in frame: the shot's continuity record (causal
-    character state), else the primary's resolved wardrobe, else the chapter wardrobe from the bible."""
+    """{character id: what they wear in this shot} for the people in frame: the primary's resolved / override wardrobe
+    (what the keyframe composer draws), else the shot's continuity record (causal character state), else the chapter
+    wardrobe from the bible."""
     chars = {str(c.get("id")): c for c in ((bible or {}).get("characters") or []) if isinstance(c, dict)}
     cont = shot.get("continuity") if isinstance(shot.get("continuity"), Mapping) else {}
     cc = cont.get("characters") if isinstance(cont.get("characters"), Mapping) else {}
     chapter = str(shot.get("chapter_id") or "")
     out: Dict[str, str] = {}
     for cid in _in_frame(shot):
-        info = cc.get(cid)
-        w = _txt(info.get("wardrobe")) if isinstance(info, Mapping) else ""
-        if not w and cid == str(shot.get("primary_character_id") or ""):
+        w = ""
+        if cid == str(shot.get("primary_character_id") or ""):
             w = _txt(shot.get("wardrobe_resolved")) or _txt(shot.get("wardrobe_override"))
+        info = cc.get(cid)
+        if not w and isinstance(info, Mapping):
+            w = _txt(info.get("wardrobe"))
         if not w:
             wbc = (chars.get(cid) or {}).get("wardrobe_by_chapter")
             w = _txt(wbc.get(chapter)) if isinstance(wbc, Mapping) else ""
@@ -151,55 +156,119 @@ def _beat_no(beat: str) -> Optional[int]:
     return int(m.group(1)) if m else None
 
 
-def props(shot: Mapping[str, Any], bible: Any) -> Dict[str, List[str]]:
-    """{"states": ["<prop>: <state>", ...], "not_yet": [<prop name>, ...]}: the props-ledger state authored for THIS beat,
-    the beat's ``prop_states`` and the held props of the continuity record (who holds what); ``not_yet`` = ledger props
-    whose first tracked beat comes after this one and that the shot's own text names (ship1: combat gloves on the porch,
-    pasted from a chapter wardrobe "from the trunk scene onward", long before the trunk is opened)."""
+def row_beats(manifest: Mapping[str, Any], bible: Any) -> Dict[str, Set[str]]:
+    """{shot id: the parent beat ids of its scene row} (``scene_row_review.scene_rows``)."""
+    from .scene_row_review import scene_rows
+    out: Dict[str, Set[str]] = {}
+    for _key, shots in scene_rows(manifest, bible):
+        beats = {_parent_beat(s) for s in shots} - {""}
+        for s in shots:
+            out[str(s["shot_id"])] = beats
+    return out
+
+
+def _look(p: Mapping[str, Any]) -> str:
+    d = _txt(p.get("description"))
+    first = re.split(r"(?<=[.!?])\s", d, maxsplit=1)[0] if d else ""
+    return first.rstrip(".")[:140]
+
+
+def props(shot: Mapping[str, Any], bible: Any, beats: Optional[Set[str]] = None) -> Dict[str, Any]:
+    """{"states": ["<prop>: <state>", ...], "looks": {prop: look}, "not_yet": [<prop name>, ...]}.
+
+    ``states``: the shot's OPENING state of each prop (``state_in``, causal_state: a keyframe is the first frame, a
+    ledger beat entry is the END of its beat) when the shot has one, else the ledger entry of this beat and the held
+    props of the continuity record; then the beat's ``prop_states``. Only props that belong to this scene are listed:
+    tracked in a beat of its row (``beats``), named in the shot's opening / action, or in ``prop_states`` (``state_in``
+    carries every prop film-wide). ``looks``: the ledger description of those props (a prop keeps its look). ``not_yet``
+    = ledger props whose first tracked beat comes after this one and that the shot's own text names (ship1: combat
+    gloves on the porch, pasted from a chapter wardrobe "from the trunk scene onward", long before the trunk opens)."""
     ledger = [p for p in ((bible or {}).get("props_ledger") or []) if isinstance(p, dict) and p.get("id")]
-    names = {str(p["id"]): _txt(p.get("name")) or str(p["id"]) for p in ledger}
+    by_id = {str(p["id"]): p for p in ledger}
+    names = {pid: _txt(p.get("name")) or pid for pid, p in by_id.items()}
     beat = _parent_beat(shot)
-    states: List[str] = []
-    seen = set()
-    for p in ledger:
+    ps = shot.get("prop_states") if isinstance(shot.get("prop_states"), Mapping) else {}
+    said = " ".join([_txt(shot.get("opening_state")), _txt(shot.get("action_summary"))]).lower()
+
+    def words(p: Mapping[str, Any]) -> List[str]:
+        return [w for w in [_txt(k).lower() for k in (p.get("keywords") or [])] + [_txt(p.get("name")).lower()] if w]
+
+    def named(p: Mapping[str, Any], text: str) -> bool:
+        return any(re.search(rf"\b{re.escape(w)}\b", text) for w in words(p))
+
+    def tracked(p: Mapping[str, Any]) -> Set[str]:
         st = p.get("state_tracking") if isinstance(p.get("state_tracking"), Mapping) else {}
-        txt = _txt(st.get(beat)) if beat else ""
-        if txt:
-            states.append(f"{names[str(p['id'])]}: {txt}")
-            seen.add(str(p["id"]))
-    ps = shot.get("prop_states")
-    if isinstance(ps, Mapping):
-        for pid, txt in ps.items():
-            if str(pid) not in seen and _txt(txt):
-                states.append(f"{names.get(str(pid), str(pid))}: {_txt(txt)}")
-    cont = shot.get("continuity") if isinstance(shot.get("continuity"), Mapping) else {}
-    cc = cont.get("characters") if isinstance(cont.get("characters"), Mapping) else {}
-    nm = _names(bible)
-    stated = [names[p].lower() for p in seen]
-    for cid in _in_frame(shot):
-        info = cc.get(cid)
-        held = [_txt(h) for h in (info.get("held_props") or []) if _txt(h)] if isinstance(info, Mapping) else []
-        # the ledger state authored for this beat wins over a hold carried from an earlier shot (B008: the mug rests
-        # on the step, although Andre held it in B007)
-        held = [h for h in held if not any(n and n in h.lower() for n in stated)]
-        if held:
-            states.append(f"{nm.get(cid, cid)} holds {' and '.join(held)}")
+        return {str(k).split("__")[0] for k in st}
+
+    def here(pid: str) -> bool:
+        p = by_id[pid]
+        return bool((beats and tracked(p) & set(beats)) or (said and named(p, said)) or pid in ps)
+
+    states: List[str] = []
+    seen: Set[str] = set()
+    state_in = shot.get("state_in") if isinstance(shot.get("state_in"), Mapping) else {}
+    if state_in:
+        for pid, txt in state_in.items():
+            pid = str(pid)
+            if pid in by_id and _txt(txt) and pid not in ps and here(pid):
+                states.append(f"{names[pid]}: {_txt(txt)}")
+                seen.add(pid)
+    else:
+        for pid, p in by_id.items():
+            st = p.get("state_tracking") if isinstance(p.get("state_tracking"), Mapping) else {}
+            txt = _txt(st.get(beat)) if beat else ""
+            if txt and pid not in ps:
+                states.append(f"{names[pid]}: {txt}")
+                seen.add(pid)
+    for pid, txt in ps.items():
+        if _txt(txt):
+            states.append(f"{names.get(str(pid), str(pid))}: {_txt(txt)}")
+            seen.add(str(pid))
+    if not state_in:
+        cont = shot.get("continuity") if isinstance(shot.get("continuity"), Mapping) else {}
+        cc = cont.get("characters") if isinstance(cont.get("characters"), Mapping) else {}
+        nm = _names(bible)
+        stated = [names[p].lower() for p in seen if p in names]
+        for cid in _in_frame(shot):
+            info = cc.get(cid)
+            held = [_txt(h) for h in (info.get("held_props") or []) if _txt(h)] if isinstance(info, Mapping) else []
+            # the ledger state of this beat wins over a hold carried from an earlier shot
+            held = [h for h in held if not any(n and n in h.lower() for n in stated)]
+            if held:
+                states.append(f"{nm.get(cid, cid)} holds {' and '.join(held)}")
+    looks = {names[pid]: _look(by_id[pid]) for pid in seen if pid in by_id and _look(by_id[pid])}
     not_yet: List[str] = []
-    here = _beat_no(beat)
+    here_no = _beat_no(beat)
     text = " ".join([_txt(shot.get("opening_state"))] + list(wardrobe(shot, bible).values())).lower()
-    if here is not None and text.strip():
-        for p in ledger:
-            keys = [str(k).split("__")[0] for k in (p.get("state_tracking") or {})]
-            nos = [_beat_no(k) for k in keys]
-            if not nos or any(n is None for n in nos) or min(n for n in nos if n is not None) <= here:
+    if here_no is not None and text.strip():
+        for pid, p in by_id.items():
+            nos = [_beat_no(k) for k in tracked(p)]
+            if not nos or any(n is None for n in nos) or min(n for n in nos if n is not None) <= here_no:
                 continue   # a chapter window or an earlier beat: the prop may already be in the story
-            words = [_txt(w).lower() for w in (p.get("keywords") or []) if _txt(w)] + [_txt(p.get("name")).lower()]
-            if any(w and re.search(rf"\b{re.escape(w)}\b", text) for w in words):
-                not_yet.append(names[str(p["id"])])
-    return {"states": states, "not_yet": not_yet}
+            if named(p, text):
+                not_yet.append(names[pid])
+    return {"states": states, "looks": looks, "not_yet": not_yet}
 
 
-def still_clause(shot: Mapping[str, Any], bible: Any, lock: Optional[Mapping[str, str]], people: bool = True) -> str:
+def people(shot: Mapping[str, Any]) -> bool:
+    """False for a still drawn without anybody (an insert at rest, a state insert, an insert without a hand, an empty
+    set): its card / clause names no cast and no wardrobe."""
+    stage = shot.get("staging") if isinstance(shot.get("staging"), Mapping) else {}
+    if stage.get("kind") == "state_insert":
+        return False
+    if shot.get("cutaway_type") == "prop_insert" and shot.get("prop_at_rest"):
+        return False
+    if not _in_frame(shot) and not shot.get("primary_character_id"):
+        return False
+    said = f"{_txt(shot.get('opening_state'))} {_txt(shot.get('action_summary'))}".lower()
+    if _txt(shot.get("framing")).lower().startswith("insert") and not shot.get("cutaway_type") \
+            and not re.search(r"\b(hand|hands|finger|fingers|fist|palm|grip|grips|holds|holding)\b", said):
+        return False
+    return True
+
+
+def still_clause(shot: Mapping[str, Any], bible: Any, lock: Optional[Mapping[str, str]], people: bool = True,
+                 beats: Optional[Set[str]] = None) -> str:
     """The one "Continuity lock" sentence of a keyframe prompt ("" when there is nothing to lock). ``people=False`` (an
     insert or an empty set drawn without anybody) leaves the wardrobe out."""
     nm = _names(bible)
@@ -209,7 +278,7 @@ def still_clause(shot: Mapping[str, Any], bible: Any, lock: Optional[Mapping[str
         parts.append(f"time of day: {tod} (the light must read as {tod})")
     for cid, w in (wardrobe(shot, bible).items() if people else ()):
         parts.append(f"{nm.get(cid, cid)} wears {w.rstrip('.')}")
-    pr = props(shot, bible)
+    pr = props(shot, bible, beats)
     parts += [s.rstrip(".") for s in pr["states"]]
     if pr["not_yet"]:
         parts.append(f"not in the story yet, never drawn here: {', '.join(pr['not_yet'])}")
@@ -218,38 +287,45 @@ def still_clause(shot: Mapping[str, Any], bible: Any, lock: Optional[Mapping[str
     return "Continuity lock (wins over any other light, clothing or prop wording above): " + "; ".join(parts) + "."
 
 
-def card(shot: Mapping[str, Any], bible: Any, lock: Optional[Mapping[str, str]]) -> Dict[str, Any]:
-    """The field list the judge compares one keyframe against."""
+def card(shot: Mapping[str, Any], bible: Any, lock: Optional[Mapping[str, str]],
+         beats: Optional[Set[str]] = None) -> Dict[str, Any]:
+    """The field list the judge compares one keyframe against. A still drawn without anybody (``people``) lists no
+    cast and no wardrobe."""
     nm = _names(bible)
     blk = shot.get("blocking") if isinstance(shot.get("blocking"), Mapping) else {}
     marks = blk.get("marks") if isinstance(blk.get("marks"), Mapping) else {}
     who = []
-    for cid in _in_frame(shot):
+    with_people = people(shot)
+    for cid in (_in_frame(shot) if with_people else []):
         m = marks.get(cid) if isinstance(marks.get(cid), Mapping) else {}
         who.append(f"{nm.get(cid, cid)}" + (f" screen-{m['side']}" if m.get("side") else ""))
     locs = {str(x.get("id")): x for x in ((bible or {}).get("locations") or []) if isinstance(x, dict)}
     loc = locs.get(str(shot.get("location"))) or {}
     facts = blk.get("set_facts") if isinstance(blk.get("set_facts"), list) else (loc.get("set_facts") or [])
-    pr = props(shot, bible)
+    pr = props(shot, bible, beats)
     out = {
         "framing": _txt(shot.get("framing")),
-        "in_frame": who or ["nobody"],
+        "in_frame": who or ["nobody (no person is drawn)"],
         "opening": _txt(shot.get("opening_state")),
         "action": _txt(shot.get("action_summary")),
         "place": _txt(shot.get("location_name")) or _txt(loc.get("name")) or str(shot.get("location") or ""),
         "set_facts": [_txt(f) for f in facts[:4] if _txt(f)],
         "time_of_day": _txt((lock or {}).get("time_of_day")) or "not authored",
-        "wardrobe": {nm.get(c, c): w for c, w in wardrobe(shot, bible).items()},
+        "wardrobe": {nm.get(c, c): w for c, w in wardrobe(shot, bible).items()} if with_people else {},
         "props": pr["states"],
+        "prop_looks": pr["looks"],
         "not_in_story_yet": pr["not_yet"],
     }
     return {k: v for k, v in out.items() if v not in ("", [], {})}
 
 
 # ---- rows, windows, stills ---------------------------------------------------------------------------------------------
-def _abs(project: Path, raw: str) -> Path:
-    p = Path(raw)
-    return p if p.is_absolute() else Path(project) / p
+def _abs(project: Path, raw: str) -> Optional[Path]:
+    """``raw`` resolved strictly inside the film (``design_check.resolve_in_film_path``: CWD-independent, legacy
+    prefix-relative paths, no escape through ``..`` or a junction); None when it escapes."""
+    from .design_check import resolve_in_film_path
+    hit = resolve_in_film_path(Path(project), raw)
+    return Path(hit) if isinstance(hit, str) and hit else None
 
 
 def _kf_targets(project: Path) -> Dict[str, Path]:
@@ -257,8 +333,11 @@ def _kf_targets(project: Path) -> Dict[str, Path]:
     data = _read(Path(project) / "design_stills.json")
     out: Dict[str, Path] = {}
     for it in data.get("items") or []:
-        if isinstance(it, dict) and it.get("kf_id") and it.get("design_target")                 and str(it.get("design_kind") or "plate") == "plate":
-            out[str(it["kf_id"])] = _abs(project, str(it["design_target"]))
+        if isinstance(it, dict) and it.get("kf_id") and it.get("design_target") \
+                and str(it.get("design_kind") or "plate") == "plate":
+            p = _abs(project, str(it["design_target"]))
+            if p is not None:
+                out[str(it["kf_id"])] = p
     return out
 
 
@@ -268,12 +347,12 @@ def _still_path(project: Path, shot: Mapping[str, Any], kf: Mapping[str, Path]) 
     ff = _txt(shot.get("first_frame_path"))
     if not ff:
         return None
-    p = _abs(project, ff)
     chain = shot.get("chain") if isinstance(shot.get("chain"), Mapping) else {}
     applied = chain.get("applied") if isinstance(chain.get("applied"), Mapping) else {}
-    if applied.get("ref") and Path(str(applied["ref"])).name == p.name:
-        p = kf.get(str(shot.get("keyframe_key") or "")) or Path("")
-    return p if str(p) and p.is_file() else None
+    p: Optional[Path] = _abs(project, ff)
+    if applied.get("ref") and Path(str(applied["ref"])).name == Path(ff).name:
+        p = kf.get(str(shot.get("keyframe_key") or ""))
+    return p if p is not None and p.is_file() else None
 
 
 def rows(project: Path, manifest: Mapping[str, Any], bible: Any,
@@ -312,7 +391,19 @@ def rows(project: Path, manifest: Mapping[str, Any], bible: Any,
 
 def _binding(win: Mapping[str, Any], stills: Mapping[str, Path]) -> Dict[str, Any]:
     tiles = ([win["ctx"]] if win.get("ctx") else []) + list(win["judged"])
-    return {"tiles": tiles, "still_sha256": {t: _sha(stills[t]) for t in tiles}}
+    return {"tiles": tiles, "ctx": win.get("ctx"), "judged": list(win["judged"]),
+            "still_sha256": {t: _sha(stills[t]) for t in tiles}}
+
+
+def _window_prompt(win: Mapping[str, Any], by_id: Mapping[str, Any], bible: Any, locks: Mapping[str, Any],
+                   beats: Mapping[str, Set[str]]) -> str:
+    tiles = ([win["ctx"]] if win.get("ctx") else []) + list(win["judged"])
+    cards = {sid: card(by_id[sid], bible, locks.get(sid), beats.get(sid)) for sid in tiles}
+    return build_prompt(win["judged"], cards, win.get("ctx"))
+
+
+def _digest(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
 # ---- judge -------------------------------------------------------------------------------------------------------------
@@ -322,20 +413,27 @@ stills of one scene in story order, three tiles per line. Each tile is labelled 
 Every still is the FIRST FRAME of its video shot: the action on its card has NOT happened yet. A fist not yet raised,
 a walk not yet begun is fine; judge the opening and whether the action can still start from this frame.
 
+Fail a check ONLY for a contradiction that would break the cut for an audience or make the card's action impossible.
+Small differences in pose, gesture, camera height, hand position or how a prop is held are NOT failures.
 For every JUDGED tile compare the image with ITS card below and with the tile before it:
-- opening: who is in frame, posture, and on which screen side each person is, as "in_frame" and "opening" say.
-- action: the card's action can start from this frame: the people and things it needs are where it needs them; it
-  has not already happened or been made impossible (a person who must drive away is not shown staying behind while
-  the vehicle leaves).
-- time: the light reads as the card's time_of_day, and as the tile before it unless the cards author a change.
-- wardrobe: each person wears what the card's wardrobe says; no clothing change against the tile before it that the
-  cards do not author.
-- props: who holds what matches "props"; a prop keeps its look (colour, material, shape) across tiles; nothing listed
-  in "not_in_story_yet" is visible.
-- place: the set matches "place" / "set_facts" and the tile before it; no move to another place that no card shows.
-- framing: the shot size matches "framing" (a planned face close-up drawn as a waist-up wide is "fail").
-Each check is "ok", "fail" (you can see the contradiction) or "unclear" (the image cannot show it). Never guess in
-favour of the still. A difference the cards themselves author is not a failure.
+- opening: "fail" only for the wrong people or the wrong number of people, a person on the other screen side than
+  "in_frame" says (a side flip), or a posture that blocks the action (seated / lying when the action starts walking
+  or driving, turned away when the action needs the face).
+- action: "fail" only when the action has already happened or is made impossible (a person who must drive away is
+  shown staying behind while the vehicle leaves; the thing the action needs is missing or somewhere else).
+- time: "fail" when the light reads as another time of day than the card's time_of_day (night vs golden hour vs
+  daylight), or changes against the tile before it while the cards author no change.
+- wardrobe: "fail" when a person wears clearly other clothes than the card's wardrobe, or a garment / accessory
+  appears or disappears against the tile before it while the cards author no change.
+- props: "fail" when a prop is held by the wrong person, a prop changes its look against "prop_looks" or the tile
+  before it (colour, material, shape), something in "not_in_story_yet" is visible, or a prop the opening / action
+  needs is missing.
+- place: "fail" when the set is another place than "place" / "set_facts" or the tile before it (indoors vs outdoors,
+  another building) and no card shows the move.
+- framing: "fail" only when the shot size is off by two or more classes (a planned face close-up drawn as a wide or
+  full shot); one class tighter or looser is "ok".
+Each check is "ok", "fail" (you can see the contradiction) or "unclear" (the image cannot show it). A difference the
+cards themselves author is not a failure.
 
 Answer with ONE JSON object and nothing else:
 {{"tiles": {{"<shot id>": {{"verdict": "PASS" or "RESTAGE", "checks": {{{checks}}}, "reason": "<for RESTAGE: one sentence naming what is wrong and what the redrawn still must show; empty for PASS>"}}}}}}
@@ -393,8 +491,11 @@ def parse(text: Optional[str], judged: Sequence[str]) -> Dict[str, Dict[str, Any
         norm = {c: str(checks.get(c) or "").strip().lower() for c in CHECKS}
         if any(v not in CHECK_VALUES for v in norm.values()):
             continue
+        extra = [c for c in checks if c not in CHECKS and str(checks[c] or "").strip().lower() != "ok"]
         reason = _txt(t.get("reason"))[:400]
         failed = [c for c, v in norm.items() if v == "fail"]
+        if extra and verdict == "PASS" and not failed:
+            continue   # a check outside the rubric that is not "ok": no PASS on an answer we cannot read whole
         if verdict == "RESTAGE" or failed:
             if not reason:
                 continue   # a redraw must know what to fix
@@ -413,7 +514,35 @@ def sheet(win: Mapping[str, Any], stills: Mapping[str, Path], out: Path) -> Path
     tiles = ([(win["ctx"], True)] if win.get("ctx") else []) + [(s, False) for s in win["judged"]]
     labelled = [(_open(stills[sid]), f"{n} {sid}" + (" CONTEXT" if is_ctx else ""))
                 for n, (sid, is_ctx) in enumerate(tiles, 1)]
+    bad = [sid for (sid, _c), (im, _l) in zip(tiles, labelled) if im is None]
+    if bad:
+        raise ValueError(f"TILE_UNREADABLE: {', '.join(bad)}")   # a blank tile is never judged
+    out.parent.mkdir(parents=True, exist_ok=True)
     return compose([labelled[i:i + SHEET_COLS] for i in range(0, len(labelled), SHEET_COLS)], out)
+
+
+def codex_judge(prompt: str, image: Optional[Path] = None, timeout: int = TIMEOUT_S) -> Optional[str]:
+    """One read-only Codex exec with the sheet: its last message, or None unless the CLI exits 0 (a quota / auth /
+    model error that still leaves a last message is no answer). Never raises."""
+    import subprocess
+    import tempfile
+    from .take_chaining import _codex_exe
+    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    try:
+        exe = _codex_exe()
+        if not exe:
+            return None
+        with tempfile.TemporaryDirectory(prefix="still_continuity_") as tmp_name:
+            out = Path(tmp_name) / "out.txt"
+            cmd = [exe, "exec", "--skip-git-repo-check", "-s", "read-only", "--color", "never"]
+            cmd += ["-i", str(image)] if image is not None else []
+            done = subprocess.run(cmd + ["-o", str(out), "-"], input=prompt, capture_output=True, text=True,
+                                  encoding="utf-8", timeout=timeout, cwd=tmp_name, creationflags=flags)
+            if done.returncode != 0 or not out.is_file():
+                return None
+            return out.read_text(encoding="utf-8")
+    except Exception:   # noqa: BLE001
+        return None
 
 
 def _read(path: Path) -> Dict[str, Any]:
@@ -447,15 +576,21 @@ def check(project: Path, manifest: Mapping[str, Any], bible: Any,
     UNJUDGED. Nothing is written. A shot without a still on disk is absent (its still is not made yet)."""
     rec = _read(Path(project) / VERDICT_FILE).get("shots") or {}
     rws = rows(project, manifest, bible, only)
+    by_id = {str(s["shot_id"]): s for s in _ordered(manifest)}
+    locks, beats = time_locks(manifest, bible), row_beats(manifest, bible)
     shots: Dict[str, Dict[str, Any]] = {}
     for r in rws:
         for win in r["windows"]:
             bind = _binding(win, r["stills"])
+            digest = _digest(_window_prompt(win, by_id, bible, locks, beats))
             for sid in win["judged"]:
                 v = rec.get(sid) if isinstance(rec.get(sid), dict) else None
                 if v is None or not v.get("verdict"):
                     shots[sid] = {"status": "UNJUDGED", "why": "no continuity verdict", "scene": r["scene"]}
-                elif v.get("tiles") != bind["tiles"] or v.get("still_sha256") != bind["still_sha256"]:
+                elif (v.get("scene") != r["scene"] or v.get("tiles") != bind["tiles"]
+                      or v.get("ctx") != bind["ctx"] or v.get("judged") != bind["judged"]
+                      or v.get("still_sha256") != bind["still_sha256"] or v.get("prompt_sha256") != digest
+                      or v.get("prompt_version") != PROMPT_VERSION):
                     shots[sid] = {"status": "STALE", "why": "a still or the row changed after the verdict",
                                   "scene": r["scene"]}
                 elif str(v.get("verdict")) not in VERDICTS:
@@ -481,35 +616,46 @@ def judge_scene(project: Path, scene: str, *, only: Optional[Sequence[str]] = No
     if row is None:
         return {"ok": False, "code": "UNKNOWN_SCENE", "scene": scene}
     if runner is None:
-        from .take_chaining import codex_text as runner
+        runner = codex_judge
     from .inrun_judge import codex_model
     by_id = {str(s["shot_id"]): s for s in _ordered(manifest)}
-    locks = time_locks(manifest, bible)
+    locks, beats = time_locks(manifest, bible), row_beats(manifest, bible)
     cur = check(project, manifest, bible, only)["shots"]
     path = project / VERDICT_FILE
     result: Dict[str, Dict[str, Any]] = {}
-    calls = 0
+    calls = asked = 0
     for w_i, win in enumerate(row["windows"]):
         if not force and all(cur.get(s, {}).get("status") in VERDICTS for s in win["judged"]):
             result.update({s: {"status": cur[s]["status"], "reason": cur[s]["why"]} for s in win["judged"]})
             continue
+        asked += 1
         bind = _binding(win, row["stills"])
-        cards = {sid: card(by_id[sid], bible, locks.get(sid)) for sid in bind["tiles"]}
-        prompt = build_prompt(win["judged"], cards, win.get("ctx"))
-        out = sheet(win, row["stills"], project / SHEET_DIR / f"{_safe(scene)}_w{w_i + 1}.jpg")
-        sheet_sha = _sha(out)
+        prompt = _window_prompt(win, by_id, bible, locks, beats)
+        out = project / SHEET_DIR / f"{_safe(scene)}_w{w_i + 1}.jpg"
+        raw: Optional[str] = None
+        why_none = "CODEX_NO_OUTPUT"
         t0 = time.monotonic()
         try:
-            raw = runner(prompt, image=out, timeout=timeout)
-        except Exception:   # noqa: BLE001 - a runner error is no verdict
-            raw = None
-        calls += 1
-        got = parse(raw, win["judged"])
+            sheet(win, row["stills"], out)
+            sheet_sha = _sha(out)
+        except Exception as exc:   # noqa: BLE001 - an unreadable tile is no verdict, and no call is made
+            sheet_sha, why_none = "", str(exc)[:200] if str(exc).startswith("TILE_UNREADABLE") else \
+                f"SHEET_ERROR: {type(exc).__name__}"
+        if sheet_sha:
+            try:
+                raw = runner(prompt, image=out, timeout=timeout)
+            except Exception:   # noqa: BLE001 - a runner error is no verdict
+                raw = None
+            calls += 1
+            if raw:
+                why_none = "UNPARSEABLE_OR_INCOMPLETE"
+        got = parse(raw, win["judged"]) if sheet_sha else {}
         # the sheet and every still must still be the bytes the verdict was given on
-        if _sha(out) != sheet_sha or any(_sha(row["stills"][t]) != bind["still_sha256"][t] for t in bind["tiles"]):
-            got = {}
+        if got and (_sha(out) != sheet_sha
+                    or any(_sha(row["stills"][t]) != bind["still_sha256"][t] for t in bind["tiles"])):
+            got, why_none = {}, "STILL_CHANGED_DURING_JUDGE"
         stamp = {"at": _now(), "model": codex_model(), "prompt_version": PROMPT_VERSION,
-                 "prompt_sha256": hashlib.sha256(prompt.encode("utf-8")).hexdigest(),
+                 "prompt_sha256": _digest(prompt),
                  "sheet": str(Path(SHEET_DIR) / out.name), "sheet_sha256": sheet_sha,
                  "latency_s": round(time.monotonic() - t0, 1)}
         data = _read(path)
@@ -517,17 +663,15 @@ def judge_scene(project: Path, scene: str, *, only: Optional[Sequence[str]] = No
         for sid in win["judged"]:
             g = got.get(sid)
             if g is None:
-                result[sid] = {"status": "NO_VERDICT",
-                               "reason": "CODEX_NO_OUTPUT" if not raw else "UNPARSEABLE_OR_INCOMPLETE"}
+                result[sid] = {"status": "NO_VERDICT", "reason": why_none}
                 data["shots"].pop(sid, None)   # an old verdict never stands in for a failed judge call
                 continue
             data["shots"][sid] = {"verdict": g["verdict"], "reason": g["reason"], "checks": g["checks"],
-                                  "failed": g["failed"], "scene": scene, "tiles": bind["tiles"],
-                                  "still_sha256": bind["still_sha256"], **stamp}
+                                  "failed": g["failed"], "scene": scene, **bind, **stamp}
             result[sid] = {"status": g["verdict"], "reason": g["reason"]}
         data["version"] = VERSION
         _write(path, data)
-    if not calls:
+    if not asked:
         code = "NOTHING_TO_JUDGE"
     elif all(v["status"] != "NO_VERDICT" for v in result.values()):
         code = "JUDGED"

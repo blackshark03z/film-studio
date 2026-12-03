@@ -6,6 +6,7 @@ Fakes only (no Muse, no account, no model): the World / SO1World fakes of the S1
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import io
 import json
 import re
@@ -21,7 +22,6 @@ sys.path.insert(0, str(ROOT / "tests"))
 
 from film_pipeline.agentic import lane_autopilot as AP  # noqa: E402
 from muse_studio.core import still_continuity as SC  # noqa: E402
-from muse_studio.core import take_chaining as tc  # noqa: E402
 from so1_scenario import GOLDEN, GOLDEN_MODES, SO1World, capture, golden_world  # noqa: E402
 
 ON = {"still_continuity_v1": True}
@@ -48,7 +48,17 @@ class CWorld(SO1World):
         self.verdicts = verdicts or {}
         self.raw: Optional[Any] = None
         self.codex_calls: List[str] = []
-        monkeypatch.setattr(tc, "codex_text", self._codex)
+        monkeypatch.setattr(SC, "codex_judge", self._codex)
+
+    def exec_wave(self, wd: Dict[str, Any], prefix: str = "j-") -> Dict[str, Any]:
+        out = super().exec_wave(wd, prefix)
+        if wd["kind"] == "stills":   # real (tiny, distinct) PNG takes: an undecodable tile is never judged
+            from PIL import Image
+            kf = self.film / "takes" / "jobs" / str(out.get("job_dir") or "") / "kf_check.json"
+            for r in (json.loads(kf.read_text(encoding="utf-8")).get("results") or []) if kf.is_file() else []:
+                h = hashlib.sha256(Path(r["path"]).read_bytes()).digest()
+                Image.new("RGB", (32, 18), (h[0], h[1], h[2])).save(r["path"], format="PNG")
+        return out
 
     def _codex(self, prompt, image=None, timeout=0):
         self.codex_calls.append(prompt)
@@ -209,3 +219,28 @@ def test_restage_after_a_take_of_its_shot_exists_is_flagged_not_redrawn():
     AP.Ctx._sc_restage(c, "S1", "V1", "side flip")
     assert c.stills["S1"]["status"] == "FLAGGED" and c.stills["S1"]["take_index"] == 1
     assert c.stills["S1"]["reason"].startswith("STILL_CONTINUITY_RESTAGE_AFTER_VIDEO")
+
+
+def test_a_failing_check_is_asked_once_more_then_the_ready_video_is_flagged_never_held_forever(tmp_path, monkeypatch):
+    w = CWorld(tmp_path, monkeypatch)
+
+    def broken(*a, **k):
+        raise OSError("verdict file locked")
+    monkeypatch.setattr(SC, "check", broken)
+    out, code = w.go()
+    st = w.state()
+    checks = [a for a in w.muse_calls if len(a) > 3 and a[2] == "muse_studio.core.still_continuity" and a[3] == "check"]
+    assert 2 <= len(checks) <= 3 and not w.codex_calls   # bounded: the error count spans picks
+    assert {st["video"][v]["status"] for v in ("V1", "V2")} == {"FLAGGED"}
+    assert st["video"]["V1"]["reason"].startswith("STILL_CONTINUITY_CHECK_FAILED: STILL_CONTINUITY_ERROR")
+    assert w.video_sent("V1") == 0 and not st["stop"] and not str(out["code"]).startswith("STOP")
+
+
+def test_a_still_redrawn_on_disk_changes_the_memo_key(tmp_path, monkeypatch):
+    w = CWorld(tmp_path, monkeypatch)
+    w.go()
+    ctx = SimpleNamespace(muse=w.muse, stills={"S1": {"status": "PASS", "take_index": 1, "pending": []}})
+    before = AP.Ctx._sc_sig(ctx, ["V1"])
+    tgt = w.muse / "assets" / "setups" / "S1.png"
+    tgt.write_bytes(tgt.read_bytes() + b"x")
+    assert AP.Ctx._sc_sig(ctx, ["V1"]) != before
