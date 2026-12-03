@@ -58,7 +58,7 @@ Creative/business calls are the agent's since 2026-12-02 (OWNER_POLICY item 6). 
 - First real use in ship1e: SO1 `inrun_handoff_v1`, `still_face_precheck_v1`.
 
 ## Sessions
-- Coordinator: local_40f66da6 (Opus high), since 2026-12-03. WP-A..D done (subagents; branches `ship2-*` merged).
+- Coordinator: the session that took over 2026-12-03 (Opus high; executors report to it by its own session id; local_40f66da6 is the archived previous one). WP-A..D done (subagents; branches `ship2-*` merged).
 - `ship-run` local_6c463cfa: executor of ship run 2 (also ran ship run 1).
 - Idle, archivable: `ship2-ready`, `cs-n2-story`, `lane-stability`, `r5-patch`, `s2-fixes`,
   `probes-p3p2`, `r3-min`, `cs-handoff-review`.
@@ -68,8 +68,7 @@ Creative/business calls are the agent's since 2026-12-02 (OWNER_POLICY item 6). 
 
 ## Runtime and disk
 - `studio-rt-20261203-61` = ship run 2 runtime (main 5071114f, manifest sha256 0b6fee0d..., secret scan 0 failed).
-  -60 (ship1e, ebbfdef5) kept as fallback. -56/-57/-59 removed 2026-12-03 by `runtime prune --keep 1`.
-- Disk 2026-12-03: D: 11 GB free with -60/-61 built (floor 5.4).
+  -60 pruned 2026-12-03 (D: 14 GB free). -56/-57/-59 removed 2026-12-03 by `runtime prune --keep 1`.
 - Known: `test_m3_import_boundary` (2) and `test_so3_identity_verdict` (1) fail on main, pre-existing.
 - Known: `test_gate_sync::test_deliver_syncs_film_json_gates_and_reuses_archive` hangs on main; test_assemble_fast
   golden needs PYTHONPATH=src; C: < 5 GB -> LOW_DISK if TEMP is on C:.
