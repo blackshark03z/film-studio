@@ -15,6 +15,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from film_pipeline.agentic import lane_autopilot as AP  # noqa: E402
 from film_pipeline.agentic import lane_ledger  # noqa: E402
+# lane_intake binds read_ledger by name at import: import it before any test patches lane_ledger.read_ledger, or the
+# patched lambda leaks into later test files (test_lane_stability_ship1 S5 failed only after this file).
+from film_pipeline.agentic import lane_intake  # noqa: E402,F401
 from test_s1_autopilot import World  # noqa: E402
 import so5_scenario as S  # noqa: E402
 
