@@ -5,7 +5,10 @@ from __future__ import annotations
 import asyncio
 import json
 import zipfile
+from contextlib import asynccontextmanager
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -318,3 +321,77 @@ def test_a_download_that_is_a_challenge_page_is_a_block(tmp_path, monkeypatch):
     with pytest.raises(BlockedException):
         asyncio.run(client._download_from_card(page, _Card(page), tmp_path / "b1_result.zip", "b1_result.zip", "acct-1"))
     assert len(halts) == 1
+
+
+@pytest.mark.parametrize("mode", ["event_timeout", "value_timeout", "rpc_miss", "challenge", "quota", "foreign",
+                                  "save_timeout"])
+def test_s2_d6_download_fallback_requires_timeout_before_a_file_is_served(tmp_path, monkeypatch, mode):
+    from muse_studio.core import headless_muse_client as H
+
+    class PlaywrightTimeoutError(Exception):
+        pass
+
+    timeout = PlaywrightTimeoutError("download timed out") if mode == "event_timeout" else asyncio.TimeoutError()
+    expected = tmp_path / "b1_result.zip"
+    events, halts = [], []
+    save_as = AsyncMock(side_effect=timeout)
+    monkeypatch.setattr(H.asyncio, "sleep", AsyncMock())
+    monkeypatch.setattr(H.send_halt, "publish_halt", lambda info: halts.append(info))
+    client = object.__new__(H.HeadlessMuseClient)
+
+    class Page(_ChallengeAfterClickPage):
+        waiting = False
+
+        async def evaluate(self, script, *args):
+            if script == H.CHALLENGE_PROBE_JS:
+                events.append("check")
+                return {"widget": self.waiting and mode == "challenge", "text": ""}
+            return None
+
+        def locator(self, selector):
+            text = "quota exceeded" if self.waiting and mode == "quota" else ""
+            return SimpleNamespace(inner_text=AsyncMock(return_value=text))
+
+        @asynccontextmanager
+        async def expect_download(self, **kwargs):
+            self.waiting = True
+            events.append("wait")
+            if mode == "event_timeout":
+                yield None
+                raise timeout
+
+            async def value():
+                if mode in ("foreign", "save_timeout"):
+                    served = "other_result.zip" if mode == "foreign" else expected.name
+                    return SimpleNamespace(suggested_filename=served, save_as=save_as)
+                raise timeout
+
+            yield SimpleNamespace(value=value())
+
+    async def rpc(_page, path, name, account, _halt_gate):
+        events.append("rpc")
+        assert path == expected and name == expected.name and account == "acct-1"
+        return mode != "rpc_miss"
+
+    page = Page()
+    card = _Card(page)
+    card.inner_text = AsyncMock(return_value=expected.name)
+    click = AsyncMock()
+    monkeypatch.setattr(client, "_find_download_button", AsyncMock(return_value=SimpleNamespace(
+        first=SimpleNamespace(click=click))))
+    monkeypatch.setattr(client, "_rpc_fallback_download", rpc)
+    exceptions = {"challenge": BlockedException, "quota": H.QuotaExceededException,
+                  "foreign": H.GenerationFailedException, "save_timeout": type(timeout), "rpc_miss": type(timeout)}
+    run = client._download_from_card(page, card, expected, expected.name, "acct-1", exact_name=True)
+    if mode in exceptions:
+        with pytest.raises(exceptions[mode]) as exc:
+            asyncio.run(run)
+        if mode in ("save_timeout", "rpc_miss"):
+            assert exc.value is timeout
+    else:
+        assert asyncio.run(run) == expected
+    click.assert_awaited_once()
+    fallback = mode in ("event_timeout", "value_timeout", "rpc_miss")
+    assert events == ["check", "wait", "check"] + (["rpc"] if fallback else [])
+    assert len(halts) == (1 if mode == "challenge" else 0)
+    assert save_as.await_count == (1 if mode == "save_timeout" else 0)

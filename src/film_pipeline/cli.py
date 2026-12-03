@@ -360,6 +360,8 @@ def _lane(args: argparse.Namespace) -> int:
             out, code = AP.requeue(args.spec, args.requeue.split(","), args.requeue_reason)
         elif args.approve:
             out, code = AP.approve(args.spec, args.approve, args.why)
+        elif args.reject:
+            out, code = AP.reject(args.spec, args.reject, args.why)
         else:
             out, code = AP.run_autopilot(args.spec)
         _emit(out)
@@ -947,9 +949,11 @@ def main(argv: list[str] | None = None) -> int:
                          "while the autopilot runs or with a round in flight)")
     ln.add_argument("--approve", action="append", default=[], help="autopilot: ID=PATH of a flagged still (take png) "
                     "or shot (clip) the agent review passed; repeatable; refused while the autopilot runs")
+    ln.add_argument("--reject", action="append", default=[], help="autopilot: comma-separated flagged still / shot ids "
+                    "to reject after review; repeatable; needs --why")
     ln.add_argument("--pause", action="store_true", help="autopilot: request a safe pause without killing the process; "
                     "NOT_RUNNING writes nothing; restart clears and logs requests older than its start")
-    ln.add_argument("--why", default="", help="autopilot --approve: review evidence (required); --pause: optional reason")
+    ln.add_argument("--why", default="", help="autopilot --approve / --reject: review evidence (required); --pause: optional reason")
     ln.add_argument("--plan", type=Path, help="run: the wave plan (JSON): accounts pull waves from one shared queue")
     ln.add_argument("--job", default="", help="intake/status: the job_key or the 12-hex job_dir")
     ln.add_argument("--jobs-db", type=Path, help="job database (default: <state dir>/studio_jobs.sqlite3)")
