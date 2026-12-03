@@ -26,8 +26,9 @@ Full previous STATUS (flag notes, merged WPs, old account list): archive entry 2
 4. Ship run 2 for criterion 1: fresh project, runtime rebuilt from main (needs cbdaf9b0 + step 3; -51 at 244816f0
    lacks both), `lane_stability_v1` ON, `preprod_patch_per_beat_v1` ON per project, `lane bootstrap`, no hand edits.
    D60 root fix DONE 289bbff8 (official close releases a `tree_unconfirmed` custody entry; Codex astra r1 3 Medium
-   fixed). Before ship run 2 still: D61 `lane autopilot --pause` never fires while old jobs stay AMBIGUOUS (ship1e
-   had 13); rebuild the runtime from main after it.
+   fixed). Before ship run 2 still: D61 AMBIGUOUS jobs with broker_settled=1 end every run CUSTODY_OPEN and block
+   `--pause` (ship1e had 13); D63 spoken attribution ("she said") inside a dialogue field passes WER and rejects the
+   correct take (S009; `spoken_stage_direction` missed it). Rebuild the runtime from main after both.
 5. After ship: the parked list below.
 
 ## Waiting on the Owner
@@ -69,9 +70,10 @@ Creative/business calls are the agent's since 2026-12-02 (OWNER_POLICY item 6). 
 - First real use in ship1e: SO1 `inrun_handoff_v1`, `still_face_precheck_v1`.
 
 ## Sessions
-- Working: `ship-run` (plan step 1). Blocker 3 RESOLVED 2026-12-03 on runtime -57 (D33-D52). Autopilot -57 ended
-  STOP_HELD (sends 300, held 8, audit 38 pass). Held 8 closed on -59 (D56). Next: autopilot on
-  `spec_ship1z_rt60.json` for the last shots (S009, S026 after D58), take review (incl. f142 *_t1), assemble, master.
+- Working: `ship-run` (plan step 1). Autopilot rt60 stopped 2026-12-03 01:42Z: video 45 PASS / 20 FLAGGED / 1 CAPPED,
+  stills 55 PASS / 7 CAPPED / 3 FLAGGED. D58 verified (S009/S026 chained and sent). Coordinator calls: 12 delegated
+  take approvals, one bound S026 resend (D64, last render), then a labelled PARTIAL master 58/66 (`--allow-missing`;
+  missing S028-S033 behind held stills job 5a9e, S050/S052) for the plan-step-2 creative review.
 - Onboarding/attach fix merged on main ab6ddfe4 (agy 4105a973 + Opus fixes after 2 Codex rounds): state-based
   onboarding detect (both prompt variants), wait for thread load before attach, `user_attachment_card` receipt.
   Tag -54 from d2536b45 + these commits only if ship1e's first wave still loses zips; else it ships in ship run 2.
