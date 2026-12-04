@@ -29,8 +29,17 @@ GO = "OWNER_GO_LIVE: YES"
 # ---- registry -------------------------------------------------------------------------------------------------
 
 def test_registry_has_the_routes_of_the_proposal():
-    assert set(load_registry()) == {("flow", "omni-1.2-flash"), ("minimax", "h3-lite"), ("minimax", "h3-highspeed"),
-                                    ("minimax", "h3"), ("vilao", "h3-480p"), ("vilao", "h3-768p")}
+    assert set(load_registry()) == {
+        ("flow", "omni-1.2-flash"),
+        ("flow", "omni-1.2-flash-720p"),
+        ("flow", "veo-3.1-lite"),
+        ("flow", "veo-3.1-lite-relaxed"),
+        ("minimax", "h3-lite"),
+        ("minimax", "h3-highspeed"),
+        ("minimax", "h3"),
+        ("vilao", "h3-480p"),
+        ("vilao", "h3-768p"),
+    }
 
 
 def test_flow_price_is_flow_credits_and_others_use_their_unit():

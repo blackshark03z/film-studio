@@ -37,11 +37,11 @@ The Tech Lead may tighten it or record what was done under it.
   với vai trò techlead / Lưu rõ vai trò: Điều phối: gemini 4 carbon high / worker: gọi gpt sol 6.2 high qua codex cli /
   reviewer: GPT 6 astra high / Tiếp tục điều phối và ship".
 - 2026-12-04, Worker role update: "Tiếp tục: Lưu ý: worker hãy dùng carbon high từ bây giờ nhé / Tăng tốc ship tối đa
-  cho mình". Active role bindings from 2026-12-04:
+  cho mình", updated later 2026-12-04: "sub agent set model mặc định neon high cho mình nhé". Active role bindings:
   - **Coordinator / Tech Lead**: Gemini 4 Carbon (`high`) — orchestration, pipeline execution, integration; never judges
     film media/frames itself (item 5 below).
-  - **Worker**: Gemini 4 Carbon (`high`, via Antigravity subagent `role-worker` / `self`) — bounded code WPs and worker
-    authoring tasks (replaces `gpt-6.2-sol` from 2026-12-04 onwards).
+  - **Worker / Subagents (default)**: Gemini 4 Neon (`high`, `Model="pro"` in Antigravity `invoke_subagent` / `role-worker`
+    `model: pro` / `gemini-4-neon-high`) — bounded code WPs, research, and worker authoring tasks.
   - **Reviewer**: `gpt-6-astra` (`high`) read-only via Codex CLI (`codex.exe exec -m gpt-6-astra -c
     model_reasoning_effort="high" -s read-only`) — code review and all contact-sheet / still / take / scene-row /
     creative reviews.

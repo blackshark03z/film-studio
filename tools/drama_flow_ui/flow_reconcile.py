@@ -18,15 +18,36 @@ from __future__ import annotations
 import argparse
 import asyncio
 import hashlib
+import inspect
 import json
+import re
 import sys
 from datetime import datetime
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
+_HERE = str(Path(__file__).resolve().parent)
+if _HERE not in sys.path:
+    sys.path.insert(0, _HERE)
 import flow_bind as fb  # noqa: E402
 import flow_send as fs  # noqa: E402
-sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "src"))
+
+
+def _ensure_src_path() -> None:
+    resolved = Path(__file__).resolve()
+    candidates: list[Path] = []
+    if len(resolved.parents) > 2:
+        candidates.append(resolved.parents[2] / "src")
+    if len(resolved.parents) > 3:
+        candidates.append(resolved.parents[3])
+    for cand in candidates:
+        if (cand / "film_pipeline").is_dir():
+            s = str(cand)
+            if s not in sys.path:
+                sys.path.insert(0, s)
+            return
+
+
+_ensure_src_path()
 from film_pipeline.production.runtime import atomic_json  # noqa: E402
 
 
@@ -152,7 +173,43 @@ JS_CAPTURE_AND_OPEN = r"""() => {
 }"""
 
 
-async def download_nth(page, ctx, n: int, out: Path, *, media_id: str, prompt: str) -> str | None:
+DOWNLOAD_TRIGGER_RE = re.compile(r"Tải xuống|Download|download", re.I)
+UPSCALE_1080P_RE = re.compile(r"1080p|Đã nâng cấp.*1080|Upscaled.*1080", re.I)
+MIN_UPSCALED_BYTES = 10_000
+
+
+async def try_download_upscaled_1080p(page, out: Path, timeout_ms: int = 180_000) -> bool:
+    """Attempt Flow's native 1080p upscaled download from the verified detail page; False on any miss/error."""
+    if out.exists():
+        return False
+    tmp = out.with_suffix(".upscale1080p.tmp")
+    try:
+        trigger = page.locator("button").filter(has_text=DOWNLOAD_TRIGGER_RE).first
+        if not await trigger.count():
+            return False
+        await trigger.click()
+        await page.wait_for_timeout(800)
+        opt = page.locator("button, [role=menuitem]").filter(has_text=UPSCALE_1080P_RE).first
+        if not await opt.count():
+            return False
+        out.parent.mkdir(parents=True, exist_ok=True)
+        async with page.expect_download(timeout=timeout_ms) as dl_info:
+            await opt.click()
+        val = dl_info.value
+        download = await val if inspect.isawaitable(val) else val
+        await download.save_as(str(tmp))
+        if not tmp.is_file() or tmp.stat().st_size <= MIN_UPSCALED_BYTES:
+            tmp.unlink(missing_ok=True)
+            return False
+        tmp.replace(out)
+        return True
+    except Exception:  # noqa: BLE001 - fall back cleanly to the captured 720p stream
+        tmp.unlink(missing_ok=True)
+        return False
+
+
+async def download_nth(page, ctx, n: int, out: Path, *, media_id: str, prompt: str,
+                       upscale_1080p: bool = False) -> str | None:
     """Bind the captured player URL to the identity opened by that same tile activation."""
     home = page.url
     await page.evaluate(fs.JS_TOP)
@@ -173,6 +230,8 @@ async def download_nth(page, ctx, n: int, out: Path, *, media_id: str, prompt: s
         if (fb.media_id_from_url(page.url) != media_id or not page.url.startswith(prefix)
                 or not fb.prompt_on_page(prompt, await page.evaluate("document.body.innerText"))):
             return "DOWNLOAD_IDENTITY_MISMATCH"
+        if upscale_1080p and await try_download_upscaled_1080p(page, out):
+            return None
         resp = await ctx.request.get(src, timeout=300000)
         ctype = resp.headers.get("content-type", "")
         data = await resp.body()
@@ -252,8 +311,10 @@ async def run(args) -> dict[str, dict]:
                     if res["result"] == "BOUND":
                         known.add(res["media_id"])   # a clip binds to one receipt only
                         if args.download:
-                            failed = await download_nth(page, ctx, res["index"], out_dir / f"{rid}.mp4",
-                                                        media_id=res["media_id"], prompt=prompt)
+                            dl_kw: dict = {"media_id": res["media_id"], "prompt": prompt}
+                            if getattr(args, "upscale_1080p", False):
+                                dl_kw["upscale_1080p"] = True
+                            failed = await download_nth(page, ctx, res["index"], out_dir / f"{rid}.mp4", **dl_kw)
                             res["download"] = failed or "SAVED"
                             if not failed:
                                 res["sha256"] = hashlib.sha256((out_dir / f"{rid}.mp4").read_bytes()).hexdigest()
@@ -278,6 +339,8 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--scan", type=int, default=30, help="how many video tiles to read (newest first)")
     ap.add_argument("--out-dir", required=True)
     ap.add_argument("--download", action="store_true", help="save a BOUND clip as <out-dir>/<receipt_id>.mp4")
+    ap.add_argument("--upscale-1080p", action="store_true",
+                    help="prefer native 1080p upscaled download on the detail page, falling back to 720p stream")
     ap.add_argument("--manifests", default="", help="dir of *.take.json (default <film>/media/takes)")
     ap.add_argument("--prompts", default="", help="dir of plan prompts (default <film>/media/plan/prompts)")
     return ap

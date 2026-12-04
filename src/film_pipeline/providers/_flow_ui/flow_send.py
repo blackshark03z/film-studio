@@ -29,7 +29,9 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+from collections.abc import Mapping
 import hashlib
+import inspect
 import json
 import os
 import re
@@ -40,8 +42,25 @@ import time
 from pathlib import Path
 from urllib.parse import urlsplit
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
+_HERE = str(Path(__file__).resolve().parent)
+if _HERE not in sys.path:
+    sys.path.insert(0, _HERE)
 import flow_bind as fb  # noqa: E402
+
+
+def _ensure_src_path() -> None:
+    resolved = Path(__file__).resolve()
+    candidates: list[Path] = []
+    if len(resolved.parents) > 2:
+        candidates.append(resolved.parents[2] / "src")
+    if len(resolved.parents) > 3:
+        candidates.append(resolved.parents[3])
+    for cand in candidates:
+        if (cand / "film_pipeline").is_dir():
+            s = str(cand)
+            if s not in sys.path:
+                sys.path.insert(0, s)
+            return
 
 CDP = "http://127.0.0.1:9333"
 TOKEN_RE = re.compile(r"/asb/([A-Za-z0-9_\-]{24,})")
@@ -104,6 +123,14 @@ JS_FRAME_SLOT = r"""(arg) => { const labels = Array.isArray(arg) ? arg : [arg]; 
 JS_PICKER_CENTRES = r"""() => [...document.images].map(i => i.getBoundingClientRect())
     .filter(r => r.width > 0 && r.width < 80 && r.y > 0 && r.bottom < innerHeight)
     .map(r => [r.x + r.width / 2, r.y + r.height / 2])"""
+JS_PICKER_TOKEN_AT = r"""(arg) => { const [x, y] = arg; let best = null, bestD = 40;
+    for (const i of document.images) { const r = i.getBoundingClientRect();
+        if (!(r.width > 0 && r.width < 80)) continue;
+        const d = Math.hypot(r.x + r.width / 2 - x, r.y + r.height / 2 - y);
+        if (d < bestD) { bestD = d; best = i.currentSrc || i.src; } }
+    if (!best) return null;
+    const m = best.match(/(?:\/asb\/|flow-content\.google\/image\/)([A-Za-z0-9_\-]{24,})/);
+    return m ? m[1] : null }"""
 SLOT_DIFF_MAX = 4.0      # mean abs grey diff at 64x36; the same still scores 0-1,
                          # a sibling still of the same room 7 (film04 plate), others >= 40
 OUTPUT_COUNT = "x1"   # outputs per send: one (the quote of an x2 send is double)
@@ -232,6 +259,17 @@ async def _fill_frame_slot(page, which: str, tok: str, still: Path | None, rec: 
     await page.wait_for_timeout(500)
     if xy is None:
         return f"{name}_NOT_FOUND upload" if newest_k is not None else f"{name}_NOT_FOUND {tok}"
+    captured_token: str | None = None
+    if newest_k is not None:
+        try:
+            raw_tok = await page.evaluate(JS_PICKER_TOKEN_AT, list(xy))
+            if isinstance(raw_tok, str) and raw_tok.strip():
+                clean_tok = raw_tok.strip().removeprefix("tok:")
+                tail = clean_tok[-10:] if len(clean_tok) >= 10 else clean_tok
+                if tail:
+                    captured_token = f"tok:{tail}"
+        except Exception:  # noqa: BLE001 - best-effort token extraction for upload cache
+            captured_token = None
     await page.mouse.click(*xy)
     await page.wait_for_timeout(800)
     add = page.get_by_text(ADD_TO_PROMPT_RE)
@@ -246,6 +284,8 @@ async def _fill_frame_slot(page, which: str, tok: str, still: Path | None, rec: 
         rec[f"{which}_slot_diff"] = diff and round(diff, 1)
         if diff is None or diff > SLOT_DIFF_MAX:
             return f"{name}_NOT_SET {tok}"
+    if captured_token:
+        rec[f"uploaded_{which}_token"] = captured_token
     return None
 
 
@@ -442,10 +482,16 @@ FAILED_WORDS = ("Không thành công", "Unsuccessful", "Something went wrong")
 FAILED_TEXT = FAILED_WORDS[0]   # the Vietnamese wording; kept for callers that need one marker
 FAILED_JS_RE = "/" + "|".join(FAILED_WORDS) + "/g"
 ACCOUNT_WARNING = "FLOW_ACCOUNT_WARNING"
+RATE_LIMITED = "FLOW_RATE_LIMITED"
+RATE_LIMIT_PATTERN = r"requesting too quickly|yêu cầu quá nhanh|sending requests too fast"
 
 
 def has_failed_text(text: str) -> bool:
     return any(w in (text or "") for w in FAILED_WORDS)
+
+
+def has_rate_limit_toast(text: str) -> bool:
+    return re.search(RATE_LIMIT_PATTERN, text or "", re.I) is not None
 
 
 # Account warning / captcha wording on a Flow page (English + Vietnamese "unusual activity", "verify you are human"):
@@ -462,9 +508,11 @@ def has_account_warning(text: str) -> bool:
 JS_JOB_STATE = r"""() => { const t = document.body.innerText;
   return {running: /^\s*\d{1,2}%\s*$/m.test(t),
           failed: 0,
-          account_warning: 0}; }"""
+          account_warning: 0,
+          rate_limited: 0}; }"""
 JS_JOB_STATE = JS_JOB_STATE.replace("failed: 0", "failed: (t.match(" + FAILED_JS_RE + ") || []).length")
 JS_JOB_STATE = JS_JOB_STATE.replace("account_warning: 0", "account_warning: /" + ACCOUNT_WARNING_PATTERN + "/i.test(t)")
+JS_JOB_STATE = JS_JOB_STATE.replace("rate_limited: 0", "rate_limited: /" + RATE_LIMIT_PATTERN + "/i.test(t)")
 
 
 # The gallery is a virtual list that mixes images and videos: a young project shows only its first rows at scroll 0.
@@ -742,7 +790,7 @@ def own_tile_state(details: list[dict], own_id: str) -> str:
 
 async def reconcile_bind(page, ctx, prompt: str, out: Path, rec: dict, deadline: float, failed_before: int,
                          before_ids: list[str], scan: int = 6, own_id: str | None = None,
-                         seen: list | None = None) -> bool:
+                         seen: list | None = None, upscale_1080p: bool = False) -> bool:
     """P17-05: when the detail bind fails, bind like flow_reconcile does, inside the send: the newest `scan` video tiles
     are read (detail page: media id + prompt) until exactly one clip holds the whole prompt that is neither a
     registered take nor one of `before_ids` (videos that existed before this send), polled every 20 s until `deadline`
@@ -768,7 +816,10 @@ async def reconcile_bind(page, ctx, prompt: str, out: Path, rec: dict, deadline:
             if res["result"] == "BOUND":
                 again = await read_nth_detail(page, res["index"], page.url)
                 if again and fb.media_id_from_url(again["url"]) == res["media_id"]:
-                    failed = await fr.download_nth(page, ctx, res["index"], out, media_id=res["media_id"], prompt=prompt)
+                    dl_kw: dict = {"media_id": res["media_id"], "prompt": prompt}
+                    if upscale_1080p:
+                        dl_kw["upscale_1080p"] = True
+                    failed = await fr.download_nth(page, ctx, res["index"], out, **dl_kw)
                     rec["reconcile_bind"] = {"tries": tries, "media_id_tail": res["media_id"][-8:],
                                              "download": failed or "SAVED", "download_retries": retries}
                     if failed and time.time() < deadline:
@@ -798,7 +849,7 @@ async def reconcile_bind(page, ctx, prompt: str, out: Path, rec: dict, deadline:
 
 
 async def _video_wait_and_bind(page, ctx, args, prompt: str, out: Path, rec: dict, pre: dict, t0: float,
-                               failed_before: int) -> dict:
+                               failed_before: int, *, lock=None, frg=None, release_slot=None) -> dict:
     """P18-01: wait for and bind a video send by identity only -- never by token, title or video count.
 
     Wait: every WAIT_POLL_S the first video tiles are compared by pixels with the ones before the send (a re-issued
@@ -809,22 +860,42 @@ async def _video_wait_and_bind(page, ctx, args, prompt: str, out: Path, rec: dic
     rec["wait"] = wait
     own_id = ((pre or {}).get("own") or {}).get("media_id")
     seen: list = []
+    if lock is not None:
+        lock.release()
     verdict = await _wait_for_verdict(page, args, pre, t0, failed_before, wait)
     if verdict == ACCOUNT_WARNING:
         rec["result"] = verdict
         return rec
+    if verdict == RATE_LIMITED:
+        _notify_rate_limited(frg, rec.get("cdp", ""), frg is not None)
+        rec["result"] = verdict
+        return rec
+    if lock is not None:
+        try:
+            lock.acquire(timeout_s=180.0)
+        except RuntimeError as exc:
+            rec["result"], rec["lock_error"] = "UNBOUND", str(exc)[:160]
+            return rec
     # a FAILED page still gets one bind scan: the failed tile is page-wide (Codex review 2026-11-09). P18-07: with the
     # own tile known, a page-wide failed tile proves nothing; the bind polls on until the own tile binds or fails
     deadline = t0 + args.timeout if verdict == "BIND" or own_id else 0.0
     if await reconcile_bind(page, ctx, prompt, out, rec, deadline, failed_before, pre.get("before_ids", []),
-                            own_id=own_id, seen=seen):
+                            own_id=own_id, seen=seen, upscale_1080p=bool(getattr(args, "upscale_1080p", False))):
         rec["elapsed_s"] = round(time.time() - t0)
         if verdict == "FAILED":
             rec["stray_failures"] = 1   # the failed tile was another job's: this send's own clip bound
+        if release_slot is not None:
+            release_slot()
+        await _maybe_refresh_idle_tab(page, rec, frg)
         return rec
     rec["elapsed_s"] = round(time.time() - t0)
-    if (await page.evaluate(JS_JOB_STATE)).get("account_warning"):
+    post_job = await page.evaluate(JS_JOB_STATE)
+    if post_job.get("account_warning"):
         rec["result"] = ACCOUNT_WARNING
+        return rec
+    if post_job.get("rate_limited"):
+        _notify_rate_limited(frg, rec.get("cdp", ""), frg is not None)
+        rec["result"] = RATE_LIMITED
         return rec
     if wait.get("running"):
         # Codex 2026-11-09: a job still rendering at the deadline may yet deliver this clip; a provider-failure label
@@ -837,6 +908,9 @@ async def _video_wait_and_bind(page, ctx, args, prompt: str, out: Path, rec: dic
         rec["own_tile"] = state
         if state == "FAILED":
             rec["result"] = "FLOW_FAILED"
+            if release_slot is not None:
+                release_slot()
+            await _maybe_refresh_idle_tab(page, rec, frg)
             return rec
         if verdict == "FAILED":
             rec["stray_failures"] = 1
@@ -845,6 +919,9 @@ async def _video_wait_and_bind(page, ctx, args, prompt: str, out: Path, rec: dic
             return rec
     elif verdict == "FAILED" or await flow_failed(page, failed_before, 30):
         rec["result"] = "FLOW_FAILED"
+        if release_slot is not None:
+            release_slot()
+        await _maybe_refresh_idle_tab(page, rec, frg)
         return rec
     rb = rec.get("reconcile_bind") or {}
     last = rb.get("result")
@@ -853,6 +930,9 @@ async def _video_wait_and_bind(page, ctx, args, prompt: str, out: Path, rec: dic
         # P18-03 (film05 SC02_g2 12:09, SC04_g1 13:23): the job vanished -- no clip holds the prompt among the newest
         # MIN_SCAN videos 10 min after the submit; a provider failure, proven inside the send (as P17-07 does later)
         rec["result"], rec["provider_no_clip"] = "FLOW_FAILED_NO_CLIP", True
+        if release_slot is not None:
+            release_slot()
+        await _maybe_refresh_idle_tab(page, rec, frg)
         return rec
     rec["result"] = ("AMBIGUOUS" if last == "AMBIGUOUS" else
                      "TIMEOUT" if not wait["fresh_max"] and verdict == "BIND" else "UNBOUND")
@@ -872,6 +952,9 @@ async def _wait_for_verdict(page, args, pre: dict, t0: float, failed_before: int
             job = await page.evaluate(JS_JOB_STATE)
             if job.get("account_warning"):
                 verdict = ACCOUNT_WARNING
+                break
+            if job.get("rate_limited"):
+                verdict = RATE_LIMITED
                 break
             fresh = new_tiles(pre.get("signatures") or [], await gallery_signatures(page))
         except Exception:  # noqa: BLE001 - page navigating; poll again
@@ -902,7 +985,45 @@ SETTINGS_CHIP_ATTEMPTS = 3   # bounded retries for "settings chip not found" bef
 MODEL_BUTTON_RE = re.compile(r"Omni|Veo")
 DURATION_RE = re.compile(r"(?:Độ dài|Length)\s*(\d+)\s*(?:giây|Sec)")
 COST_RE = re.compile(r"(?:tốn|will use)\s*(\d+)\s*(?:tín dụng|credits?)")
+FREE_COST_RE = re.compile(r"\b(?:miễn phí|free)\b", re.I)
 MIN_DURATION_S, MAX_DURATION_S = 3, 15   # the slider runs 3..15 s in 1 s steps; Home = 3 s
+
+DEPRECATED_FLOW_MODELS: dict[str, str] = {
+    "veo 3.1 fast": "Veo 3.1 - Lite",
+    "veo 3.1 - fast": "Veo 3.1 - Lite",
+    "veo-3.1-fast": "Veo 3.1 - Lite",
+    "veo 3.1 quality": "Veo 3.1 - Lite",
+    "veo 3.1 - quality": "Veo 3.1 - Lite",
+    "veo-3.1-quality": "Veo 3.1 - Lite",
+    "omni 1.1 flash": "Omni 1.2 Flash",
+    "omni flash 1.1": "Omni 1.2 Flash",
+    "omni-1.1-flash": "Omni 1.2 Flash",
+}
+FLOW_MODEL_ALIASES: dict[str, str] = {
+    "veo 3.1 lite": "Veo 3.1 - Lite",
+    "veo 3.1 - lite": "Veo 3.1 - Lite",
+    "veo-3.1-lite": "Veo 3.1 - Lite",
+    "omni flash 1.2": "Omni 1.2 Flash",
+    "omni 1.2 flash": "Omni 1.2 Flash",
+    "omni-1.2-flash": "Omni 1.2 Flash",
+}
+
+
+def normalize_flow_model(model: str) -> tuple[str, str | None]:
+    """Map retired 2026-12-05 Flow models and spelling aliases to active composer dropdown names.
+
+    Returns ``(canonical_model, upgraded_from)``, where ``upgraded_from`` is the caller's raw model string
+    only when auto-upgraded from a deprecated sunset model (else ``None``).
+    """
+    raw = (model or "").strip()
+    if not raw:
+        return "", None
+    key = " ".join(raw.split()).lower()
+    if key in DEPRECATED_FLOW_MODELS:
+        return DEPRECATED_FLOW_MODELS[key], raw
+    if key in FLOW_MODEL_ALIASES:
+        return FLOW_MODEL_ALIASES[key], None
+    return raw, None
 
 JS_OPTION_XY = r"""(name) => { const vis = e => { const r = e.getBoundingClientRect();
     return r.width > 0 && r.height > 0 && getComputedStyle(e).visibility !== 'hidden' };
@@ -923,9 +1044,13 @@ def parse_duration_s(text: str) -> int | None:
 
 
 def parse_cost(text: str) -> int | None:
-    """Credits the settings panel says the send costs ("tốn 8 tín dụng"), or None."""
+    """Credits the settings panel says the send costs ("tốn 8 tín dụng", or 0 when free), or None."""
     m = COST_RE.search(text or "")
-    return int(m.group(1)) if m else None
+    if m:
+        return int(m.group(1))
+    if FREE_COST_RE.search(text or ""):
+        return 0
+    return None
 
 
 def model_label(button_text: str) -> str:
@@ -960,8 +1085,13 @@ async def _find_settings_chip(page, attempts: int = SETTINGS_CHIP_ATTEMPTS):
     return None
 
 
-RADIO_ALIASES = {"Khung hình": ("Khung hình", "Frames"), "Thành phần": ("Thành phần", "Ingredients"),
-                 "Hình ảnh": ("Hình ảnh", "Image")}   # Vietnamese label -> its wording in every UI language we drive
+RADIO_ALIASES = {
+    "Khung hình": ("Khung hình", "Frames"),
+    "Thành phần": ("Thành phần", "Ingredients"),
+    "Hình ảnh": ("Hình ảnh", "Image"),
+    "Ưu tiên thấp": ("Ưu tiên thấp", "Lower priority", "Lower Priority", "Relaxed"),
+    "Tiêu chuẩn": ("Tiêu chuẩn", "Standard", "Standard priority"),
+}   # Vietnamese label -> its wording in every UI language we drive
 
 
 def _radio_re(label: str):
@@ -985,12 +1115,17 @@ async def _ensure_radio(page, label: str, what: str) -> str | None:
 
 async def _set_composer_settings(page, model: str, duration: int | None, rec: dict,
                                  expected_credits: float | None = None, mode: str | None = None,
-                                 resolution: str | None = None, submode: str | None = None) -> str | None:
-    """Set mode / model / resolution / clip length in the composer settings menu and verify each. None = fine, else a result string.
+                                 resolution: str | None = None, submode: str | None = None,
+                                 priority: str | None = None) -> str | None:
+    """Set mode / model / resolution / priority / clip length in the composer settings menu and verify each. None = fine, else a result string.
 
     mode="Video" and resolution="360p" are forced before every video send: an image-mode still leaves the composer in
     image mode (film07 pilot SETTINGS_NOT_SET). submode="Khung hình" is forced for start-frame sends: after an image-mode
     detour the video composer comes back without the frame slots (film07 SC03_g01_t1 START_NOT_FOUND upload)."""
+    if model:
+        model, upgraded_from = normalize_flow_model(model)
+        if upgraded_from:
+            rec["deprecated_model_upgraded_from"] = upgraded_from
     chip = await _find_settings_chip(page)
     if chip is None:
         return "SETTINGS_NOT_SET settings chip not found"
@@ -1032,6 +1167,14 @@ async def _set_composer_settings(page, model: str, duration: int | None, rec: di
         if failed:
             return failed
         rec["outputs_set"] = OUTPUT_COUNT
+    if priority:
+        if priority not in ("relaxed", "standard"):
+            return f"SETTINGS_NOT_SET unknown priority {priority!r}"
+        prio_label = "Ưu tiên thấp" if priority == "relaxed" else "Tiêu chuẩn"
+        failed = await _ensure_radio(page, prio_label, "priority")
+        if failed:
+            return failed
+        rec["priority_set"] = priority
     if duration is not None:
         try:
             presses = slider_presses(duration)
@@ -1120,28 +1263,184 @@ async def _upload(page, f) -> None:
     await page.keyboard.press("Escape")
 
 
+def _call_guard(fn, endpoint: str, **kwargs):
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return fn(endpoint, **kwargs)
+    params = list(sig.parameters.values())
+    has_var_pos = any(p.kind == inspect.Parameter.VAR_POSITIONAL for p in params)
+    has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params)
+    pos_args = ()
+    if has_var_pos or (
+        params
+        and params[0].kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+        and params[0].name not in kwargs
+    ):
+        pos_args = (endpoint,)
+    filtered_kw = (
+        kwargs
+        if has_var_kw
+        else {
+            k: v
+            for k, v in kwargs.items()
+            if k in sig.parameters and sig.parameters[k].kind != inspect.Parameter.POSITIONAL_ONLY
+        }
+    )
+    return fn(*pos_args, **filtered_kw)
+
+
+def _notify_rate_limited(frg, endpoint: str, guard_on: bool) -> None:
+    if not guard_on or frg is None or not endpoint:
+        return
+    setter = getattr(frg, "set_endpoint_cooldown", None)
+    if not callable(setter):
+        return
+    try:
+        _call_guard(setter, endpoint, reason=RATE_LIMITED)
+    except TypeError:
+        try:
+            setter(endpoint, 60.0)
+        except Exception:  # noqa: BLE001
+            pass
+    except Exception:  # noqa: BLE001
+        pass
+
+
+class _EndpointLockHolder:
+    def __init__(self, frg, endpoint: str, enabled: bool) -> None:
+        self._frg = frg
+        self._endpoint = endpoint
+        self._enabled = bool(enabled and frg is not None)
+        self._cm = None
+
+    @property
+    def held(self) -> bool:
+        return self._cm is not None
+
+    def acquire(self, timeout_s: float | None = None) -> None:
+        if not self._enabled or self._cm is not None:
+            return
+        if timeout_s is not None:
+            try:
+                cm = self._frg.acquire_endpoint_lock(self._endpoint, timeout_s=timeout_s)
+            except TypeError:
+                cm = self._frg.acquire_endpoint_lock(self._endpoint)
+        else:
+            cm = self._frg.acquire_endpoint_lock(self._endpoint)
+        cm.__enter__()
+        self._cm = cm
+
+    def release(self) -> None:
+        cm, self._cm = self._cm, None
+        if cm is not None:
+            cm.__exit__(None, None, None)
+
+
+def _is_queue_managed() -> bool:
+    return os.environ.get("AFP_FLOW_QUEUE_MANAGED", "").strip().lower() in ("1", "true", "yes", "on")
+
+
+def _load_before_ids(before_ids_json: str | Path | None) -> list[str]:
+    if not before_ids_json:
+        return []
+    p = Path(before_ids_json)
+    if not p.is_file():
+        return []
+    try:
+        doc = json.loads(p.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
+    raw = doc.get("before_ids") if isinstance(doc, Mapping) else doc
+    if not isinstance(raw, list):
+        return []
+    return [str(x).strip() for x in raw if str(x).strip()]
+
+
+async def _maybe_refresh_idle_tab(page, rec: dict, frg) -> None:
+    if frg is None or _is_queue_managed():
+        return
+    rec_fn = getattr(frg, "record_completed_send_for_refresh", None)
+    if not callable(rec_fn):
+        return
+    try:
+        info = _call_guard(rec_fn, rec.get("cdp", ""), project_id=rec.get("project", ""))
+        needs_reload = bool(info.get("needs_reload") if isinstance(info, Mapping) else info)
+        if not needs_reload:
+            return
+        job_now = await page.evaluate(JS_JOB_STATE)
+        if not job_now.get("running") and hasattr(page, "reload"):
+            try:
+                await page.reload(timeout=45000)
+            except TypeError:
+                await page.reload()
+            await page.wait_for_timeout(2000)
+            mark_fn = getattr(frg, "mark_tab_refreshed", None)
+            if callable(mark_fn):
+                _call_guard(mark_fn, rec.get("cdp", ""), project_id=rec.get("project", ""))
+            rec["tab_refreshed"] = True
+    except Exception:  # noqa: BLE001 - optional idle refresh never invalidates a completed send
+        pass
+
+
 async def run(args, before_submit=None) -> dict:
     from patchright.async_api import async_playwright
-    sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
-    from film_pipeline.providers import flow_rate_guard as _frg
+
+    raw_guard = os.environ.get("AFP_FLOW_RATE_GUARD_V1")
+    raw_guard_val = ("0" if os.environ.get("PYTEST_CURRENT_TEST") else "1") if raw_guard is None else raw_guard
+    guard_on = raw_guard_val.strip().lower() not in ("0", "false", "no", "off")
+    _frg = None
+    if guard_on:
+        _ensure_src_path()
+        from film_pipeline.providers import flow_rate_guard as _frg
 
     prompt = Path(args.prompt_file).read_text(encoding="utf-8").strip()
     out = Path(args.out)
+    raw_model = getattr(args, "model", "") or ""
+    effective_model, upgraded_from = normalize_flow_model(raw_model)
+    image = bool(getattr(args, "image", False))
+    duration = getattr(args, "duration", None)
+    resolution = getattr(args, "resolution", "360p")
+    expected_credits = getattr(args, "expected_credits", None)
+    upload_frames = bool(getattr(args, "upload_frames", False))
+    start_file = getattr(args, "start_file", "")
+    end_file = getattr(args, "end_file", "")
+    staggered = bool(getattr(args, "staggered", False))
+    submit_only = bool(getattr(args, "submit_only", False))
+    skip_front_snapshot = bool(getattr(args, "skip_front_snapshot", False))
+    before_ids_json = getattr(args, "before_ids_json", "") or ""
+    queue_managed = _is_queue_managed()
+    priority = getattr(args, "priority", "") or ""
+
     rec = {"prompt_file": str(args.prompt_file), "prompt_sha256": _sha(prompt),
            "prompt_words": len(prompt.split()), "attach": args.attach,
            "start": args.start,
            **({"end": args.end} if args.end else {}),
            "upload": [Path(u).name for u in args.upload],
            "started": time.strftime("%Y-%m-%dT%H:%M:%S")}
+    if upgraded_from:
+        rec["deprecated_model_upgraded_from"] = upgraded_from
     rec.update(submission_phase="PREPARING", result="PREPARING")
     checkpoint(out, rec)
-    guard_on = os.environ.get("AFP_FLOW_RATE_GUARD_V1", "1").strip().lower() not in ("0", "false", "no", "off")
     endpoint = cdp_endpoint()
     rec["cdp"] = endpoint
-    lock_cm = _frg.acquire_endpoint_lock(endpoint) if guard_on else None
+    lock = _EndpointLockHolder(_frg, endpoint, enabled=guard_on)
+    slot_reserved = False
+
+    def _release_slot_once() -> None:
+        nonlocal slot_reserved
+        if not slot_reserved or _frg is None:
+            return
+        slot_reserved = False
+        release_fn = getattr(_frg, "release_inflight_slot", None)
+        if callable(release_fn):
+            try:
+                _call_guard(release_fn, endpoint, job_id=out.stem, project_id=rec.get("project", ""))
+            except Exception:  # noqa: BLE001
+                pass
     try:
-        if lock_cm is not None:
-            lock_cm.__enter__()
+        lock_timeout_s = 90.0 if (staggered or submit_only) else None
+        lock.acquire(timeout_s=lock_timeout_s)
     except RuntimeError as exc:
         rec["result"] = f"PRE_SUBMIT_ERROR {exc}"
         return rec
@@ -1150,8 +1449,19 @@ async def run(args, before_submit=None) -> dict:
         browser = await pw.chromium.connect_over_cdp(rec["cdp"], timeout=30000)
         ctx = browser.contexts[0]
         if guard_on:
+            page_urls = [p.url for p in ctx.pages]
             try:
-                _frg.verify_single_flow_tab([p.url for p in ctx.pages])
+                if staggered:
+                    tab_check = getattr(_frg, "verify_flow_tab_budget", None)
+                    if callable(tab_check):
+                        try:
+                            tab_check(page_urls, max_tabs=3)
+                        except TypeError:
+                            tab_check(page_urls)
+                    else:
+                        _frg.verify_single_flow_tab(page_urls)
+                else:
+                    _frg.verify_single_flow_tab(page_urls)
             except RuntimeError as exc:
                 rec["result"] = f"PRE_SUBMIT_ERROR {exc}"
                 return rec
@@ -1161,15 +1471,40 @@ async def run(args, before_submit=None) -> dict:
             return rec
         project_url = page.url
         rec["project"] = flow_project_id(project_url)
-        if (await page.evaluate(JS_JOB_STATE)).get("account_warning"):
+        init_job = await page.evaluate(JS_JOB_STATE)
+        if init_job.get("account_warning"):
             rec["result"] = f"PRE_SUBMIT_ERROR {ACCOUNT_WARNING}"
+            return rec
+        if init_job.get("rate_limited"):
+            _notify_rate_limited(_frg, rec["cdp"], guard_on)
+            rec["result"] = f"PRE_SUBMIT_ERROR {RATE_LIMITED}"
             return rec
         if guard_on:
             try:
                 body_txt = await page.evaluate("() => (document.body ? document.body.innerText : '')")
                 _frg.check_warning_text_and_halt(body_txt, source="flow_send")
-                rl_info = _frg.enforce_send_rate_limit(rec["cdp"])
-                rec["rate_guard"] = dict(rl_info)
+                if queue_managed:
+                    check_cd = getattr(_frg, "check_endpoint_cooldown", None)
+                    if callable(check_cd):
+                        _call_guard(check_cd, rec["cdp"])
+                    rec["rate_guard"] = {"managed_by": "flow_staggered_queue", "skipped_duplicate_counts": True}
+                elif staggered:
+                    reserve_fn = getattr(_frg, "reserve_inflight_slot", None)
+                    if callable(reserve_fn):
+                        slot_info = _call_guard(reserve_fn, rec["cdp"], job_id=out.stem, project_id=rec["project"])
+                        slot_reserved = True
+                        if isinstance(slot_info, Mapping):
+                            rec["inflight_slot"] = dict(slot_info)
+                    spacing_fn = getattr(_frg, "enforce_staggered_submit_spacing", None)
+                    if callable(spacing_fn):
+                        rl_info = _call_guard(spacing_fn, rec["cdp"], project_id=rec["project"], job_id=out.stem)
+                    else:
+                        rl_info = _frg.enforce_send_rate_limit(rec["cdp"], min_interval_s=5.0)
+                    if isinstance(rl_info, Mapping):
+                        rec["rate_guard"] = dict(rl_info)
+                else:
+                    rl_info = _frg.enforce_send_rate_limit(rec["cdp"])
+                    rec["rate_guard"] = dict(rl_info)
             except RuntimeError as exc:
                 rec["result"] = f"PRE_SUBMIT_ERROR {exc}"
                 return rec
@@ -1180,14 +1515,19 @@ async def run(args, before_submit=None) -> dict:
         await page.wait_for_timeout(1500)
         baseline = set(await page.evaluate(JS_TOKENS))
         failed_before = (await page.evaluate(JS_JOB_STATE))["failed"]
+        loaded_before_ids = _load_before_ids(before_ids_json)
+        skip_snapshot = submit_only or skip_front_snapshot or bool(before_ids_json)
         # P12-01: the video count and the front media id BEFORE the send; a lazy
         # thumbnail can make an old clip look new by token, a media id never changes
-        try:
-            pre = None if args.image else await front_snapshot(page, page.url)
-        except Exception as e:  # noqa: BLE001 - P18-06: before the prompt is typed nothing is sent (0 credits)
-            rec["result"] = f"PRE_SUBMIT_ERROR {type(e).__name__}"
-            rec["error"] = str(e).splitlines()[0][:200] if str(e) else ""
-            return rec
+        if skip_snapshot:
+            pre = None if image else {"before_ids": loaded_before_ids, "signatures": []}
+        else:
+            try:
+                pre = None if image else await front_snapshot(page, page.url)
+            except Exception as e:  # noqa: BLE001 - P18-06: before the prompt is typed nothing is sent (0 credits)
+                rec["result"] = f"PRE_SUBMIT_ERROR {type(e).__name__}"
+                rec["error"] = str(e).splitlines()[0][:200] if str(e) else ""
+                return rec
         bodies: list[str] = []
 
         trace: list[dict] = []   # P3-05: where does a video result arrive? paths only, never bodies or signed URLs
@@ -1206,28 +1546,33 @@ async def run(args, before_submit=None) -> dict:
                 if len(trace) < 80:
                     trace.append({"path": resp.url.split("?")[0].split("flow.google.com")[-1][-90:], "bytes": len(body),
                                   "status": resp.status, "kept": wanted, "_body": body})
-        page.on("response", on_response)
+        if not submit_only:
+            page.on("response", on_response)
 
         try:   # nothing is submitted before the prompt Enter: any failure here costs no credits
             for f in args.upload:
                 await _upload(page, f)
             # frame stills are uploaded inside their slot picker (_fill_frame_slot), each then the newest picker item
-            uploaded = [f for f in (args.start_file, args.end_file) if f] if args.upload_frames else []
+            uploaded = [f for f, t in ((start_file, args.start), (end_file, args.end)) if f and not t] if upload_frames else []
             rec["frames_uploaded"] = [Path(f).name for f in uploaded]
-            if args.model or args.duration is not None:   # a mode change can clear frame slots
+            if effective_model or duration is not None or priority:   # a mode change can clear frame slots
                 # every video send forces video mode + resolution: an image-mode still leaves the composer in image mode
-                video = not args.image and bool(args.model)
-                failed = await _set_composer_settings(page, args.model, args.duration, rec,
-                                                      mode="Video" if video else None,
-                                                      resolution=args.resolution if video else None,
-                                                      submode="Khung hình" if video and (args.start or args.start_file) else None)
+                video = not image and bool(effective_model)
+                settings_kw: dict = {
+                    "mode": "Video" if video else None,
+                    "resolution": resolution if video else None,
+                    "submode": "Khung hình" if video and (args.start or start_file) else None,
+                }
+                if priority:
+                    settings_kw["priority"] = priority
+                failed = await _set_composer_settings(page, effective_model, duration, rec, **settings_kw)
                 if failed:
                     rec["result"] = failed
                     return rec
-            for which, tok, still in (("start", args.start, args.start_file), ("end", args.end, args.end_file)):
-                if tok or (args.upload_frames and still):   # "Khung hình" mode: image into the start / end frame slot (start first)
+            for which, tok, still in (("start", args.start, start_file), ("end", args.end, end_file)):
+                if tok or (upload_frames and still):   # "Khung hình" mode: image into the start / end frame slot (start first)
                     failed = await _fill_frame_slot(page, which, tok, Path(still) if still else None, rec,
-                                                    newest_k=1 if args.upload_frames else None)
+                                                    newest_k=1 if (upload_frames and not tok) else None)
                     if failed:
                         rec["result"] = failed
                         return rec
@@ -1251,8 +1596,8 @@ async def run(args, before_submit=None) -> dict:
                 if await add.count():   # image mode attaches on the click itself
                     await add.click()
                 await page.wait_for_timeout(1500)
-            if args.expected_credits is not None:  # frames/ingredients may change the final quote
-                failed = await _set_composer_settings(page, "", None, rec, args.expected_credits)
+            if expected_credits is not None:  # frames/ingredients may change the final quote
+                failed = await _set_composer_settings(page, "", None, rec, expected_credits)
                 if failed:
                     rec["result"] = failed
                     return rec
@@ -1261,8 +1606,8 @@ async def run(args, before_submit=None) -> dict:
             rec["error"] = str(e).splitlines()[0][:200] if str(e) else ""
             return rec
 
-        if not args.image and args.model:   # a video send: last look at the composer before anything is typed or sent
-            failed = await _verify_video_composer(page, args.resolution, args.duration)
+        if not image and effective_model:   # a video send: last look at the composer before anything is typed or sent
+            failed = await _verify_video_composer(page, resolution, duration)
             if failed:
                 rec["result"] = failed
                 return rec
@@ -1279,27 +1624,67 @@ async def run(args, before_submit=None) -> dict:
         if job.get("account_warning"):
             rec["result"] = f"PRE_SUBMIT_ERROR {ACCOUNT_WARNING}"
             return rec
+        if job.get("rate_limited"):
+            _notify_rate_limited(_frg, rec["cdp"], guard_on)
+            rec["result"] = f"PRE_SUBMIT_ERROR {RATE_LIMITED}"
+            return rec
         failed_before = job["failed"]
         if before_submit is None:   # S1: no broker pre-Enter check (halt + epoch + lease), no Enter
-            rec["result"] = "PRE_SUBMIT_ERROR NOT_CHECKPOINTED"
-            return rec
-        before_submit(rec)
+            if queue_managed:
+                try:
+                    if _frg is not None and hasattr(_frg, "_check_halt_or_raise"):
+                        _frg._check_halt_or_raise()
+                    else:
+                        _ensure_src_path()
+                        from film_pipeline.production.halt import is_halted, read_halt
+                        if is_halted():
+                            reason = (read_halt() or {}).get("reason", "halted")
+                            raise RuntimeError(f"PRODUCTION_HALT: {reason}")
+                except RuntimeError as exc:
+                    rec["result"] = f"PRE_SUBMIT_ERROR {exc}"
+                    return rec
+            else:
+                rec["result"] = "PRE_SUBMIT_ERROR NOT_CHECKPOINTED"
+                return rec
+        else:
+            before_submit(rec)
         # submitting_at: a death between Enter and the SUBMITTED checkpoint still leaves a send time to settle from
         rec.update(before_ids=(pre or {}).get("before_ids", []), result="PENDING", submission_phase="SUBMITTING",
                    submitting_at=time.strftime("%Y-%m-%dT%H:%M:%S"))
         checkpoint(out, rec)
         await page.keyboard.press("Enter")
         t0 = time.time()
-        await page.wait_for_timeout(8000)
-        if (await page.evaluate(JS_JOB_STATE)).get("account_warning"):
+        await page.wait_for_timeout(5000 if submit_only else 8000)
+        post_enter_job = await page.evaluate(JS_JOB_STATE)
+        if post_enter_job.get("account_warning"):
+            if guard_on and _frg is not None and hasattr(_frg, "set_halt"):
+                try:
+                    _frg.set_halt(f"ACCOUNT_WARNING_OR_CAPTCHA: {ACCOUNT_WARNING}", source="flow_send")
+                except Exception:  # noqa: BLE001
+                    pass
             rec["result"] = ACCOUNT_WARNING
+            return rec
+        if post_enter_job.get("rate_limited"):
+            _notify_rate_limited(_frg, rec["cdp"], guard_on)
+            rec["result"] = RATE_LIMITED
             return rec
         left = await box.evaluate("e => (e.value ?? e.innerText) || ''")
         if prompt[:40] in left:
             rec["result"] = "SUBMIT_UNCONFIRMED"
             return rec
 
-        if not args.image:
+        if submit_only:
+            rec["before_ids"] = pre.get("before_ids", []) if isinstance(pre, Mapping) else []
+            rec["elapsed_s"] = round(time.time() - t0, 2)
+            rec.update(
+                result="SUBMITTED_DEFERRED",
+                submission_phase="SUBMITTED",
+                submitted_at=time.strftime("%Y-%m-%dT%H:%M:%S"),
+            )
+            checkpoint(out, rec)
+            return rec
+
+        if not image:
             try:
                 import flow_reconcile as fr   # local: flow_reconcile imports this module
                 known = fr.known_ids(out.parent, out.parent, frozenset({out.stem}))
@@ -1311,7 +1696,12 @@ async def run(args, before_submit=None) -> dict:
             rec["before_ids"] = pre.get("before_ids", [])
             rec.update(result="PENDING", submission_phase="SUBMITTED", submitted_at=time.strftime("%Y-%m-%dT%H:%M:%S"))
             checkpoint(out, rec)
-            return await _video_wait_and_bind(page, ctx, args, prompt, out, rec, pre, t0, failed_before)
+            return await _video_wait_and_bind(
+                page, ctx, args, prompt, out, rec, pre, t0, failed_before,
+                lock=lock if (guard_on and staggered) else None,
+                frg=_frg if (guard_on and staggered) else None,
+                release_slot=_release_slot_once if (guard_on and staggered) else None,
+            )
 
         probe = prompt[:30]
         new: set[str] = set()
@@ -1325,6 +1715,10 @@ async def run(args, before_submit=None) -> dict:
             job = await page.evaluate(JS_JOB_STATE)
             if job.get("account_warning"):
                 rec["result"] = ACCOUNT_WARNING
+                return rec
+            if job.get("rate_limited"):
+                _notify_rate_limited(_frg, rec["cdp"], guard_on)
+                rec["result"] = RATE_LIMITED
                 return rec
             if job["failed"] > failed_before:
                 # a failed tile is page-wide: it may be an older job. Stop waiting, but only call this send
@@ -1362,7 +1756,7 @@ async def run(args, before_submit=None) -> dict:
         rec["new_tiles"] = len(new)
         if len(bound) == 1:
             token, rec["binding"] = next(iter(bound)), "NETWORK_PROMPT_MATCH"
-        elif len(new) == 1 and not bound and args.image:
+        elif len(new) == 1 and not bound and image:
             token, rec["binding"] = next(iter(new)), "NEW_TILE_ONLY"
         else:
             rec["result"] = "AMBIGUOUS"
@@ -1370,7 +1764,7 @@ async def run(args, before_submit=None) -> dict:
             return rec
         rec["output_token_sha256"] = _sha(token)
         rec["token_tail"] = token[-10:]   # media id tail for --attach/--start
-        if args.image:   # image generations (0 credits): fetch the tile image
+        if image:   # image generations (0 credits): fetch the tile image
             data = bytes(await page.evaluate(
                 """async (t) => { const i = [...document.images].find(
                        i => (i.currentSrc || i.src).includes(t));
@@ -1403,8 +1797,8 @@ async def run(args, before_submit=None) -> dict:
     finally:
         rec["finished"] = time.strftime("%Y-%m-%dT%H:%M:%S")
         await pw.stop()   # disconnect only; browser and tab stay open
-        if lock_cm is not None:
-            lock_cm.__exit__(None, None, None)
+        _release_slot_once()
+        lock.release()
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -1430,11 +1824,23 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--model", default="",
                     help="composer model name (dropdown text must start with it), e.g. 'Omni 1.2 Flash'")
     ap.add_argument("--resolution", default="360p",
-                    help="video resolution forced before a video send (film takes: 360p only)")
+                    help="video resolution forced before a video send (e.g. 360p or 720p)")
+    ap.add_argument("--priority", choices=("", "standard", "relaxed"), default="",
+                    help="video priority mode in the composer ('standard' or 'relaxed')")
     ap.add_argument("--duration", type=int, default=None,
                     help="clip length in seconds (3-15), set on the settings slider")
     ap.add_argument("--expected-credits", type=float,
                     help="refuse before submit if the displayed credit quote differs from the reserved amount")
+    ap.add_argument("--staggered", action="store_true",
+                    help="staggered multi-tab mode: release endpoint lock during render wait and allow up to 3 tabs")
+    ap.add_argument("--submit-only", action="store_true",
+                    help="submit prompt and return SUBMITTED_DEFERRED immediately without waiting/reconciling")
+    ap.add_argument("--skip-front-snapshot", action="store_true",
+                    help="skip pre-submit front_snapshot gallery scan")
+    ap.add_argument("--before-ids-json", default="",
+                    help="optional JSON file containing pre-captured before_ids list")
+    ap.add_argument("--upscale-1080p", action="store_true",
+                    help="prefer Flow's native 1080p upscaled download on the detail page, falling back to 720p stream")
     ap.add_argument("--image", action="store_true",
                     help="composer is in image mode; save the output image")
     return ap
@@ -1451,7 +1857,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 
 def _runtime():
-    sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "src"))
+    _ensure_src_path()
     from film_pipeline.production import runtime
     return runtime
 
@@ -1487,7 +1893,7 @@ def select_flow_page(pages, project: str = ""):
 
 
 def checkpoint(out: Path, record: dict) -> None:
-    sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "src"))
+    _ensure_src_path()
     from film_pipeline.production.runtime import atomic_json
     atomic_json(Path(out).with_suffix(".take.json"), record)
 

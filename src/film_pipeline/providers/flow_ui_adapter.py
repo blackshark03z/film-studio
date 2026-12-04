@@ -97,24 +97,38 @@ class FlowUiAdapter:
         still, end = request.first_frame.path, request.last_frame.path if request.last_frame else None
         out = request.output
         upload = not start_token
+        native_res = self.cap.tiers.get(request.tier, "360p")
+        api_model = self.cap.api_model or FLOW_MODEL
+        composer_desc = (
+            "Flow composer is on Omni 1.2 Flash, 360p, video mode (flow_send sets model and duration)"
+            if native_res == "360p" and not self.cap.request_fields
+            else f"Flow composer is on {api_model}, {native_res}, video mode (flow_send sets model and duration)"
+        )
         argv = [self.python, str(self.flow_send), str(prompt_file), str(out)]
         if upload:
             argv += ["--upload-frames", "--start-file", str(still)]
-            preconditions = ["Flow composer is on Omni 1.2 Flash, 360p, video mode (flow_send sets model and duration)",
+            preconditions = [composer_desc,
                              "flow_send uploads the start (and end) still inside the send; the newest picker item must "
                              "match it by pixels"]
         else:
             argv += ["--start", start_token, "--start-file", str(still)]
-            preconditions = ["Flow composer is on Omni 1.2 Flash, 360p, video mode (flow_send sets model and duration)",
+            preconditions = [composer_desc,
                              "the start still is uploaded to the Flow gallery (its tail is --start-token)"]
             if end is not None:
                 preconditions.append("the end still is uploaded to the Flow gallery (its tail is --end-token)")
         argv += ["--expected-credits", str(self.cap.price_of(request.duration_s, request.tier)),
-                 "--model", self.cap.api_model or FLOW_MODEL, "--duration", str(int(request.duration_s))]
+                 "--model", api_model, "--duration", str(int(request.duration_s))]
         if not upload and end is not None:
             argv += ["--end", end_token or PLACEHOLDER_END_TOKEN, "--end-file", str(end)]
         if upload and end is not None:
             argv += ["--end-file", str(end)]
+        if native_res != "360p":
+            argv += ["--resolution", native_res]
+        priority = self.cap.request_fields.get("priority")
+        if priority:
+            argv += ["--priority", priority]
+        if self.cap.request_fields.get("upscale") == "1080p":
+            argv += ["--upscale-1080p"]
         preconditions.append("GPM / Flow browser stays open; no cookies or captchas touched")
         return argv, preconditions
 

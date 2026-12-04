@@ -4,7 +4,7 @@
       "provider": "flow",
       "model": "omni-1.2-flash",
       "display_name": "Omni 1.2 Flash 360p",
-      "aliases": ["Omni 1.2 Flash"],
+      "aliases": ["Omni 1.2 Flash", "Omni Flash 1.2"],
       "adapter": "flow_ui",
       "transport": "browser_cookie",
       "api_model": "Omni 1.2 Flash",
@@ -15,6 +15,9 @@
       "native_audio": "true",
       "price": {"kind": "tiered_per_second", "unit": "credits", "rate": 1, "threshold_s": 10, "rate_above": 2},
       "error_map": {
+        "exact": {
+          "FLOW_RATE_LIMITED": "NOT_SUBMITTED"
+        },
         "prefix": {
           "START_NOT_FOUND": "NOT_SUBMITTED", "END_NOT_FOUND": "NOT_SUBMITTED", "START_NOT_SET": "NOT_SUBMITTED",
           "END_NOT_SET": "NOT_SUBMITTED", "ATTACH_NOT_FOUND": "NOT_SUBMITTED", "SETTINGS_NOT_SET": "NOT_SUBMITTED",
@@ -29,6 +32,93 @@
         "start-frame route (Khung hinh); the ingredients/reference route is not wired, so max_refs is 0",
         "every result other than PASSED and the pre-submit/FLOW_FAILED prefixes is AMBIGUOUS (UNBOUND, TIMEOUT, PENDING, NO_VIDEO_UNDER_TILE, DOWNLOAD_FAILED, SENDER_EXIT_n, MANIFEST_HASH_MISMATCH, NO_MANIFEST): submitted, probably charged",
         "FLOW_FAILED is charged in the ledger but does not use a generability send (Owner 2026-11-09)"
+      ]
+    },
+    {
+      "provider": "flow",
+      "model": "omni-1.2-flash-720p",
+      "display_name": "Omni 1.2 Flash 720p",
+      "aliases": ["Omni Flash 1.2 720p"],
+      "adapter": "flow_ui",
+      "transport": "browser_cookie",
+      "api_model": "Omni 1.2 Flash",
+      "duration_s": [3, 10],
+      "tiers": {"TEST": "720p", "FINAL": "720p"},
+      "frame_roles": ["first_frame", "last_frame"],
+      "max_refs": 0,
+      "native_audio": "true",
+      "request_fields": {"upscale": "1080p"},
+      "price": {"kind": "per_second", "unit": "credits", "rates": {"720p": 3}},
+      "error_map": {
+        "prefix": {
+          "START_NOT_FOUND": "NOT_SUBMITTED", "END_NOT_FOUND": "NOT_SUBMITTED", "START_NOT_SET": "NOT_SUBMITTED",
+          "END_NOT_SET": "NOT_SUBMITTED", "ATTACH_NOT_FOUND": "NOT_SUBMITTED", "SETTINGS_NOT_SET": "NOT_SUBMITTED",
+          "SEND_FAILED": "NOT_SUBMITTED", "PRE_SUBMIT_ERROR": "NOT_SUBMITTED", "FLOW_RATE_LIMITED": "NOT_SUBMITTED",
+          "FLOW_FAILED": "PROVIDER_FAILED"
+        },
+        "default": "AMBIGUOUS"
+      },
+      "charged_on": ["PROVIDER_FAILED", "AMBIGUOUS", "PASSED"],
+      "notes": [
+        "Google AI Ultra 2026-12-05 lineup: Omni 1.2 Flash 720p at 3 credits/s (3-10 s), free 1080p upscale download"
+      ]
+    },
+    {
+      "provider": "flow",
+      "model": "veo-3.1-lite",
+      "display_name": "Veo 3.1 - Lite 720p",
+      "aliases": ["Veo 3.1 - Lite", "Veo 3.1 Lite", "Veo 3.1 Lite Standard"],
+      "adapter": "flow_ui",
+      "transport": "browser_cookie",
+      "api_model": "Veo 3.1 - Lite",
+      "duration_s": [4, 8],
+      "tiers": {"TEST": "720p", "FINAL": "720p"},
+      "frame_roles": ["first_frame", "last_frame"],
+      "max_refs": 0,
+      "native_audio": "true",
+      "request_fields": {"priority": "standard", "upscale": "1080p"},
+      "price": {"kind": "per_request", "unit": "credits", "rates": {"720p": 5}},
+      "error_map": {
+        "prefix": {
+          "START_NOT_FOUND": "NOT_SUBMITTED", "END_NOT_FOUND": "NOT_SUBMITTED", "START_NOT_SET": "NOT_SUBMITTED",
+          "END_NOT_SET": "NOT_SUBMITTED", "ATTACH_NOT_FOUND": "NOT_SUBMITTED", "SETTINGS_NOT_SET": "NOT_SUBMITTED",
+          "SEND_FAILED": "NOT_SUBMITTED", "PRE_SUBMIT_ERROR": "NOT_SUBMITTED", "FLOW_RATE_LIMITED": "NOT_SUBMITTED",
+          "FLOW_FAILED": "PROVIDER_FAILED"
+        },
+        "default": "AMBIGUOUS"
+      },
+      "charged_on": ["PROVIDER_FAILED", "AMBIGUOUS", "PASSED"],
+      "notes": [
+        "Google AI Ultra 2026-12-05 lineup: Veo 3.1 - Lite standard priority at 5 credits/clip (4-8 s), free 1080p upscale download"
+      ]
+    },
+    {
+      "provider": "flow",
+      "model": "veo-3.1-lite-relaxed",
+      "display_name": "Veo 3.1 - Lite 720p (Lower Priority)",
+      "aliases": ["Veo 3.1 Lite Lower Priority", "Veo 3.1 - Lite Relaxed", "Veo 3.1 Lite (Lower Priority)"],
+      "adapter": "flow_ui",
+      "transport": "browser_cookie",
+      "api_model": "Veo 3.1 - Lite",
+      "duration_s": [4, 8],
+      "tiers": {"TEST": "720p", "FINAL": "720p"},
+      "frame_roles": ["first_frame", "last_frame"],
+      "max_refs": 0,
+      "native_audio": "true",
+      "request_fields": {"priority": "relaxed", "upscale": "1080p"},
+      "price": {"kind": "per_request", "unit": "credits", "rates": {"720p": 0}},
+      "error_map": {
+        "prefix": {
+          "START_NOT_FOUND": "NOT_SUBMITTED", "END_NOT_FOUND": "NOT_SUBMITTED", "START_NOT_SET": "NOT_SUBMITTED",
+          "END_NOT_SET": "NOT_SUBMITTED", "ATTACH_NOT_FOUND": "NOT_SUBMITTED", "SETTINGS_NOT_SET": "NOT_SUBMITTED",
+          "SEND_FAILED": "NOT_SUBMITTED", "PRE_SUBMIT_ERROR": "NOT_SUBMITTED", "FLOW_RATE_LIMITED": "NOT_SUBMITTED",
+          "FLOW_FAILED": "PROVIDER_FAILED"
+        },
+        "default": "AMBIGUOUS"
+      },
+      "charged_on": [],
+      "notes": [
+        "Google AI Ultra 2026-12-05 lineup: Veo 3.1 - Lite Lower Priority (0 credits), free 1080p upscale download"
       ]
     }
   ]
