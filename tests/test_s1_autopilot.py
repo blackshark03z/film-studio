@@ -979,3 +979,21 @@ def test_wave_ids_are_unique_and_valid_for_the_runner(tmp_path):
     w.go()
     ids = [x["wave"]["wave_id"] for x in w.sent]
     assert len(ids) == len(set(ids)) and all(len(i) <= 40 for i in ids)
+
+
+def test_streaming_followups_drain_without_feeding_when_pause_requested(tmp_path):
+    w = World(tmp_path, stills=("S1", "S2", "S3"), video=("V1",), needs={"V1": ["S1"]}, wave_size=1, streaming=True)
+    def pause_on_pull_round(path, feed=None, pull=None):
+        p = json.loads(Path(path).read_text(encoding="utf-8"))
+        w1 = p["waves"][0]
+        AP.request_pause(w.spec_path, "mid-round pause", clock=w.clock)
+        new, stop = feed(type("W", (), {"wave_id": w1["wave_id"], "account": "A"})(), "DONE", {"job_dir": "j1"})
+        assert new == [] and stop == ""
+        if pull is not None:
+            new2, stop2 = pull(["A"])
+            assert new2 == [] and stop2 == ""
+        return {"waves": {w1["wave_id"]: {"state": "DONE", "account": "A", "job_dir": "j1"}}}, 0
+
+    out, rc = w.go(run_round=pause_on_pull_round)
+    assert rc == 1 and out["code"] == "STOP_PAUSED" and "mid-round pause" in out["stop_reason"]
+

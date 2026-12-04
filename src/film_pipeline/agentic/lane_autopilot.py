@@ -3326,6 +3326,8 @@ class Ctx:
         st = self.st
         if st["stop"]:
             return [], "AUTOPILOT_STOP: " + st["stop"]
+        if isinstance(_read_json(self.D / "autopilot_pause.json"), dict):
+            return [], ""
         if st["breaker"]["open"]:
             return [], "AUTOPILOT_BREAKER_OPEN"
         if self._disk_low() and not (self.cfg["cleanup"] and self.cleanup_registered() and not self._disk_low()):
