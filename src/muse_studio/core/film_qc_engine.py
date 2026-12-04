@@ -1530,13 +1530,29 @@ class FilmQCEngine:
             if abs(x - y) < 1e-6 and _match_seq(xs, ys, ix + 1, iy + 1):
                 return True
             if allow_currency_cents:
-                # e.g. $2.40 (2.4) <-> spoken "two forty" / "two dollars and forty cents" ([2.0, 40.0])
+                # Spoken decimal/clock/shorthand pairs:
+                # $2.40 (2.4) <-> [2, 40]; 3.15 <-> [3, 15]; 37.8 <-> [37, 8]
                 for one, seq, i2, adv in ((x, ys, iy, True), (y, xs, ix, False)):
                     if one != int(one) and one >= 0.0 and i2 + 1 < len(seq):
                         whole = float(int(one))
+                        frac_str = f"{one:.4f}".rstrip("0").split(".")[1] if "." in f"{one:.4f}".rstrip("0") else ""
                         cents = float(int(round((one - whole) * 100.0)))
-                        if 1.0 <= cents <= 99.0 and abs(seq[i2] - whole) < 1e-6 and abs(seq[i2 + 1] - cents) < 1e-6:
+                        raw_frac = float(int(frac_str)) if frac_str.isdigit() else -1.0
+                        if abs(seq[i2] - whole) < 1e-6 and (
+                            (1.0 <= cents <= 99.0 and abs(seq[i2 + 1] - cents) < 1e-6)
+                            or (raw_frac >= 0.0 and abs(seq[i2 + 1] - raw_frac) < 1e-6)
+                        ):
                             if (_match_seq(xs, ys, ix + 1, iy + 2) if adv else _match_seq(xs, ys, ix + 2, iy + 1)):
+                                return True
+                # 3-digit integer spoken as (hundreds_digit, two_digit_rem): 525 <-> [5, 25], 240 <-> [2, 40], 423 <-> [4, 23]
+                for one, seq, i2, adv in ((x, ys, iy, True), (y, xs, ix, False)):
+                    if one == int(one) and 101 <= int(one) <= 999 and int(one) % 100 != 0:
+                        hi3, lo3 = int(one) // 100, int(one) % 100
+                        if lo3 >= 10 and i2 + 1 < len(seq) and abs(seq[i2] - hi3) < 1e-6 and abs(seq[i2 + 1] - lo3) < 1e-6:
+                            if (_match_seq(xs, ys, ix + 1, iy + 2) if adv else _match_seq(xs, ys, ix + 2, iy + 1)):
+                                return True
+                        if 1 <= lo3 <= 9 and i2 + 2 < len(seq) and abs(seq[i2] - hi3) < 1e-6 and abs(seq[i2 + 1]) < 1e-6 and abs(seq[i2 + 2] - lo3) < 1e-6:
+                            if (_match_seq(xs, ys, ix + 1, iy + 3) if adv else _match_seq(xs, ys, ix + 3, iy + 1)):
                                 return True
             # x is a multi-digit integer spoken digit-by-digit (e.g. 781 <-> [7, 8, 1], 904 <-> [9, 0, 4])
             for one, seq, i1, i2, adv in ((x, ys, ix, iy, True), (y, xs, iy, ix, False)):
@@ -1714,10 +1730,7 @@ class FilmQCEngine:
         curr_on = (world_rules or {}).get("asr_currency_norm_v1") is True
         num_expected = cls._expand_currency_shorthand(expected) if curr_on else expected
         num_transcript = cls._expand_currency_shorthand(transcript) if curr_on else transcript
-        has_currency_cue = curr_on and (
-            "$" in (expected or "") or "$" in (transcript or "")
-            or bool(re.search(r"\b(?:dollars?|cents?|bucks?|usd)\b", (expected or "") + " " + (transcript or ""), re.IGNORECASE))
-        )
+        has_currency_cue = curr_on
         ref_grps, hyp_grps = cls._number_groups(num_expected), cls._number_groups(num_transcript)
         ref_val = [v for g in ref_grps for v in g]
         hyp_val = [v for g in hyp_grps for v in g]
@@ -1745,6 +1758,16 @@ class FilmQCEngine:
                 hyp_s = " ".join(f"{v:g}" for v in hyp_val) or "-"
                 reasons.append(f"NUMBER_MISMATCH: expected {ref_s}, heard {hyp_s}")
         names = [n.lower() for n in (required_names or [])] or cls._name_tokens(expected)
+        if curr_on and names:
+            num_vocab = frozenset(
+                "zero oh one two three four five six seven eight nine ten eleven twelve thirteen fourteen "
+                "fifteen sixteen seventeen eighteen nineteen twenty thirty forty fifty sixty seventy eighty "
+                "ninety hundred thousand million billion point".split()
+            )
+            names = [
+                n for n in names
+                if not all(part in num_vocab for part in re.split(r"[-'’]+", n) if part)
+            ]
         if names:
             hyp_toks = [cls._sound_key(t) for t in cls._short_tokens(transcript)]
             cands = hyp_toks + ["".join(hyp_toks[i:i + 2]) for i in range(len(hyp_toks) - 1)]

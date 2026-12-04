@@ -60,6 +60,16 @@ def test_asr_currency_norm_v1_accepts_natural_spoken_money_and_rejects_wrong_amo
     assert g2["passed"] is True, g2
     g3 = FilmQCEngine.meaning_guard("It cost $2.40.", "It cost two dollars and forty cents.", world_rules=wr_on)
     assert g3["passed"] is True, g3
+    # Real production cases from Cedar Tool Chest: 3-digit spoken pairs, clock/decimal pairs, hyphenated numbers
+    for exp_line, hyp_line in (
+        ("Ruthie comes at three fifteen. My parish lectern ships at three.", "Ruthie comes at 3.15. My parish lectern ships at 3."),
+        ("Five twenty-five a month for six years.", "525 a month for six years."),
+        ("Five comes fast. Two forty clears the mortgage for us.", "Five comes fast. 240 clears the mortgage for us."),
+        ("Check number Four-twenty-three for two months.", "Check number 423 for 2 months."),
+        ("Just monthly checks totaling thirty-seven eight.", "Just monthly checks totaling 37.8."),
+    ):
+        g_prod = FilmQCEngine.meaning_guard(exp_line, hyp_line, world_rules=wr_on)
+        assert g_prod["passed"] is True, (exp_line, hyp_line, g_prod)
     # Wrong amounts MUST still fail NUMBER_MISMATCH!
     g_bad1 = FilmQCEngine.meaning_guard("It cost $2.40.", "It cost three forty.", world_rules=wr_on)
     assert g_bad1["passed"] is False and any("NUMBER_MISMATCH" in r for r in g_bad1["reasons"])
