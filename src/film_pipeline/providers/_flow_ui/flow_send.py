@@ -985,8 +985,10 @@ SETTINGS_CHIP_ATTEMPTS = 3   # bounded retries for "settings chip not found" bef
 MODEL_BUTTON_RE = re.compile(r"Omni|Veo")
 DURATION_RE = re.compile(r"(?:Độ dài|Length)\s*(\d+)\s*(?:giây|Sec)")
 COST_RE = re.compile(r"(?:tốn|will use)\s*(\d+)\s*(?:tín dụng|credits?)")
-FREE_COST_RE = re.compile(r"\b(?:miễn phí|free)\b", re.I)
-MIN_DURATION_S, MAX_DURATION_S = 3, 15   # the slider runs 3..15 s in 1 s steps; Home = 3 s
+FREE_COST_RE = re.compile(
+    r"(?im)^\s*(?:(?:tạo|generating)\s+(?:is\s+)?(?:miễn\s+phí|free)|(?:miễn\s+phí|free)(?:\s*\(\s*0\s*(?:tín\s+dụng|credits?)\s*\))?)\s*[.!]?\s*$"
+)
+MIN_DURATION_S, MAX_DURATION_S = 3, 15   # fallback when slider lacks min/aria-valuemin; Home = min_s
 
 DEPRECATED_FLOW_MODELS: dict[str, str] = {
     "veo 3.1 fast": "Veo 3.1 - Lite",
@@ -1062,11 +1064,72 @@ def model_matches(button_text: str, name: str) -> bool:
     return model_label(button_text).startswith(name)
 
 
-def slider_presses(seconds: int) -> int:
-    """ArrowRight presses after Home (3 s) that land the duration slider on `seconds`."""
-    if not MIN_DURATION_S <= seconds <= MAX_DURATION_S:
-        raise ValueError(f"duration {seconds} s outside {MIN_DURATION_S}-{MAX_DURATION_S}")
-    return seconds - MIN_DURATION_S
+JS_SETTINGS_TEXT = r"""() => {
+    const vis = e => {
+        if (!e) return false;
+        const r = e.getBoundingClientRect();
+        return r.width > 0 && r.height > 0 && getComputedStyle(e).visibility !== 'hidden';
+    };
+    const isExcluded = e => !!(e.closest && e.closest('textarea, .flow-grid-tile-container, [contenteditable="true"]'));
+    const anchor = [...document.querySelectorAll('[role=dialog], [role=menu], [data-radix-popper-content-wrapper], [role=slider], input[type=range], button[role=radio]')].find(e => vis(e) && !isExcluded(e));
+    if (!anchor) return '';
+    let panel = anchor.closest('[role=dialog], [role=menu], [data-radix-popper-content-wrapper]');
+    if (!panel || panel.querySelector('textarea, .flow-grid-tile-container')) {
+        let cur = anchor;
+        panel = null;
+        while (cur && cur !== document.body) {
+            if (!cur.querySelector('textarea, .flow-grid-tile-container') && cur.querySelector('button[role=radio], [role=slider], input[type=range]')) {
+                panel = cur;
+            } else if (cur.querySelector('textarea, .flow-grid-tile-container')) {
+                break;
+            }
+            cur = cur.parentElement;
+        }
+        panel = panel || anchor.parentElement || anchor;
+    }
+    if (!panel.querySelector('textarea, .flow-grid-tile-container, [contenteditable="true"]')) {
+        return (panel.innerText || '').trim();
+    }
+    const parts = [];
+    for (const child of panel.children) {
+        if (!isExcluded(child) && !child.querySelector('textarea, .flow-grid-tile-container, [contenteditable="true"]')) {
+            const t = (child.innerText || '').trim();
+            if (t) parts.push(t);
+        }
+    }
+    return parts.join('\n');
+}"""
+
+
+def slider_presses(seconds: int, *, min_s: int = MIN_DURATION_S, max_s: int = MAX_DURATION_S) -> int:
+    """ArrowRight presses after Home (`min_s`) that land the duration slider on `seconds`."""
+    lo = int(min_s)
+    hi = int(max_s)
+    if hi < lo:
+        lo, hi = MIN_DURATION_S, MAX_DURATION_S
+    if not lo <= seconds <= hi:
+        raise ValueError(f"duration {seconds} s outside {lo}-{hi}")
+    return seconds - lo
+
+
+async def _read_slider_bounds(slider) -> tuple[int, int]:
+    get_attr = getattr(slider, "get_attribute", None)
+    if not callable(get_attr):
+        return (MIN_DURATION_S, MAX_DURATION_S)
+    try:
+        raw_min = await get_attr("min")
+        if raw_min in (None, ""):
+            raw_min = await get_attr("aria-valuemin")
+        raw_max = await get_attr("max")
+        if raw_max in (None, ""):
+            raw_max = await get_attr("aria-valuemax")
+        lo = int(float(raw_min)) if raw_min not in (None, "") else MIN_DURATION_S
+        hi = int(float(raw_max)) if raw_max not in (None, "") else MAX_DURATION_S
+        if lo <= 0 or hi < lo:
+            return (MIN_DURATION_S, MAX_DURATION_S)
+        return (lo, hi)
+    except Exception:  # noqa: BLE001
+        return (MIN_DURATION_S, MAX_DURATION_S)
 
 
 async def _find_settings_chip(page, attempts: int = SETTINGS_CHIP_ATTEMPTS):
@@ -1176,19 +1239,20 @@ async def _set_composer_settings(page, model: str, duration: int | None, rec: di
             return failed
         rec["priority_set"] = priority
     if duration is not None:
-        try:
-            presses = slider_presses(duration)
-        except ValueError as e:
-            return f"SETTINGS_NOT_SET {e}"
         slider = page.locator("input[type=range], [role=slider]").first  # Flow renders a range input
         if not await slider.count():
             return "SETTINGS_NOT_SET duration slider not found"
+        min_s, max_s = await _read_slider_bounds(slider)
+        try:
+            presses = slider_presses(duration, min_s=min_s, max_s=max_s)
+        except ValueError as e:
+            return f"SETTINGS_NOT_SET {e}"
         await slider.focus()
         await page.keyboard.press("Home")
         for _ in range(presses):
             await page.keyboard.press("ArrowRight")
         await page.wait_for_timeout(500)
-    body = await page.evaluate("() => document.body.innerText")
+    body = await page.evaluate(JS_SETTINGS_TEXT)
     shown_s, cost = parse_duration_s(body), parse_cost(body)
     if duration is not None:
         rec["duration_set"] = shown_s

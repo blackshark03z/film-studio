@@ -103,8 +103,6 @@ def should_stabilize_raw(qc_entry: Optional[Mapping[str, Any]], shot: Optional[M
             return True
         if shot.get("stabilize_raw") is False:
             return False
-        if bool(shot.get("allow_camera_motion")):
-            return True
     if not isinstance(qc_entry, Mapping):
         return False
     defs_str = " ".join(str(x) for x in (qc_entry.get("defects") or []))

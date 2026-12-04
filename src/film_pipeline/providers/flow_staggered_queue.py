@@ -41,7 +41,9 @@ from film_pipeline.providers.flow_rate_guard import (
     _endpoint_slug,
     _state_dir,
     acquire_endpoint_lock,
+    acquire_endpoint_lock_async,
     active_inflight_count,
+    commit_staggered_submit_spacing,
     enforce_staggered_submit_spacing_async,
     evict_uploaded_frame_token,
     lookup_uploaded_frame_token,
@@ -52,6 +54,7 @@ from film_pipeline.providers.flow_rate_guard import (
     reserve_inflight_slot,
     resolve_active_flow_model,
     set_endpoint_cooldown,
+    wait_staggered_submit_spacing_async,
 )
 
 ROOT = Path(__file__).resolve().parents[3]
@@ -81,8 +84,28 @@ RETRYABLE_RESULT_MARKERS = (
     "FLOW_FAILED",
     "TIMEOUT",
     "SEND_FAILED",
+)
+
+RECONCILE_ONLY_RETRY_MARKERS = (
     "DOWNLOAD_FAILED",
     "NO_VIDEO_UNDER_TILE",
+)
+
+NON_SUBMITTED_RESULT_MARKERS = (
+    "PRE_SUBMIT_ERROR",
+    "ABORTED",
+    "SETTINGS_NOT_SET",
+    "START_NOT_FOUND",
+    "END_NOT_FOUND",
+    "MULTI_TAB_FORBIDDEN",
+    "ACCOUNT_WARNING",
+    "CAPTCHA",
+    "FLOW_RATE_LIMITED",
+    "PRODUCTION_HALT",
+    "HALT_PENDING",
+    "STILL_RUNNING",
+    "COOLDOWN",
+    "NOT_SUBMITTED",
 )
 
 
@@ -197,6 +220,18 @@ def route_ultra_job(item: FlowQueueItem) -> UltraRouteDecision:
             upscale_1080p=upscale,
         )
 
+    if lane_key == "paid_omni":
+        return UltraRouteDecision(
+            lane="paid_omni",
+            model="Omni 1.2 Flash",
+            priority="",
+            resolution="720p",
+            duration_s=dur,
+            outputs="x1",
+            expected_credits=float(3 * dur),
+            upscale_1080p=upscale,
+        )
+
     if lane_key in ("paid_standard", "auto"):
         if 4 <= dur <= 8:
             return UltraRouteDecision(
@@ -212,7 +247,7 @@ def route_ultra_job(item: FlowQueueItem) -> UltraRouteDecision:
         return UltraRouteDecision(
             lane="paid_omni",
             model="Omni 1.2 Flash",
-            priority="standard",
+            priority="",
             resolution="720p",
             duration_s=dur,
             outputs="x1",
@@ -222,7 +257,7 @@ def route_ultra_job(item: FlowQueueItem) -> UltraRouteDecision:
 
     raise ValueError(
         f"Unsupported lane={item.lane!r} for job '{item.job_id}'; "
-        "expected 'relaxed_0cr', 'paid_standard', or 'auto'"
+        "expected 'relaxed_0cr', 'paid_standard', 'paid_omni', or 'auto'"
     )
 
 
@@ -242,6 +277,21 @@ def _resolve_flow_send_script() -> Path:
 def _matches_any_marker(text: str, markers: Sequence[str]) -> bool:
     upper = str(text or "").upper()
     return any(m in upper for m in markers)
+
+
+def _manifest_looks_submitted(manifest: Mapping[str, Any]) -> bool:
+    phase = str(manifest.get("submission_phase") or "").upper()
+    if phase in ("SUBMITTED", "WAITING", "RENDERING", "RECONCILING", "DONE"):
+        return True
+    res = str(manifest.get("result") or "").upper()
+    err = str(manifest.get("error") or "").upper()
+    if not res or res == "PREPARING":
+        return False
+    if _matches_any_marker(res, NON_SUBMITTED_RESULT_MARKERS) or _matches_any_marker(
+        err, NON_SUBMITTED_RESULT_MARKERS
+    ):
+        return False
+    return True
 
 
 def _normalize_attempt_manifest(raw: Any) -> dict[str, Any]:
@@ -361,10 +411,10 @@ class FlowStaggeredQueue:
 
     def _select_project_id(self, route: UltraRouteDecision, paid_ordinal: int) -> str:
         if route.lane == "relaxed_0cr":
-            return self.relaxed_project_id
+            return self.relaxed_project_id or (self.paid_project_ids[0] if self.paid_project_ids else "")
         if self.paid_project_ids:
             return self.paid_project_ids[paid_ordinal % len(self.paid_project_ids)]
-        return ""
+        return self.relaxed_project_id
 
     def _resolve_frame_tokens(
         self,
@@ -557,9 +607,9 @@ class FlowStaggeredQueue:
             str(route.duration_s),
             "--resolution",
             route.resolution,
-            "--priority",
-            route.priority,
         ]
+        if route.priority:
+            argv += ["--priority", route.priority]
         if route.upscale_1080p:
             argv += ["--upscale-1080p"]
         if submit_only:
@@ -582,6 +632,7 @@ class FlowStaggeredQueue:
         before_ids_json: Path | None = None,
         force_upload: bool = False,
         use_frame_cache: bool = True,
+        on_submitted: Callable[[], None] | None = None,
     ) -> dict[str, Any]:
         """Invoke `flow_send.py --staggered`, releasing `_submit_gate` once UI submission completes."""
         argv = self.build_flow_send_argv(
@@ -614,6 +665,14 @@ class FlowStaggeredQueue:
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
         )
+        submitted_recorded = False
+
+        def _record_submitted_once() -> None:
+            nonlocal submitted_recorded
+            if not submitted_recorded and on_submitted is not None:
+                submitted_recorded = True
+                on_submitted()
+
         # Monitor `<stem>.take.json` until `flow_send.py` moves past PREPARING/submitting (or exits early),
         # then immediately release `_submit_gate` so the next queued clip can submit after `min_submit_spacing_s`.
         submit_wait_deadline = time.monotonic() + 90.0
@@ -626,6 +685,11 @@ class FlowStaggeredQueue:
                     if phase in ("SUBMITTED", "WAITING", "RENDERING", "RECONCILING", "DONE") or (
                         res and res != "PREPARING"
                     ):
+                        if phase in ("SUBMITTED", "WAITING", "RENDERING", "RECONCILING", "DONE") or res in (
+                            "SUBMITTED_DEFERRED",
+                            "PASSED",
+                        ):
+                            _record_submitted_once()
                         release_submit_gate()
                         break
                 except (OSError, ValueError):
@@ -639,6 +703,8 @@ class FlowStaggeredQueue:
                 body = json.loads(manifest_path.read_text(encoding="utf-8"))
                 if isinstance(body, dict):
                     body.setdefault("returncode", proc.returncode)
+                    if _manifest_looks_submitted(body):
+                        _record_submitted_once()
                     return body
             except (OSError, ValueError):
                 pass
@@ -680,12 +746,26 @@ class FlowStaggeredQueue:
         before_ids_json: Path | None = None,
         before_ids: Sequence[str] = (),
         force_upload: bool = False,
+        on_submitted: Callable[[], None] | None = None,
     ) -> dict[str, Any]:
         if self.execute_attempt_fn is not None:
+            gate_released = False
+
+            def _release_on_exec() -> None:
+                nonlocal gate_released
+                if not gate_released:
+                    gate_released = True
+                    if on_submitted is not None:
+                        on_submitted()
+                release_submit_gate()
+
             raw = await _maybe_await(
-                self.execute_attempt_fn(item, route, project_id, release_submit_gate)
+                self.execute_attempt_fn(item, route, project_id, _release_on_exec)
             )
-            return _normalize_attempt_manifest(raw)
+            norm = _normalize_attempt_manifest(raw)
+            if not gate_released and on_submitted is not None and _manifest_looks_submitted(norm):
+                on_submitted()
+            return norm
 
         if self.submit_fn is not None:
             argv = self.build_flow_send_argv(
@@ -711,13 +791,16 @@ class FlowStaggeredQueue:
                     force_upload=force_upload,
                 )
             )
+            norm_submit = _normalize_attempt_manifest(submit_handle)
+            if on_submitted is not None and _manifest_looks_submitted(norm_submit):
+                on_submitted()
             release_submit_gate()
             if not submit_only and self.wait_and_bind_fn is not None:
                 raw = await _maybe_await(
                     self.wait_and_bind_fn(item, route, project_id, submit_handle)
                 )
                 return _normalize_attempt_manifest(raw)
-            return _normalize_attempt_manifest(submit_handle)
+            return norm_submit
 
         return await self._default_subprocess_attempt(
             item,
@@ -728,13 +811,14 @@ class FlowStaggeredQueue:
             skip_front_snapshot=skip_front_snapshot,
             before_ids_json=before_ids_json,
             force_upload=force_upload,
+            on_submitted=on_submitted,
         )
 
     async def _default_baseline_scan_over_cdp(  # pragma: no cover - live browser
         self,
         endpoint: str,
         project_id: str,
-        scan: int = 6,
+        scan: int = 8,
     ) -> list[str]:
         flow_dir = _resolve_flow_send_script().parent
         if str(flow_dir) not in sys.path:
@@ -742,8 +826,11 @@ class FlowStaggeredQueue:
         import flow_send as fs  # noqa: E402
         from patchright.async_api import async_playwright
 
-        with acquire_endpoint_lock(
-            endpoint, state_dir=self.state_dir, timeout_s=DEFAULT_STAGGERED_LOCK_TIMEOUT_S
+        async with acquire_endpoint_lock_async(
+            endpoint,
+            state_dir=self.state_dir,
+            timeout_s=DEFAULT_STAGGERED_LOCK_TIMEOUT_S,
+            async_sleep_fn=self.async_sleep_fn,
         ):
             pw = await async_playwright().start()
             try:
@@ -836,8 +923,11 @@ class FlowStaggeredQueue:
         from patchright.async_api import async_playwright
 
         out_map: dict[str, dict[str, Any]] = {}
-        with acquire_endpoint_lock(
-            endpoint, state_dir=self.state_dir, timeout_s=DEFAULT_STAGGERED_LOCK_TIMEOUT_S
+        async with acquire_endpoint_lock_async(
+            endpoint,
+            state_dir=self.state_dir,
+            timeout_s=DEFAULT_STAGGERED_LOCK_TIMEOUT_S,
+            async_sleep_fn=self.async_sleep_fn,
         ):
             pw = await async_playwright().start()
             try:
@@ -1152,7 +1242,7 @@ class FlowStaggeredQueue:
                         if active_renders > max_concurrent_observed:
                             max_concurrent_observed = active_renders
 
-                        await enforce_staggered_submit_spacing_async(
+                        await wait_staggered_submit_spacing_async(
                             self.endpoint,
                             min_spacing_s=self.min_submit_spacing_s,
                             max_inline_wait_s=max(15.0, self.min_submit_spacing_s + 10.0),
@@ -1161,12 +1251,20 @@ class FlowStaggeredQueue:
                             async_sleep_fn=self.async_sleep_fn,
                         )
 
+                        def _commit_per_job_submit() -> None:
+                            commit_staggered_submit_spacing(
+                                self.endpoint,
+                                state_dir=self.state_dir,
+                                now_fn=self.now_fn,
+                            )
+
                         manifest = await self._invoke_attempt(
                             item,
                             route,
                             project_id,
                             release_submit_gate,
                             force_upload=force_upload,
+                            on_submitted=_commit_per_job_submit,
                         )
                         last_manifest = manifest
                         self._cache_tokens_from_manifest(item, project_id, manifest)
@@ -1418,9 +1516,13 @@ class FlowStaggeredQueue:
             waves_executed += 1
 
             # 1. ONE Pre-Wave Baseline Scan per active (endpoint, project_id)
+            wave_proj_counts: dict[str, int] = {}
+            for _, _, _, proj in wave:
+                wave_proj_counts[proj] = wave_proj_counts.get(proj, 0) + 1
             wave_projects = list(dict.fromkeys(proj for _, _, _, proj in wave))
             before_ids_by_project: dict[str, list[str]] = {}
             before_ids_file_by_project: dict[str, Path | None] = {}
+            failed_baseline_projects: dict[str, str] = {}
             for project_id in wave_projects:
                 if halt_reason or is_halted():
                     if not halt_reason and is_halted():
@@ -1428,6 +1530,7 @@ class FlowStaggeredQueue:
                             f"PRODUCTION_HALT: {(read_halt() or {}).get('reason', 'halted')}"
                         )
                     break
+                baseline_scan = max(8, wave_proj_counts.get(project_id, 0) + 4)
                 try:
                     if self.baseline_scan_fn is not None:
                         raw_scan = await _maybe_await(
@@ -1435,7 +1538,7 @@ class FlowStaggeredQueue:
                                 self.baseline_scan_fn,
                                 self.endpoint,
                                 project_id,
-                                scan=6,
+                                scan=baseline_scan,
                             )
                         )
                         ids = (
@@ -1446,13 +1549,16 @@ class FlowStaggeredQueue:
                     elif uses_mock_wave:
                         ids = []
                     else:
-                        ids = await self._default_baseline_scan_over_cdp(self.endpoint, project_id, scan=6)
+                        ids = await self._default_baseline_scan_over_cdp(
+                            self.endpoint, project_id, scan=baseline_scan
+                        )
                 except Exception as exc:  # noqa: BLE001
                     err_text = str(exc) or type(exc).__name__
                     if _matches_any_marker(err_text, HALT_RESULT_MARKERS) or is_halted():
                         trigger_queue_halt(err_text)
                         break
-                    ids = []
+                    failed_baseline_projects[project_id] = err_text
+                    continue
 
                 before_ids_by_project[project_id] = [str(x).strip() for x in ids if str(x).strip()]
                 proj_slug = project_id or "default"
@@ -1483,6 +1589,21 @@ class FlowStaggeredQueue:
                         for rem in wave[wave_pos:]:
                             _mark_aborted(rem)
                         break
+
+                    if project_id in failed_baseline_projects:
+                        err_msg = f"BASELINE_SCAN_FAILED: {failed_baseline_projects[project_id]}"
+                        results[idx] = {
+                            "job_id": item.job_id,
+                            "status": "FAILED",
+                            "result": "PRE_SUBMIT_ERROR",
+                            "attempts": attempts_by_idx[idx],
+                            "project_id": project_id,
+                            "route": asdict(route),
+                            "out_mp4": str(item.out_mp4),
+                            "manifest": {"result": "PRE_SUBMIT_ERROR", "error": err_msg},
+                            "error": err_msg,
+                        }
+                        continue
 
                     force_upload = False
                     cache_fallback_used = False
@@ -1536,7 +1657,7 @@ class FlowStaggeredQueue:
                             if active_renders > max_concurrent_observed:
                                 max_concurrent_observed = active_renders
 
-                            await enforce_staggered_submit_spacing_async(
+                            await wait_staggered_submit_spacing_async(
                                 self.endpoint,
                                 min_spacing_s=self.min_submit_spacing_s,
                                 max_inline_wait_s=max(15.0, self.min_submit_spacing_s + 10.0),
@@ -1544,6 +1665,13 @@ class FlowStaggeredQueue:
                                 now_fn=self.now_fn,
                                 async_sleep_fn=self.async_sleep_fn,
                             )
+
+                            def _commit_wave_submit() -> None:
+                                commit_staggered_submit_spacing(
+                                    self.endpoint,
+                                    state_dir=self.state_dir,
+                                    now_fn=self.now_fn,
+                                )
 
                             manifest = await self._invoke_attempt(
                                 item,
@@ -1555,6 +1683,7 @@ class FlowStaggeredQueue:
                                 before_ids_json=before_ids_file_by_project.get(project_id),
                                 before_ids=before_ids_by_project.get(project_id, ()),
                                 force_upload=force_upload,
+                                on_submitted=_commit_wave_submit,
                             )
                             last_manifest_by_idx[idx] = manifest
                             self._cache_tokens_from_manifest(item, project_id, manifest)
@@ -1773,6 +1902,55 @@ class FlowStaggeredQueue:
                                 for e in entries
                             }
                         reconcile_map = dict(raw_map or {})
+                        dl_retry_entries = [
+                            e
+                            for e in entries
+                            if _matches_any_marker(
+                                str((reconcile_map.get(e["item"].job_id) or {}).get("result") or ""),
+                                RECONCILE_ONLY_RETRY_MARKERS,
+                            )
+                        ]
+                        if (
+                            dl_retry_entries
+                            and (self.batch_reconcile_fn is not None or not uses_mock_wave)
+                            and not halt_reason
+                            and not is_halted()
+                        ):
+                            retry_wait = min(self.wave_poll_interval_s, 15.0)
+                            if retry_wait > 0.0:
+                                await self.async_sleep_fn(retry_wait)
+                            if not halt_reason and not is_halted():
+                                try:
+                                    if self.batch_reconcile_fn is not None:
+                                        dl_raw_map = await _maybe_await(
+                                            _call_with_optional_kwargs(
+                                                self.batch_reconcile_fn,
+                                                self.endpoint,
+                                                project_id,
+                                                dl_retry_entries,
+                                                scan=scan_count,
+                                                before_ids=before_ids,
+                                            )
+                                        )
+                                    else:
+                                        dl_raw_map = await self._default_batch_reconcile_over_cdp(
+                                            self.endpoint,
+                                            project_id,
+                                            dl_retry_entries,
+                                            scan_count,
+                                            before_ids,
+                                        )
+                                    if isinstance(dl_raw_map, Mapping):
+                                        reconcile_map.update(dict(dl_raw_map))
+                                except Exception as dl_exc:  # noqa: BLE001
+                                    dl_err = str(dl_exc) or type(dl_exc).__name__
+                                    if _matches_any_marker(dl_err, HALT_RESULT_MARKERS):
+                                        raise
+                                    for dl_entry in dl_retry_entries:
+                                        reconcile_map[dl_entry["item"].job_id] = {
+                                            "result": str((reconcile_map.get(dl_entry["item"].job_id) or {}).get("result") or "DOWNLOAD_FAILED"),
+                                            "error": dl_err,
+                                        }
                     except Exception as exc:  # noqa: BLE001
                         err_text = str(exc) or type(exc).__name__
                         reconcile_map = {

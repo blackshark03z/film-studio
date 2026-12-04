@@ -68,15 +68,27 @@ def test_route_ultra_job_lanes_x1_outputs_and_duration_bounds(tmp_path: Path):
         upscale_1080p=False,
     )
 
-    # paid_standard / auto for 3, 9, 10s -> Omni 1.2 Flash standard, 3 * duration_s credits
+    # paid_omni directly + paid_standard / auto for 3, 9, 10s -> Omni 1.2 Flash (no priority radio), 3 * duration_s credits
     for dur, expected_cr in ((3, 9.0), (9, 27.0), (10, 30.0)):
         r_omni = FSQ.route_ultra_job(_make_item(tmp_path, f"o_{dur}", duration_s=dur, lane="paid_standard"))
         assert r_omni.lane == "paid_omni"
         assert r_omni.model == "Omni 1.2 Flash"
-        assert r_omni.priority == "standard"
+        assert r_omni.priority == ""
         assert r_omni.resolution == "720p"
         assert r_omni.outputs == "x1"
         assert r_omni.expected_credits == expected_cr
+
+    r_omni_direct = FSQ.route_ultra_job(_make_item(tmp_path, "o_direct", duration_s=6, lane="paid_omni"))
+    assert r_omni_direct.lane == "paid_omni"
+    assert r_omni_direct.model == "Omni 1.2 Flash"
+    assert r_omni_direct.priority == ""
+    assert r_omni_direct.expected_credits == 18.0
+    argv_omni = FSQ.FlowStaggeredQueue(relaxed_project_id="projR").build_flow_send_argv(
+        _make_item(tmp_path, "o_argv", duration_s=6, lane="paid_omni"),
+        r_omni_direct,
+        project_id="projR",
+    )
+    assert "--priority" not in argv_omni
 
     # Duration outside 3..10 rejected
     for out_of_bounds in (2, 11, 15):
@@ -404,11 +416,11 @@ def test_shared_wave_mode_executes_one_baseline_staggered_submits_and_one_shared
     assert summary["max_concurrent_observed"] == 6
     assert FRG.active_inflight_count("http://127.0.0.1:9410", state_dir=tmp_path / "guard") == 0
 
-    # Wave 1: 1 baseline (scan=6), 6 submits spaced 5s, 1 passive wait (45s/15s), 1 shared reconcile (scan=10)
-    # Wave 2 (retry of w_3): 1 baseline (scan=6), 1 submit, 1 wait, 1 reconcile (scan=8)
+    # Wave 1: 1 baseline (scan=10), 6 submits spaced 5s, 1 passive wait (45s/15s), 1 shared reconcile (scan=10)
+    # Wave 2 (retry of w_3): 1 baseline (scan=8), 1 submit, 1 wait, 1 reconcile (scan=8)
     assert baseline_calls == [
-        ("http://127.0.0.1:9410", "proj-wave", 6),
-        ("http://127.0.0.1:9410", "proj-wave", 6),
+        ("http://127.0.0.1:9410", "proj-wave", 10),
+        ("http://127.0.0.1:9410", "proj-wave", 8),
     ]
     assert len(submit_calls) == 7
     assert [c["t"] for c in submit_calls[:6]] == [20_000.0 + 5.0 * i for i in range(6)]
@@ -570,8 +582,8 @@ def test_shared_wave_default_cdp_helpers_reduce_navigations_and_deduplicate_prom
     bound_mids = [r["manifest"]["media_id"] for r in summary["results"]]
     assert len(set(bound_mids)) == 6
     assert set(bound_mids) == set(new_mids)
-    # Total navigations: 6 (baseline) + 0 (submits) + 0 (settle) + 10 (shared scan) + 6 (downloads) = 22 (<< 90!)
-    assert sum(1 for g in gotos if g.startswith("baseline:")) == 6
+    # Total navigations: 10 (baseline) + 0 (submits) + 0 (settle) + 10 (shared scan) + 6 (downloads) = 26 (<< 90!)
+    assert sum(1 for g in gotos if g.startswith("baseline:")) == 10
     assert sum(1 for g in gotos if g.startswith("scan:")) == 10
     assert sum(1 for g in gotos if g.startswith("download:")) == 6
 
@@ -788,3 +800,193 @@ def test_multi_account_pool_concurrent_12_renders_warning_halt_and_cli_spec(tmp_
     assert cli_doc["total_accounts"] == 2
     assert cli_doc["per_account"]["acct_1"]["total_items"] == 2
     assert cli_doc["per_account"]["acct_2"]["total_items"] == 2
+
+
+def test_shared_wave_download_failed_retries_reconcile_only_without_resubmitting(tmp_path: Path, monkeypatch):
+    monkeypatch.setenv("AFP_HALT_FILE", str(tmp_path / "halt.json"))
+    clock = [50_000.0]
+
+    async def fake_sleep(dt: float) -> None:
+        clock[0] += dt
+        await asyncio.sleep(0)
+
+    items = [
+        _make_item(tmp_path, "dl_recover", duration_s=8, lane="paid_standard"),
+        _make_item(tmp_path, "tile_fail", duration_s=8, lane="paid_standard"),
+    ]
+    submits: list[str] = []
+    reconcile_rounds: list[list[str]] = []
+
+    def submit_fn(item, _route, _proj, **_kw):
+        submits.append(item.job_id)
+        return {"result": "SUBMITTED_DEFERRED", "submission_phase": "SUBMITTED"}
+
+    def reconcile_fn(_ep, _proj, entries, **_kw):
+        jids = [e["item"].job_id for e in entries]
+        reconcile_rounds.append(jids)
+        if len(reconcile_rounds) == 1:
+            return {
+                "dl_recover": {"result": "DOWNLOAD_FAILED", "media_id": "mid_dl_1"},
+                "tile_fail": {"result": "NO_VIDEO_UNDER_TILE", "media_id": "mid_tile_2"},
+            }
+        return {
+            "dl_recover": {"result": "PASSED", "media_id": "mid_dl_1"},
+            "tile_fail": {"result": "NO_VIDEO_UNDER_TILE", "media_id": "mid_tile_2"},
+        }
+
+    q = FSQ.FlowStaggeredQueue(
+        endpoint="http://127.0.0.1:9430",
+        paid_project_ids=("proj-paid-1",),
+        owner_approved_spend=True,
+        state_dir=tmp_path / "guard_dl",
+        baseline_scan_fn=lambda *_a, **_kw: ["old_1"],
+        submit_fn=submit_fn,
+        batch_reconcile_fn=reconcile_fn,
+        now_fn=lambda: clock[0],
+        async_sleep_fn=fake_sleep,
+    )
+    summary = q.run_sync(items)
+
+    # Zero duplicate submit! Paid items submitted ONLY once each; reconcile retried ONLY failing items.
+    assert submits == ["dl_recover", "tile_fail"]
+    assert reconcile_rounds == [["dl_recover", "tile_fail"], ["dl_recover", "tile_fail"]]
+    assert summary["waves_executed"] == 1
+    assert summary["passed"] == 1
+    assert summary["failed"] == 1
+    by_id = {r["job_id"]: r for r in summary["results"]}
+    assert by_id["dl_recover"]["status"] == "PASSED"
+    assert by_id["tile_fail"]["status"] == "FAILED"
+    assert by_id["tile_fail"]["result"] == "NO_VIDEO_UNDER_TILE"
+
+
+def test_shared_wave_baseline_scan_error_fails_closed_without_submitting(tmp_path: Path, monkeypatch):
+    monkeypatch.setenv("AFP_HALT_FILE", str(tmp_path / "halt.json"))
+    clock = [60_000.0]
+
+    async def fake_sleep(dt: float) -> None:
+        clock[0] += dt
+        await asyncio.sleep(0)
+
+    submitted: list[str] = []
+
+    def boom_baseline(*_a, **_kw):
+        raise ConnectionError("CDP target disconnected")
+
+    q = FSQ.FlowStaggeredQueue(
+        endpoint="http://127.0.0.1:9431",
+        relaxed_project_id="proj-rel",
+        state_dir=tmp_path / "guard_base",
+        baseline_scan_fn=boom_baseline,
+        submit_fn=lambda item, *_a, **_kw: submitted.append(item.job_id) or {"result": "PASSED"},
+        now_fn=lambda: clock[0],
+        async_sleep_fn=fake_sleep,
+    )
+    summary = q.run_sync([_make_item(tmp_path, "b1", duration_s=8, lane="relaxed_0cr")])
+    assert submitted == []
+    assert summary["failed"] == 1
+    assert summary["results"][0]["result"] == "PRE_SUBMIT_ERROR"
+    assert "BASELINE_SCAN_FAILED" in summary["results"][0]["error"]
+
+
+def test_submit_pacing_records_at_submit_completion_and_skips_pre_submit_error(tmp_path: Path, monkeypatch):
+    from film_pipeline.providers import flow_rate_guard as FRG
+
+    monkeypatch.setenv("AFP_HALT_FILE", str(tmp_path / "halt.json"))
+    guard_dir = tmp_path / "guard_pacing"
+    ep = "http://127.0.0.1:9432"
+    clock = [70_000.0]
+
+    async def fake_sleep(dt: float) -> None:
+        clock[0] += dt
+        await asyncio.sleep(0)
+
+    # 1. Pre-submit error before release_gate must NOT record any ledger timestamp
+    async def pre_fail_exec(_item, _route, _proj, _release_gate):
+        clock[0] += 3.0
+        raise RuntimeError("PRE_SUBMIT_ERROR: start upload failed")
+
+    q_fail = FSQ.FlowStaggeredQueue(
+        endpoint=ep,
+        relaxed_project_id="proj-rel",
+        min_submit_spacing_s=5.0,
+        state_dir=guard_dir,
+        execute_attempt_fn=pre_fail_exec,
+        now_fn=lambda: clock[0],
+        async_sleep_fn=fake_sleep,
+    )
+    fail_sum = q_fail.run_sync([_make_item(tmp_path, "pf1", duration_s=8, lane="relaxed_0cr")])
+    assert fail_sum["failed"] == 1
+    assert not FRG._ledger_path(ep, state_dir=guard_dir).exists()
+
+    # 2. Prep delay before release_gate shifts the spacing anchor to submit completion time (t + 4.0)
+    submit_commit_times: list[float] = []
+
+    async def prep_then_submit(item, _route, _proj, release_gate):
+        clock[0] += 4.0  # UI prep/upload takes 4s BEFORE Enter
+        release_gate()   # commit occurs NOW at Enter!
+        ledger = json.loads(FRG._ledger_path(ep, state_dir=guard_dir).read_text(encoding="utf-8"))
+        submit_commit_times.append(float(ledger["sends"][-1]))
+        return {"result": "PASSED"}
+
+    clock[0] = 80_000.0
+    q_ok = FSQ.FlowStaggeredQueue(
+        endpoint=ep,
+        relaxed_project_id="proj-rel",
+        min_submit_spacing_s=5.0,
+        reconcile_mode="per_job",
+        state_dir=guard_dir,
+        execute_attempt_fn=prep_then_submit,
+        now_fn=lambda: clock[0],
+        async_sleep_fn=fake_sleep,
+    )
+    ok_sum = q_ok.run_sync(
+        [
+            _make_item(tmp_path, "s_1", duration_s=8, lane="relaxed_0cr"),
+            _make_item(tmp_path, "s_2", duration_s=8, lane="relaxed_0cr"),
+        ]
+    )
+    assert ok_sum["passed"] == 2
+    assert len(submit_commit_times) == 2
+    # Commit #1 at 80004.0; job 2 enters at 80004.0, waits 5.0 -> 80009.0, preps 4.0 -> commits at 80013.0 (>= 9.0s gap)
+    assert submit_commit_times[0] == 80_004.0
+    assert submit_commit_times[1] - submit_commit_times[0] >= 5.0 + 4.0
+
+
+def test_select_project_id_fallback_and_cli_flow_queue_subcommand(tmp_path: Path, capsys):
+    from film_pipeline import cli as fp_cli
+
+    q = FSQ.FlowStaggeredQueue(relaxed_project_id="proj-shared", paid_project_ids=())
+    assert q._select_project_id(FSQ.route_ultra_job(_make_item(tmp_path, "p_std", duration_s=6, lane="paid_standard")), 0) == "proj-shared"
+    assert q._select_project_id(FSQ.route_ultra_job(_make_item(tmp_path, "p_omni", duration_s=6, lane="paid_omni")), 0) == "proj-shared"
+
+    q_paid_only = FSQ.FlowStaggeredQueue(relaxed_project_id="", paid_project_ids=("proj-p1",))
+    assert q_paid_only._select_project_id(FSQ.route_ultra_job(_make_item(tmp_path, "r_fb", duration_s=8, lane="relaxed_0cr")), 0) == "proj-p1"
+
+    pfile = tmp_path / "cli_p.txt"
+    pfile.write_text("CLI flow-queue test prompt.", encoding="utf-8")
+    spec = tmp_path / "cli_spec.json"
+    spec.write_text(
+        json.dumps(
+            {
+                "endpoint": "http://127.0.0.1:9433",
+                "relaxed_project_id": "proj-cli",
+                "items": [
+                    {
+                        "job_id": "cli_fq_1",
+                        "prompt_file": str(pfile),
+                        "out_mp4": str(tmp_path / "out.mp4"),
+                        "duration_s": 6,
+                        "lane": "paid_omni",
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    rc = fp_cli.main(["flow-queue", "--spec", str(spec), "--dry-run"])
+    assert rc == 0
+    out_doc = json.loads(capsys.readouterr().out)
+    assert out_doc["total_items"] == 1
+    assert out_doc["items"][0]["route"]["lane"] == "paid_omni"
+    assert out_doc["items"][0]["route"]["priority"] == ""
+

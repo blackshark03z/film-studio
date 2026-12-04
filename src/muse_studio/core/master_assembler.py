@@ -1979,90 +1979,6 @@ class MasterAssembler:
                 raw_probe = dict(zip(uniq_raw, pool.map(
                     lambda rp: (cls._probe_duration(Path(rp)), cls._probe_has_audio(Path(rp))), uniq_raw
                 )))
-        from . import cinematic_camera_v2 as _cam_v2_mod
-
-        pre_cam_v2_clips: Dict[str, Path] = {}
-        if cinema_v2_on:
-            cam_v2_dir = norm_dir / "_cam_v2"
-            cam_v2_dir.mkdir(parents=True, exist_ok=True)
-
-            def _prep_cam_v2(sh: Dict[str, Any]) -> Tuple[str, Optional[Path]]:
-                s_id = str(sh["shot_id"])
-                rc_path = Path(clip_paths_by_shot[s_id])
-                r_dur = max(0.5, raw_probe[str(rc_path)][0] if fast_on else cls._probe_duration(rc_path))
-                q_ent = (qc_reports or {}).get(s_id, {})
-                q_tw = ((q_ent.get("metrics") or {}).get("trim_window") or {})
-                t_in = float(q_tw.get("trim_in_s", 0.0))
-                t_out = float(q_tw.get("trim_out_s", min(r_dur, sh.get("target_trim_duration_s") or r_dur)))
-                if t_out <= t_in + 0.5:
-                    t_in, t_out = 0.0, r_dur
-                r_read = max(0.5, min(r_dur - t_in, t_out - t_in))
-                try:
-                    sf_v = float(sh["speed_factor"]) if sh.get("speed_factor") is not None else 1.0
-                except (TypeError, ValueError):
-                    sf_v = 1.0
-                if not (1.02 <= sf_v <= 4.0):
-                    sf_v = 1.0
-                else:
-                    sf_v = min(sf_v, max(1.0, r_read / 0.5))
-                    if sf_v < 1.02:
-                        sf_v = 1.0
-
-                cur_src = rc_path
-                cur_t_in = t_in
-                cur_in_dur = r_read
-                if _cam_v2_mod.should_stabilize_raw(q_ent, sh):
-                    stab_out = cam_v2_dir / f"stab_{s_id}.mp4"
-                    stab_res = _cam_v2_mod.run_vidstab_two_pass(
-                        cur_src, stab_out, trim_in=cur_t_in, raw_in_dur=cur_in_dur, work_dir=cam_v2_dir, sid=s_id
-                    )
-                    if stab_res != cur_src and stab_res.is_file():
-                        cur_src = stab_res
-                        cur_t_in = 0.0
-                        cur_in_dur = max(0.5, cls._probe_duration(cur_src))
-
-                move_name = _cam_v2_mod.canonical_move(sh.get("post_camera_motion"))
-                if not bool(sh.get("allow_camera_motion")) and move_name != "static":
-                    cam_out = cam_v2_dir / f"subpx_{s_id}.mp4"
-                    rendered = _cam_v2_mod.render_subpixel_virtual_camera(
-                        cur_src,
-                        cam_out,
-                        move=move_name,
-                        trim_in=cur_t_in,
-                        raw_in_dur=cur_in_dur,
-                        speed_factor=sf_v,
-                    )
-                    if rendered is not None and rendered.is_file():
-                        return s_id, rendered
-                if cur_src != rc_path:
-                    if sf_v >= 1.02:
-                        sp_out = cam_v2_dir / f"spd_{s_id}.mp4"
-                        r_sp = subprocess.run(
-                            [
-                                "ffmpeg", "-y", "-v", "error", "-i", str(cur_src),
-                                "-vf", f"setpts=PTS/{sf_v:.4f},fps=24", "-an",
-                                "-c:v", "libx264", "-crf", "14", "-preset", "veryfast", "-pix_fmt", "yuv420p",
-                                str(sp_out),
-                            ],
-                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                        )
-                        if r_sp.returncode == 0 and sp_out.is_file():
-                            return s_id, sp_out
-                    return s_id, cur_src
-                return s_id, None
-
-            v2_workers = max(1, min((os.cpu_count() or 4) // 2, 6, len(usable_shots)))
-            if v2_workers > 1 and len(usable_shots) > 1:
-                with ThreadPoolExecutor(max_workers=v2_workers) as pool:
-                    for s_id, p_clip in pool.map(_prep_cam_v2, usable_shots):
-                        if p_clip is not None:
-                            pre_cam_v2_clips[s_id] = p_clip
-            else:
-                for sh_item in usable_shots:
-                    s_id, p_clip = _prep_cam_v2(sh_item)
-                    if p_clip is not None:
-                        pre_cam_v2_clips[s_id] = p_clip
-
         for shot_idx, s in enumerate(usable_shots):
             sid = s["shot_id"]
             raw_clip = Path(clip_paths_by_shot[sid])
@@ -2094,12 +2010,7 @@ class MasterAssembler:
                 if shot_sf < 1.02:
                     shot_sf = 1.0
             s_vc = dict(s)
-            if sid in pre_cam_v2_clips:
-                s_vc["post_camera_motion"] = "static"
-                s_vc["allow_post_zoom"] = False
-                s_vc["deshake_raw"] = False
-                s_vc.pop("speed_factor", None)
-            elif shot_sf >= 1.02:
+            if shot_sf >= 1.02:
                 s_vc["speed_factor"] = shot_sf
             else:
                 s_vc.pop("speed_factor", None)
@@ -2330,12 +2241,9 @@ class MasterAssembler:
 
             norm_out = norm_dir / f"norm_{sid}.mp4"
             raw_in_dur = min(raw_dur - trim_in, clip_dur * shot_sf)
-            v_src_clip = pre_cam_v2_clips.get(sid, raw_clip)
-            v_ss = 0.0 if sid in pre_cam_v2_clips else trim_in
-            v_dur = clip_dur if sid in pre_cam_v2_clips else raw_in_dur
             cmd_norm: List[str] = [
                 "ffmpeg", "-y",
-                "-ss", f"{v_ss:.3f}", "-t", f"{v_dur:.3f}", "-i", str(v_src_clip),
+                "-ss", f"{trim_in:.3f}", "-t", f"{raw_in_dur:.3f}", "-i", str(raw_clip),
                 "-i", str(dlg_wav),
             ]
             # Input 0 = raw video, Input 1 = cleaned/matched stereo WAV
@@ -2469,6 +2377,8 @@ class MasterAssembler:
                 "post_lap_wav": post_lap_wav,
                 "clip_dur": clip_dur,
                 "raw_dur": raw_dur,
+                "raw_in_dur": raw_in_dur,
+                "shot_sf": shot_sf,
                 "words": speech_words,
                 "cmd_norm": cmd_norm,
                 "norm_out": norm_out,
@@ -2476,6 +2386,7 @@ class MasterAssembler:
                 "add_fade_in": add_fade_in,
                 "qc_m": qc_m,
                 "base_vf": base_vf,
+                "di_tail_vf": di_tail_vf,
                 "floor_y": floor_y,
                 "grade_args": (
                     color_by_shot[sid], med_yrgb, shot_mood, enable_film_grain, add_fade_in, add_fade_out, clip_dur,
@@ -2483,6 +2394,180 @@ class MasterAssembler:
                 "vc_shot": s_vc,
                 "cam_stab_on": cam_stab_on,
             })
+
+        if cinema_v2_on and norm_jobs:
+            from . import cinematic_camera_v2 as _cam_v2_mod
+            cam_v2_dir = norm_dir / "_cam_v2"
+            cam_v2_dir.mkdir(parents=True, exist_ok=True)
+            cam_ffmpeg_ver = cls._ffmpeg_version_line()
+            try:
+                import cv2 as _cv2_mod
+                cam_cv2_ver = str(getattr(_cv2_mod, "__version__", ""))
+            except Exception:
+                cam_cv2_ver = ""
+
+            def _prep_cam_v2_job(job: Dict[str, Any]) -> Optional[Path]:
+                sh = job["shot"]
+                s_id = str(job["shot_id"])
+                rc_path = Path(job["raw_clip"])
+                t_in = float(job["trim_in"])
+                r_read = max(0.5, float(job["raw_in_dur"]))
+                sf_v = float(job["shot_sf"])
+                q_ent = (qc_reports or {}).get(s_id, {})
+                do_stab = _cam_v2_mod.should_stabilize_raw(q_ent, sh)
+                move_name = _cam_v2_mod.canonical_move(sh.get("post_camera_motion"))
+                do_subpx = (not bool(sh.get("allow_camera_motion"))) and (move_name != "static")
+                if not do_stab and not do_subpx:
+                    return None
+
+                raw_sha = cls._file_sha256(rc_path)
+                cache_payload = {
+                    "v": "cam_v2_cache_v1",
+                    "raw_sha256": raw_sha,
+                    "trim_in": f"{t_in:.3f}",
+                    "raw_in_dur": f"{r_read:.3f}",
+                    "speed_factor": f"{sf_v:.4f}",
+                    "stabilize": bool(do_stab),
+                    "move": move_name if do_subpx else "static",
+                    "ffmpeg": cam_ffmpeg_ver,
+                    "cv2": cam_cv2_ver if do_subpx else "",
+                }
+                c_key = hashlib.sha256(
+                    json.dumps(cache_payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+                ).hexdigest()
+                meta_path = cam_v2_dir / f"{s_id}.camcache.json"
+                if meta_path.is_file():
+                    try:
+                        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+                        out_name = str(meta.get("out") or "")
+                        if meta.get("key") == c_key and out_name:
+                            cached_clip = cam_v2_dir / out_name
+                            if (
+                                cached_clip.is_file()
+                                and cached_clip.stat().st_size == meta.get("out_size")
+                                and cls._file_sha256(cached_clip) == meta.get("out_sha256")
+                            ):
+                                return cached_clip
+                    except (OSError, ValueError, TypeError):
+                        pass
+
+                cur_src = rc_path
+                cur_t_in = t_in
+                cur_in_dur = r_read
+                stab_tmp: Optional[Path] = None
+                subpx_tmp: Optional[Path] = None
+                sp_tmp: Optional[Path] = None
+                final_out: Optional[Path] = None
+                try:
+                    if do_stab:
+                        stab_tmp = cam_v2_dir / f"stab_{s_id}.tmp.{os.getpid()}.mp4"
+                        stab_res = _cam_v2_mod.run_vidstab_two_pass(
+                            cur_src,
+                            stab_tmp,
+                            trim_in=cur_t_in,
+                            raw_in_dur=cur_in_dur,
+                            work_dir=cam_v2_dir,
+                            sid=s_id,
+                        )
+                        if stab_res != cur_src and stab_res.is_file():
+                            cur_src = stab_res
+                            cur_t_in = 0.0
+                            cur_in_dur = max(0.5, cls._probe_duration(cur_src))
+
+                    if do_subpx:
+                        subpx_tmp = cam_v2_dir / f"subpx_{s_id}.tmp.{os.getpid()}.mp4"
+                        rendered = _cam_v2_mod.render_subpixel_virtual_camera(
+                            cur_src,
+                            subpx_tmp,
+                            move=move_name,
+                            trim_in=cur_t_in,
+                            raw_in_dur=cur_in_dur,
+                            speed_factor=sf_v,
+                        )
+                        if rendered is not None and rendered.is_file():
+                            subpx_final = cam_v2_dir / f"subpx_{s_id}.mp4"
+                            os.replace(rendered, subpx_final)
+                            final_out = subpx_final
+
+                    if final_out is None and cur_src != rc_path:
+                        if sf_v >= 1.02:
+                            sp_tmp = cam_v2_dir / f"spd_{s_id}.tmp.{os.getpid()}.mp4"
+                            r_sp = subprocess.run(
+                                [
+                                    "ffmpeg", "-y", "-v", "error", "-i", str(cur_src),
+                                    "-vf", f"setpts=PTS/{sf_v:.4f},fps=24", "-an",
+                                    "-c:v", "libx264", "-crf", "14", "-preset", "veryfast", "-pix_fmt", "yuv420p",
+                                    str(sp_tmp),
+                                ],
+                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                            )
+                            if r_sp.returncode == 0 and sp_tmp.is_file():
+                                sp_final = cam_v2_dir / f"spd_{s_id}.mp4"
+                                os.replace(sp_tmp, sp_final)
+                                final_out = sp_final
+                        if final_out is None and cur_src.is_file():
+                            stab_final = cam_v2_dir / f"stab_{s_id}.mp4"
+                            if cur_src != stab_final:
+                                os.replace(cur_src, stab_final)
+                            final_out = stab_final
+
+                    if final_out is not None and final_out.is_file():
+                        meta_doc = {
+                            "key": c_key,
+                            "out": final_out.name,
+                            "out_size": final_out.stat().st_size,
+                            "out_sha256": cls._file_sha256(final_out),
+                        }
+                        meta_tmp = cam_v2_dir / f"{s_id}.camcache.json.tmp.{os.getpid()}"
+                        meta_tmp.write_text(json.dumps(meta_doc, sort_keys=True), encoding="utf-8")
+                        os.replace(meta_tmp, meta_path)
+                        return final_out
+                    return None
+                finally:
+                    for tmp_p in (stab_tmp, subpx_tmp, sp_tmp):
+                        if tmp_p is not None and tmp_p != final_out and tmp_p.exists():
+                            try:
+                                tmp_p.unlink()
+                            except OSError:
+                                pass
+
+            v2_workers = max(1, min((os.cpu_count() or 4) // 2, 6, len(norm_jobs)))
+            if v2_workers > 1 and len(norm_jobs) > 1:
+                with ThreadPoolExecutor(max_workers=v2_workers) as pool:
+                    v2_results = list(pool.map(_prep_cam_v2_job, norm_jobs))
+            else:
+                v2_results = [_prep_cam_v2_job(jb) for jb in norm_jobs]
+
+            for job, p_clip in zip(norm_jobs, v2_results):
+                if p_clip is None or not p_clip.is_file():
+                    continue
+                cmd_j = job["cmd_norm"]
+                if (
+                    len(cmd_j) >= 10
+                    and cmd_j[2] == "-ss"
+                    and cmd_j[4] == "-t"
+                    and cmd_j[6] == "-i"
+                    and cmd_j[8] == "-i"
+                ):
+                    cmd_j[3] = "0.000"
+                    cmd_j[5] = f"{float(job['clip_dur']):.3f}"
+                    cmd_j[7] = str(p_clip)
+                s_vc_j = dict(job["vc_shot"])
+                s_vc_j["post_camera_motion"] = "static"
+                s_vc_j["allow_post_zoom"] = False
+                s_vc_j["deshake_raw"] = False
+                s_vc_j.pop("speed_factor", None)
+                new_base_vf = cls._build_virtual_camera_vf(
+                    s_vc_j,
+                    clip_dur=float(job["clip_dur"]),
+                    di_tail_vf=job["di_tail_vf"],
+                    stabilize=bool(job["cam_stab_on"]),
+                )
+                swapped = cls._swap_filter_in_cmd(cmd_j, job["base_vf"], new_base_vf)
+                if swapped is not None:
+                    job["cmd_norm"] = swapped
+                    job["base_vf"] = new_base_vf
+                job["vc_shot"] = s_vc_j
 
         if fast_on:
             cls._fast_phase_a_finish(norm_jobs, a_cmds, a_laps, a_timbre, voice_profiles_by_char, a_workers,

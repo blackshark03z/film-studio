@@ -227,3 +227,179 @@ def test_master_assembler_end_to_end_with_cinematic_camera_v2(tmp_path: Path):
         project_dir=tmp_path,
     )
     assert res.get("master_lock") and out_mp4.is_file()
+
+
+def test_should_stabilize_raw_respects_drift_and_allow_camera_motion():
+    # allow_camera_motion=True with 0 drift must NOT trigger unnecessary vidstab (cedar_tool_chest regression)
+    assert C2.should_stabilize_raw(
+        {"defects": [], "metrics": {"optical_flow": {"camera_drift_px": 0.0, "shake_range_pct": 27.9}}},
+        {"allow_camera_motion": True},
+    ) is False
+    assert C2.should_stabilize_raw(None, {"allow_camera_motion": True}) is False
+    assert C2.should_stabilize_raw({}, {"allow_camera_motion": True, "stabilize_raw": True}) is True
+    assert C2.should_stabilize_raw(
+        {"defects": ["DEFECT_CAMERA_DRIFT"], "metrics": {"optical_flow": {"camera_drift_px": 18.0}}},
+        {"allow_camera_motion": True, "stabilize_raw": False},
+    ) is False
+    assert C2.should_stabilize_raw(
+        {"defects": [], "metrics": {"motion": {"camera_drift_px": 7.5}}},
+        {"allow_camera_motion": True},
+    ) is True
+
+
+def test_cam_v2_uses_post_vo_duration_and_caches_repeats(tmp_path: Path, monkeypatch):
+    import wave
+
+    # Raw clip is 5.0s; target_trim_duration_s is only 1.6s, but HYBRID_VO WAV is 3.8s -> clip_dur extends to 4.15s
+    raw_c1 = _make_fiducial_mp4(tmp_path / "SHOT_VO.mp4", n_frames=120, fps=24)
+    vo_wav = tmp_path / "vo_01.wav"
+    sr = 48000
+    n_samples = int(3.8 * sr)
+    t_arr = np.arange(n_samples, dtype=np.float32) / sr
+    pcm = (np.sin(2.0 * np.pi * 220.0 * t_arr) * 0.25 * 32767.0).astype(np.int16)
+    stereo = np.stack([pcm, pcm], axis=1)
+    with wave.open(str(vo_wav), "wb") as wf:
+        wf.setnchannels(2)
+        wf.setsampwidth(2)
+        wf.setframerate(sr)
+        wf.writeframes(stereo.tobytes())
+
+    bible = {
+        "film_title": "CamV2 Post VO & Cache",
+        "world_rules": {
+            "camera_stabilize_v1": True,
+            "cinematic_camera_v2": True,
+            "name_tag_text_only_v1": True,
+            "assemble_fast_v1": True,
+        },
+        "characters": [{"id": "CHAR_A", "name": "Arthur Crane", "role": "Lead", "look_verbatim": "Adult man."}],
+        "locations": [{"id": "LOC_SHOP", "name": "Woodshop", "look_verbatim": "Cedar workshop."}],
+    }
+    manifest = {
+        "shots": [
+            {
+                "shot_id": "SHOT_VO",
+                "order": 1,
+                "beat_id": "B001",
+                "chapter_id": "CH01",
+                "location": "LOC_SHOP",
+                "location_name": "Woodshop",
+                "characters_present": ["CHAR_A"],
+                "primary_character_id": "CHAR_A",
+                "duration_s": 5.0,
+                "target_trim_duration_s": 1.6,
+                "framing": "Wide Shot",
+                "camera_angle": "elevated wide architectural angle",
+                "camera_motion": "static",
+                "post_camera_motion": "pan_right",
+                "allow_post_zoom": True,
+                "allow_camera_motion": False,
+                "stabilize_raw": True,
+                "audio_mode": "HYBRID_VO",
+                "voiceover_path": str(vo_wav),
+            }
+        ]
+    }
+    qc = {"SHOT_VO": {"metrics": {"optical_flow": {"camera_drift_px": 10.0}}}}
+
+    calls = {"stab": 0, "subpx": 0}
+    orig_stab = C2.run_vidstab_two_pass
+    orig_subpx = C2.render_subpixel_virtual_camera
+
+    def _wrapped_stab(*args, **kwargs):
+        calls["stab"] += 1
+        return orig_stab(*args, **kwargs)
+
+    def _wrapped_subpx(*args, **kwargs):
+        calls["subpx"] += 1
+        return orig_subpx(*args, **kwargs)
+
+    monkeypatch.setattr(C2, "run_vidstab_two_pass", _wrapped_stab)
+    monkeypatch.setattr(C2, "render_subpixel_virtual_camera", _wrapped_subpx)
+
+    out_mp4 = tmp_path / "MASTER_OUTPUT" / "master_vo.mp4"
+    res1 = MasterAssembler.assemble_project(
+        shots_manifest=manifest,
+        clip_paths_by_shot={"SHOT_VO": raw_c1},
+        qc_reports=qc,
+        output_mp4=out_mp4,
+        story_bible=bible,
+        with_titles=False,
+        export_stems=False,
+        build_promo_kit=False,
+        project_dir=tmp_path,
+    )
+    assert res1.get("master_lock") and out_mp4.is_file()
+    assert calls["stab"] == 1 and calls["subpx"] == 1
+    master_dur = MasterAssembler._probe_duration(out_mp4)
+    # Must match extended VO length (~4.15s), NEVER truncated to pre-VO target_trim_duration_s=1.6s!
+    assert master_dur >= 4.0, f"Video truncated before VO duration: master_dur={master_dur}"
+
+    # Second identical run must hit _cam_v2 cache AND _fast_normalise cache cleanly
+    res2 = MasterAssembler.assemble_project(
+        shots_manifest=manifest,
+        clip_paths_by_shot={"SHOT_VO": raw_c1},
+        qc_reports=qc,
+        output_mp4=out_mp4,
+        story_bible=bible,
+        with_titles=False,
+        export_stems=False,
+        build_promo_kit=False,
+        project_dir=tmp_path,
+    )
+    assert res2.get("master_lock")
+    assert calls["stab"] == 1 and calls["subpx"] == 1
+    norm_stats = (res2.get("assemble_fast") or {}).get("normalise") or {}
+    assert norm_stats.get("cache_hits") == 1
+
+
+def test_screenplay_compiler_long_camera_angles_do_not_collide(tmp_path: Path):
+    from muse_studio.core.screenplay_compiler import ScreenplayCompiler
+
+    anchors = tmp_path / "anchors"
+    anchors.mkdir(parents=True, exist_ok=True)
+    img = np.zeros((64, 64, 3), dtype=np.uint8)
+    cv2.imwrite(str(anchors / "hero.png"), img)
+
+    bible = {
+        "film_title": "Angle Slug Test",
+        "characters": [{"id": "CHAR_HERO", "name": "Hero", "role": "Lead", "look_verbatim": "Adult man.", "anchor_image": "hero.png"}],
+        "locations": [{"id": "LOC_ROOM", "name": "Room", "look_verbatim": "Small bright workshop room."}],
+    }
+    beats = [
+        {
+            "beat_id": "B01",
+            "chapter_id": "CH01",
+            "location": "LOC_ROOM",
+            "speaker": "Hero",
+            "characters_present": ["CHAR_HERO"],
+            "framing": "Medium Shot",
+            "camera_angle": "low-angle",
+            "dialogue": "First line here.",
+        },
+        {
+            "beat_id": "B02",
+            "chapter_id": "CH01",
+            "location": "LOC_ROOM",
+            "speaker": "Hero",
+            "characters_present": ["CHAR_HERO"],
+            "framing": "Wide Shot",
+            "camera_angle": "complementary over-the-shoulder angle across the table",
+            "dialogue": "Second line here.",
+        },
+        {
+            "beat_id": "B03",
+            "chapter_id": "CH01",
+            "location": "LOC_ROOM",
+            "speaker": "Hero",
+            "characters_present": ["CHAR_HERO"],
+            "framing": "Wide Shot",
+            "camera_angle": "complementary three-quarter angle",
+            "dialogue": "Third line here.",
+        },
+    ]
+    manifest = ScreenplayCompiler.compile_shots(bible, beats, anchors_dir=anchors)
+    s1, s2, s3 = manifest["shots"]
+    assert "ang_low_angle" in s1["keyframe_key"]
+    assert s2["keyframe_key"] != s3["keyframe_key"]
+

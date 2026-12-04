@@ -1082,6 +1082,16 @@ def main(argv: list[str] | None = None) -> int:
     narr.add_argument("--film", type=Path, help="narration package (status)")
     narr.add_argument("--db", type=Path)
     narr.add_argument("--project-id", help="exact Flow project ID")
+    fq = actions.add_parser("flow-queue", help="deterministic staggered dual-lane batch queue runner for Google Flow (Ultra 25k)")
+    fq.add_argument("--spec", required=True, type=Path, help="Path to JSON batch queue specification")
+    fq.add_argument("--dry-run", action="store_true", help="Validate & route items without sending")
+    fq.add_argument("--owner-approved-spend", action="store_true", help="Explicit Owner approval for >0 Flow credit spend")
+    fq.add_argument("--max-inflight", type=int, default=6)
+    fq.add_argument("--min-spacing-s", type=float, default=5.0)
+    fq.add_argument("--reload-every", type=int, default=60)
+    fq.add_argument("--retry-backoff-s", type=float, default=None)
+    fq.add_argument("--endpoint", default="", help="Override Flow CDP endpoint")
+    fq.add_argument("--reconcile-mode", choices=("", "shared_wave", "per_job"), default="")
     args, rest = parser.parse_known_args(argv)
     if args.action != "narration" and rest:
         parser.error(f"unrecognized arguments: {' '.join(rest)}")
@@ -1111,6 +1121,21 @@ def main(argv: list[str] | None = None) -> int:
 
 def _run(args, rest, parser) -> int:
     try:
+        if args.action == "flow-queue":
+            from film_pipeline.providers import flow_staggered_queue as _fq
+            fq_argv = ["--spec", str(args.spec), "--max-inflight", str(args.max_inflight),
+                       "--min-spacing-s", str(args.min_spacing_s), "--reload-every", str(args.reload_every)]
+            if args.dry_run:
+                fq_argv.append("--dry-run")
+            if args.owner_approved_spend:
+                fq_argv.append("--owner-approved-spend")
+            if args.retry_backoff_s is not None:
+                fq_argv.extend(["--retry-backoff-s", str(args.retry_backoff_s)])
+            if args.endpoint:
+                fq_argv.extend(["--endpoint", args.endpoint])
+            if args.reconcile_mode:
+                fq_argv.extend(["--reconcile-mode", args.reconcile_mode])
+            return _fq.main(fq_argv)
         if args.action == "narration":
             return _narration(args, rest, parser)
         if args.action == "rehearse":

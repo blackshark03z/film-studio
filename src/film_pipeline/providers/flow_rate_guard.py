@@ -19,7 +19,7 @@ DEFAULT_STAGGERED_LOCK_TIMEOUT_S = 90.0`).
 from __future__ import annotations
 
 import asyncio
-from contextlib import contextmanager
+from contextlib import asynccontextmanager, contextmanager
 import hashlib
 import json
 import os
@@ -27,7 +27,7 @@ from pathlib import Path
 import re
 import tempfile
 import time
-from typing import Any, Iterator, Mapping, Sequence
+from typing import Any, AsyncIterator, Iterator, Mapping, Sequence
 
 if os.name == "nt":
     import msvcrt
@@ -225,6 +225,45 @@ def acquire_endpoint_lock(
                         f"FLOW_CONCURRENT_SESSION_REFUSED: another process holds Flow endpoint {endpoint}"
                     )
                 sleep(0.25)
+        yield lock_path
+    finally:
+        if acquired:
+            try:
+                handle.seek(0)
+                _unlock_fd(handle.fileno())
+            except OSError:
+                pass
+        handle.close()
+
+
+@asynccontextmanager
+async def acquire_endpoint_lock_async(
+    endpoint: str,
+    *,
+    state_dir: Path | None = None,
+    timeout_s: float = 15.0,
+    clock: Any = time.monotonic,
+    async_sleep_fn: Any = asyncio.sleep,
+) -> AsyncIterator[Path]:
+    """Non-blocking async variant of `acquire_endpoint_lock` so CDP waits never block the event loop."""
+    sdir = _state_dir(state_dir)
+    lock_path = sdir / f"{_endpoint_slug(endpoint)}.lock"
+    handle = lock_path.open("a+b")
+    deadline = clock() + max(0.0, float(timeout_s))
+    acquired = False
+    try:
+        while True:
+            try:
+                handle.seek(0)
+                _lock_fd_nonblocking(handle.fileno())
+                acquired = True
+                break
+            except OSError:
+                if clock() >= deadline:
+                    raise RuntimeError(
+                        f"FLOW_CONCURRENT_SESSION_REFUSED: another process holds Flow endpoint {endpoint}"
+                    )
+                await async_sleep_fn(0.25)
         yield lock_path
     finally:
         if acquired:
@@ -657,6 +696,55 @@ def enforce_staggered_submit_spacing(
         "effective_spacing_s": effective_spacing,
         "recent_hour_count": count,
     }
+
+
+async def wait_staggered_submit_spacing_async(
+    endpoint: str,
+    *,
+    min_spacing_s: float = DEFAULT_MIN_SUBMIT_SPACING_S,
+    max_hourly_sends: int = DEFAULT_STAGGERED_MAX_HOURLY_SENDS,
+    max_inline_wait_s: float = DEFAULT_STAGGERED_INLINE_WAIT_S,
+    state_dir: Path | None = None,
+    now_fn: Any = time.time,
+    async_sleep_fn: Any = asyncio.sleep,
+) -> Mapping[str, Any]:
+    """Wait until staggered submit spacing & rate-limit windows allow starting a UI send, without recording yet."""
+    _check_halt_or_raise()
+    effective_spacing = max(MIN_SUBMIT_SPACING_FLOOR_S, float(min_spacing_s))
+    remaining = _check_staggered_spacing_pre_sleep(
+        endpoint,
+        effective_spacing=effective_spacing,
+        max_hourly_sends=max_hourly_sends,
+        max_inline_wait_s=max_inline_wait_s,
+        state_dir=state_dir,
+        now_fn=now_fn,
+    )
+    waited_s = 0.0
+    if remaining > 0:
+        await async_sleep_fn(remaining)
+        waited_s = round(remaining, 2)
+        _check_halt_or_raise()
+    return {
+        "allowed": True,
+        "waited_s": waited_s,
+        "effective_spacing_s": effective_spacing,
+    }
+
+
+def commit_staggered_submit_spacing(
+    endpoint: str,
+    *,
+    max_hourly_sends: int = DEFAULT_STAGGERED_MAX_HOURLY_SENDS,
+    state_dir: Path | None = None,
+    now_fn: Any = time.time,
+) -> int:
+    """Record the actual Flow submit completion timestamp (`now_fn()`) right at submit confirmation."""
+    return _commit_staggered_spacing_send(
+        endpoint,
+        max_hourly_sends=max_hourly_sends,
+        state_dir=state_dir,
+        now_fn=now_fn,
+    )
 
 
 async def enforce_staggered_submit_spacing_async(

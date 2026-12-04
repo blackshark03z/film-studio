@@ -880,3 +880,58 @@ def test_flow_rate_guard_sha256_frame_cache_and_zero_random_evasion(tmp_path):
     ):
         text = (ROOT / rel).read_text(encoding="utf-8")
         assert "import random" not in text and "random." not in text, rel
+
+
+def test_parse_cost_rejects_prompt_banners_and_slider_reads_dom_bounds():
+    # Banners or prompts containing "free" must NEVER falsely quote 0 credits!
+    assert fs.parse_cost("Get 2 months free!\nUpgrade today") is None
+    assert fs.parse_cost("This shot is free of camera shake") is None
+    assert fs.parse_cost("Free-range chicken runs across field") is None
+    assert fs.parse_cost("Độ dài 6 giây\nFree (0 credits)") == 0
+    assert fs.parse_cost("Tạo miễn phí!") == 0
+    assert fs.parse_cost("Generating is free") == 0
+
+    class _BoundedSliderPage(_UltraComposer):
+        def __init__(self):
+            super().__init__(priority="relaxed", res="720p", count="x1", lang="en")
+            self.dur = 4
+            self.keys: list[str] = []
+            self.seen_scripts: list[str] = []
+
+        async def _press(self, key: str):
+            self.keys.append(key)
+            if key == "Escape":
+                self.menu = False
+            elif key == "ArrowRight":
+                self.dur = min(8, self.dur + 1)
+            elif key == "Home":
+                self.dur = 4
+
+        def elements(self, sel: str):
+            if sel.startswith("input[type=range]"):
+                return [_El("", attrs={"min": "4", "max": "8"})] if self.menu else []
+            return super().elements(sel)
+
+        async def evaluate(self, script: str, *args):
+            self.seen_scripts.append(script)
+            return await super().evaluate(script, *args)
+
+    p = _BoundedSliderPage()
+    rec: dict = {}
+    err = asyncio.run(
+        fs._set_composer_settings(
+            p, "Veo 3.1 - Lite", 6, rec,
+            expected_credits=0, mode="Video", resolution="720p", submode="Khung hình", priority="relaxed",
+        )
+    )
+    assert err is None
+    assert p.dur == 6
+    assert p.keys.count("ArrowRight") == 2  # 6 - min(4) = 2, NOT 6 - 3 = 3!
+    assert fs.JS_SETTINGS_TEXT in p.seen_scripts
+    assert all("document.body.innerText" not in s for s in p.seen_scripts)
+
+    err_oob = asyncio.run(
+        fs._set_composer_settings(p, "Veo 3.1 - Lite", 3, {}, expected_credits=0)
+    )
+    assert err_oob == "SETTINGS_NOT_SET duration 3 s outside 4-8"
+

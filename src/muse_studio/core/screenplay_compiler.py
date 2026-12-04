@@ -1953,7 +1953,14 @@ class ScreenplayCompiler:
                 if w_slug:
                     ctx_parts.append(f"w_{w_slug}")
             if camera_angle and camera_angle.lower() not in ("eye-level", "eye level", "neutral"):
-                a_slug = re.sub(r"[^a-z0-9]+", "_", camera_angle.lower()).strip("_")[:14].strip("_")
+                norm_ang = " ".join(camera_angle.lower().split())
+                raw_slug = re.sub(r"[^a-z0-9]+", "_", norm_ang).strip("_")
+                if len(raw_slug) <= 14:
+                    a_slug = raw_slug
+                else:
+                    h6 = hashlib.sha256(norm_ang.encode("utf-8")).hexdigest()[:6]
+                    prefix = raw_slug[:14].strip("_")
+                    a_slug = f"{prefix}_{h6}" if prefix else h6
                 if a_slug:
                     ctx_parts.append(f"ang_{a_slug}")
             if is_flashback:

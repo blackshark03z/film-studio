@@ -274,3 +274,57 @@ def test_tab_refresh_tracker_waits_for_zero_inflight(tmp_path: Path):
     FRG.mark_tab_refreshed(ep, "p1", state_dir=tmp_path, now_fn=now_fn)
     s4 = FRG.record_completed_send_for_refresh(ep, "p1", reload_every_n=2, state_dir=tmp_path, now_fn=now_fn)
     assert s4 == {"sends_since_reload": 1, "needs_reload": False}
+
+
+def test_async_endpoint_lock_and_split_wait_commit_spacing(tmp_path: Path):
+    import asyncio
+
+    ep = "http://127.0.0.1:9677"
+    clock = [40_000.0]
+    now_fn = lambda: clock[0]
+
+    # Wait-only spacing does NOT write .ledger.json until explicit commit
+    res_wait = asyncio.run(
+        FRG.wait_staggered_submit_spacing_async(
+            ep, min_spacing_s=5.0, state_dir=tmp_path, now_fn=now_fn, async_sleep_fn=asyncio.sleep
+        )
+    )
+    assert res_wait["allowed"] is True
+    assert not FRG._ledger_path(ep, state_dir=tmp_path).exists()
+
+    cnt = FRG.commit_staggered_submit_spacing(ep, state_dir=tmp_path, now_fn=now_fn)
+    assert cnt == 1
+    assert FRG._ledger_path(ep, state_dir=tmp_path).exists()
+
+    # acquire_endpoint_lock_async yields via async_sleep_fn instead of blocking time.sleep
+    sleeps: list[float] = []
+    lock_clock = [0.0]
+
+    async def fake_async_sleep(dt: float) -> None:
+        sleeps.append(dt)
+        lock_clock[0] += dt
+        await asyncio.sleep(0)
+
+    async def exercise_lock():
+        with FRG.acquire_endpoint_lock(ep, state_dir=tmp_path, timeout_s=1.0):
+            with pytest.raises(RuntimeError, match="FLOW_CONCURRENT_SESSION_REFUSED"):
+                async with FRG.acquire_endpoint_lock_async(
+                    ep,
+                    state_dir=tmp_path,
+                    timeout_s=0.6,
+                    clock=lambda: lock_clock[0],
+                    async_sleep_fn=fake_async_sleep,
+                ):
+                    pass
+        async with FRG.acquire_endpoint_lock_async(
+            ep,
+            state_dir=tmp_path,
+            timeout_s=0.6,
+            clock=lambda: lock_clock[0],
+            async_sleep_fn=fake_async_sleep,
+        ) as lock_path:
+            assert lock_path.exists()
+
+    asyncio.run(exercise_lock())
+    assert sleeps and all(dt == 0.25 for dt in sleeps)
+
