@@ -2558,7 +2558,8 @@ class FilmQCEngine:
         repeat_cap_out_s: Optional[float] = None
         if has_dialogue:
             spoken = expected_spoken_text(shot_spec, expected_dialogue)   # WP R2: the clean line when preprod wrote one, else `dialogue`
-            asr_res = (cls.verify_native_dialogue(clip_path, spoken, world_rules=world_rules) if g7
+            has_asr_wr = g7 or (isinstance(world_rules, dict) and world_rules.get("asr_currency_norm_v1") is True)
+            asr_res = (cls.verify_native_dialogue(clip_path, spoken, world_rules=world_rules) if has_asr_wr
                        else cls.verify_native_dialogue(clip_path, spoken))
             metrics["dialogue_qc"] = asr_res
             speech_start_s = asr_res.get("speech_start_s")

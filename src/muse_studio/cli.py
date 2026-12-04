@@ -1588,7 +1588,10 @@ def _qc_eval_shot(resolved_shot: Dict[str, Any], pdir: Path, bible: Any, bible_c
     if (drift_key := _take_drift_key(bible)):   # take_drift_gate_v1: kept window vs keyframe / plan (default OFF)
         qc_shot = {**qc_shot, "take_drift_gate": drift_key}
     if _gap_g7_on(bible):   # gap_g7_v1: contraction-aware negation + silent-shot trim candidate (default OFF)
-        qc_shot = {**qc_shot, "world_rules": {"gap_g7_v1": True}, "gap_g7": FilmQCEngine.GAP_G7_VERSION}
+        qc_shot = {**qc_shot, "world_rules": {**(qc_shot.get("world_rules") or {}), "gap_g7_v1": True}, "gap_g7": FilmQCEngine.GAP_G7_VERSION}
+    _b_wr = (bible.get("world_rules") if isinstance(bible, dict) else None) or {}
+    if isinstance(_b_wr, dict) and _b_wr.get("asr_currency_norm_v1") is True and str(resolved_shot.get("dialogue") or "").strip():
+        qc_shot = {**qc_shot, "world_rules": {**(qc_shot.get("world_rules") or {}), "asr_currency_norm_v1": True}}
     if _trim_quality.enabled(bible):   # trim_by_quality_v1: record whole-take trim facts (default OFF, cache key)
         qc_shot = {**qc_shot, _trim_quality.SHOT_KEY: _trim_quality.VERSION}
     return qc_shot
