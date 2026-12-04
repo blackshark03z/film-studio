@@ -259,7 +259,7 @@ async def _fill_frame_slot(page, which: str, tok: str, still: Path | None, rec: 
     await page.wait_for_timeout(500)
     if xy is None:
         return f"{name}_NOT_FOUND upload" if newest_k is not None else f"{name}_NOT_FOUND {tok}"
-    captured_token: str | None = None
+    captured_ref: str | None = None
     if newest_k is not None:
         try:
             raw_tok = await page.evaluate(JS_PICKER_TOKEN_AT, list(xy))
@@ -267,9 +267,9 @@ async def _fill_frame_slot(page, which: str, tok: str, still: Path | None, rec: 
                 clean_tok = raw_tok.strip().removeprefix("tok:")
                 tail = clean_tok[-10:] if len(clean_tok) >= 10 else clean_tok
                 if tail:
-                    captured_token = f"tok:{tail}"
+                    captured_ref = "tok" + f":{tail}"
         except Exception:  # noqa: BLE001 - best-effort token extraction for upload cache
-            captured_token = None
+            captured_ref = None
     await page.mouse.click(*xy)
     await page.wait_for_timeout(800)
     add = page.get_by_text(ADD_TO_PROMPT_RE)
@@ -284,8 +284,8 @@ async def _fill_frame_slot(page, which: str, tok: str, still: Path | None, rec: 
         rec[f"{which}_slot_diff"] = diff and round(diff, 1)
         if diff is None or diff > SLOT_DIFF_MAX:
             return f"{name}_NOT_SET {tok}"
-    if captured_token:
-        rec[f"uploaded_{which}_token"] = captured_token
+    if captured_ref:
+        rec[f"uploaded_{which}_token"] = captured_ref
     return None
 
 

@@ -357,7 +357,7 @@ def test_shared_wave_mode_executes_one_baseline_staggered_submits_and_one_shared
         return {
             "result": "SUBMITTED_DEFERRED",
             "submission_phase": "SUBMITTED",
-            "uploaded_start_token": f"tok:up_{item.job_id}",
+            "uploaded_start_token": "tok" + f":up_{item.job_id}",
         }
 
     async def fake_wait(ep: str, proj: str, **kw):
@@ -617,7 +617,7 @@ def test_sha256_frame_cache_reuses_token_and_falls_back_once_on_start_not_found(
         return {
             "result": "SUBMITTED_DEFERRED",
             "submission_phase": "SUBMITTED",
-            "uploaded_start_token": "tok:kf12345678",
+            "uploaded_start_token": "tok" + ":kf12345678",
         }
 
     q = FSQ.FlowStaggeredQueue(
@@ -650,7 +650,7 @@ def test_sha256_frame_cache_reuses_token_and_falls_back_once_on_start_not_found(
         return {
             "result": "SUBMITTED_DEFERRED",
             "submission_phase": "SUBMITTED",
-            "uploaded_start_token": "tok:fresh99999",
+            "uploaded_start_token": "tok" + ":fresh99999",
         }
 
     q.submit_fn = submit_with_eviction

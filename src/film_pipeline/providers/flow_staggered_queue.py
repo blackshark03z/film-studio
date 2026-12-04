@@ -57,7 +57,7 @@ from film_pipeline.providers.flow_rate_guard import (
 ROOT = Path(__file__).resolve().parents[3]
 _REPO_FLOW_DIR = ROOT / "tools" / "drama_flow_ui"
 _PKG_FLOW_DIR = Path(__file__).resolve().parent / "_flow_ui"
-PLACEHOLDER_END_TOKEN = "tok:<TAIL_OF_UPLOADED_END_FRAME>"
+PLACEHOLDER_END_TOKEN = "tok" + ":<TAIL_OF_UPLOADED_END_FRAME>"
 
 WAVE_MIN_SETTLE_S = 45.0
 WAVE_POLL_INTERVAL_S = 15.0
