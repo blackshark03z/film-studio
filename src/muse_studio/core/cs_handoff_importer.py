@@ -13,6 +13,7 @@ import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
+from . import cinematic_camera_v2 as _cam_v2
 from . import preprod as _preprod
 from .screenplay_compiler import ScreenplayCompiler
 
@@ -138,6 +139,7 @@ def import_fs_handoff_project(
     pkg_dir = payload.get("packaging_directives") or {}
     world_rules: Dict[str, Any] = {
         "camera_stabilize_v1": True,
+        "cinematic_camera_v2": True,
         "name_tag_text_only_v1": True,
         "dialogue_speech_only_v1": True,
         "quoted_speech_dialogue_v1": True,
@@ -348,6 +350,9 @@ def import_fs_handoff_project(
                 }
             )
 
+    if world_rules.get("cinematic_camera_v2") is True:
+        _cam_v2.plan_cinematic_coverage(fs_beats)
+
     compiled = ScreenplayCompiler.compile_shots(story_bible, fs_beats, strict_bible=False)
     beat_by_id = {b["beat_id"]: b for b in fs_beats}
     for shot in compiled.get("shots") or []:
@@ -356,6 +361,14 @@ def import_fs_handoff_project(
             continue
         shot["blocking"] = src_b["blocking"]
         shot["transition_out"] = src_b["transition_out"]
+        if src_b.get("camera_angle"):
+            shot["camera_angle"] = src_b["camera_angle"]
+        if src_b.get("post_camera_motion"):
+            shot["post_camera_motion"] = src_b["post_camera_motion"]
+        if src_b.get("allow_post_zoom") is True:
+            shot["allow_post_zoom"] = True
+        if src_b.get("foreground_element"):
+            shot["foreground_element"] = src_b["foreground_element"]
         if src_b.get("scene_card_overlay"):
             shot["scene_card_overlay"] = src_b["scene_card_overlay"]
         if src_b.get("speed_factor") is not None:

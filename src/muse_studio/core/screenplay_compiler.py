@@ -943,6 +943,16 @@ class ScreenplayCompiler:
                     return "push_in"
                 if explicit_post in ("pull_out", "pull_out_slow", "dolly_out", "reveal"):
                     return "pull_out"
+                if explicit_post in ("pan_right", "drift_right", "slider_right"):
+                    return "pan_right"
+                if explicit_post in ("pan_left", "drift_left", "slider_left"):
+                    return "pan_left"
+                if explicit_post in ("tilt_up", "pedestal_up"):
+                    return "tilt_up"
+                if explicit_post in ("tilt_down", "pedestal_down"):
+                    return "tilt_down"
+                if explicit_post in ("dolly_pan_right", "dolly_pan_left"):
+                    return explicit_post
             return "static"
 
         if explicit_post:

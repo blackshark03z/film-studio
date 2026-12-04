@@ -1839,6 +1839,7 @@ class MasterAssembler:
         scene_grade_on = scene_grade_mod.enabled(story_bible)   # scene_grade_v1: default OFF
         tq_on = trim_quality_mod.enabled(story_bible)   # trim_by_quality_v1: default OFF
         cam_stab_on = wr_cfg.get("camera_stabilize_v1") is True   # default OFF
+        cinema_v2_on = wr_cfg.get("cinematic_camera_v2") is True   # default OFF
         text_only_tag_on = wr_cfg.get("name_tag_text_only_v1") is True   # default OFF
         fast_on = wr_cfg.get("assemble_fast_v1") is True   # assemble_fast_v1 (speed WP S1): default OFF
         narration_vo: Dict[str, Tuple[Path, float]] = {}   # HYBRID_VO shot -> (lane wav, VO seconds), flag ON only
@@ -1978,6 +1979,90 @@ class MasterAssembler:
                 raw_probe = dict(zip(uniq_raw, pool.map(
                     lambda rp: (cls._probe_duration(Path(rp)), cls._probe_has_audio(Path(rp))), uniq_raw
                 )))
+        from . import cinematic_camera_v2 as _cam_v2_mod
+
+        pre_cam_v2_clips: Dict[str, Path] = {}
+        if cinema_v2_on:
+            cam_v2_dir = norm_dir / "_cam_v2"
+            cam_v2_dir.mkdir(parents=True, exist_ok=True)
+
+            def _prep_cam_v2(sh: Dict[str, Any]) -> Tuple[str, Optional[Path]]:
+                s_id = str(sh["shot_id"])
+                rc_path = Path(clip_paths_by_shot[s_id])
+                r_dur = max(0.5, raw_probe[str(rc_path)][0] if fast_on else cls._probe_duration(rc_path))
+                q_ent = (qc_reports or {}).get(s_id, {})
+                q_tw = ((q_ent.get("metrics") or {}).get("trim_window") or {})
+                t_in = float(q_tw.get("trim_in_s", 0.0))
+                t_out = float(q_tw.get("trim_out_s", min(r_dur, sh.get("target_trim_duration_s") or r_dur)))
+                if t_out <= t_in + 0.5:
+                    t_in, t_out = 0.0, r_dur
+                r_read = max(0.5, min(r_dur - t_in, t_out - t_in))
+                try:
+                    sf_v = float(sh["speed_factor"]) if sh.get("speed_factor") is not None else 1.0
+                except (TypeError, ValueError):
+                    sf_v = 1.0
+                if not (1.02 <= sf_v <= 4.0):
+                    sf_v = 1.0
+                else:
+                    sf_v = min(sf_v, max(1.0, r_read / 0.5))
+                    if sf_v < 1.02:
+                        sf_v = 1.0
+
+                cur_src = rc_path
+                cur_t_in = t_in
+                cur_in_dur = r_read
+                if _cam_v2_mod.should_stabilize_raw(q_ent, sh):
+                    stab_out = cam_v2_dir / f"stab_{s_id}.mp4"
+                    stab_res = _cam_v2_mod.run_vidstab_two_pass(
+                        cur_src, stab_out, trim_in=cur_t_in, raw_in_dur=cur_in_dur, work_dir=cam_v2_dir, sid=s_id
+                    )
+                    if stab_res != cur_src and stab_res.is_file():
+                        cur_src = stab_res
+                        cur_t_in = 0.0
+                        cur_in_dur = max(0.5, cls._probe_duration(cur_src))
+
+                move_name = _cam_v2_mod.canonical_move(sh.get("post_camera_motion"))
+                if not bool(sh.get("allow_camera_motion")) and move_name != "static":
+                    cam_out = cam_v2_dir / f"subpx_{s_id}.mp4"
+                    rendered = _cam_v2_mod.render_subpixel_virtual_camera(
+                        cur_src,
+                        cam_out,
+                        move=move_name,
+                        trim_in=cur_t_in,
+                        raw_in_dur=cur_in_dur,
+                        speed_factor=sf_v,
+                    )
+                    if rendered is not None and rendered.is_file():
+                        return s_id, rendered
+                if cur_src != rc_path:
+                    if sf_v >= 1.02:
+                        sp_out = cam_v2_dir / f"spd_{s_id}.mp4"
+                        r_sp = subprocess.run(
+                            [
+                                "ffmpeg", "-y", "-v", "error", "-i", str(cur_src),
+                                "-vf", f"setpts=PTS/{sf_v:.4f},fps=24", "-an",
+                                "-c:v", "libx264", "-crf", "14", "-preset", "veryfast", "-pix_fmt", "yuv420p",
+                                str(sp_out),
+                            ],
+                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                        )
+                        if r_sp.returncode == 0 and sp_out.is_file():
+                            return s_id, sp_out
+                    return s_id, cur_src
+                return s_id, None
+
+            v2_workers = max(1, min((os.cpu_count() or 4) // 2, 6, len(usable_shots)))
+            if v2_workers > 1 and len(usable_shots) > 1:
+                with ThreadPoolExecutor(max_workers=v2_workers) as pool:
+                    for s_id, p_clip in pool.map(_prep_cam_v2, usable_shots):
+                        if p_clip is not None:
+                            pre_cam_v2_clips[s_id] = p_clip
+            else:
+                for sh_item in usable_shots:
+                    s_id, p_clip = _prep_cam_v2(sh_item)
+                    if p_clip is not None:
+                        pre_cam_v2_clips[s_id] = p_clip
+
         for shot_idx, s in enumerate(usable_shots):
             sid = s["shot_id"]
             raw_clip = Path(clip_paths_by_shot[sid])
@@ -2009,7 +2094,12 @@ class MasterAssembler:
                 if shot_sf < 1.02:
                     shot_sf = 1.0
             s_vc = dict(s)
-            if shot_sf >= 1.02:
+            if sid in pre_cam_v2_clips:
+                s_vc["post_camera_motion"] = "static"
+                s_vc["allow_post_zoom"] = False
+                s_vc["deshake_raw"] = False
+                s_vc.pop("speed_factor", None)
+            elif shot_sf >= 1.02:
                 s_vc["speed_factor"] = shot_sf
             else:
                 s_vc.pop("speed_factor", None)
@@ -2240,9 +2330,12 @@ class MasterAssembler:
 
             norm_out = norm_dir / f"norm_{sid}.mp4"
             raw_in_dur = min(raw_dur - trim_in, clip_dur * shot_sf)
+            v_src_clip = pre_cam_v2_clips.get(sid, raw_clip)
+            v_ss = 0.0 if sid in pre_cam_v2_clips else trim_in
+            v_dur = clip_dur if sid in pre_cam_v2_clips else raw_in_dur
             cmd_norm: List[str] = [
                 "ffmpeg", "-y",
-                "-ss", f"{trim_in:.3f}", "-t", f"{raw_in_dur:.3f}", "-i", str(raw_clip),
+                "-ss", f"{v_ss:.3f}", "-t", f"{v_dur:.3f}", "-i", str(v_src_clip),
                 "-i", str(dlg_wav),
             ]
             # Input 0 = raw video, Input 1 = cleaned/matched stereo WAV

@@ -1122,6 +1122,9 @@ async def _upload(page, f) -> None:
 
 async def run(args, before_submit=None) -> dict:
     from patchright.async_api import async_playwright
+    sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
+    from film_pipeline.providers import flow_rate_guard as _frg
+
     prompt = Path(args.prompt_file).read_text(encoding="utf-8").strip()
     out = Path(args.out)
     rec = {"prompt_file": str(args.prompt_file), "prompt_sha256": _sha(prompt),
@@ -1132,11 +1135,26 @@ async def run(args, before_submit=None) -> dict:
            "started": time.strftime("%Y-%m-%dT%H:%M:%S")}
     rec.update(submission_phase="PREPARING", result="PREPARING")
     checkpoint(out, rec)
+    guard_on = os.environ.get("AFP_FLOW_RATE_GUARD_V1", "1").strip().lower() not in ("0", "false", "no", "off")
+    endpoint = cdp_endpoint()
+    rec["cdp"] = endpoint
+    lock_cm = _frg.acquire_endpoint_lock(endpoint) if guard_on else None
+    try:
+        if lock_cm is not None:
+            lock_cm.__enter__()
+    except RuntimeError as exc:
+        rec["result"] = f"PRE_SUBMIT_ERROR {exc}"
+        return rec
     pw = await async_playwright().start()
     try:
-        rec["cdp"] = cdp_endpoint()
         browser = await pw.chromium.connect_over_cdp(rec["cdp"], timeout=30000)
         ctx = browser.contexts[0]
+        if guard_on:
+            try:
+                _frg.verify_single_flow_tab([p.url for p in ctx.pages])
+            except RuntimeError as exc:
+                rec["result"] = f"PRE_SUBMIT_ERROR {exc}"
+                return rec
         page = select_flow_page(ctx.pages, flow_project())
         if page is None:   # 2026-11-09 SC03_g1 t1: no Flow tab crashed here and the receipt counted as a send
             rec["result"] = "PRE_SUBMIT_ERROR NO_FLOW_TAB"
@@ -1146,6 +1164,15 @@ async def run(args, before_submit=None) -> dict:
         if (await page.evaluate(JS_JOB_STATE)).get("account_warning"):
             rec["result"] = f"PRE_SUBMIT_ERROR {ACCOUNT_WARNING}"
             return rec
+        if guard_on:
+            try:
+                body_txt = await page.evaluate("() => (document.body ? document.body.innerText : '')")
+                _frg.check_warning_text_and_halt(body_txt, source="flow_send")
+                rl_info = _frg.enforce_send_rate_limit(rec["cdp"])
+                rec["rate_guard"] = dict(rl_info)
+            except RuntimeError as exc:
+                rec["result"] = f"PRE_SUBMIT_ERROR {exc}"
+                return rec
         # the click coordinates above are calibrated for 1280x720 CSS px; a GPM window of another size shifts them
         await page.set_viewport_size({"width": 1280, "height": 720})
         await page.keyboard.press("Escape")
@@ -1376,6 +1403,8 @@ async def run(args, before_submit=None) -> dict:
     finally:
         rec["finished"] = time.strftime("%Y-%m-%dT%H:%M:%S")
         await pw.stop()   # disconnect only; browser and tab stay open
+        if lock_cm is not None:
+            lock_cm.__exit__(None, None, None)
 
 
 def build_parser() -> argparse.ArgumentParser:

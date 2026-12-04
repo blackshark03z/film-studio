@@ -211,14 +211,23 @@ def test_importer_verifies_hashes_and_compiles_stabilized_project(tmp_path: Path
 
     bible = json.loads(Path(res["story_bible"]).read_text(encoding="utf-8"))
     assert bible["world_rules"]["camera_stabilize_v1"] is True
+    assert bible["world_rules"]["cinematic_camera_v2"] is True
     assert bible["world_rules"]["name_tag_text_only_v1"] is True
     assert bible["film_title"] == "The Brass Bore Gauge"
 
     manifest = json.loads(Path(res["shots_manifest"]).read_text(encoding="utf-8"))
     s1, s2 = manifest["shots"]
     assert s1["audio_mode"] == "HYBRID_VO"
-    assert s1["post_camera_motion"] == "static"
+    assert s1["post_camera_motion"] == "pan_right"
+    assert s1["camera_angle"]
     assert s1["speed_factor"] == 1.35
     assert s1["scene_card_overlay"] == "BAY C TURBINE TEST LAB - NIGHT"
     assert s2["blocking"]["marks"]["CHAR_CALVIN"]["side"] == "left"
     assert s2["blocking"]["marks"]["CHAR_VAUGHN"]["side"] == "right"
+
+    # Legacy v1 lock-off mode still defaults to static when cinematic_camera_v2 is disabled
+    res_v1 = import_fs_handoff_project(
+        ho, tmp_path / "brass_proj_v1", extra_world_rules={"cinematic_camera_v2": False}
+    )
+    m_v1 = json.loads(Path(res_v1["shots_manifest"]).read_text(encoding="utf-8"))
+    assert m_v1["shots"][0]["post_camera_motion"] == "static"

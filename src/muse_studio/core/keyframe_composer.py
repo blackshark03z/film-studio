@@ -580,6 +580,7 @@ class KeyframeComposer:
         framing: str,
         anchors_dir: Path,
         view_gate: bool = False,
+        cinema_v2: bool = False,
     ) -> Optional[Path]:
         if not char_info:
             return None
@@ -589,9 +590,9 @@ class KeyframeComposer:
             group = "profile"
         elif "ots" in f_low or "over-the-shoulder" in f_low or "over the shoulder" in f_low:
             group = "three_quarter"
-        elif "wide" in f_low:
+        elif "wide" in f_low or (cinema_v2 and any(k in f_low for k in ("two-shot", "two shot", "cowboy", "establishing"))):
             group = "full_body"
-        elif "three-quarter" in f_low or "three quarter" in f_low:
+        elif "three-quarter" in f_low or "three quarter" in f_low or (cinema_v2 and "medium" in f_low and "close" not in f_low):
             group = "three_quarter"
         if group:
             for key in KeyframeComposer._VIEW_PREFS[group]:
@@ -634,6 +635,7 @@ class KeyframeComposer:
         insert_on = ((bible.get("world_rules") or {}).get("insert_still_v1")) is True   # default OFF: authored inserts keep the old path
         blank_sign_on = ((bible.get("world_rules") or {}).get("blank_sign_v1")) is True  # default OFF: no blank-sign clause
         view_gate_on = ((bible.get("world_rules") or {}).get("view_gate_v1")) is True  # default OFF: any codex view is a ref
+        cinema_v2_on = ((bible.get("world_rules") or {}).get("cinematic_camera_v2")) is True
         sc_locks = None   # still_continuity_v1 (WP-C, default OFF): scene time of day, wardrobe, prop holder in every KF
         if ((bible.get("world_rules") or {}).get("still_continuity_v1")) is True:
             from muse_studio.core import still_continuity as _sc
@@ -838,17 +840,17 @@ class KeyframeComposer:
                 _note_dropped(shot, kf_key, kept_ids, dropped_ids, still_cap)
                 for cid in kept_ids:
                     c_info = char_map.get(cid)
-                    cp = cls._resolve_character_ref(c_info, framing, anchors_dir, view_gate_on)
+                    cp = cls._resolve_character_ref(c_info, framing, anchors_dir, view_gate_on, cinema_v2_on)
                     if cp and cp not in refs:
                         refs.append(cp)
                 if not refs and not empty_scene:
-                    cp = cls._resolve_character_ref(primary_char, framing, anchors_dir, view_gate_on)
+                    cp = cls._resolve_character_ref(primary_char, framing, anchors_dir, view_gate_on, cinema_v2_on)
                     if cp:
                         refs.append(cp)
                 for cid in (edge_side if refs else {}):   # presence_edge_v1: secondary, only after the subject's ref
                     if is_extra(char_map.get(cid) or {}):
                         continue   # a crowd keeps its edge clause but never takes a person's reference slot
-                    cp = cls._resolve_character_ref(char_map.get(cid), framing, anchors_dir, view_gate_on)
+                    cp = cls._resolve_character_ref(char_map.get(cid), framing, anchors_dir, view_gate_on, cinema_v2_on)
                     if cp and cp not in refs:
                         refs.append(cp)
 
@@ -998,6 +1000,23 @@ class KeyframeComposer:
                 kf_cinema_notes.append("Lighting: warm nostalgic golden-hour flashback tones.")
             if shot.get("prop_state_carried"):  # D2: a prop already gone must not be drawn again
                 kf_cinema_notes.append(f"Continuity: {str(shot['prop_state_carried']).rstrip('.')}; do not draw it.")
+            if cinema_v2_on and not (state_insert or is_prop_insert or rest_insert or empty_scene or authored_insert):
+                f_low_v2 = (framing or "").lower()
+                if "wide" in f_low_v2 and "medium" not in f_low_v2:
+                    kf_cinema_notes.append(
+                        "Wide spatial distance: pull the camera well back to reveal full room architecture, floor-to-ceiling depth, "
+                        "and characters at full-body scale (25-40% of frame height), never a medium or close-up crop."
+                    )
+                elif any(k in f_low_v2 for k in ("two-shot", "two shot", "medium wide", "cowboy")):
+                    kf_cinema_notes.append(
+                        "Medium-wide spatial distance: frame characters from waist or knees up with generous surrounding room geography "
+                        "and furniture visible (figures <= 55% of frame height), never a tight head-and-shoulders crop."
+                    )
+                elif "close" not in f_low_v2:
+                    kf_cinema_notes.append(
+                        "Balanced 35mm-50mm waist-to-chest distance with clear environmental background depth and natural headroom, "
+                        "never a tight face close-up."
+                    )
             kf_cinema_str = " ".join(kf_cinema_notes)
             anatomy_note = "" if (state_insert or empty_scene or rest_insert or (authored_insert and not insert_hand)) else "Five distinct fingers on visible hands, no extra fingers. "
 
