@@ -1341,6 +1341,67 @@ def _send_traces(job_dir: Path, batch_dir: Path, request: dict[str, Any], slot: 
     return ""
 
 
+_PRE_SEND_TIMING_STAGES = frozenset({
+    "producer.preflight_pack", "producer.account_check", "producer.record_attempt",
+    "producer.handoff_pack", "producer.login_check", "producer.browser_start", "producer.session_check",
+})
+
+
+def _crashed_before_send_why(job_dir: Path, request: dict[str, Any], ev: "Evidence", sidecars: list[Path],
+                             *, allow_job_ledger: bool = True) -> str:
+    """Why an interrupted PREPARING job WITHOUT ``lane_result.json`` is NOT proven crashed pre-send (``""`` = proven).
+    Fail closed: no clips/receipts/media/unknowns, no dispatch receipt, non-simulated ``render_fingerprints.json``,
+    ``timings.jsonl`` with only pre-upload/pre-send producer stages, and job-dir ledger only PENDING_SEND +
+    ``result_eligible=false``."""
+    batch_id = str(request["batch_id"])
+    if ev.clips or ev.slot_receipts or ev.batch_receipts or ev.result_zips or ev.unknown or ev.problems \
+            or ev.failed_names or ev.failed_problem or _media_problem(ev.batch_dir, []):
+        return "batch has delivery or problem files"
+    for base in (ev.batch_dir, job_dir):
+        if os.path.lexists(base / _DISPATCH_RECEIPT_NAME):
+            return f"{_DISPATCH_RECEIPT_NAME} exists"
+    found_real_sidecar = False
+    for path in sidecars:
+        if not path.exists():
+            continue
+        if path.is_symlink() or not path.is_file():
+            return f"{path.name} is not a regular file"
+        try:
+            side = _read_json(path)
+        except (OSError, ValueError):
+            return f"{path.name} exists but cannot be read"
+        if not isinstance(side, dict) or side.get("simulate") is True:
+            return f"{path.name} marks simulated"
+        if side.get("batch_id") in (None, batch_id) and side.get("simulate") is False:
+            found_real_sidecar = True
+    if not found_real_sidecar:
+        return "no real render_fingerprints.json sidecar"
+    timings = job_dir / "timings.jsonl"
+    if timings.is_symlink() or not timings.is_file():
+        return "timings.jsonl missing or invalid"
+    try:
+        rows = [json.loads(ln) for ln in timings.read_text(encoding="utf-8").splitlines() if ln.strip()]
+    except (OSError, ValueError):
+        return "timings.jsonl unreadable"
+    if not rows:
+        return "timings.jsonl is empty"
+    for r in rows:
+        if not isinstance(r, dict) or r.get("job_dir") not in (None, batch_id) \
+                or r.get("stage") not in _PRE_SEND_TIMING_STAGES:
+            return f"timings.jsonl includes stage {r.get('stage') if isinstance(r, dict) else '?'}"
+    entries, problem = _job_ledger_entries(job_dir)
+    if problem:
+        return problem
+    if not allow_job_ledger and entries:
+        return "job-dir ledger has entries"
+    for e in entries:
+        if e.get("batch_id") not in (None, batch_id):
+            continue
+        if e.get("status") != "PENDING_SEND" or e.get("result_eligible") is not False or e.get("ineligible_reason"):
+            return f"job-dir ledger entry {e.get('slot_id')}: {e.get('status')}/{e.get('result_eligible')}"
+    return ""
+
+
 def _gate_shows_no_send(lane: dict[str, Any]) -> bool:
     """The lane's own broker gate report, if any, says the pre-Enter check was not passed and no Enter was issued."""
     gate = lane.get("broker")
@@ -2650,7 +2711,13 @@ def decide_child(slot: dict[str, Any], ctx: Context) -> Decision:
         # that an older intake left held; it needs the full ``_prepared_not_sent_why`` proof and is settled NOT_SENT after
         # the job-wide all-or-nothing check. A child the broker already closed NOT_SENT goes on to the normal branch.
         sim = _simulation_evidence(ctx.lane, [ctx.evidence.batch_dir / "render_fingerprints.json"])
-        if final and bro["outcome"] == "NOT_SENT":
+        crashed_pre = (ctx.lane is None and final and bro["outcome"] == "NOT_SENT"
+                       and bro.get("passed_check") is False
+                       and not _crashed_before_send_why(
+                           Path(ctx.job["job_dir_path"]), request, ev,
+                           [ev.batch_dir / "render_fingerprints.json", Path(ctx.job["job_dir_path"]) / "render_fingerprints.json"],
+                       ))
+        if final and bro["outcome"] == "NOT_SENT" and (not sim or crashed_pre):
             why = ""
         elif custody == "NOT_SENT_PROVEN" and bro["phase"] == "PREPARING" and not final:
             why = sim or _prepared_not_sent_why(ctx, slot, custody, has_files, bro, attempt)
@@ -2664,6 +2731,8 @@ def decide_child(slot: dict[str, Any], ctx: Context) -> Decision:
         if why:
             return ambiguous("RECONCILE_REFUSED", why=why)
         d.evidence["reconcile_prepared"] = True
+        if crashed_pre:
+            d.evidence["crashed_before_send"] = True
     if ctx.submitted_reconcile:
         # L47: the lane sent the batch (broker child SUBMITTING, passed the pre-Enter check) but gave up waiting; the
         # result zip was fetched later (late_result.recover_job) and the lane result recomputed. Only an open,
@@ -2693,7 +2762,9 @@ def decide_child(slot: dict[str, Any], ctx: Context) -> Decision:
         shown = _delivery_evidence(ev)   # Codex r2 R1: a result zip / integrity-failed media is delivery, not a refusal
         if shown:
             return ambiguous("CONTRADICTION_NOT_SENT_WITH_EVIDENCE", detail=shown)
-        trace = _send_traces(Path(ctx.job["job_dir_path"]), ev.batch_dir, request, slot)
+        trace = "" if d.evidence.get("crashed_before_send") else _send_traces(
+            Path(ctx.job["job_dir_path"]), ev.batch_dir, request, slot,
+        )
         if trace:   # Codex r2 R2: a dispatch receipt / unresolved job-dir entry says the engine got as far as a send
             return ambiguous("CONTRADICTION_NOT_SENT_WITH_EVIDENCE", detail=trace)
         pre_record = (attempt is None and custody == "NOT_SENT_PROVEN" and bro.get("passed_check") is False
@@ -3349,8 +3420,20 @@ def intake_job(ref: str, *, store: JobStore | None = None, broker_db: Path | str
     if reconciling and not ((reconcile_stale or declare_lost) and lane is None):   # no lane at all: their gate decides
         # never register or settle as spent from a simulated (or unproven) run; everything above was read-only and
         # nothing below (discover, staging) has run yet
-        sim = _simulation_evidence(lane, [job_dir / "BATCHES_V2" / request["batch_id"] / "render_fingerprints.json",
-                                          job_dir / "render_fingerprints.json"])
+        sidecars = [job_dir / "BATCHES_V2" / request["batch_id"] / "render_fingerprints.json",
+                    job_dir / "render_fingerprints.json"]
+        sim = _simulation_evidence(lane, sidecars)
+        if sim and reconcile_prepared and lane is None:
+            pre_ev = discover(job_dir, request)
+            bro_pre = read_broker_children(broker_db, job["lease_key"], [s["child_key"] for s in request["slots"]])
+            if (not bro_pre.get("__error__")
+                    and all(isinstance(bro_pre.get(s["child_key"]), dict)
+                            and bro_pre[s["child_key"]].get("final")
+                            and bro_pre[s["child_key"]].get("outcome") == "NOT_SENT"
+                            and bro_pre[s["child_key"]].get("passed_check") is False
+                            for s in request["slots"])
+                    and not _crashed_before_send_why(job_dir, request, pre_ev, sidecars)):
+                sim = ""
         if sim:
             return {"ok": False, "code": "RECONCILE_NOT_APPLICABLE", "job_key": job["job_key"], "state": job["state"],
                     "changed": False, "reason": "a reconcile needs a real run: " + (lane_problem or sim)}
