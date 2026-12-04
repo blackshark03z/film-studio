@@ -475,3 +475,66 @@ def test_wait_chat_ready_polls_until_hydrated(monkeypatch: Any) -> None:
     monkeypatch.setattr(c, "_is_chat_ready", ready)
     assert asyncio.run(c._wait_chat_ready(object(), "acct-1")) is True
     assert len(checks) == 3
+
+
+def test_wait_chat_ready_extends_past_ssr_prehydration_shell(monkeypatch: Any) -> None:
+    c = object.__new__(H.HeadlessMuseClient)
+    pre_calls = []
+
+    class PrehydratePage:
+        async def evaluate(self, _script: str) -> bool:
+            pre_calls.append(1)
+            return len(pre_calls) < 11
+
+    async def fast_sleep(*_a: Any) -> None:
+        return None
+
+    async def no_err(*_a: Any, **_k: Any) -> None:
+        return None
+
+    async def ssr_ready(*_a: Any, **_k: Any) -> bool:
+        return True
+
+    monkeypatch.setattr(H.asyncio, "sleep", fast_sleep)
+    monkeypatch.setattr(c, "_check_page_errors", no_err)
+    monkeypatch.setattr(c, "_is_chat_ready", ssr_ready)
+    assert asyncio.run(c._wait_chat_ready(PrehydratePage(), "acct-1", polls=7, max_hydration_polls=15)) is True
+    assert len(pre_calls) == 11
+
+
+def test_readonly_ignore_quota_and_download_timeout(monkeypatch: Any) -> None:
+    assert H.download_timeout_ms({}) == 600000
+    assert H.download_timeout_ms({H.DOWNLOAD_TIMEOUT_MS_ENV: "420000"}) == 420000
+
+    class QuotaLoc:
+        async def inner_text(self, **_k: Any) -> str:
+            return "video limit for the last 24 hours"
+
+    class QuotaPage:
+        def __init__(self, widget: bool = False) -> None:
+            self.widget = widget
+
+        async def evaluate(self, script: str, *_a: Any) -> Any:
+            if script == H.CHALLENGE_PROBE_JS:
+                return {"widget": self.widget, "text": ""}
+            return None
+
+        def locator(self, _sel: str) -> Any:
+            return QuotaLoc()
+
+    # Default context still raises QuotaExceededException
+    with pytest.raises(H.QuotaExceededException):
+        asyncio.run(H.HeadlessMuseClient._check_page_errors(QuotaPage(), "acct-1"))
+
+    # Read-only recovery context ignores quota-in-chat-text while keeping BlockedException active
+    async def check_readonly(widget: bool) -> None:
+        tok = H._READONLY_IGNORE_QUOTA.set(True)
+        try:
+            await H.HeadlessMuseClient._check_page_errors(QuotaPage(widget=widget), "acct-1")
+        finally:
+            H._READONLY_IGNORE_QUOTA.reset(tok)
+
+    monkeypatch.setattr(H, "trip_block", lambda reason, *_a: BlockedException(reason))
+    asyncio.run(check_readonly(False))
+    with pytest.raises(BlockedException):
+        asyncio.run(check_readonly(True))

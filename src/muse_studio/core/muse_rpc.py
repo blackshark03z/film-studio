@@ -68,7 +68,7 @@ def _user_attachment_names(history: Any) -> List[str]:
 
 
 async def find_batch_session(page: Any, *, batch_id: str, handoff_zip: str, submitted_epoch: Optional[float],
-                             slack_s: float = 120.0, timeout_ms: int = 10000) -> Optional[str]:
+                             slack_s: float = 120.0, timeout_ms: int = 30000) -> Optional[str]:
     """The Muse ``session_id`` of the batch we sent, or None when it is not EXACTLY one session.
 
     Candidates: sessions whose ``snippet`` names ``batch_id`` (our relay text does) and, when ``submitted_epoch`` is
@@ -148,7 +148,7 @@ _RAW_SLICE_JS = r"""async ([key, start, end]) => {
 _RAW_DROP_JS = r"""([key]) => { try { delete window[key]; } catch (e) {} return true; }"""
 
 
-async def read_sandbox_file(page: Any, path: str, *, expected_size: int, timeout_ms: int = 180000) -> bytes:
+async def read_sandbox_file(page: Any, path: str, *, expected_size: int, timeout_ms: int = 600000) -> bytes:
     """The bytes of ``path`` (``workspace/<file name>`` or ``workspace/your_files/<file name>``) in the Muse session
     sandbox, through ``fs.raw``. The size must equal ``expected_size`` (the chat's ``byte_len``). Raises MuseRpcError
     on any failure; returns only full bytes."""

@@ -10,6 +10,7 @@ trên từng profile tài khoản để:
 
 import asyncio
 import contextlib
+import contextvars
 import json
 import math
 import os
@@ -146,6 +147,9 @@ def thread_load_max_seconds(env: Optional[Dict[str, str]] = None) -> float:
 DOWNLOAD_BUTTON_WAIT_S = 20.0
 DOWNLOAD_BUTTON_POLL_S = 0.5
 DOWNLOAD_BUTTON_WAIT_S_ENV = "AFP_DOWNLOAD_BUTTON_WAIT_S"
+DOWNLOAD_TIMEOUT_MS = 600000
+DOWNLOAD_TIMEOUT_MS_ENV = "AFP_DOWNLOAD_TIMEOUT_MS"
+_READONLY_IGNORE_QUOTA = contextvars.ContextVar("_readonly_ignore_quota", default=False)
 
 
 def download_button_wait_seconds(env: Optional[Dict[str, str]] = None) -> float:
@@ -158,6 +162,16 @@ def download_button_wait_seconds(env: Optional[Dict[str, str]] = None) -> float:
     if not math.isfinite(v):
         return DOWNLOAD_BUTTON_WAIT_S
     return max(2.0, v)
+
+
+def download_timeout_ms(env: Optional[Dict[str, str]] = None) -> int:
+    """Cap in milliseconds for Playwright/RPC result zip download over throttled proxies (default 600000 ms, floor 10000 ms)."""
+    env = os.environ if env is None else env
+    try:
+        v = int(float(str(env.get(DOWNLOAD_TIMEOUT_MS_ENV, "")).strip() or DOWNLOAD_TIMEOUT_MS))
+    except ValueError:
+        return DOWNLOAD_TIMEOUT_MS
+    return max(10000, v)
 
 
 # WP SO4 (upload poll). `AFP_PACING_UPLOAD_POLL_V1`: unset/0 = the blind sleep above, exactly as before; `shadow` = poll
@@ -1036,7 +1050,7 @@ class HeadlessMuseClient:
             body = (await page.locator("body").inner_text(timeout=2000) or "").lower()
         except Exception:
             return
-        if cls.is_quota_out_text(body):
+        if not _READONLY_IGNORE_QUOTA.get() and cls.is_quota_out_text(body):
             raise QuotaExceededException("Tài khoản Muse đã hết quota / credits.")
 
     @staticmethod
@@ -1474,7 +1488,8 @@ class HeadlessMuseClient:
         try:
             if not (isinstance(sid, str) and muse_rpc.SESSION_ID_RE.match(sid)):
                 sid = await muse_rpc.find_batch_session(page, batch_id=batch_id, handoff_zip=handoff,
-                                                        submitted_epoch=receipt.get("submitted_epoch"), slack_s=600.0)
+                                                        submitted_epoch=receipt.get("submitted_epoch"), slack_s=600.0,
+                                                        timeout_ms=30000)
                 found = bool(sid)
             if not sid:
                 return False
@@ -1491,7 +1506,8 @@ class HeadlessMuseClient:
         await halt_gate()
         await self._check_page_errors(page, account_id)
         try:
-            data = await muse_rpc.read_sandbox_file(page, entry["path"], expected_size=entry["byte_len"])
+            data = await muse_rpc.read_sandbox_file(page, entry["path"], expected_size=entry["byte_len"],
+                                                    timeout_ms=download_timeout_ms())
         except (BlockedException, QuotaExceededException, HaltedException):
             raise
         except Exception:
@@ -1587,7 +1603,7 @@ class HeadlessMuseClient:
         await _halt_gate()
         download = None
         try:
-            async with page.expect_download(timeout=180000) as download_info:
+            async with page.expect_download(timeout=download_timeout_ms()) as download_info:
                 await dl_btn.first.click(force=True)
             download = await download_info.value
             if exact_name:
@@ -1669,7 +1685,11 @@ class HeadlessMuseClient:
                         except Exception:
                             pass
                 page = context.pages[0] if context.pages else await context.new_page()
-                yield page
+                q_tok = _READONLY_IGNORE_QUOTA.set(True)
+                try:
+                    yield page
+                finally:
+                    _READONLY_IGNORE_QUOTA.reset(q_tok)
             finally:
                 if context is not None:
                     try:
@@ -1682,19 +1702,43 @@ class HeadlessMuseClient:
                     except Exception:
                         pass
 
+    @staticmethod
+    async def _is_prehydrating(page: Page) -> bool:
+        """True only on Muse's real SSR shell while Next.js chunks/gateway runtime have not hydrated yet."""
+        eval_fn = getattr(page, "evaluate", None)
+        if not callable(eval_fn):
+            return False
+        try:
+            return bool(await eval_fn(
+                "() => Boolean(window.__HATCH_PREHYDRATION_NAVIGATION_GUARD__) && "
+                "!Boolean(window.__hatchEarlyGatewayRuntimeState && window.__hatchEarlyGatewayRuntimeState.activeRuntime "
+                "&& window.__hatchEarlyGatewayRuntimeState.activeRuntime.getSnapshot "
+                "&& window.__hatchEarlyGatewayRuntimeState.activeRuntime.getSnapshot().sendRequest)"
+            ))
+        except Exception:
+            return False
+
     async def _wait_chat_ready(
         self, page: Page, account_id: str, *, initial_wait_s: float = 3.0, polls: int = 7, poll_s: float = 2.0,
-        allow_onboarding_pending: bool = True,
+        allow_onboarding_pending: bool = True, max_hydration_polls: int = 40,
     ) -> bool:
-        """Wait for Muse SPA hydration before raising NeedsLoginException on slow proxies."""
+        """Wait for Muse SPA hydration before raising NeedsLoginException or returning on SSR shell."""
         await asyncio.sleep(initial_wait_s)
-        for idx in range(max(1, polls)):
+        ready_seen = False
+        total = max(1, polls)
+        idx = 0
+        while idx < total:
             await self._check_page_errors(page, account_id)
             if await self._is_chat_ready(page, allow_onboarding_pending=allow_onboarding_pending):
-                return True
-            if idx + 1 < polls:
+                ready_seen = True
+                if not await self._is_prehydrating(page):
+                    return True
+                if total < max_hydration_polls:
+                    total = max_hydration_polls
+            idx += 1
+            if idx < total:
                 await asyncio.sleep(poll_s)
-        return False
+        return ready_seen
 
     async def recover_result_zip(
         self,
