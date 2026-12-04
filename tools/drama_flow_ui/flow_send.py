@@ -986,7 +986,7 @@ MODEL_BUTTON_RE = re.compile(r"Omni|Veo")
 DURATION_RE = re.compile(r"(?:Độ dài|Length)\s*(\d+)\s*(?:giây|Sec)")
 COST_RE = re.compile(r"(?:tốn|will use)\s*(\d+)\s*(?:tín dụng|credits?)")
 FREE_COST_RE = re.compile(
-    r"(?im)^\s*(?:(?:tạo|generating)\s+(?:is\s+)?(?:miễn\s+phí|free)|(?:miễn\s+phí|free)(?:\s*\(\s*0\s*(?:tín\s+dụng|credits?)\s*\))?)\s*[.!]?\s*$"
+    r"(?im)(?:^|[·•|]\s*)(?:(?:(?:thao\s+tác|việc)\s+)?tạo(?:\s+video)?\s+(?:is\s+)?|(?:(?:video\s+)?generat(?:ing|ion)\s+is\s+)?)?(?:miễn\s+phí|free)(?:\s*\(\s*0\s*(?:tín\s+dụng|credits?)\s*\))?\s*[.!]?\s*$"
 )
 MIN_DURATION_S, MAX_DURATION_S = 3, 15   # fallback when slider lacks min/aria-valuemin; Home = min_s
 
@@ -1065,34 +1065,42 @@ def model_matches(button_text: str, name: str) -> bool:
 
 
 JS_SETTINGS_TEXT = r"""() => {
+    const EXCL = 'textarea, .flow-grid-tile-container, [contenteditable="true"]';
+    const CTRL = '[role=slider], input[type=range], button[role=radio]';
+    const POP = '[data-radix-popper-content-wrapper], [role=dialog], [role=menu]';
     const vis = e => {
         if (!e) return false;
         const r = e.getBoundingClientRect();
         return r.width > 0 && r.height > 0 && getComputedStyle(e).visibility !== 'hidden';
     };
-    const isExcluded = e => !!(e.closest && e.closest('textarea, .flow-grid-tile-container, [contenteditable="true"]'));
-    const anchor = [...document.querySelectorAll('[role=dialog], [role=menu], [data-radix-popper-content-wrapper], [role=slider], input[type=range], button[role=radio]')].find(e => vis(e) && !isExcluded(e));
-    if (!anchor) return '';
-    let panel = anchor.closest('[role=dialog], [role=menu], [data-radix-popper-content-wrapper]');
-    if (!panel || panel.querySelector('textarea, .flow-grid-tile-container')) {
+    const isExcluded = e => !!(e.closest && e.closest(EXCL));
+    const okPopover = p => vis(p) && !isExcluded(p) && !p.querySelector(EXCL);
+    const pops = [...document.querySelectorAll(POP)].filter(okPopover);
+    // Prefer the most recently mounted (last) popover containing duration slider, then radio group
+    let panel = [...pops].reverse().find(p => p.querySelector('[role=slider], input[type=range]'))
+        || [...pops].reverse().find(p => p.querySelector('button[role=radio]'))
+        || null;
+    if (!panel) {
+        const anchors = [...document.querySelectorAll(CTRL)].filter(e => vis(e) && !isExcluded(e));
+        const anchor = anchors.find(e => e.matches('[role=slider], input[type=range]')) || anchors[anchors.length - 1];
+        if (!anchor) return '';
         let cur = anchor;
-        panel = null;
         while (cur && cur !== document.body) {
-            if (!cur.querySelector('textarea, .flow-grid-tile-container') && cur.querySelector('button[role=radio], [role=slider], input[type=range]')) {
+            if (!cur.querySelector(EXCL) && cur.querySelector(CTRL)) {
                 panel = cur;
-            } else if (cur.querySelector('textarea, .flow-grid-tile-container')) {
+            } else if (cur.querySelector(EXCL)) {
                 break;
             }
             cur = cur.parentElement;
         }
         panel = panel || anchor.parentElement || anchor;
     }
-    if (!panel.querySelector('textarea, .flow-grid-tile-container, [contenteditable="true"]')) {
+    if (!panel.querySelector(EXCL)) {
         return (panel.innerText || '').trim();
     }
     const parts = [];
     for (const child of panel.children) {
-        if (!isExcluded(child) && !child.querySelector('textarea, .flow-grid-tile-container, [contenteditable="true"]')) {
+        if (!isExcluded(child) && !child.querySelector(EXCL)) {
             const t = (child.innerText || '').trim();
             if (t) parts.push(t);
         }

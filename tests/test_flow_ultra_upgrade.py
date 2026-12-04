@@ -887,7 +887,15 @@ def test_parse_cost_rejects_prompt_banners_and_slider_reads_dom_bounds():
     assert fs.parse_cost("Get 2 months free!\nUpgrade today") is None
     assert fs.parse_cost("This shot is free of camera shake") is None
     assert fs.parse_cost("Free-range chicken runs across field") is None
+    assert fs.parse_cost("Click here | Get it free") is None
+    assert fs.parse_cost("Scene: free bird") is None
     assert fs.parse_cost("Độ dài 6 giây\nFree (0 credits)") == 0
+    assert fs.parse_cost("Độ dài 8 giây · Miễn phí") == 0
+    assert fs.parse_cost("Veo 3.1 - Lite • Free (0 credits)") == 0
+    assert fs.parse_cost("Thao tác tạo miễn phí") == 0
+    assert fs.parse_cost("Việc tạo miễn phí.") == 0
+    assert fs.parse_cost("Tạo video miễn phí!") == 0
+    assert fs.parse_cost("Video generation is free.") == 0
     assert fs.parse_cost("Tạo miễn phí!") == 0
     assert fs.parse_cost("Generating is free") == 0
 
@@ -934,4 +942,127 @@ def test_parse_cost_rejects_prompt_banners_and_slider_reads_dom_bounds():
         fs._set_composer_settings(p, "Veo 3.1 - Lite", 3, {}, expected_credits=0)
     )
     assert err_oob == "SETTINGS_NOT_SET duration 3 s outside 4-8"
+
+
+def _has_node() -> bool:
+    import shutil
+    return shutil.which("node") is not None
+
+
+@pytest.mark.skipif(not _has_node(), reason="node runtime not available")
+def test_js_settings_text_runs_in_node_against_realistic_doms():
+    """Execute actual JS_SETTINGS_TEXT in Node against stub DOMs (Radix portal + inline + banners)."""
+    import json
+    import subprocess
+
+    harness = r"""
+const jsSrc = process.argv[1];
+const mode = process.argv[2];
+function makeNode(tag, attrs = {}, ownText = '', visible = true) {
+  const node = {
+    tagName: tag.toUpperCase(),
+    attrs,
+    children: [],
+    parentElement: null,
+    _ownText: ownText,
+    _visible: visible,
+    append(...kids) {
+      for (const k of kids) { k.parentElement = this; this.children.push(k); }
+      return this;
+    },
+    getBoundingClientRect() {
+      return this._visible ? { x: 10, y: 10, width: 120, height: 32 } : { x: 0, y: 0, width: 0, height: 0 };
+    },
+    matches(selStr) {
+      return selStr.split(',').map(s => s.trim()).some(s => {
+        if (s === 'textarea') return this.tagName === 'TEXTAREA';
+        if (s === '.flow-grid-tile-container') return (this.attrs.class || '').split(/\s+/).includes('flow-grid-tile-container');
+        if (s === '[contenteditable="true"]') return this.attrs.contenteditable === 'true';
+        if (s === '[data-radix-popper-content-wrapper]') return 'data-radix-popper-content-wrapper' in this.attrs;
+        if (s === '[role=dialog]') return this.attrs.role === 'dialog';
+        if (s === '[role=menu]') return this.attrs.role === 'menu';
+        if (s === '[role=slider]') return this.attrs.role === 'slider';
+        if (s === 'input[type=range]') return this.tagName === 'INPUT' && this.attrs.type === 'range';
+        if (s === 'button[role=radio]') return this.tagName === 'BUTTON' && this.attrs.role === 'radio';
+        return false;
+      });
+    },
+    closest(selStr) {
+      let cur = this;
+      while (cur) { if (cur.matches(selStr)) return cur; cur = cur.parentElement; }
+      return null;
+    },
+    querySelectorAll(selStr) {
+      const out = [];
+      const walk = (n) => {
+        for (const c of n.children) { if (c.matches(selStr)) out.push(c); walk(c); }
+      };
+      walk(this);
+      return out;
+    },
+    querySelector(selStr) { return this.querySelectorAll(selStr)[0] || null; },
+    get innerText() {
+      const chunks = [];
+      if (this._ownText) chunks.push(this._ownText);
+      for (const c of this.children) { const t = c.innerText; if (t) chunks.push(t); }
+      return chunks.join('\n');
+    }
+  };
+  return node;
+}
+
+const body = makeNode('body');
+if (mode === 'radix_portal') {
+  const header = makeNode('header').append(
+    makeNode('div', { role: 'menu' }, 'Nav Home\nGet it free'),
+    makeNode('button', { role: 'radio' }, 'Dark Mode')
+  );
+  const composer = makeNode('div', { class: 'composer' }).append(
+    makeNode('div', { contenteditable: 'true' }, 'A free dog runs'),
+    makeNode('div', { class: 'flow-grid-tile-container' }, 'Get 2 months free!')
+  );
+  const popper = makeNode('div', { 'data-radix-popper-content-wrapper': '' }).append(
+    makeNode('div', { role: 'dialog' }).append(
+      makeNode('button', { role: 'radio' }, 'Veo 3.1 - Lite'),
+      makeNode('input', { type: 'range', min: '4', max: '8' }),
+      makeNode('span', {}, 'Độ dài 6 giây · Miễn phí')
+    )
+  );
+  body.append(header, composer, popper);
+} else {
+  const shared = makeNode('div', { class: 'composer-bar' }).append(
+    makeNode('div', { contenteditable: 'true' }, 'This shot is free of camera shake'),
+    makeNode('div', { class: 'settings-row' }).append(
+      makeNode('input', { type: 'range', min: '4', max: '8' }),
+      makeNode('span', {}, 'Độ dài 8 giây · Miễn phí')
+    )
+  );
+  body.append(shared);
+}
+global.document = { body, querySelectorAll: s => body.querySelectorAll(s) };
+global.getComputedStyle = () => ({ visibility: 'visible' });
+const fn = eval('(' + jsSrc + ')');
+process.stdout.write(JSON.stringify(fn()));
+"""
+    r_portal = subprocess.run(
+        ["node", "-e", harness, fs.JS_SETTINGS_TEXT, "radix_portal"],
+        capture_output=True, text=True, check=True,
+    )
+    txt_portal = json.loads(r_portal.stdout)
+    assert "Nav Home" not in txt_portal
+    assert "Dark Mode" not in txt_portal
+    assert "A free dog runs" not in txt_portal
+    assert "Get 2 months free" not in txt_portal
+    assert fs.parse_duration_s(txt_portal) == 6
+    assert fs.parse_cost(txt_portal) == 0
+
+    r_inline = subprocess.run(
+        ["node", "-e", harness, fs.JS_SETTINGS_TEXT, "inline"],
+        capture_output=True, text=True, check=True,
+    )
+    txt_inline = json.loads(r_inline.stdout)
+    assert "camera shake" not in txt_inline
+    assert fs.parse_duration_s(txt_inline) == 8
+    assert fs.parse_cost(txt_inline) == 0
+
 

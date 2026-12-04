@@ -285,7 +285,7 @@ def _manifest_looks_submitted(manifest: Mapping[str, Any]) -> bool:
         return True
     res = str(manifest.get("result") or "").upper()
     err = str(manifest.get("error") or "").upper()
-    if not res or res == "PREPARING":
+    if not res or res in ("PREPARING", "PENDING"):
         return False
     if _matches_any_marker(res, NON_SUBMITTED_RESULT_MARKERS) or _matches_any_marker(
         err, NON_SUBMITTED_RESULT_MARKERS
@@ -683,7 +683,7 @@ class FlowStaggeredQueue:
                     phase = str(doc.get("submission_phase") or "").upper()
                     res = str(doc.get("result") or "").upper()
                     if phase in ("SUBMITTED", "WAITING", "RENDERING", "RECONCILING", "DONE") or (
-                        res and res != "PREPARING"
+                        res and res not in ("PREPARING", "PENDING")
                     ):
                         if phase in ("SUBMITTED", "WAITING", "RENDERING", "RECONCILING", "DONE") or res in (
                             "SUBMITTED_DEFERRED",

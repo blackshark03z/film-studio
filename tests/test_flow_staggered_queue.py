@@ -990,3 +990,76 @@ def test_select_project_id_fallback_and_cli_flow_queue_subcommand(tmp_path: Path
     assert out_doc["items"][0]["route"]["lane"] == "paid_omni"
     assert out_doc["items"][0]["route"]["priority"] == ""
 
+
+def test_default_subprocess_attempt_holds_gate_past_submitting_pending(tmp_path: Path, monkeypatch):
+    """_default_subprocess_attempt must NOT exit/release gate on PREPARING/SUBMITTING + PENDING."""
+    import sys
+    from film_pipeline.providers import flow_rate_guard as FRG
+
+    trace_log = tmp_path / "trace.jsonl"
+    helper_py = tmp_path / "fake_flow_send.py"
+    helper_py.write_text(
+        "\n".join(
+            [
+                "import json, sys, time",
+                "from pathlib import Path",
+                "job_id, take_path_s, out_mp4_s, trace_s = sys.argv[1:5]",
+                "take_p = Path(take_path_s)",
+                "def emit(phase, res):",
+                "    now = time.monotonic()",
+                "    take_p.write_text(json.dumps({'result': res, 'submission_phase': phase}), encoding='utf-8')",
+                "    with open(trace_s, 'a', encoding='utf-8') as f:",
+                "        f.write(json.dumps({'job': job_id, 'phase': phase, 't': now}) + '\\n')",
+                "emit('PREPARING', 'PENDING')",
+                "time.sleep(0.25)",
+                "emit('SUBMITTING', 'PENDING')",
+                "time.sleep(0.50)",
+                "emit('SUBMITTED', 'PENDING')",
+                "time.sleep(1.50)",
+                "Path(out_mp4_s).write_bytes(b'ftypmp42')",
+                "emit('DONE', 'PASSED')",
+            ]
+        ),
+        encoding="utf-8",
+    )
+
+    def fake_build_argv(self, item, route, *, project_id="", **_kw):
+        return [
+            sys.executable,
+            str(helper_py),
+            item.job_id,
+            str(item.out_mp4.with_suffix(".take.json")),
+            str(item.out_mp4),
+            str(trace_log),
+        ]
+
+    monkeypatch.setattr(FSQ.FlowStaggeredQueue, "build_flow_send_argv", fake_build_argv)
+
+    guard_dir = tmp_path / "guard_subproc"
+    ep = "http://127.0.0.1:9434"
+    q = FSQ.FlowStaggeredQueue(
+        endpoint=ep,
+        relaxed_project_id="proj-sub",
+        max_inflight=2,
+        min_submit_spacing_s=3.0,
+        reconcile_mode="per_job",
+        state_dir=guard_dir,
+    )
+    summary = q.run_sync(
+        [
+            _make_item(tmp_path, "sub_1", duration_s=8, lane="relaxed_0cr"),
+            _make_item(tmp_path, "sub_2", duration_s=8, lane="relaxed_0cr"),
+        ]
+    )
+    assert summary["passed"] == 2
+    assert summary["failed"] == 0
+
+    events = [json.loads(line) for line in trace_log.read_text(encoding="utf-8").splitlines() if line.strip()]
+    by_key = {(e["job"], e["phase"]): float(e["t"]) for e in events}
+    # Job 2 must wait >= 3.0s AFTER Job 1 reached SUBMITTED (NOT after SUBMITTING!)
+    assert by_key[("sub_2", "PREPARING")] >= by_key[("sub_1", "SUBMITTED")] + 2.85
+    ledger = json.loads(FRG._ledger_path(ep, state_dir=guard_dir).read_text(encoding="utf-8"))
+    assert len(ledger["sends"]) == 2
+    assert ledger["sends"][1] - ledger["sends"][0] >= 2.95
+
+
