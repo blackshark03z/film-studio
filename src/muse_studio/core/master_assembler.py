@@ -428,6 +428,7 @@ class MasterAssembler:
             "max_gamma": exposure_mod.EXPOSURE_MAX_GAMMA,
             "grade_args": list(job["grade_args"]),
             "vc_shot": job["vc_shot"],
+            "cam_stab_on": bool(job.get("cam_stab_on")),
             "scene_grade": bool(scene_grade_on),
             "clip_dur": job["clip_dur"],
             "raw_clip": "sha256:" + raw_sha,
@@ -747,7 +748,9 @@ class MasterAssembler:
             a[0], a[1], mood=a[2], enable_film_grain=a[3], add_fade_in=a[4], add_fade_out=a[5],
             clip_dur=a[6], exposure_floor_y=job["floor_y"], exposure_offset_y=offset, scene_grade=scene_grade_on,
         )
-        new_vf = cls._build_virtual_camera_vf(job["vc_shot"], clip_dur=a[6], di_tail_vf=new_vf_tail)
+        new_vf = cls._build_virtual_camera_vf(
+            job["vc_shot"], clip_dur=a[6], di_tail_vf=new_vf_tail, stabilize=bool(job.get("cam_stab_on"))
+        )
         swapped = cls._swap_filter_in_cmd(job["cmd_norm"], job["base_vf"], new_vf)
         if swapped is None:
             return "swap_failed"
@@ -982,15 +985,64 @@ class MasterAssembler:
         return ",".join(parts + post)
 
     @staticmethod
-    def _build_virtual_camera_vf(shot: Dict[str, Any], clip_dur: float, di_tail_vf: str) -> str:
+    def _build_virtual_camera_vf(
+        shot: Dict[str, Any], clip_dur: float, di_tail_vf: str, *, stabilize: bool = False
+    ) -> str:
         """
         Virtual Camera Rig (Post-Production Optical Dolly / Slider / Easyrig):
-        Tạo chuyển động máy mượt mà (cosine ease-in-out) cho các cảnh khóa máy tĩnh khi gen,
+        Tạo chuyển động máy mượt mà (cosine ease-in-out) cho các cảnh khóa máy khi gen,
         xóa bỏ cảm giác khung hình chết cứng mà không làm méo khẩu hình AI.
+        Khi `stabilize=True` (`world_rules.camera_stabilize_v1`), loại bỏ hoàn toàn `handheld_subtle`,
+        `drift_*` cắt theo pixel nguyên và `trunc(.../2)*2` gây rung khung hình; chỉ dùng `static`
+        hoặc `zoompan` nội suy trên khung 4K `3840x2160` cho cảnh cao trào, kèm `setpts` cho cảnh tua nhanh quá trình.
         """
+        sf_raw = shot.get("speed_factor")
+        try:
+            sf = float(sf_raw) if sf_raw is not None else 1.0
+        except (TypeError, ValueError):
+            sf = 1.0
+        speed_prefix = f"setpts=PTS/{sf:.4f}," if (1.02 <= sf <= 4.0) else ""
+
+        if stabilize:
+            deshake_prefix = (
+                "deshake=x=-1:y=-1:w=-1:h=-1:rx=16:ry=16:edge=mirror,"
+                if bool(shot.get("deshake_raw"))
+                else ""
+            )
+            prefix = f"{speed_prefix}{deshake_prefix}"
+            if clip_dur < 1.8 or bool(shot.get("allow_camera_motion")):
+                return (
+                    f"{prefix}scale=1920:1080:flags=lanczos:force_original_aspect_ratio=increase,"
+                    f"crop=1920:1080,{di_tail_vf}"
+                )
+            raw_post = str(shot.get("post_camera_motion") or "").strip().lower()
+            if not bool(shot.get("allow_post_zoom")):
+                raw_post = "static"
+            elif not raw_post:
+                raw_post = "push_in" if shot.get("is_climax_closeup") else "static"
+            n_frames = max(24, int(round(max(1.8, float(clip_dur)) * 24)))
+            if raw_post in ("push_in", "push_in_slow", "dolly_in", "zoom_in"):
+                return (
+                    f"{prefix}fps=24,format=rgb24,scale=7680:4320:flags=lanczos:force_original_aspect_ratio=increase,"
+                    f"crop=7680:4320,"
+                    f"zoompan=z='1+0.035*(0.5-0.5*cos(PI*in/{n_frames}))':"
+                    f"x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d=1:s=1920x1080:fps=24,format=yuv420p,{di_tail_vf}"
+                )
+            if raw_post in ("pull_out", "pull_out_slow", "dolly_out", "reveal"):
+                return (
+                    f"{prefix}fps=24,format=rgb24,scale=7680:4320:flags=lanczos:force_original_aspect_ratio=increase,"
+                    f"crop=7680:4320,"
+                    f"zoompan=z='1.035-0.035*(0.5-0.5*cos(PI*in/{n_frames}))':"
+                    f"x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d=1:s=1920x1080:fps=24,format=yuv420p,{di_tail_vf}"
+                )
+            return (
+                f"{prefix}scale=1920:1080:flags=lanczos:force_original_aspect_ratio=increase,"
+                f"crop=1920:1080,{di_tail_vf}"
+            )
+
         if clip_dur < 1.8 or bool(shot.get("allow_camera_motion")):
             return (
-                f"scale=1920:1080:flags=lanczos:force_original_aspect_ratio=increase,"
+                f"{speed_prefix}scale=1920:1080:flags=lanczos:force_original_aspect_ratio=increase,"
                 f"crop=1920:1080,{di_tail_vf}"
             )
 
@@ -1001,33 +1053,33 @@ class MasterAssembler:
         dur_s = max(1.8, float(clip_dur))
         if raw_post in ("push_in", "push_in_slow", "dolly_in", "zoom_in"):
             return (
-                f"scale=w='trunc(1920*(1+0.045*(0.5-0.5*cos(3.14159*t/{dur_s:.2f})))/2)*2':"
+                f"{speed_prefix}scale=w='trunc(1920*(1+0.045*(0.5-0.5*cos(3.14159*t/{dur_s:.2f})))/2)*2':"
                 f"h='trunc(1080*(1+0.045*(0.5-0.5*cos(3.14159*t/{dur_s:.2f})))/2)*2':eval=frame:flags=lanczos,"
                 f"crop=1920:1080,{di_tail_vf}"
             )
         if raw_post in ("pull_out", "pull_out_slow", "dolly_out", "reveal"):
             return (
-                f"scale=w='trunc(1920*(1.045-0.045*(0.5-0.5*cos(3.14159*t/{dur_s:.2f})))/2)*2':"
+                f"{speed_prefix}scale=w='trunc(1920*(1.045-0.045*(0.5-0.5*cos(3.14159*t/{dur_s:.2f})))/2)*2':"
                 f"h='trunc(1080*(1.045-0.045*(0.5-0.5*cos(3.14159*t/{dur_s:.2f})))/2)*2':eval=frame:flags=lanczos,"
                 f"crop=1920:1080,{di_tail_vf}"
             )
         if raw_post in ("drift_right", "pan_right", "slider_right"):
             return (
-                f"scale=2000:1126:flags=lanczos:force_original_aspect_ratio=increase,"
+                f"{speed_prefix}scale=2000:1126:flags=lanczos:force_original_aspect_ratio=increase,"
                 f"crop=1920:1080:x='(iw-1920)*(0.5-0.5*cos(3.14159*t/{dur_s:.2f}))':y='(ih-1080)/2',{di_tail_vf}"
             )
         if raw_post in ("drift_left", "pan_left", "slider_left"):
             return (
-                f"scale=2000:1126:flags=lanczos:force_original_aspect_ratio=increase,"
+                f"{speed_prefix}scale=2000:1126:flags=lanczos:force_original_aspect_ratio=increase,"
                 f"crop=1920:1080:x='(iw-1920)*(0.5+0.5*cos(3.14159*t/{dur_s:.2f}))':y='(ih-1080)/2',{di_tail_vf}"
             )
         if raw_post in ("handheld_subtle", "handheld", "breathing"):
             return (
-                f"scale=1976:1112:flags=lanczos:force_original_aspect_ratio=increase,"
+                f"{speed_prefix}scale=1976:1112:flags=lanczos:force_original_aspect_ratio=increase,"
                 f"crop=1920:1080:x='(iw-1920)*(0.5+0.38*sin(1.65*t))':y='(ih-1080)*(0.5+0.35*cos(1.25*t))',{di_tail_vf}"
             )
         return (
-            f"scale=1920:1080:flags=lanczos:force_original_aspect_ratio=increase,"
+            f"{speed_prefix}scale=1920:1080:flags=lanczos:force_original_aspect_ratio=increase,"
             f"crop=1920:1080,{di_tail_vf}"
         )
 
@@ -1038,8 +1090,41 @@ class MasterAssembler:
         role: str,
         output_path: Path,
         accent_color: Optional[Tuple[int, int, int, int]] = None,
+        *,
+        text_only: bool = False,
     ) -> Path:
-        """Tạo thẻ định danh nhân vật glassmorphism độ phân giải nét cho khung 1080p."""
+        """Tạo thẻ định danh nhân vật cho khung 1080p (`text_only=True`: không nền, không vai trò, chỉ chữ tên nét)."""
+        if text_only:
+            try:
+                font_name = ImageFont.truetype("arialbd.ttf", 36)
+            except Exception:
+                font_name = ImageFont.load_default()
+            label = (name or "").strip().upper()
+            dummy = Image.new("RGBA", (1, 1))
+            d0 = ImageDraw.Draw(dummy)
+            nb = d0.textbbox((0, 0), label, font=font_name, stroke_width=2)
+            pad_x, pad_y = 14, 10
+            box_w = max(24, (nb[2] - nb[0]) + pad_x * 2 + 4)
+            box_h = max(24, (nb[3] - nb[1]) + pad_y * 2 + 4)
+            img = Image.new("RGBA", (box_w, box_h), (0, 0, 0, 0))
+            d = ImageDraw.Draw(img)
+            tx = pad_x - nb[0]
+            ty = pad_y - nb[1]
+            # Soft drop shadow + dark crisp stroke on 100% transparent background (zero box/pill)
+            d.text((tx + 2, ty + 2), label, font=font_name, fill=(0, 0, 0, 145))
+            d.text(
+                (tx, ty),
+                label,
+                font=font_name,
+                fill=(255, 255, 255, 255),
+                stroke_width=2,
+                stroke_fill=(10, 14, 22, 215),
+            )
+            output_path = Path(output_path)
+            output_path.parent.mkdir(parents=True, exist_ok=True)
+            img.save(output_path)
+            return output_path
+
         if accent_color is None:
             role_up = (role or "").upper()
             accent_color = (234, 179, 8, 255)
@@ -1753,6 +1838,8 @@ class MasterAssembler:
         foley_timing_log: Dict[str, str] = {}
         scene_grade_on = scene_grade_mod.enabled(story_bible)   # scene_grade_v1: default OFF
         tq_on = trim_quality_mod.enabled(story_bible)   # trim_by_quality_v1: default OFF
+        cam_stab_on = wr_cfg.get("camera_stabilize_v1") is True   # default OFF
+        text_only_tag_on = wr_cfg.get("name_tag_text_only_v1") is True   # default OFF
         fast_on = wr_cfg.get("assemble_fast_v1") is True   # assemble_fast_v1 (speed WP S1): default OFF
         narration_vo: Dict[str, Tuple[Path, float]] = {}   # HYBRID_VO shot -> (lane wav, VO seconds), flag ON only
         if include_narration_in_srt is None:
@@ -1907,20 +1994,49 @@ class MasterAssembler:
             if trim_out <= trim_in + 0.5:
                 trim_in = 0.0
                 trim_out = raw_dur
-            clip_dur = max(0.5, min(raw_dur - trim_in, trim_out - trim_in))
+            raw_read_dur = max(0.5, min(raw_dur - trim_in, trim_out - trim_in))
+            sf_raw = s.get("speed_factor")
+            try:
+                shot_sf = float(sf_raw) if sf_raw is not None else 1.0
+            except (TypeError, ValueError):
+                shot_sf = 1.0
+            if not (1.02 <= shot_sf <= 4.0):
+                shot_sf = 1.0
+            else:
+                # Never expand raw_in_dur past raw_read_dur on short trims (finding #2: preserve approved trim/drift window)
+                max_safe_sf = max(1.0, raw_read_dur / 0.5)
+                shot_sf = min(shot_sf, max_safe_sf)
+                if shot_sf < 1.02:
+                    shot_sf = 1.0
+            s_vc = dict(s)
+            if shot_sf >= 1.02:
+                s_vc["speed_factor"] = shot_sf
+            else:
+                s_vc.pop("speed_factor", None)
+            clip_dur = max(0.5, raw_read_dur / shot_sf)
 
-            # Kiểm tra HYBRID_VO nếu có voiceover_text
+            # Kiểm tra HYBRID_VO nếu có voiceover_path (Voice Studio local WAV/MP3) hoặc voiceover_text
             vo_file: Optional[Path] = None
-            if s.get("audio_mode") == "HYBRID_VO" and s.get("voiceover_text"):
+            pre_vo_raw = s.get("voiceover_path")
+            pre_vo = Path(str(pre_vo_raw)) if pre_vo_raw and Path(str(pre_vo_raw)).is_file() else None
+            if s.get("audio_mode") == "HYBRID_VO" and pre_vo is not None:
+                vo_dur = cls._probe_duration(pre_vo)
+                vo_file = pre_vo
+                ceiling = (raw_dur - trim_in) / shot_sf
+                if tw.get("drift_cap_s") is not None:
+                    ceiling = max(clip_dur, min(ceiling, (float(tw["drift_cap_s"]) - trim_in) / shot_sf))
+                if not tq_on:
+                    clip_dur = min(ceiling, max(clip_dur, vo_dur + 0.35))
+            elif s.get("audio_mode") == "HYBRID_VO" and s.get("voiceover_text"):
                 if prewarm_open_shots is not None:   # edge-tts is an outside service: a prewarm never calls it
                     return {"success": True, "prewarm": {"skipped": "external_audio_provider"}}
                 cand_vo = audio_dir / f"vo_{sid}.mp3"
                 if cls._generate_edge_tts(s["voiceover_text"], cand_vo):
                     vo_dur = cls._probe_duration(cand_vo)
                     vo_file = cand_vo
-                    ceiling = raw_dur - trim_in
+                    ceiling = (raw_dur - trim_in) / shot_sf
                     if tw.get("drift_cap_s") is not None:   # take_drift_gate_v1: never stretch into the drifted span
-                        ceiling = max(clip_dur, min(ceiling, float(tw["drift_cap_s"]) - trim_in))
+                        ceiling = max(clip_dur, min(ceiling, (float(tw["drift_cap_s"]) - trim_in) / shot_sf))
                     if not tq_on:
                         clip_dur = min(ceiling, max(clip_dur, vo_dur + 0.4))
 
@@ -1957,7 +2073,7 @@ class MasterAssembler:
                 exposure_floor_y=floor_y,
                 scene_grade=scene_grade_on,
             )
-            base_vf = cls._build_virtual_camera_vf(s, clip_dur=clip_dur, di_tail_vf=di_tail_vf)
+            base_vf = cls._build_virtual_camera_vf(s_vc, clip_dur=clip_dur, di_tail_vf=di_tail_vf, stabilize=cam_stab_on)
 
             # Kiểm tra Tag nhân vật lần đầu tiên trong toàn bộ bộ phim (Face-Aware X placement)
             # Supers never outlast their host shot: the window is clamped to the clip (minus a small tail), and to
@@ -1981,7 +2097,10 @@ class MasterAssembler:
                 c_name = c_info.get("name", primary_cid)
                 c_role = c_info.get("role", "").split(",")[0].strip() or "Cast"
                 tag_png = tags_dir / f"tag_{primary_cid}.png"
-                cls.create_character_tag_png(c_name, c_role, tag_png)
+                if text_only_tag_on:
+                    cls.create_character_tag_png(c_name, c_role, tag_png, text_only=True)
+                else:
+                    cls.create_character_tag_png(c_name, c_role, tag_png)
                 tagged_characters.add(primary_cid)
 
             card_t0 = min(0.25, max(0.05, clip_dur * 0.15))
@@ -2032,18 +2151,28 @@ class MasterAssembler:
                     stderr=subprocess.DEVNULL,
                     check=True,
                 )
-            elif has_raw_audio and not lane_vo:
-                af_dlg = CinemaAudioEngine.build_dialogue_cleanup_af(clip_dur=clip_dur)
+            elif has_raw_audio and not lane_vo and not bool(s.get("mute_raw_audio")):
+                raw_audio_in_dur = min(raw_dur - trim_in, clip_dur * shot_sf)
+                atempo_parts: List[str] = []
+                if shot_sf >= 1.02:
+                    rem_sf = shot_sf
+                    while rem_sf > 2.0 + 1e-6:
+                        atempo_parts.append("atempo=2.0")
+                        rem_sf /= 2.0
+                    if rem_sf > 1.0 + 1e-4:
+                        atempo_parts.append(f"atempo={rem_sf:.6f}")
+                atempo_prefix = (",".join(atempo_parts) + ",") if atempo_parts else ""
+                af_dlg = f"{atempo_prefix}{CinemaAudioEngine.build_dialogue_cleanup_af(clip_dur=clip_dur)}"
                 dlg_cmd = [
                     "ffmpeg", "-y",
-                    "-ss", f"{trim_in:.3f}", "-t", f"{clip_dur:.3f}", "-i", str(raw_clip),
+                    "-ss", f"{trim_in:.3f}", "-t", f"{raw_audio_in_dur:.3f}", "-i", str(raw_clip),
                     "-vn", "-af", af_dlg, "-ar", "48000", "-ac", "2", str(dlg_wav),
                 ]
                 if fast_on:
                     a_cmds.append((dlg_cmd, True))
                 else:
                     subprocess.run(dlg_cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
-                if enable_j_l_cuts:
+                if enable_j_l_cuts and shot_sf < 1.02:
                     if trim_in >= 0.12:
                         pre_st = max(0.0, trim_in - (jl_speech_mod.MAX_LEAD_S if jl_speech_on else 0.26))
                         pre_d = trim_in - pre_st
@@ -2060,13 +2189,13 @@ class MasterAssembler:
                             subprocess.run(pre_cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
                             if cand_pre.exists() and cand_pre.stat().st_size > 200:
                                 pre_lap_wav = cand_pre
-                    rem_tail = raw_dur - (trim_in + clip_dur)
+                    rem_tail = raw_dur - (trim_in + raw_audio_in_dur)
                     if rem_tail >= 0.12:
                         post_d = min(jl_speech_mod.MAX_LAG_S if jl_speech_on else 0.26, rem_tail)
                         cand_post = audio_dir / f"post_{sid}.wav"
                         post_cmd = [
                             "ffmpeg", "-y",
-                            "-ss", f"{trim_in + clip_dur:.3f}", "-t", f"{post_d:.3f}", "-i", str(raw_clip),
+                            "-ss", f"{trim_in + raw_audio_in_dur:.3f}", "-t", f"{post_d:.3f}", "-i", str(raw_clip),
                             "-vn", "-af", "aformat=sample_rates=48000:channel_layouts=stereo,highpass=f=80,afftdn=nf=-24",
                             "-ar", "48000", "-ac", "2", str(cand_post),
                         ]
@@ -2110,9 +2239,10 @@ class MasterAssembler:
                 cls._write_stereo_wav(dlg_wav, np.zeros(n_sil, dtype=np.float32), sr=48000)
 
             norm_out = norm_dir / f"norm_{sid}.mp4"
+            raw_in_dur = min(raw_dur - trim_in, clip_dur * shot_sf)
             cmd_norm: List[str] = [
                 "ffmpeg", "-y",
-                "-ss", f"{trim_in:.3f}", "-t", f"{clip_dur:.3f}", "-i", str(raw_clip),
+                "-ss", f"{trim_in:.3f}", "-t", f"{raw_in_dur:.3f}", "-i", str(raw_clip),
                 "-i", str(dlg_wav),
             ]
             # Input 0 = raw video, Input 1 = cleaned/matched stereo WAV
@@ -2170,6 +2300,24 @@ class MasterAssembler:
                         det_fb, ref_width=raw_w, default_gaze=s.get("gaze") or ""
                     )
                 tag_y = 210
+                if text_only_tag_on:
+                    blk_marks = ((s.get("blocking") or {}).get("marks") or {}) if isinstance(s.get("blocking"), dict) else {}
+                    c_mark = blk_marks.get(primary_cid) if isinstance(blk_marks, dict) else None
+                    c_side = str((c_mark or {}).get("side") or "").strip().lower() if isinstance(c_mark, dict) else ""
+                    try:
+                        with Image.open(tag_png) as _tim:
+                            tag_w = _tim.size[0]
+                    except Exception:
+                        tag_w = 260
+                    if c_side == "left":
+                        tag_x = 110
+                        tag_y = 800
+                    elif c_side == "right" or tag_x > 960:
+                        tag_x = max(110, 1920 - tag_w - 110)
+                        tag_y = 800
+                    else:
+                        tag_x = 110
+                        tag_y = 800
                 filter_chains.append(
                     f"[{t_idx}:v]format=rgba,fade=in:st={tag_t0:.2f}:d=0.3:alpha=1,"
                     f"fade=out:st={tag_t1 - 0.3:.2f}:d=0.3:alpha=1[tagv]"
@@ -2239,7 +2387,8 @@ class MasterAssembler:
                 "grade_args": (
                     color_by_shot[sid], med_yrgb, shot_mood, enable_film_grain, add_fade_in, add_fade_out, clip_dur,
                 ),
-                "vc_shot": s,
+                "vc_shot": s_vc,
+                "cam_stab_on": cam_stab_on,
             })
 
         if fast_on:
@@ -2316,7 +2465,9 @@ class MasterAssembler:
                         clip_dur=a[6], exposure_floor_y=job["floor_y"], exposure_offset_y=offsets[i],
                         scene_grade=scene_grade_on,
                     )
-                    new_vf = cls._build_virtual_camera_vf(job["vc_shot"], clip_dur=a[6], di_tail_vf=new_vf_tail)
+                    new_vf = cls._build_virtual_camera_vf(
+            job["vc_shot"], clip_dur=a[6], di_tail_vf=new_vf_tail, stabilize=bool(job.get("cam_stab_on"))
+        )
                     swapped = cls._swap_filter_in_cmd(job["cmd_norm"], job["base_vf"], new_vf)
                     if swapped is None:
                         # Never silently re-encode with the unchanged filter.

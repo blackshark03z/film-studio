@@ -926,12 +926,25 @@ class ScreenplayCompiler:
         allow_native_motion: bool,
         raw_cam_motion: str,
         shot_idx: int,
+        stabilize: bool = False,
     ) -> str:
         """
         Quyết định chuyển động Virtual Camera Rig ở hậu kỳ (`MasterAssembler`) cho các shot khóa máy khi gen,
         giúp xóa bỏ cảm giác khung hình tĩnh chết cứng mà vẫn giữ Lip-Sync tuyệt đối ổn định.
+        Khi `stabilize=True` (`world_rules.camera_stabilize_v1`), tắt hoàn toàn `handheld_subtle` và `drift_*`
+        để loại bỏ 100% rung lắc bậc thang pixel; chỉ giữ `static` (hoặc `push_in`/`pull_out` subpixel ở cảnh cao trào).
         """
         explicit_post = (beat.get("post_camera_motion") or "").strip().lower()
+        if stabilize:
+            if allow_native_motion:
+                return "static"
+            if bool(beat.get("allow_post_zoom")):
+                if explicit_post in ("push_in", "push_in_slow", "dolly_in", "zoom_in"):
+                    return "push_in"
+                if explicit_post in ("pull_out", "pull_out_slow", "dolly_out", "reveal"):
+                    return "pull_out"
+            return "static"
+
         if explicit_post:
             return explicit_post
 
@@ -1276,6 +1289,7 @@ class ScreenplayCompiler:
         silent_mouth_on = (bible.get("world_rules") or {}).get("silent_mouth_v1") is True   # default OFF
         wording_on = (bible.get("world_rules") or {}).get("wording_lint_v1") is True   # default OFF
         speech_only_on = (bible.get("world_rules") or {}).get("dialogue_speech_only_v1") is True   # default OFF
+        cam_stab_on = (bible.get("world_rules") or {}).get("camera_stabilize_v1") is True   # default OFF
         ambience_on = _ambience.enabled(bible)   # ambience_lint_v1 (default OFF)
         g1_carry = _g1.emotion_carry(bible, beats) if _g1.enabled(bible) else {}   # gap_g1_v1 (default OFF)
         g1_weather = _g1.scene_weather_map(bible, beats) if _g1.enabled(bible) else None
@@ -2038,6 +2052,7 @@ class ScreenplayCompiler:
                 allow_native_motion=allow_camera_motion,
                 raw_cam_motion=raw_cam_motion,
                 shot_idx=idx,
+                stabilize=cam_stab_on,
             )
             if locked_rule:  # treatment_v1 / shot_grammar_v1: a locked-off restraint rule allows no post move either
                 if post_cam_motion != "static" and (b.get("post_camera_motion") or "").strip():
@@ -2078,6 +2093,9 @@ class ScreenplayCompiler:
                 "wardrobe_resolved": wardrobe or None,
                 "lighting_mood": lighting_mood,
                 "is_flashback": is_flashback,
+                **({"speed_factor": float(b["speed_factor"])} if b.get("speed_factor") is not None else {}),
+                **({"allow_post_zoom": True} if b.get("allow_post_zoom") is True else {}),
+                **({"voiceover_path": str(b["voiceover_path"])} if b.get("voiceover_path") else {}),
                 "color_mood": color_mood,
                 "transition_in": transition_in,
                 "gaze": locked_gaze,

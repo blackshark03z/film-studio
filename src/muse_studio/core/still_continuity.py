@@ -239,7 +239,7 @@ def props(shot: Mapping[str, Any], bible: Any, beats: Optional[Set[str]] = None)
         cont = shot.get("continuity") if isinstance(shot.get("continuity"), Mapping) else {}
         cc = cont.get("characters") if isinstance(cont.get("characters"), Mapping) else {}
         nm = _names(bible)
-        stated = [names[p].lower() for p in seen if p in names]
+        stated = [names[p].lower() for p in sorted(seen) if p in names]
         for cid in _in_frame(shot):
             info = cc.get(cid)
             held = [_txt(h) for h in (info.get("held_props") or []) if _txt(h)] if isinstance(info, Mapping) else []
@@ -247,7 +247,7 @@ def props(shot: Mapping[str, Any], bible: Any, beats: Optional[Set[str]] = None)
             held = [h for h in held if not any(n and n in h.lower() for n in stated)]
             if held:
                 states.append(f"{nm.get(cid, cid)} holds {' and '.join(held)}")
-    looks = {names[pid]: _look(by_id[pid]) for pid in seen if pid in by_id and _look(by_id[pid])}
+    looks = {names[pid]: _look(by_id[pid]) for pid in sorted(seen) if pid in by_id and _look(by_id[pid])}
     not_yet: List[str] = []
     here_no = _beat_no(beat)
     text = " ".join([_txt(shot.get("opening_state"))] + list(wardrobe(shot, bible).values())).lower()
