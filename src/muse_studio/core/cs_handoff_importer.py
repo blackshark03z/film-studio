@@ -1,0 +1,409 @@
+"""Content Studio -> FilmStudio `fs_handoff/1` Contract Verifier & Project Importer (`A1/A3` bridge).
+
+Zero runtime imports from `D:\\Content Studio`: verifies `story_truth_sha256` and `dialogue_lock_sha256`
+independently per `FS_HANDOFF_V1_CONTRACT.md`, then compiles a complete, stabilized FilmStudio project
+(`story_bible.json`, `segments.json`, `beats.json`, `shots_manifest.json`, `handoff_lock.json`).
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import re
+import time
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+
+from .screenplay_compiler import ScreenplayCompiler
+
+HANDOFF_SCHEMA_ID = "fs_handoff/1"
+
+CS_OWNED_FIELDS: tuple[str, ...] = (
+    "title",
+    "treatment",
+    "ownership_policy",
+    "packaging_directives",
+    "prop_id_map",
+    "cs_audio_mode",
+    "fs_audio_mode",
+    "locale_context",
+    "cast",
+    "locations",
+    "props",
+    "story_calendar",
+    "scene_weather",
+    "knowledge_facts",
+    "motifs",
+    "must_show_evidence",
+    "utterances",
+    "scenes",
+    "beats",
+)
+
+_PROCESS_KEYWORDS_RE = re.compile(
+    r"\b(montage|time[- ]?lapse|hours?\s+pass|over\s+the\s+next|clearing|machining|calibrating|turning|polishing|assembling|measuring\s+each)\b",
+    re.IGNORECASE,
+)
+
+
+def _canonical_sha256(obj: Any) -> str:
+    raw = json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()
+
+
+def compute_story_truth_sha256(payload: Dict[str, Any]) -> str:
+    proj: Dict[str, Any] = {}
+    for k in CS_OWNED_FIELDS:
+        if k not in payload:
+            continue
+        if k == "beats":
+            proj[k] = [
+                {bk: bv for bk, bv in b.items() if bk not in {"framing_hint", "estimated_screen_s"}}
+                for b in (payload.get("beats") or [])
+            ]
+        elif k == "utterances":
+            proj[k] = [
+                {uk: uv for uk, uv in u.items() if uk not in {"estimated_start_s", "estimated_end_s"}}
+                for u in (payload.get("utterances") or [])
+            ]
+        else:
+            proj[k] = payload[k]
+    return _canonical_sha256(proj)
+
+
+def compute_dialogue_lock_sha256(utterances: List[Dict[str, Any]]) -> str:
+    seq = [
+        {
+            "utt_id": str(u["utt_id"]),
+            "beat_id": str(u["beat_id"]),
+            "speaker_id": str(u["speaker_id"]),
+            "role": str(u["role"]),
+            "addressee": u.get("addressee"),
+            "text": str(u["text"]),
+            "track_owner": str(u["track_owner"]),
+        }
+        for u in utterances
+    ]
+    return _canonical_sha256(seq)
+
+
+def verify_handoff_contract(payload: Dict[str, Any], *, require_ready: bool = True) -> List[str]:
+    errors: List[str] = []
+    if payload.get("handoff_schema") != HANDOFF_SCHEMA_ID:
+        return [f"HANDOFF_VERSION_MISMATCH:{payload.get('handoff_schema')!r}"]
+    if "world_rules" in payload:
+        errors.append("FORBIDDEN_CS_WORLD_RULES")
+    if require_ready and payload.get("needs_backfill"):
+        errors.append(f"HANDOFF_NEEDS_BACKFILL:{payload.get('backfill_reasons')}")
+    exp_truth = compute_story_truth_sha256(payload)
+    if payload.get("story_truth_sha256") != exp_truth:
+        errors.append(f"STORY_TRUTH_SHA256_MISMATCH:expected={exp_truth}")
+    exp_dlg = compute_dialogue_lock_sha256(payload.get("utterances") or [])
+    if payload.get("dialogue_lock_sha256") != exp_dlg:
+        errors.append(f"DIALOGUE_LOCK_SHA256_MISMATCH:expected={exp_dlg}")
+    return errors
+
+
+def _format_scene_card(scene: Dict[str, Any], prev_scene: Optional[Dict[str, Any]]) -> Optional[str]:
+    heading = str(scene.get("heading") or "").strip()
+    if not heading:
+        return None
+    # Strip INT./EXT. prefix for clean cinema lower-third card
+    clean = re.sub(r"^(?:INT\.|EXT\.|INT/EXT\.|I/E\.)\s*", "", heading, flags=re.IGNORECASE).strip()
+    day = scene.get("story_day")
+    if prev_scene is None:
+        return clean[:64]
+    if day != prev_scene.get("story_day") or scene.get("chapter_id") != prev_scene.get("chapter_id"):
+        prefix = f"DAY {day} — " if isinstance(day, int) and day > 1 and day != prev_scene.get("story_day") else ""
+        return f"{prefix}{clean}"[:64]
+    return None
+
+
+def import_fs_handoff_project(
+    payload: Dict[str, Any],
+    project_dir: Path,
+    *,
+    require_ready: bool = True,
+    extra_world_rules: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """Import a verified `fs_handoff/1` payload into a FilmStudio project directory."""
+    errs = verify_handoff_contract(payload, require_ready=require_ready)
+    if errs:
+        raise ValueError("Invalid fs_handoff/1 payload: " + "; ".join(errs))
+
+    project_dir = Path(project_dir)
+    project_dir.mkdir(parents=True, exist_ok=True)
+    (project_dir / "anchors").mkdir(parents=True, exist_ok=True)
+
+    pkg_dir = payload.get("packaging_directives") or {}
+    world_rules: Dict[str, Any] = {
+        "camera_stabilize_v1": True,
+        "name_tag_text_only_v1": True,
+        "dialogue_speech_only_v1": True,
+        "quoted_speech_dialogue_v1": True,
+        "still_continuity_v1": True,
+        "still_continuity_advisory_v1": True,
+        "coverage_variety_v1": True,
+        "scene_grade_v1": True,
+        "assemble_fast_v1": True,
+        "srt_include_narration": bool(pkg_dir.get("include_narration_in_srt", True)),
+    }
+    if extra_world_rules:
+        world_rules.update(extra_world_rules)
+
+    characters: List[Dict[str, Any]] = []
+    for c in payload.get("cast") or []:
+        cid = str(c["id"])
+        role_parts = [str(c.get("role_archetype") or "").strip(), str(c.get("profession") or "").strip()]
+        role_str = " — ".join(p for p in role_parts if p) or "Cast"
+        characters.append(
+            {
+                "id": cid,
+                "name": str(c["name"]),
+                "aliases": list(c.get("aliases") or []),
+                "age": c.get("age"),
+                "gender": c.get("gender"),
+                "role": role_str,
+                "look_verbatim": str(c["look_verbatim"]),
+                "wardrobe_by_chapter": dict(c.get("wardrobe_by_chapter") or {}),
+                "voice_profile": c.get("voice_profile"),
+                "traits": list(c.get("traits") or []),
+                "reaction_rules": list(c.get("reaction_rules") or []),
+                "anchor_image": f"anchors/{cid}.png",
+            }
+        )
+
+    locations: List[Dict[str, Any]] = []
+    for loc in payload.get("locations") or []:
+        lid = str(loc["id"])
+        locations.append(
+            {
+                "id": lid,
+                "name": str(loc["name"]),
+                "look_verbatim": str(loc.get("look_verbatim") or loc.get("description") or lid),
+                "ambient_sound": str(loc.get("ambient_sound") or "quiet interior room tone"),
+                "lighting_mood": str(loc.get("lighting_mood") or "cinematic_natural"),
+                "anchor_image": f"anchors/{lid}.png",
+            }
+        )
+
+    props_ledger: List[Dict[str, Any]] = []
+    for p in payload.get("props") or []:
+        pid = str(p["id"])
+        props_ledger.append(
+            {
+                "id": pid,
+                "name": str(p["name"]),
+                "kind": str(p.get("kind") or "object"),
+                "description": str(p.get("look") or p["name"]),
+                "look_verbatim": str(p.get("look") or p["name"]),
+                "initial_state": str(p.get("initial_state") or ""),
+                "keywords": list(p.get("keywords") or []),
+                "must_show": bool(p.get("must_show", False)),
+                "locations": list(p.get("locations") or []),
+                "state_tracking": dict(p.get("state_by_beat") or {}),
+                "holder_tracking": dict(p.get("holder_by_beat") or {}),
+            }
+        )
+
+    story_bible: Dict[str, Any] = {
+        "story_id": payload["story_id"],
+        "channel_id": payload["channel_id"],
+        "rev_no": payload["rev_no"],
+        "film_title": payload["title"],
+        "audio_mode": payload["fs_audio_mode"],
+        "cs_audio_mode": payload["cs_audio_mode"],
+        "locale_context": payload.get("locale_context") or {},
+        "treatment": payload.get("treatment") or {},
+        "world_rules": world_rules,
+        "characters": characters,
+        "locations": locations,
+        "props_ledger": props_ledger,
+        "story_calendar": payload.get("story_calendar") or [],
+        "scene_weather": payload.get("scene_weather") or {},
+        "knowledge_facts": payload.get("knowledge_facts") or [],
+        "motifs": payload.get("motifs") or [],
+        "must_show_evidence": payload.get("must_show_evidence") or [],
+    }
+
+    utts_by_id = {str(u["utt_id"]): u for u in (payload.get("utterances") or [])}
+    scenes_by_id = {str(sc["scene_id"]): sc for sc in (payload.get("scenes") or [])}
+    scene_order = [str(sc["scene_id"]) for sc in (payload.get("scenes") or [])]
+    prev_scene_map: Dict[str, Optional[Dict[str, Any]]] = {}
+    for idx_sc, sc_id in enumerate(scene_order):
+        prev_scene_map[sc_id] = scenes_by_id[scene_order[idx_sc - 1]] if idx_sc > 0 else None
+
+    # Maintain consistent 180-degree screen-side axis per scene for cast blocking & name-tag placement
+    scene_axis: Dict[str, Dict[str, str]] = {}
+    raw_beats = payload.get("beats") or []
+    fs_beats: List[Dict[str, Any]] = []
+    narration_items: List[Dict[str, Any]] = []
+
+    for idx_b, b in enumerate(raw_beats):
+        bid = str(b["beat_id"])
+        sc_id = str(b["scene_id"])
+        sc_obj = scenes_by_id.get(sc_id, {})
+        next_b = raw_beats[idx_b + 1] if idx_b + 1 < len(raw_beats) else None
+        is_first_in_scene = idx_b == 0 or str(raw_beats[idx_b - 1]["scene_id"]) != sc_id
+        is_last_in_scene = next_b is None or str(next_b["scene_id"]) != sc_id
+
+        b_utts = [utts_by_id[uid] for uid in (b.get("utterance_ids") or []) if uid in utts_by_id]
+        native_dlg = [u for u in b_utts if u.get("track_owner") == "video_native" and u.get("role") == "dialogue"]
+        tts_utts = [u for u in b_utts if u.get("track_owner") == "voice_studio_tts"]
+
+        dlg_text = " ".join(str(u["text"]).strip() for u in native_dlg if str(u["text"]).strip())
+        vo_text = " ".join(str(u["text"]).strip() for u in tts_utts if str(u["text"]).strip())
+        vo_utt_ids = [str(u["utt_id"]) for u in tts_utts]
+
+        if vo_text and not dlg_text:
+            audio_mode = "HYBRID_VO"
+        elif dlg_text:
+            audio_mode = "NATIVE_DIALOGUE"
+        else:
+            audio_mode = "SILENT_ACTION"
+
+        # Assign consistent left/right marks per scene so 180-degree axis and text-only name tags stay locked
+        axis = scene_axis.setdefault(sc_id, {})
+        present = [str(cid) for cid in (b.get("characters_present") or [])]
+        for cid in present:
+            if cid not in axis:
+                axis[cid] = "left" if (len(axis) % 2 == 0) else "right"
+        marks = {cid: {"side": axis[cid], "depth": "mid"} for cid in present}
+
+        # Smooth cross-dissolve on chapter/day transitions or narration bridges
+        transition_out = "cut"
+        if is_last_in_scene and next_b is not None:
+            if (
+                str(next_b.get("chapter_id")) != str(b.get("chapter_id"))
+                or next_b.get("story_day") != b.get("story_day")
+                or audio_mode == "HYBRID_VO"
+            ):
+                transition_out = "dissolve"
+
+        act_text = str(b.get("action_summary") or "").strip()
+        speed_factor: Optional[float] = None
+        if audio_mode in ("SILENT_ACTION", "HYBRID_VO") and _PROCESS_KEYWORDS_RE.search(act_text):
+            speed_factor = 1.35
+
+        scene_card = _format_scene_card(sc_obj, prev_scene_map.get(sc_id)) if is_first_in_scene else None
+
+        beat_entry: Dict[str, Any] = {
+            "beat_id": bid,
+            "scene_id": sc_id,
+            "chapter_id": str(b["chapter_id"]),
+            "story_day": b.get("story_day", 1),
+            "time_of_day": str(b.get("time_of_day") or "DAY"),
+            "location": str(b["location_id"]),
+            "characters_present": present,
+            "speaker_id": b.get("speaker_id") if dlg_text else None,
+            "speaker": b.get("speaker_name") if dlg_text else "",
+            "addressee": b.get("addressee") if dlg_text else None,
+            "listener_anchor": str(b.get("listener_anchor") or ""),
+            "dialogue": dlg_text,
+            "dialogue_utterances": [
+                {
+                    "utt_id": u["utt_id"],
+                    "speaker_id": u["speaker_id"],
+                    "speaker_name": u["speaker_name"],
+                    "text": u["text"],
+                    "emotion": u.get("emotion", "neutral"),
+                    "pause_after_ms": u.get("pause_after_ms", 0),
+                }
+                for u in native_dlg
+            ],
+            "voiceover_text": vo_text,
+            "voiceover_utt_ids": vo_utt_ids,
+            "audio_mode": audio_mode,
+            "action_summary": act_text,
+            "pre_action": str(b.get("pre_action") or ""),
+            "pre_action_s": float(b.get("pre_action_s") or 0.0),
+            "duration_s": int(b.get("duration_s") or 10),
+            "target_trim_duration_s": float(b["target_trim_duration_s"])
+            if b.get("target_trim_duration_s") is not None
+            else float(b.get("estimated_screen_s") or 8.0),
+            "framing": str(b.get("framing_hint") or "Medium Shot"),
+            "prop_states": dict(b.get("prop_states") or {}),
+            "prop_holders": dict(b.get("prop_holders") or {}),
+            "fs_holder_tracking": dict(b.get("fs_holder_tracking") or {}),
+            "prop_placements": dict(b.get("prop_placements") or {}),
+            "is_scene_turn": bool(b.get("is_scene_turn", False)),
+            "blocking": {"marks": marks},
+            "transition_out": transition_out,
+        }
+        if scene_card:
+            beat_entry["scene_card_overlay"] = scene_card
+        if speed_factor is not None:
+            beat_entry["speed_factor"] = speed_factor
+
+        fs_beats.append(beat_entry)
+        if vo_text:
+            narration_items.append(
+                {
+                    "beat_id": bid,
+                    "scene_id": sc_id,
+                    "chapter_id": str(b["chapter_id"]),
+                    "utt_ids": vo_utt_ids,
+                    "text": vo_text,
+                    "emotion": tts_utts[0].get("emotion", "reflective") if tts_utts else "reflective",
+                }
+            )
+
+    compiled = ScreenplayCompiler.compile_shots(story_bible, fs_beats, strict_bible=False)
+    beat_by_id = {b["beat_id"]: b for b in fs_beats}
+    for shot in compiled.get("shots") or []:
+        src_b = beat_by_id.get(str(shot.get("beat_id") or ""))
+        if not src_b:
+            continue
+        shot["blocking"] = src_b["blocking"]
+        shot["transition_out"] = src_b["transition_out"]
+        if src_b.get("scene_card_overlay"):
+            shot["scene_card_overlay"] = src_b["scene_card_overlay"]
+        if src_b.get("voiceover_text"):
+            shot["audio_mode"] = "HYBRID_VO"
+            shot["voiceover_text"] = src_b["voiceover_text"]
+            shot["voiceover_utt_ids"] = src_b["voiceover_utt_ids"]
+        if src_b.get("dialogue_utterances"):
+            shot["dialogue_utterances"] = src_b["dialogue_utterances"]
+
+    bible_path = project_dir / "story_bible.json"
+    beats_path = project_dir / "beats.json"
+    segments_path = project_dir / "segments.json"
+    manifest_path = project_dir / "shots_manifest.json"
+    narration_path = project_dir / "narration_plan.json"
+    lock_path = project_dir / "handoff_lock.json"
+
+    bible_path.write_text(json.dumps(story_bible, indent=2, ensure_ascii=False), encoding="utf-8")
+    beats_path.write_text(json.dumps(fs_beats, indent=2, ensure_ascii=False), encoding="utf-8")
+    segments_path.write_text(
+        json.dumps({"utterances": payload.get("utterances") or []}, indent=2, ensure_ascii=False),
+        encoding="utf-8",
+    )
+    manifest_path.write_text(json.dumps(compiled, indent=2, ensure_ascii=False), encoding="utf-8")
+    narration_path.write_text(json.dumps({"items": narration_items}, indent=2, ensure_ascii=False), encoding="utf-8")
+
+    handoff_lock = {
+        "handoff_schema": HANDOFF_SCHEMA_ID,
+        "story_id": payload["story_id"],
+        "channel_id": payload["channel_id"],
+        "rev_no": payload["rev_no"],
+        "title": payload["title"],
+        "cs_audio_mode": payload["cs_audio_mode"],
+        "fs_audio_mode": payload["fs_audio_mode"],
+        "story_truth_sha256": payload["story_truth_sha256"],
+        "dialogue_lock_sha256": payload["dialogue_lock_sha256"],
+        "ownership_policy": payload["ownership_policy"],
+        "shot_count": len(compiled.get("shots") or []),
+        "narration_count": len(narration_items),
+        "imported_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+    }
+    lock_path.write_text(json.dumps(handoff_lock, indent=2, ensure_ascii=False), encoding="utf-8")
+    return {
+        "project_dir": str(project_dir),
+        "story_bible": str(bible_path),
+        "beats": str(beats_path),
+        "segments": str(segments_path),
+        "shots_manifest": str(manifest_path),
+        "narration_plan": str(narration_path),
+        "handoff_lock": str(lock_path),
+        "shot_count": len(compiled.get("shots") or []),
+        "narration_count": len(narration_items),
+    }

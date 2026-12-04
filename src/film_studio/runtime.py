@@ -77,6 +77,9 @@ def untracked_importables(tree: Path, commit: str) -> list[str]:
 
 RUNTIME_ROOT_ENV = "STUDIO_RUNTIME_ROOT"
 DEFAULT_RUNTIME_ROOT = r"D:\film-work\_rt"  # C: is nearly full; runtimes live on D: since tag -5
+STABLE_POINTER_FILENAME = "stable_runtime.json"
+STABLE_WORKSPACE_ENV = "STUDIO_STABLE_WORKSPACE"
+DEFAULT_STABLE_WORKSPACE = r"D:\FilmStudio-Stable"
 PINNED_PYTHON = "3.11"
 MANIFEST_SCHEMA = 1
 MANIFEST_SUFFIX = ".runtime_manifest.json"
@@ -717,11 +720,15 @@ def prune(root: "Path | str | None" = None, keep: int = DEFAULT_KEEP_TAGS, dry_r
         elif any(os.path.lexists(paths[k]) for k in ("tree", "venv", "browsers")):
             candidates.append(tag)   # tags with only their manifest left were pruned before: nothing to count or remove
     candidates.sort(key=_tag_sort_key, reverse=True)
+    stable_rec = resolve_stable(root)
+    stable_tag = str(stable_rec["tag"]) if isinstance(stable_rec, dict) and stable_rec.get("tag") else ""
     protected, freed = set(protect), 0
     for rank, tag in enumerate(candidates):
         paths = layout(root, tag)
         if tag in protected:
             kept.append({"tag": tag, "reason": "protected"})
+        elif tag == stable_tag:
+            kept.append({"tag": tag, "reason": "stable_pinned"})
         elif rank < keep:
             kept.append({"tag": tag, "reason": f"newest_{keep}"})
         elif _manifest_hashes(paths) & live:
@@ -785,3 +792,92 @@ def prune(root: "Path | str | None" = None, keep: int = DEFAULT_KEEP_TAGS, dry_r
                 kept.append({"tag": tag, "reason": "skipped_reparse_or_error"})
     return {"ok": True, "root": str(root), "keep": keep, "dry_run": dry_run, "jobs_db": db_state, "removed": removed,
             "kept": sorted(kept, key=lambda k: k["tag"]), "skipped": skipped, "bytes_freed": freed}
+
+
+# --- Dev vs Stable Production pointer & isolated workspace ------------------------------------------------------
+
+def stable_pointer_path(root: "Path | str | None" = None) -> Path:
+    from film_studio.paths import require_test_owned
+
+    return require_test_owned(runtime_root(root) / STABLE_POINTER_FILENAME)
+
+
+def stable_workspace_dir(workspace: "Path | str | None" = None) -> Path:
+    from film_studio.paths import require_test_owned
+
+    raw = str(workspace).strip() if workspace else os.environ.get(STABLE_WORKSPACE_ENV, "").strip() or DEFAULT_STABLE_WORKSPACE
+    return require_test_owned(Path(raw))
+
+
+def resolve_stable(root: "Path | str | None" = None) -> "dict | None":
+    """Read `stable_runtime.json` if present; returns `None` if no stable runtime has been promoted yet."""
+    ptr = stable_pointer_path(root)
+    if not ptr.is_file():
+        return None
+    try:
+        rec = json.loads(ptr.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise RuntimeFault("RUNTIME_STABLE_UNREADABLE", f"cannot read {ptr}: {exc}") from None
+    if not isinstance(rec, dict) or not rec.get("tag") or not rec.get("manifest"):
+        raise RuntimeFault("RUNTIME_STABLE_INVALID", f"{ptr} lacks tag or manifest")
+    return rec
+
+
+def promote_stable(tag: str, root: "Path | str | None" = None, workspace: "Path | str | None" = None,
+                   verify: bool = True) -> dict:
+    """Atomically promote a verified `studio-rt-*` tag to be the active Stable Production runtime and ensure the
+    isolated Stable workspace (`D:\\FilmStudio-Stable\\{projects,films,logs}`) exists on internal SSD."""
+    if not TAG_RE.match(tag or ""):
+        raise RuntimeFault("RUNTIME_STABLE_TAG", f"{tag!r} is not a studio-rt-<...> tag name")
+    r_root = runtime_root(root).resolve()
+    paths = layout(r_root, tag)
+    if not paths["manifest"].is_file():
+        raise RuntimeFault("RUNTIME_STABLE_MISSING", f"manifest {paths['manifest']} does not exist")
+    manifest = _manifest_dict(paths["manifest"])
+    manifest_sha = sha256_file(paths["manifest"])
+    if verify:
+        problems = check(paths["manifest"], manifest_sha)
+        if problems:
+            raise RuntimeFault(
+                "RUNTIME_STABLE_CHECK_FAILED",
+                "; ".join(f"{p['code']}: {p['detail']}" for p in problems[:3]),
+            )
+    ws = stable_workspace_dir(workspace).resolve()
+    for sub in ("projects", "films", "logs"):
+        (ws / sub).mkdir(parents=True, exist_ok=True)
+
+    ptr = stable_pointer_path(r_root)
+    ptr.parent.mkdir(parents=True, exist_ok=True)
+    record = {
+        "schema": 1,
+        "tag": tag,
+        "commit": manifest.get("commit", ""),
+        "source_sha256": manifest.get("source_sha256", ""),
+        "manifest": str(paths["manifest"]),
+        "manifest_sha256": manifest_sha,
+        "tree": str(paths["tree"]),
+        "python_executable": str(manifest.get("python_executable", "")),
+        "browsers": str(paths["browsers"]),
+        "stable_workspace": str(ws),
+        "promoted_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+    }
+    tmp = ptr.with_name(f"{ptr.name}.{os.getpid()}.tmp")
+    tmp.write_text(json.dumps(record, indent=2, sort_keys=True) + "\n", encoding="utf-8", newline="\n")
+    os.replace(tmp, ptr)
+
+    helper_ps1 = ws / "run_stable.ps1"
+    ps1_body = (
+        "# Auto-generated launcher for FilmStudio Stable Production\n"
+        f'$StablePtr = "{ptr}"\n'
+        '$Rec = Get-Content -Raw -Encoding UTF8 $StablePtr | ConvertFrom-Json\n'
+        '$env:PYTHONPATH = Join-Path $Rec.tree "src"\n'
+        '$env:PYTHONIOENCODING = "utf-8"\n'
+        '$env:PYTHONHASHSEED = "0"\n'
+        '$env:PLAYWRIGHT_BROWSERS_PATH = $Rec.browsers\n'
+        '$env:STUDIO_RUNTIME_MANIFEST = $Rec.manifest\n'
+        '& $Rec.python_executable @args\n'
+        'exit $LASTEXITCODE\n'
+    )
+    helper_ps1.write_text(ps1_body, encoding="utf-8")
+    return record
+

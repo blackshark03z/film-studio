@@ -69,6 +69,13 @@ def _runtime_main(prog: str, argv: list[str]) -> int:
     c = sub.add_parser("check", help="verify a built runtime against its manifest (before spawn)")
     c.add_argument("manifest")
     c.add_argument("--manifest-sha256", default=None, help="the manifest hash recorded for the film/request")
+    pm = sub.add_parser("promote", help="promote a verified studio-rt-* tag to Stable Production")
+    pm.add_argument("tag")
+    pm.add_argument("--root", default=None, help=f"runtime root (env {runtime.RUNTIME_ROOT_ENV}, default {runtime.DEFAULT_RUNTIME_ROOT})")
+    pm.add_argument("--workspace", default=None, help=f"stable workspace dir (env {runtime.STABLE_WORKSPACE_ENV}, default {runtime.DEFAULT_STABLE_WORKSPACE})")
+    st = sub.add_parser("stable", help="inspect (and optionally verify) the currently pinned Stable Production runtime")
+    st.add_argument("--root", default=None, help=f"runtime root (env {runtime.RUNTIME_ROOT_ENV}, default {runtime.DEFAULT_RUNTIME_ROOT})")
+    st.add_argument("--check", action="store_true", help="also run full runtime.check against the pinned manifest")
     args = parser.parse_args(argv)
     if args.verb == "build":
         try:
@@ -86,6 +93,29 @@ def _runtime_main(prog: str, argv: list[str]) -> int:
             print(json.dumps({"ok": False, "errors": [{"code": exc.code, "detail": exc.detail}]}))
             return 1
         print(json.dumps(result))
+        return 0
+    if args.verb == "promote":
+        try:
+            result = runtime.promote_stable(args.tag, root=args.root, workspace=args.workspace, verify=True)
+        except runtime.RuntimeFault as exc:
+            print(json.dumps({"ok": False, "errors": [{"code": exc.code, "detail": exc.detail}]}))
+            return 1
+        print(json.dumps({"ok": True, **result}))
+        return 0
+    if args.verb == "stable":
+        try:
+            rec = runtime.resolve_stable(args.root)
+        except runtime.RuntimeFault as exc:
+            print(json.dumps({"ok": False, "errors": [{"code": exc.code, "detail": exc.detail}]}))
+            return 1
+        if rec is None:
+            print(json.dumps({"ok": False, "errors": [{"code": "RUNTIME_STABLE_UNSET", "detail": "no stable runtime promoted yet"}]}))
+            return 1
+        if args.check:
+            problems = runtime.check(rec["manifest"], rec.get("manifest_sha256"))
+            print(json.dumps({"ok": not problems, **rec, "errors": problems}))
+            return 1 if problems else 0
+        print(json.dumps({"ok": True, **rec}))
         return 0
     problems = runtime.check(args.manifest, args.manifest_sha256)
     print(json.dumps({"ok": not problems, "errors": problems}))
