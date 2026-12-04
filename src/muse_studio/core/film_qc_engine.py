@@ -230,6 +230,12 @@ class FilmQCEngine:
     @classmethod
     def get_whisper_model(cls, model_size: str = "base.en"):
         """Thread-safe Faster-Whisper singleton: GPU first when available, verified by a warm-up, else CPU int8."""
+        try:
+            from studio_face.cpu_governor import apply_worker_governor
+            gov = apply_worker_governor(set_cv2=True)
+            cpu_threads = int(gov.get("threads") or 2)
+        except Exception:
+            cpu_threads = 2
         if cls._whisper_model is None:
             with cls._whisper_lock:
                 if cls._whisper_model is None:
@@ -237,7 +243,10 @@ class FilmQCEngine:
                     for device, compute_type in cls._whisper_device_candidates():
                         try:
                             from faster_whisper import WhisperModel
-                            model = WhisperModel(model_size, device=device, compute_type=compute_type)
+                            kw: Dict[str, Any] = {"device": device, "compute_type": compute_type}
+                            if device == "cpu":
+                                kw["cpu_threads"] = cpu_threads
+                            model = WhisperModel(model_size, **kw)
                             if device != "cpu":
                                 # A CUDA model can load and still fail on the first transcribe (missing cuBLAS/cuDNN).
                                 list(model.transcribe(np.zeros(16000, dtype=np.float32), language="en")[0])
@@ -1490,7 +1499,25 @@ class FilmQCEngine:
         return [v for grp in cls._number_groups(text) for v in grp]
 
     @staticmethod
-    def _values_equivalent(a: List[float], b: List[float]) -> bool:
+    def _expand_currency_shorthand(text: str) -> str:
+        """Expand `$10k` / `$37.8k` / `10k dollars` to integer numeric strings before ASR/number comparison."""
+        def _k_repl(m: re.Match) -> str:
+            val = int(round(float(m.group(1)) * 1000.0))
+            return str(val)
+
+        s = text or ""
+        s = re.sub(r"\$\s*(\d+(?:\.\d+)?)\s*[kK]\b", _k_repl, s)
+        s = re.sub(r"\b(\d+(?:\.\d+)?)\s*[kK](?=\s+(?:dollars?|bucks?|usd)\b)", _k_repl, s, flags=re.IGNORECASE)
+        return s
+
+    @staticmethod
+    def _strip_currency_units(text: str) -> str:
+        s = re.sub(r"\b(?:dollars?|cents?|bucks?|usd)\b", " ", text or "", flags=re.IGNORECASE)
+        s = re.sub(r"\band\b(?=\s+\d)", " ", s, flags=re.IGNORECASE)
+        return " ".join(s.split())
+
+    @staticmethod
+    def _values_equivalent(a: List[float], b: List[float], *, allow_currency_cents: bool = False) -> bool:
         """True when ordered number sequences ``a`` and ``b`` match, allowing 4-digit years/numbers (e.g. 2024 <->
         [20, 24], 2005 <-> [20, 0, 5], 1500 <-> [15, 0] disallowed unless hundred) spoken as two-digit parts."""
 
@@ -1502,6 +1529,15 @@ class FilmQCEngine:
             x, y = xs[ix], ys[iy]
             if abs(x - y) < 1e-6 and _match_seq(xs, ys, ix + 1, iy + 1):
                 return True
+            if allow_currency_cents:
+                # e.g. $2.40 (2.4) <-> spoken "two forty" / "two dollars and forty cents" ([2.0, 40.0])
+                for one, seq, i2, adv in ((x, ys, iy, True), (y, xs, ix, False)):
+                    if one != int(one) and one >= 0.0 and i2 + 1 < len(seq):
+                        whole = float(int(one))
+                        cents = float(int(round((one - whole) * 100.0)))
+                        if 1.0 <= cents <= 99.0 and abs(seq[i2] - whole) < 1e-6 and abs(seq[i2 + 1] - cents) < 1e-6:
+                            if (_match_seq(xs, ys, ix + 1, iy + 2) if adv else _match_seq(xs, ys, ix + 2, iy + 1)):
+                                return True
             # x is a multi-digit integer spoken digit-by-digit (e.g. 781 <-> [7, 8, 1], 904 <-> [9, 0, 4])
             for one, seq, i1, i2, adv in ((x, ys, ix, iy, True), (y, xs, iy, ix, False)):
                 if one == int(one) and int(one) >= 10:
@@ -1675,14 +1711,29 @@ class FilmQCEngine:
                 reasons.append(
                     f"NEGATION_MISMATCH: negation moved target (expected {ref_t}, heard {hyp_t})"
                 )
-        ref_grps, hyp_grps = cls._number_groups(expected), cls._number_groups(transcript)
+        curr_on = (world_rules or {}).get("asr_currency_norm_v1") is True
+        num_expected = cls._expand_currency_shorthand(expected) if curr_on else expected
+        num_transcript = cls._expand_currency_shorthand(transcript) if curr_on else transcript
+        has_currency_cue = curr_on and (
+            "$" in (expected or "") or "$" in (transcript or "")
+            or bool(re.search(r"\b(?:dollars?|cents?|bucks?|usd)\b", (expected or "") + " " + (transcript or ""), re.IGNORECASE))
+        )
+        ref_grps, hyp_grps = cls._number_groups(num_expected), cls._number_groups(num_transcript)
         ref_val = [v for g in ref_grps for v in g]
         hyp_val = [v for g in hyp_grps for v in g]
         if ref_val or hyp_val:
             def _groups_match(eg_list: List[List[float]], hg_list: List[List[float]]) -> bool:
-                return len(eg_list) == len(hg_list) and all(
-                    cls._values_equivalent(eg, hg) for eg, hg in zip(eg_list, hg_list)
-                )
+                if len(eg_list) == len(hg_list) and all(
+                    cls._values_equivalent(eg, hg, allow_currency_cents=has_currency_cue)
+                    for eg, hg in zip(eg_list, hg_list)
+                ):
+                    return True
+                if has_currency_cue:
+                    flat_e = [v for g in eg_list for v in g]
+                    flat_h = [v for g in hg_list for v in g]
+                    if cls._values_equivalent(flat_e, flat_h, allow_currency_cents=True):
+                        return True
+                return False
 
             same_values = any(
                 _groups_match(ref_grps * k, hyp_grps)
@@ -1807,16 +1858,24 @@ class FilmQCEngine:
             full_transcript = " ".join(transcript_parts).strip()
 
             import jiwer
-            ref = cls._normalize_asr_text(expected_dialogue)
-            hyp = cls._normalize_asr_text(full_transcript)
+            curr_on = (world_rules or {}).get("asr_currency_norm_v1") is True
+            exp_for_asr = cls._expand_currency_shorthand(expected_dialogue) if curr_on else expected_dialogue
+            hyp_for_asr = cls._expand_currency_shorthand(full_transcript) if curr_on else full_transcript
+            ref = cls._normalize_asr_text(exp_for_asr)
+            hyp = cls._normalize_asr_text(hyp_for_asr)
             if not ref:
                 wer = 0.0
             elif not hyp:
                 wer = 1.0
             else:
                 word_wer = float(jiwer.wer(ref, hyp))
-                d_ref = cls._to_digit_stream(expected_dialogue)
-                d_hyp = cls._to_digit_stream(full_transcript)
+                if curr_on and ("$" in (expected_dialogue or "") or "$" in (full_transcript or "")):
+                    c_ref = cls._normalize_asr_text(cls._strip_currency_units(exp_for_asr))
+                    c_hyp = cls._normalize_asr_text(cls._strip_currency_units(hyp_for_asr))
+                    if c_ref and c_hyp:
+                        word_wer = min(word_wer, float(jiwer.wer(c_ref, c_hyp)))
+                d_ref = cls._to_digit_stream(exp_for_asr)
+                d_hyp = cls._to_digit_stream(hyp_for_asr)
                 digit_wer = float(jiwer.wer(d_ref, d_hyp)) if (d_ref and d_hyp) else word_wer
                 wer = round(min(word_wer, digit_wer), 3)
 

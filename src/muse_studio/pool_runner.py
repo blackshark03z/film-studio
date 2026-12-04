@@ -375,6 +375,11 @@ def _lane_mode_standalone_guard(args: argparse.Namespace) -> Optional[int]:
 
 
 def main(argv: Optional[List[str]] = None) -> int:
+    try:
+        from studio_face.cpu_governor import apply_worker_governor
+        apply_worker_governor()
+    except Exception:
+        pass
     parser = build_parser()
     args = parser.parse_args(argv)
     _runtime_bootstrap.recheck_import_origins()  # after all imports, before the first account is read

@@ -373,15 +373,34 @@ class MasterAssembler:
     # 0.97139 vs 0.97134) in ~0.55x the encode time, ~6 % larger. OFF keeps medium/18.
     FAST_NORM_X264 = ("-preset", "faster", "-crf", "17")
     _NORM_X264_OFF = ("-preset", "medium", "-crf", "18")
+    FAST_NORM_NVENC = ("-c:v", "h264_nvenc", "-profile:v", "high", "-preset", "p4", "-cq", "18", "-b:v", "0")
+    _NORM_X264_BLOCK_OFF = ("-c:v", "libx264", "-profile:v", "high", "-preset", "medium", "-crf", "18", "-threads", "2")
+    _NORM_X264_BLOCK_FAST = ("-c:v", "libx264", "-profile:v", "high", "-preset", "faster", "-crf", "17", "-threads", "2")
 
     @classmethod
-    def _fast_encode_settings(cls, cmd: List[str]) -> List[str]:
-        """``cmd`` with the OFF normalise x264 preset/CRF swapped for ``FAST_NORM_X264`` (unchanged if absent)."""
+    def _fast_encode_settings(cls, cmd: List[str], *, nvenc: bool = False) -> List[str]:
+        """``cmd`` with the OFF normalise x264 preset/CRF swapped for ``FAST_NORM_X264`` (or ``FAST_NORM_NVENC`` when ``nvenc=True``)."""
         out = [str(a) for a in cmd]
+        if nvenc:
+            nb = len(cls._NORM_X264_BLOCK_OFF)
+            for i in range(len(out) - nb + 1):
+                if tuple(out[i:i + nb]) == cls._NORM_X264_BLOCK_OFF:
+                    out[i:i + nb] = list(cls.FAST_NORM_NVENC)
+                    return out
         n = len(cls._NORM_X264_OFF)
         for i in range(len(out) - n + 1):
             if tuple(out[i:i + n]) == cls._NORM_X264_OFF:
                 out[i:i + n] = list(cls.FAST_NORM_X264)
+                break
+        return out
+
+    @classmethod
+    def _nvenc_to_x264_fallback(cls, cmd: List[str]) -> List[str]:
+        out = [str(a) for a in cmd]
+        nb = len(cls.FAST_NORM_NVENC)
+        for i in range(len(out) - nb + 1):
+            if tuple(out[i:i + nb]) == cls.FAST_NORM_NVENC:
+                out[i:i + nb] = list(cls._NORM_X264_BLOCK_FAST)
                 break
         return out
 
@@ -500,7 +519,7 @@ class MasterAssembler:
     @classmethod
     def _prewarm_report(
         cls, norm_jobs: List[Dict[str, Any]], shots: List[Dict[str, Any]], open_shots: Set[str], scene_grade_on: bool,
-        stage_marks: List[Tuple[str, float]],
+        stage_marks: List[Tuple[str, float]], *, nvenc: bool = False,
     ) -> Dict[str, Any]:
         """Phase B for the settled colour scenes only, then stop: no prune, no loudness, no mux, no master output."""
         t0 = time.perf_counter()
@@ -518,7 +537,7 @@ class MasterAssembler:
         stats: Dict[str, Any] = {}
         if jobs:
             workers = max(1, min((os.cpu_count() or 4) // 2, len(jobs)))
-            res = cls._fast_normalise(jobs, scene_grade_on, workers, atomic=True)
+            res = cls._fast_normalise(jobs, scene_grade_on, workers, atomic=True, nvenc=nvenc)
             stats = {k: v for k, v in res.items() if k not in ("durs", "means")}
         return {
             "success": True,
@@ -759,6 +778,7 @@ class MasterAssembler:
     @classmethod
     def _fast_normalise(
         cls, norm_jobs: List[Dict[str, Any]], scene_grade_on: bool, workers: int, atomic: bool = False,
+        *, nvenc: bool = False,
     ) -> Dict[str, Any]:
         """assemble_fast_v1 Phase B: per clip, ONE pipelined job (cache check -> exposure probe on the filter graph
         -> one encode with the decided lift -> measure -> black-start check -> duration). Replaces encode-all,
@@ -766,14 +786,29 @@ class MasterAssembler:
         could not decide or missed (fallback), so every clip gets at most the one relift OFF would give it."""
         ffv = cls._ffmpeg_version_line()
         tol = cls.EXPOSURE_TOLERANCE_Y
+        nv_sem = None
+        if nvenc:
+            from . import cinematic_camera_v2 as _cam_v2_sem_mod
+            nv_sem = _cam_v2_sem_mod.NVENC_SESSION_SEM
+
+        def _run_cmd_with_nv_fallback(cmd_to_run: List[str]) -> None:
+            uses_nv = "h264_nvenc" in cmd_to_run and nv_sem is not None
+            if not uses_nv:
+                subprocess.run(cmd_to_run, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
+                return
+            with nv_sem:
+                r = subprocess.run(cmd_to_run, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            if r.returncode != 0:
+                fb_cmd = cls._nvenc_to_x264_fallback(cmd_to_run)
+                subprocess.run(fb_cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
 
         def _encode(job: Dict[str, Any]) -> None:
             if not atomic:   # flag OFF (assemble_prewarm_v1): the encode writes the clip in place, as before
-                subprocess.run(job["cmd_norm"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
+                _run_cmd_with_nv_fallback(job["cmd_norm"])
                 return
             cmd, tmp = cls._atomic_encode_cmd(job["cmd_norm"], job["norm_out"])
             try:
-                subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
+                _run_cmd_with_nv_fallback(cmd)
                 want = job.get("_raw_sha")
                 _st1 = Path(job["raw_clip"]).stat()
                 # content hash AND (size, mtime) before/after: an A -> B -> A swap restored by copy still moves mtime
@@ -790,7 +825,7 @@ class MasterAssembler:
             t0 = time.perf_counter()
             norm_out: Path = job["norm_out"]
             sidecar = norm_out.with_name(norm_out.name + ".fastcache.json")
-            job["cmd_norm"] = cls._fast_encode_settings(job["cmd_norm"])   # before the key: settings are in it
+            job["cmd_norm"] = cls._fast_encode_settings(job["cmd_norm"], nvenc=nvenc)   # before the key: settings are in it
             key = cls._fast_norm_cache_key(job, scene_grade_on, ffv)
             rec = cls._fast_cache_load(sidecar, key, norm_out)
             if rec is not None:
@@ -1842,6 +1877,10 @@ class MasterAssembler:
         cinema_v2_on = wr_cfg.get("cinematic_camera_v2") is True   # default OFF
         text_only_tag_on = wr_cfg.get("name_tag_text_only_v1") is True   # default OFF
         fast_on = wr_cfg.get("assemble_fast_v1") is True   # assemble_fast_v1 (speed WP S1): default OFF
+        nvenc_on = False
+        if fast_on and wr_cfg.get("assemble_nvenc_v1") is True:
+            from . import cinematic_camera_v2 as _cam_nv_probe
+            nvenc_on = _cam_nv_probe.nvenc_available()
         narration_vo: Dict[str, Tuple[Path, float]] = {}   # HYBRID_VO shot -> (lane wav, VO seconds), flag ON only
         if include_narration_in_srt is None:
             include_narration_in_srt = bool(wr_cfg.get("srt_include_narration"))
@@ -2578,12 +2617,14 @@ class MasterAssembler:
             # assemble_prewarm_v1: normalise only the colour scenes whose shots are all settled (the grade is a scene
             # median, so a scene with an open shot would be normalised with a grade the final pass will not use). The
             # keys come from the real Phase A of the current cut, so a changed trim / take / grade / tag is a plain miss.
-            return cls._prewarm_report(norm_jobs, shots, set(map(str, prewarm_open_shots)), scene_grade_on, _stage_marks)
+            return cls._prewarm_report(
+                norm_jobs, shots, set(map(str, prewarm_open_shots)), scene_grade_on, _stage_marks, nvenc=nvenc_on
+            )
         if fast_on:
             # assemble_fast_v1: one pipelined job per clip (cache, exposure probe, one encode, checks).
             _t_norm = time.perf_counter()
             fast_workers = max(1, min((os.cpu_count() or 4) // 2, len(norm_jobs)))
-            fast_norm = cls._fast_normalise(norm_jobs, scene_grade_on, fast_workers, atomic=prewarm_on)
+            fast_norm = cls._fast_normalise(norm_jobs, scene_grade_on, fast_workers, atomic=prewarm_on, nvenc=nvenc_on)
             norm_durs = fast_norm["durs"]
             clip_means: List[Optional[float]] = fast_norm["means"]
             exposure_retried: List[str] = fast_norm["relifted"]

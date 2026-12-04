@@ -148,6 +148,9 @@ def import_fs_handoff_project(
         "coverage_variety_v1": True,
         "scene_grade_v1": True,
         "assemble_fast_v1": True,
+        "assemble_prewarm_v1": True,
+        "assemble_nvenc_v1": True,
+        "asr_currency_norm_v1": True,
         "srt_include_narration": bool(pkg_dir.get("include_narration_in_srt", True)),
     }
     if extra_world_rules:

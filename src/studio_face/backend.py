@@ -60,6 +60,8 @@ _MODEL_LOCK = threading.RLock()
 
 def _detector():
     import cv2
+    from .cpu_governor import apply_worker_governor
+    apply_worker_governor(set_cv2=True)
     if "yunet" not in _CACHE:
         _CACHE["yunet"] = cv2.FaceDetectorYN.create(
             str(_model_path(YUNET_FILE)), "", (320, 320), 0.7, 0.3, 50)
@@ -68,6 +70,8 @@ def _detector():
 
 def _recognizer():
     import cv2
+    from .cpu_governor import apply_worker_governor
+    apply_worker_governor(set_cv2=True)
     if "sface" not in _CACHE:
         _CACHE["sface"] = cv2.FaceRecognizerSF.create(
             str(_model_path(SFACE_FILE)), "")

@@ -15,16 +15,64 @@ Solves three root causes identified in production review:
 from __future__ import annotations
 
 import math
+import os
 import re
 import subprocess
+import tempfile
+import threading
 from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 import cv2
 import numpy as np
 
+from studio_face.cpu_governor import apply_worker_governor, subprocess_low_priority_kwargs
+
 FLAG = "cinematic_camera_v2"
 MAX_CLOSEUP_RATIO = 0.12
+
+# Cap concurrent NVENC hardware sessions on consumer GPUs (GTX/RTX driver cap is typically 5-8; 4 leaves headroom).
+NVENC_SESSION_SEM = threading.Semaphore(4)
+_NVENC_PROBE_LOCK = threading.Lock()
+_NVENC_AVAILABLE: Optional[bool] = None
+
+
+def nvenc_available() -> bool:
+    """Return True when NVIDIA `h264_nvenc` is usable at runtime (probed once per process, disable via MUSE_DISABLE_NVENC=1)."""
+    global _NVENC_AVAILABLE
+    if os.environ.get("MUSE_DISABLE_NVENC", "").strip() == "1":
+        return False
+    if _NVENC_AVAILABLE is not None:
+        return _NVENC_AVAILABLE
+    with _NVENC_PROBE_LOCK:
+        if _NVENC_AVAILABLE is not None:
+            return _NVENC_AVAILABLE
+        probe_mp4 = Path(tempfile.gettempdir()) / f"_nvenc_probe_{os.getpid()}.mp4"
+        try:
+            r = subprocess.run(
+                [
+                    "ffmpeg", "-y", "-v", "error",
+                    "-f", "lavfi", "-i", "color=c=black:s=320x180:r=24:d=0.1",
+                    "-c:v", "h264_nvenc", "-preset", "p4", "-cq", "18", "-pix_fmt", "yuv420p",
+                    str(probe_mp4),
+                ],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=8.0,
+                **subprocess_low_priority_kwargs(),
+            )
+            _NVENC_AVAILABLE = bool(r.returncode == 0 and probe_mp4.is_file() and probe_mp4.stat().st_size > 0)
+        except (OSError, subprocess.SubprocessError):
+            _NVENC_AVAILABLE = False
+        finally:
+            probe_mp4.unlink(missing_ok=True)
+        return _NVENC_AVAILABLE
+
+
+def mezzanine_video_encode_args(*, use_nvenc: bool) -> List[str]:
+    if use_nvenc:
+        return ["-c:v", "h264_nvenc", "-preset", "p4", "-cq", "15", "-b:v", "0", "-pix_fmt", "yuv420p"]
+    return ["-c:v", "libx264", "-crf", "14", "-preset", "superfast", "-threads", "2", "-pix_fmt", "yuv420p"]
 
 SUBPIXEL_MOVES = frozenset(
     {
@@ -337,35 +385,39 @@ def run_vidstab_two_pass(
         "null",
         "-",
     ]
-    r1 = subprocess.run(cmd_detect, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    low_kw = subprocess_low_priority_kwargs()
+    r1 = subprocess.run(cmd_detect, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, **low_kw)
     if r1.returncode != 0 or not trf_path.is_file():
         return raw_clip
 
-    cmd_transform = [
-        "ffmpeg",
-        "-y",
-        "-ss",
-        f"{trim_in:.3f}",
-        "-t",
-        f"{raw_in_dur:.3f}",
-        "-i",
-        str(raw_clip),
-        "-vf",
-        f"vidstabtransform=input='{trf_esc}':smoothing=28:optzoom=1:zoom=2.0:interpol=bicubic:crop=black",
-        "-an",
-        "-c:v",
-        "libx264",
-        "-crf",
-        "14",
-        "-preset",
-        "veryfast",
-        "-pix_fmt",
-        "yuv420p",
-        str(out_clip),
-    ]
-    r2 = subprocess.run(cmd_transform, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    def _run_transform(use_nv: bool) -> int:
+        cmd_transform = [
+            "ffmpeg",
+            "-y",
+            "-ss",
+            f"{trim_in:.3f}",
+            "-t",
+            f"{raw_in_dur:.3f}",
+            "-i",
+            str(raw_clip),
+            "-vf",
+            f"vidstabtransform=input='{trf_esc}':smoothing=28:optzoom=1:zoom=2.0:interpol=bicubic:crop=black",
+            "-an",
+            *mezzanine_video_encode_args(use_nvenc=use_nv),
+            str(out_clip),
+        ]
+        return subprocess.run(cmd_transform, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, **low_kw).returncode
+
+    got_nv = nvenc_available() and NVENC_SESSION_SEM.acquire(blocking=False)
+    try:
+        rc2 = _run_transform(got_nv)
+    finally:
+        if got_nv:
+            NVENC_SESSION_SEM.release()
+    if got_nv and (rc2 != 0 or not out_clip.is_file() or out_clip.stat().st_size <= 4096):
+        rc2 = _run_transform(False)
     trf_path.unlink(missing_ok=True)
-    if r2.returncode == 0 and out_clip.is_file() and out_clip.stat().st_size > 4096:
+    if rc2 == 0 and out_clip.is_file() and out_clip.stat().st_size > 4096:
         return out_clip
     return raw_clip
 
@@ -468,15 +520,17 @@ def render_subpixel_virtual_camera(
     if canon == "static":
         return None
 
+    apply_worker_governor(set_cv2=True)
+    low_kw = subprocess_low_priority_kwargs()
     sf = float(speed_factor) if (1.02 <= float(speed_factor or 1.0) <= 4.0) else 1.0
     out_dur = max(0.5, float(raw_in_dur) / sf)
     n_out_frames = max(12, int(round(out_dur * target_fps)))
     canvas_w, canvas_h = 2160, 1215
 
-    # Decode exact trimmed & FPS-timed overscan frames via FFmpeg pipe, warp with float32 Lanczos4, encode to out_clip
+    # Decode exact trimmed & FPS-timed overscan frames via FFmpeg pipe, warp with float32 bicubic, encode via NVENC/x264
     vf_decode = (
         f"{f'setpts=PTS/{sf:.4f},' if sf >= 1.02 else ''}"
-        f"fps={target_fps},scale={canvas_w}:{canvas_h}:flags=lanczos:force_original_aspect_ratio=increase,"
+        f"fps={target_fps},scale={canvas_w}:{canvas_h}:flags=bicubic:force_original_aspect_ratio=increase,"
         f"crop={canvas_w}:{canvas_h}"
     )
     dec_cmd = [
@@ -499,75 +553,83 @@ def render_subpixel_virtual_camera(
     ]
     out_clip = Path(out_clip)
     out_clip.parent.mkdir(parents=True, exist_ok=True)
-    enc_cmd = [
-        "ffmpeg",
-        "-y",
-        "-v",
-        "error",
-        "-f",
-        "rawvideo",
-        "-pix_fmt",
-        "bgr24",
-        "-s",
-        f"{out_w}x{out_h}",
-        "-r",
-        str(target_fps),
-        "-i",
-        "-",
-        "-an",
-        "-c:v",
-        "libx264",
-        "-crf",
-        "14",
-        "-preset",
-        "veryfast",
-        "-pix_fmt",
-        "yuv420p",
-        str(out_clip),
-    ]
 
-    frame_bytes = canvas_w * canvas_h * 3
-    dec_proc = subprocess.Popen(dec_cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
-    enc_proc = subprocess.Popen(enc_cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    written = 0
+    def _run_warp_pipe(use_nv: bool) -> Tuple[int, int]:
+        enc_cmd = [
+            "ffmpeg",
+            "-y",
+            "-v",
+            "error",
+            "-f",
+            "rawvideo",
+            "-pix_fmt",
+            "bgr24",
+            "-s",
+            f"{out_w}x{out_h}",
+            "-r",
+            str(target_fps),
+            "-i",
+            "-",
+            "-an",
+            *mezzanine_video_encode_args(use_nvenc=use_nv),
+            str(out_clip),
+        ]
+        frame_bytes = canvas_w * canvas_h * 3
+        dec_proc = subprocess.Popen(dec_cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, **low_kw)
+        enc_proc = subprocess.Popen(
+            enc_cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, **low_kw
+        )
+        written_frames = 0
+        try:
+            assert dec_proc.stdout is not None and enc_proc.stdin is not None
+            while True:
+                buf = dec_proc.stdout.read(frame_bytes)
+                if len(buf) < frame_bytes:
+                    break
+                frame = np.frombuffer(buf, dtype=np.uint8).reshape((canvas_h, canvas_w, 3))
+                denom = max(1, n_out_frames - 1)
+                u = 0.5 - 0.5 * math.cos(math.pi * min(written_frames, denom) / denom)
+                cx, cy, win_w, win_h = compute_subpixel_view_window(
+                    canon, u, canvas_w=canvas_w, canvas_h=canvas_h, out_w=out_w, out_h=out_h
+                )
+                sx = win_w / float(out_w)
+                sy = win_h / float(out_h)
+                tx = cx - win_w * 0.5
+                ty = cy - win_h * 0.5
+                m_inv = np.array([[sx, 0.0, tx], [0.0, sy, ty]], dtype=np.float32)
+                warped = cv2.warpAffine(
+                    frame,
+                    m_inv,
+                    (out_w, out_h),
+                    flags=cv2.INTER_CUBIC | cv2.WARP_INVERSE_MAP,
+                    borderMode=cv2.BORDER_REFLECT_101,
+                )
+                try:
+                    enc_proc.stdin.write(warped.tobytes())
+                except OSError:
+                    break
+                written_frames += 1
+        finally:
+            if dec_proc.stdout is not None:
+                dec_proc.stdout.close()
+            if enc_proc.stdin is not None:
+                try:
+                    enc_proc.stdin.close()
+                except OSError:
+                    pass
+            dec_proc.wait()
+            rc_e = enc_proc.wait()
+        return rc_e, written_frames
+
+    can_nv = nvenc_available() and out_w >= 256 and out_h >= 144
+    got_nv = can_nv and NVENC_SESSION_SEM.acquire(blocking=False)
     try:
-        assert dec_proc.stdout is not None and enc_proc.stdin is not None
-        while True:
-            buf = dec_proc.stdout.read(frame_bytes)
-            if len(buf) < frame_bytes:
-                break
-            frame = np.frombuffer(buf, dtype=np.uint8).reshape((canvas_h, canvas_w, 3))
-            denom = max(1, n_out_frames - 1)
-            u = 0.5 - 0.5 * math.cos(math.pi * min(written, denom) / denom)
-            cx, cy, win_w, win_h = compute_subpixel_view_window(
-                canon, u, canvas_w=canvas_w, canvas_h=canvas_h, out_w=out_w, out_h=out_h
-            )
-            # Inverse affine mapping dst(x_d, y_d) -> src(x_s, y_s):
-            # x_s = (cx - win_w/2) + x_d * (win_w / out_w)
-            sx = win_w / float(out_w)
-            sy = win_h / float(out_h)
-            tx = cx - win_w * 0.5
-            ty = cy - win_h * 0.5
-            m_inv = np.array([[sx, 0.0, tx], [0.0, sy, ty]], dtype=np.float32)
-            warped = cv2.warpAffine(
-                frame,
-                m_inv,
-                (out_w, out_h),
-                flags=cv2.INTER_LANCZOS4 | cv2.WARP_INVERSE_MAP,
-                borderMode=cv2.BORDER_REFLECT_101,
-            )
-            enc_proc.stdin.write(warped.tobytes())
-            written += 1
+        enc_rc, written = _run_warp_pipe(got_nv)
     finally:
-        if dec_proc.stdout is not None:
-            dec_proc.stdout.close()
-        if enc_proc.stdin is not None:
-            try:
-                enc_proc.stdin.close()
-            except OSError:
-                pass
-        dec_proc.wait()
-        enc_rc = enc_proc.wait()
+        if got_nv:
+            NVENC_SESSION_SEM.release()
+    if got_nv and (enc_rc != 0 or written == 0 or not out_clip.is_file() or out_clip.stat().st_size <= 4096):
+        enc_rc, written = _run_warp_pipe(False)
 
     if enc_rc == 0 and written > 0 and out_clip.is_file() and out_clip.stat().st_size > 4096:
         return out_clip
