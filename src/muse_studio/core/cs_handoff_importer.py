@@ -13,6 +13,7 @@ import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
+from . import preprod as _preprod
 from .screenplay_compiler import ScreenplayCompiler
 
 HANDOFF_SCHEMA_ID = "fs_handoff/1"
@@ -132,7 +133,7 @@ def import_fs_handoff_project(
 
     project_dir = Path(project_dir)
     project_dir.mkdir(parents=True, exist_ok=True)
-    (project_dir / "anchors").mkdir(parents=True, exist_ok=True)
+    (project_dir / "assets" / "anchors").mkdir(parents=True, exist_ok=True)
 
     pkg_dir = payload.get("packaging_directives") or {}
     world_rules: Dict[str, Any] = {
@@ -168,7 +169,7 @@ def import_fs_handoff_project(
                 "voice_profile": c.get("voice_profile"),
                 "traits": list(c.get("traits") or []),
                 "reaction_rules": list(c.get("reaction_rules") or []),
-                "anchor_image": f"anchors/{cid}.png",
+                "anchor_image": f"{cid}.png",
             }
         )
 
@@ -182,7 +183,7 @@ def import_fs_handoff_project(
                 "look_verbatim": str(loc.get("look_verbatim") or loc.get("description") or lid),
                 "ambient_sound": str(loc.get("ambient_sound") or "quiet interior room tone"),
                 "lighting_mood": str(loc.get("lighting_mood") or "cinematic_natural"),
-                "anchor_image": f"anchors/{lid}.png",
+                "anchor_image": f"{lid}.png",
             }
         )
 
@@ -357,12 +358,24 @@ def import_fs_handoff_project(
         shot["transition_out"] = src_b["transition_out"]
         if src_b.get("scene_card_overlay"):
             shot["scene_card_overlay"] = src_b["scene_card_overlay"]
+        if src_b.get("speed_factor") is not None:
+            shot["speed_factor"] = src_b["speed_factor"]
         if src_b.get("voiceover_text"):
             shot["audio_mode"] = "HYBRID_VO"
             shot["voiceover_text"] = src_b["voiceover_text"]
             shot["voiceover_utt_ids"] = src_b["voiceover_utt_ids"]
         if src_b.get("dialogue_utterances"):
             shot["dialogue_utterances"] = src_b["dialogue_utterances"]
+
+    ratings = _preprod.rate_manifest(compiled, story_bible)
+    for shot in compiled.get("shots") or []:
+        sid = str(shot.get("shot_id") or "")
+        if sid in ratings:
+            shot["generability"] = ratings[sid]
+            src_b = beat_by_id.get(str(shot.get("beat_id") or ""))
+            if src_b is not None:
+                src_b["generability"] = ratings[sid]
+    compiled["generability_summary"] = _preprod._count_levels(ratings)
 
     bible_path = project_dir / "story_bible.json"
     beats_path = project_dir / "beats.json"
