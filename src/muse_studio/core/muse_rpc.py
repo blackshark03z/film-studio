@@ -95,11 +95,19 @@ async def find_batch_session(page: Any, *, batch_id: str, handoff_zip: str, subm
         if floor_ms is not None and not (isinstance(created, (int, float)) and created >= floor_ms):
             continue
         cands.append(sid)
+    if not cands:
+        primaries = [
+            s.get("session_id") for s in sessions
+            if isinstance(s, dict) and s.get("is_primary") is True
+            and isinstance(s.get("session_id"), str) and SESSION_ID_RE.match(s["session_id"])
+        ]
+        if 1 <= len(primaries) <= 2:
+            cands = primaries
     if len(cands) > 4:   # too many look-alikes to confirm them all: refuse rather than guess
         return None
     confirmed: List[str] = []
     for sid in cands:
-        hist = await rpc_read(page, "chat.history", {"session_id": sid, "limit": 50}, timeout_ms)
+        hist = await rpc_read(page, "chat.history", {"session_id": sid, "limit": 1000}, timeout_ms)
         if handoff_zip in _user_attachment_names(hist):
             confirmed.append(sid)
     return confirmed[0] if len(confirmed) == 1 else None
@@ -107,8 +115,9 @@ async def find_batch_session(page: Any, *, batch_id: str, handoff_zip: str, subm
 
 # ---- the one file read: fs.raw (I2 item (a), the download fallback) -------------------------------------------------------
 # fs.raw returns a Blob, which cannot cross page.evaluate: it is parked on `window` under a per-call random key, read in
-# base64 slices and dropped. Only this one method, only a `workspace/<file name>` path; never a URL, never a signed link.
-RAW_PATH_RE = re.compile(r"^workspace/[A-Za-z0-9_\-][A-Za-z0-9_.\-]{0,199}$")
+# base64 slices and dropped. Only this one method, only a `workspace/<file name>` or `workspace/your_files/<file name>` path;
+# never a URL, never a signed link.
+RAW_PATH_RE = re.compile(r"^workspace/(?:your_files/)?[A-Za-z0-9_\-][A-Za-z0-9_.\-]{0,199}$")
 RAW_CHUNK = 512 * 1024
 RAW_MAX_BYTES = 1024 * 1024 * 1024
 
@@ -139,9 +148,10 @@ _RAW_SLICE_JS = r"""async ([key, start, end]) => {
 _RAW_DROP_JS = r"""([key]) => { try { delete window[key]; } catch (e) {} return true; }"""
 
 
-async def read_sandbox_file(page: Any, path: str, *, expected_size: int, timeout_ms: int = 60000) -> bytes:
-    """The bytes of ``path`` (``workspace/<file name>``) in the Muse session sandbox, through ``fs.raw``. The size must
-    equal ``expected_size`` (the chat's ``byte_len``). Raises MuseRpcError on any failure; returns only full bytes."""
+async def read_sandbox_file(page: Any, path: str, *, expected_size: int, timeout_ms: int = 180000) -> bytes:
+    """The bytes of ``path`` (``workspace/<file name>`` or ``workspace/your_files/<file name>``) in the Muse session
+    sandbox, through ``fs.raw``. The size must equal ``expected_size`` (the chat's ``byte_len``). Raises MuseRpcError
+    on any failure; returns only full bytes."""
     if not (isinstance(path, str) and RAW_PATH_RE.match(path) and ".." not in path):
         raise MuseRpcError("fs.raw: path outside workspace/<file name>")
     if not (isinstance(expected_size, int) and not isinstance(expected_size, bool) and 0 < expected_size <= RAW_MAX_BYTES):
@@ -179,7 +189,7 @@ def result_file_entry(history: Any, zip_name: str) -> Optional[Dict[str, Any]]:
     built by us, not missing, an integer size > 0), or None when there is none or more than one."""
     if not (isinstance(zip_name, str) and RAW_PATH_RE.match("workspace/" + zip_name) and ".." not in zip_name):
         return None
-    want_path = "sandbox://workspace/" + zip_name
+    want_paths = {"sandbox://workspace/" + zip_name, "sandbox://workspace/your_files/" + zip_name}
     hits: List[Dict[str, Any]] = []
     events = history.get("chat_events") if isinstance(history, dict) else None
     for ev in events if isinstance(events, list) else []:
@@ -194,7 +204,8 @@ def result_file_entry(history: Any, zip_name: str) -> Optional[Dict[str, Any]]:
         return None
     f = hits[0]
     n = f.get("byte_len")
-    if f.get("path") != want_path or f.get("missing") not in (None, False) or not (
+    fpath = f.get("path")
+    if fpath not in want_paths or f.get("missing") not in (None, False) or not (
             isinstance(n, int) and not isinstance(n, bool) and n > 0):
         return None
-    return {"path": "workspace/" + zip_name, "byte_len": n}
+    return {"path": fpath[len("sandbox://"):], "byte_len": n}

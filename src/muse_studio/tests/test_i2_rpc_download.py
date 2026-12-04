@@ -432,3 +432,46 @@ def test_a_malformed_submitted_epoch_raises_the_original_error(tmp_path: Path, q
     page = Page()
     fails_closed(tmp_path, page)
     assert "fs.raw" not in page.calls
+
+
+def test_primary_persistent_session_with_your_files_path_succeeds(tmp_path: Path, quiet: List[Any]) -> None:
+    class PrimaryPage(Page):
+        async def evaluate(self, script: str, *a: Any) -> Any:
+            arg = a[0] if a else None
+            if script == muse_rpc._RPC_JS and isinstance(arg, list) and arg[0] == "chat.history":
+                assert arg[1].get("limit", 0) >= 1000
+            if script == muse_rpc._RAW_OPEN_JS and isinstance(arg, list) and arg[0] == f"workspace/your_files/{ZIP}":
+                self.calls.append("fs.raw")
+                self.parked[arg[2]] = self.blob
+                return {"size": len(self.blob)}
+            return await super().evaluate(script, *a)
+
+    receipt(tmp_path)
+    page = PrimaryPage(
+        sessions=[{"session_id": "s_a", "snippet": "assistant reply", "created_at_ms": int((T0 - 7200) * 1000),
+                   "is_primary": True}],
+        events=[user_event(HANDOFF), file_event(path=f"sandbox://workspace/your_files/{ZIP}")],
+    )
+    assert download(tmp_path, page) == tmp_path / ZIP
+    assert (tmp_path / ZIP).read_bytes() == GOOD
+
+
+def test_wait_chat_ready_polls_until_hydrated(monkeypatch: Any) -> None:
+    c = object.__new__(H.HeadlessMuseClient)
+    checks = []
+
+    async def fast_sleep(*_a: Any) -> None:
+        return None
+
+    async def no_err(*_a: Any, **_k: Any) -> None:
+        return None
+
+    async def ready(*_a: Any, **_k: Any) -> bool:
+        checks.append(1)
+        return len(checks) >= 3
+
+    monkeypatch.setattr(H.asyncio, "sleep", fast_sleep)
+    monkeypatch.setattr(c, "_check_page_errors", no_err)
+    monkeypatch.setattr(c, "_is_chat_ready", ready)
+    assert asyncio.run(c._wait_chat_ready(object(), "acct-1")) is True
+    assert len(checks) == 3

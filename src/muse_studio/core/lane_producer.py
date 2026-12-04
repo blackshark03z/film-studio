@@ -933,6 +933,26 @@ _CARRIED_KEYS = ("halt_publication", "broker_halt", "halted", "halt_file", "halt
                  "record", "stage", "broker", "late_result")
 # A sent batch whose result never arrived in the wait window (L47) may be recomputed only with a late-result receipt.
 LATE_RESULT_FROM = ("FAILED", "SUBMITTED_NO_RESULT")
+LATE_RESULT_QUOTA_FROM = ("FAILED", QUOTA_OUT_REASON)
+
+
+def is_late_result_recoverable(old: Mapping[str, Any], batch_dir: Optional[Path] = None) -> bool:
+    """True when a failed batch may run late-result recovery/discovery or late reclassify:
+    either FAILED/SUBMITTED_NO_RESULT, or FAILED/QUOTAEXCEEDEDEXCEPTION that actually entered Muse
+    (at least one AMBIGUOUS child and, when ``batch_dir`` is given, a ``dispatch_receipt.json`` on disk)."""
+    pair = (old.get("status"), old.get("reason"))
+    if pair == LATE_RESULT_FROM:
+        return True
+    if pair != LATE_RESULT_QUOTA_FROM:
+        return False
+    children = old.get("children")
+    if not isinstance(children, list) or not any(
+        isinstance(c, Mapping) and c.get("custody") == CUSTODY_AMBIGUOUS for c in children
+    ):
+        return False
+    if batch_dir is not None and not (Path(batch_dir) / "dispatch_receipt.json").is_file():
+        return False
+    return True
 # Ledger statuses a late result may settle: sent and still waiting. RESULT_CORRUPT / RESOLVED / NOT_SENT stay as they are.
 _LATE_SETTLES = ("PENDING_SEND", "UNCONFIRMED", "EXPIRED_NEEDS_RECONCILE")
 
@@ -1034,7 +1054,7 @@ def reclassify_job(job_dir: Path, *, film_project: Optional[Path] = None, now: O
         old = _load_json(result_path)
         if not isinstance(old, dict) or not isinstance(old.get("children"), list):
             raise LaneRefusal("RECLASSIFY_NO_RESULT", f"{LANE_RESULT_NAME} is missing or unreadable")
-        late_ok = bool(late_result) and (old.get("status"), old.get("reason")) == LATE_RESULT_FROM
+        late_ok = bool(late_result) and is_late_result_recoverable(old, batch_dir)
         if (old.get("status") not in RECLASSIFY_STATUSES and not late_ok) or old.get("halted"):
             raise LaneRefusal("RECLASSIFY_NOT_APPLICABLE",
                               f"status {old.get('status')!r} is not a finished run (only COMPLETED/INCOMPLETE)")

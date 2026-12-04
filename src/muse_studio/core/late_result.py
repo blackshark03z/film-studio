@@ -172,7 +172,7 @@ async def _recover_locked(job_dir: Path, client: Any, *, release_lock: Callable[
     old = lp._load_json(job_dir / lp.LANE_RESULT_NAME)
     if not isinstance(old, dict):
         return _out("NOT_APPLICABLE", "lane_result.json is missing or unreadable")
-    if (old.get("status"), old.get("reason")) != RECOVERABLE:
+    if not lp.is_late_result_recoverable(old):
         return _out("NOT_APPLICABLE", f"status {old.get('status')}/{old.get('reason')} is not a sent batch without "
                                       "result")
     if old.get("simulate") or old.get("halted"):
@@ -190,6 +190,9 @@ async def _recover_locked(job_dir: Path, client: Any, *, release_lock: Callable[
         return _out("NOT_APPLICABLE", "batch dir escapes the job dir")
     if not account_id or not batch_dir.is_dir():
         return _out("NOT_APPLICABLE", "no account_id in lane_result or no batch dir")
+    if not lp.is_late_result_recoverable(old, batch_dir):
+        return _out("NOT_APPLICABLE", f"status {old.get('status')}/{old.get('reason')} has no dispatch receipt proving "
+                                      "a sent batch")
     zip_name = result_zip_name(batch_id, kind)
     result_zip = batch_dir / zip_name
 
@@ -381,7 +384,7 @@ async def _stale_check_locked(job_dir: Path, client: Any, *, wait_seconds: float
     old = lp._load_json(job_dir / lp.LANE_RESULT_NAME)
     lane_present = isinstance(old, dict)
     if lane_present:
-        if (old.get("status"), old.get("reason")) != RECOVERABLE:
+        if not lp.is_late_result_recoverable(old):
             return _out("NOT_APPLICABLE", f"status {old.get('status')}/{old.get('reason')} is not a sent batch without "
                                           "result")
         if old.get("simulate") or old.get("halted"):

@@ -187,6 +187,39 @@ def test_only_a_sent_batch_without_result_is_recoverable(tmp_path, no_unpack, st
     assert out["status"] == "NOT_APPLICABLE" and client.calls == []
 
 
+def test_quota_out_after_send_with_ambiguous_and_receipt_is_recoverable(tmp_path, no_unpack):
+    job = _gave_up_job(tmp_path, receipt=True)
+    res = _result(job)
+    res["status"], res["reason"] = "FAILED", lp.QUOTA_OUT_REASON
+    lp.write_json_durable(job / lp.LANE_RESULT_NAME, res)
+    client = FakeClient()
+    out = _run(job, client)
+    assert out["status"] == "RECOVERED", out
+    assert _result(job)["status"] == "COMPLETED"
+
+
+def test_quota_out_without_dispatch_receipt_is_not_recoverable(tmp_path, no_unpack):
+    job = _gave_up_job(tmp_path, receipt=False)
+    res = _result(job)
+    res["status"], res["reason"] = "FAILED", lp.QUOTA_OUT_REASON
+    lp.write_json_durable(job / lp.LANE_RESULT_NAME, res)
+    client = FakeClient()
+    out = _run(job, client)
+    assert out["status"] == "NOT_APPLICABLE" and client.calls == []
+
+
+def test_quota_out_without_ambiguous_children_is_not_recoverable(tmp_path, no_unpack):
+    job = _gave_up_job(tmp_path, receipt=True)
+    res = _result(job)
+    res["status"], res["reason"] = "FAILED", lp.QUOTA_OUT_REASON
+    for c in res["children"]:
+        c["custody"] = "NOT_SENT"
+    lp.write_json_durable(job / lp.LANE_RESULT_NAME, res)
+    client = FakeClient()
+    out = _run(job, client)
+    assert out["status"] == "NOT_APPLICABLE" and client.calls == []
+
+
 def test_reclassify_refuses_a_failed_run_without_a_late_result(tmp_path):
     job = _gave_up_job(tmp_path)
     with pytest.raises(lp.LaneRefusal):

@@ -1478,7 +1478,7 @@ class HeadlessMuseClient:
                 found = bool(sid)
             if not sid:
                 return False
-            hist = await muse_rpc.rpc_read(page, "chat.history", {"session_id": sid, "limit": 50})
+            hist = await muse_rpc.rpc_read(page, "chat.history", {"session_id": sid, "limit": 1000})
             if handoff not in muse_rpc._user_attachment_names(hist):
                 return False
             entry = muse_rpc.result_file_entry(hist, expected_zip_name)
@@ -1587,7 +1587,7 @@ class HeadlessMuseClient:
         await _halt_gate()
         download = None
         try:
-            async with page.expect_download(timeout=90000) as download_info:
+            async with page.expect_download(timeout=180000) as download_info:
                 await dl_btn.first.click(force=True)
             download = await download_info.value
             if exact_name:
@@ -1682,6 +1682,20 @@ class HeadlessMuseClient:
                     except Exception:
                         pass
 
+    async def _wait_chat_ready(
+        self, page: Page, account_id: str, *, initial_wait_s: float = 3.0, polls: int = 7, poll_s: float = 2.0,
+        allow_onboarding_pending: bool = True,
+    ) -> bool:
+        """Wait for Muse SPA hydration before raising NeedsLoginException on slow proxies."""
+        await asyncio.sleep(initial_wait_s)
+        for idx in range(max(1, polls)):
+            await self._check_page_errors(page, account_id)
+            if await self._is_chat_ready(page, allow_onboarding_pending=allow_onboarding_pending):
+                return True
+            if idx + 1 < polls:
+                await asyncio.sleep(poll_s)
+        return False
+
     async def recover_result_zip(
         self,
         account_id: str,
@@ -1702,9 +1716,7 @@ class HeadlessMuseClient:
         expected_result_zip.parent.mkdir(parents=True, exist_ok=True)
         async with self._readonly_session(account_id, profile_owner_check) as page:
             await page.goto(url, timeout=45000, wait_until="domcontentloaded")
-            await asyncio.sleep(2.0)
-            await self._check_page_errors(page, account_id)
-            if not await self._is_chat_ready(page, allow_onboarding_pending=True):
+            if not await self._wait_chat_ready(page, account_id, initial_wait_s=2.0, allow_onboarding_pending=True):
                 raise NeedsLoginException(
                     f"NEEDS_LOGIN: session of {account_id} expired; recovery never logs in")
             if safe_chat_url(page.url, self.muse_url) != url:
@@ -2092,9 +2104,7 @@ class HeadlessMuseClient:
 
         async with self._readonly_session(account_id, profile_owner_check) as page:
             await page.goto(self.muse_url, timeout=45000, wait_until="domcontentloaded")
-            await asyncio.sleep(3.0)
-            await self._check_page_errors(page, account_id)
-            if not await self._is_chat_ready(page, allow_onboarding_pending=True):
+            if not await self._wait_chat_ready(page, account_id, initial_wait_s=3.0, allow_onboarding_pending=True):
                 raise NeedsLoginException(
                     f"NEEDS_LOGIN: session of {account_id} expired; discovery never logs in")
             # 1) The main chat: the card of a finished task is already there (older ones render on scrolling up).
