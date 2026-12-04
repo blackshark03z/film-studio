@@ -147,6 +147,7 @@ def import_fs_handoff_project(
         "still_continuity_advisory_v1": True,
         "coverage_variety_v1": True,
         "scene_grade_v1": True,
+        "speed_t_v1": True,
         "assemble_fast_v1": True,
         "assemble_prewarm_v1": True,
         "assemble_nvenc_v1": True,

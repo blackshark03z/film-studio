@@ -3,6 +3,10 @@
 Old handoff entries, newest first, text unchanged. 2026-11-29: entries 2026-11-17..29 moved here when STATUS.md
 became a one-page current state. 2026-11-19: entries before 2026-11-17 moved here.
 
+# 2026-12-04b (coordinator) - moved from STATUS when Film #2 (`cedar_tool_chest`) & Pipeline Turbo v1 completed
+
+- Camera-shake root-cause fix + text-only name-tag + narrative continuity (`7073893a`), cold archive of 890 historical files (`1.36 GB`) to `E:\FilmStudio-Archive\20261204_historical_runs`, and full CS->FS Film #1 `"The Brass Bore Gauge"` (`st_0e974248de` rev 4, `164/164` shots, `1004.396 s` / `16:44.4`, `-16.2 LUFS`, `199` SRT cues `42x2`) assembled on `studio-rt-20261204-66` and delivered to `D:\Youtube\Vận hành kênh\Black Drama\wanglin08ma\Sẵn sàng đăng\`.
+
 # 2026-12-04 (coordinator) - moved from STATUS when ship run 2 (`farmer25_ship2e`) completed
 
 - Pre-ship2e iterations fixed on `main` (`9f1af0d8`, runtime `studio-rt-20261203-65`): S2-D2 (`48ae8cf5`, `-63`, quoted source speech validation), S2-D3 (`e1f4916c`, `-64`, token addressee `CROWD` in `_set_fields`), S2-D4 (`STOP_DESIGN_REVIEW`, `--reject`, reconciled 3:2 aspect redo), S2-D5 (`lane_intake` rejected-clip quarantine + mixed custody; live `8a6c671141c0` lease released), S2-D6 (`_download_from_card` timeout RPC fallback). Runtimes `-61..-64` pruned; `farmer25_ship2..ship2d` preserved read-only as evidence.
