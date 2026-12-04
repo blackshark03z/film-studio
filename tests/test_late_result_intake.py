@@ -365,3 +365,79 @@ def test_late_reconcile_with_one_final_and_one_open_child_settles_only_the_open_
     assert out["ok"], out
     assert [r[0] for r in _audit_rows(w)] == [w.slot(1)["child_key"]]
     assert all(w.child_row(i)["final"] == 1 for i in (0, 1)) and w.store.find_job(w.job["job_key"])["broker_settled"] == 1
+
+
+def _recover_batch_failed_only(w, failed_idx=0, *, reason_text="video_daily_budget_exhausted",
+                               add_request_id=True, batch_id_top=True, string_only=False,
+                               custody_reason="RECEIPT_MISSING", extra_zip_clip=False):
+    n = len(w.slots)
+    zpath = w.batch_dir() / ZIP
+    with zipfile.ZipFile(zpath, "w") as z:
+        z.writestr("readme.txt", "late result")
+        if extra_zip_clip:
+            z.writestr(f"{w.slot(failed_idx)['slot_id']}.mp4", b"orphan-bytes")
+    shots_rows = []
+    failed_rows = []
+    kids = []
+    for i in range(n):
+        s = w.slot(i)
+        if i == failed_idx:
+            if string_only:
+                failed_rows.append(s["slot_id"])
+            else:
+                row = {"slot_id": s["slot_id"], "shot_id": s["shot_id"], "status": "failed",
+                       "reason": reason_text, "output_file": f"{s['slot_id']}.mp4"}
+                if add_request_id:
+                    row["request_id"] = s["request_id"]
+                failed_rows.append(row)
+            kids.append({**w.lane_child(i, "AMBIGUOUS"), "reason": custody_reason})
+        else:
+            w.write_clip(i)
+            w.write_receipt(i)
+            shots_rows.append({"slot_id": s["slot_id"], "shot_id": s["shot_id"],
+                               "request_id": s["request_id"], "status": "ok"})
+            kids.append(w.lane_child(i, "RESULT"))
+    br = {"shots": shots_rows, "failed_shots": failed_rows}
+    if batch_id_top:
+        br["batch_id"] = w.job["job_dir"]
+    (w.batch_dir() / "batch_receipt.json").write_text(json.dumps(br), encoding="utf-8")
+    late = {"result_zip": ZIP, "result_zip_sha256": hashlib.sha256(zpath.read_bytes()).hexdigest(),
+            "chat_url_source": "discovery", "unpack_verified": True}
+    w.write_lane_result(kids, simulate=False, late_result=late)
+
+
+def test_late_reconcile_accepts_batch_receipt_failed_shots_only_with_exact_identity(tmp_path):
+    w = _gave_up_world(tmp_path, n=3)
+    _recover_batch_failed_only(w, failed_idx=0)
+    # plain intake MUST still refuse without --reconcile-late-result
+    assert intake(w)["state"] == "AMBIGUOUS"
+    out = intake(w, reconcile_late_result=True)
+    assert out["ok"], out
+    st = states(w)
+    assert st["shot_01"] == ("FAILED_TERMINAL", "RECEIPT_EXPLICIT_FAILURE_LATE")
+    assert st["shot_02"] == ("REGISTERED", "RESULT_EXACT_EVIDENCE_LATE")
+    assert st["shot_03"] == ("REGISTERED", "RESULT_EXACT_EVIDENCE_LATE")
+    assert take_files(w) == ["S2_v1_t1.mp4", "S3_v1_t1.mp4"]
+    assert w.store.find_job(w.job["job_key"])["broker_settled"] == 1
+    assert [w.child_row(i)["spent"] for i in range(3)] == [0.0, 1.0, 1.0]
+    failed = _audit_rows(w, "RECONCILE_LATE_FAILED")
+    assert [r[0] for r in failed] == [w.slot(0)["child_key"]]
+    assert f"request_id={w.slot(0)['request_id']}" in failed[0][2] and "#failed_shots" in failed[0][2]
+
+
+def test_late_reconcile_refuses_batch_failed_shots_without_exact_guards(tmp_path):
+    bad_cases = [
+        ("missing_request_id", {"add_request_id": False}),
+        ("string_only_failed_shots", {"string_only": True}),
+        ("empty_reason", {"reason_text": "   "}),
+        ("not_receipt_missing_custody", {"custody_reason": "SUBMITTED_NO_RESULT"}),
+        ("missing_batch_id", {"batch_id_top": False}),
+        ("clip_in_zip", {"extra_zip_clip": True}),
+    ]
+    for label, kw in bad_cases:
+        w = _gave_up_world(tmp_path / label, n=2)
+        _recover_batch_failed_only(w, failed_idx=0, **kw)
+        before = _frozen(w)
+        out = intake(w, reconcile_late_result=True)
+        assert not out["ok"] and out["code"] == "RECONCILE_REFUSED" and out["changed"] is False, (label, out)
+        assert _frozen(w) == before and take_files(w) == [], label

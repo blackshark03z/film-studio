@@ -2531,6 +2531,57 @@ def _decide_no_result(d: "Decision", slot: dict[str, Any], ctx: "Context", bro: 
     return d
 
 
+def _late_batch_failed_entry(
+    ctx: "Context",
+    slot: dict[str, Any],
+    lane_entry: dict[str, Any] | None,
+    custody: Any,
+    clips: list[Path],
+    receipts: list[Path],
+    batch_entries: list[dict[str, Any]],
+    bproblem: str,
+) -> dict[str, Any] | None:
+    """D27b: during ``--reconcile-late-result``, accept a slot held AMBIGUOUS / ``RECEIPT_MISSING`` ONLY when the staged
+    ``batch_receipt.json`` failed group carries an exact failed row (``slot_id``, ``request_id``, ``batch_id``,
+    non-empty failure reason, zero render claims) and neither disk nor any result zip contains media/receipt for it."""
+    if not ctx.reconcile_late or lane_entry is None or custody != "AMBIGUOUS" \
+            or lane_entry.get("reason") != "RECEIPT_MISSING":
+        return None
+    sid, batch_id = slot["slot_id"], ctx.request["batch_id"]
+    if lane_entry.get("child_key") != slot["child_key"] or lane_entry.get("request_id") != slot["request_id"]:
+        return None
+    ev = ctx.evidence
+    if clips or receipts or bproblem or len(ev.batch_receipts) != 1 or sid in ev.mapped or sid in ev.failed_names:
+        return None
+    if len(batch_entries) != 1:
+        return None
+    fe = batch_entries[0]
+    if (fe.get("__group") not in _FAILED_GROUPS or _status_class(fe) != "failed"
+            or fe.get("slot_id") != sid or fe.get("request_id") != slot["request_id"]
+            or fe.get("shot_id") not in (None, slot["shot_id"])
+            or fe.get("__batch_id") != batch_id or fe.get("batch_id") not in (None, batch_id)
+            or _render_claim(fe) != ""
+            or not str(fe.get("reason") or fe.get("error") or "").strip()):
+        return None
+    want_stems = {sid.casefold(), f"{sid}_receipt".casefold()}
+    exts = _output_exts(ctx.request)
+    for zpath in ev.result_zips:
+        try:
+            if zpath.is_symlink() or not zpath.is_file():
+                return None
+            with zipfile.ZipFile(zpath) as archive:
+                for member in archive.infolist():
+                    if member.is_dir():
+                        continue
+                    low = member.filename.lower()
+                    if (low.endswith(exts) or low.endswith("_receipt.json")) \
+                            and Path(member.filename).stem.casefold() in want_stems:
+                        return None
+        except (OSError, zipfile.BadZipFile):
+            return None
+    return fe
+
+
 def decide_child(slot: dict[str, Any], ctx: Context) -> Decision:
     request = ctx.request
     d = Decision(slot=slot, state="AMBIGUOUS", reason="")
@@ -2568,6 +2619,10 @@ def decide_child(slot: dict[str, Any], ctx: Context) -> Decision:
         job_dir=Path(ctx.job["job_dir_path"]), stage_afp=ctx.stage_afp,
     )
     has_files = bool(clips or receipts or batch_entries or bproblem)
+    batch_failed = _late_batch_failed_entry(
+        ctx, slot, lane_entry, custody, clips, receipts, batch_entries, bproblem,
+    )
+    effective_custody = "FAILED_TERMINAL" if batch_failed is not None else custody
     d.evidence["broker"] = {"phase": bro["phase"], "outcome": bro["outcome"], "final": bool(bro["final"])}
 
     attempt: dict[str, Any] | None = None
@@ -2619,16 +2674,16 @@ def decide_child(slot: dict[str, Any], ctx: Context) -> Decision:
         # with the decision. A failure's spend can only be checked after its receipt and any rejected clip are verified.
         spent_now = bro.get("spent")
         agrees = (final and bro["outcome"] == "SETTLED" and isinstance(spent_now, (int, float))
-                  and ((custody == "RESULT" and spent_now > 0) or custody == "FAILED_TERMINAL"))
+                  and ((effective_custody == "RESULT" and spent_now > 0) or effective_custody == "FAILED_TERMINAL"))
         if agrees:
-            d.evidence["broker_already_final"] = {"outcome": bro["outcome"], "spent": float(spent_now), "custody": custody}
+            d.evidence["broker_already_final"] = {"outcome": bro["outcome"], "spent": float(spent_now), "custody": effective_custody}
         why = ("broker child is final and disagrees with the decision "
-               f"(outcome {bro['outcome']}, spent {bro.get('spent')}, custody {custody})" if final and not agrees else
+               f"(outcome {bro['outcome']}, spent {bro.get('spent')}, custody {effective_custody})" if final and not agrees else
                "broker child never left PREPARING" if bro["phase"] == "PREPARING" else
                "broker child never passed the pre-Enter check" if bro.get("passed_check") is False else
-               "lane custody is neither RESULT nor FAILED_TERMINAL" if custody not in ("RESULT", "FAILED_TERMINAL") else
+               "lane custody is neither RESULT nor FAILED_TERMINAL" if effective_custody not in ("RESULT", "FAILED_TERMINAL") else
                "no clip or receipt on disk" if not has_files else
-               "a FAILED_TERMINAL child has no slot receipt" if custody == "FAILED_TERMINAL" and not receipts else "")
+               "a FAILED_TERMINAL child has no slot receipt" if effective_custody == "FAILED_TERMINAL" and not receipts and batch_failed is None else "")
         if why:
             return ambiguous("RECONCILE_REFUSED", why=why)
     # -- the broker committed a NOT_SENT (the only proof): contradictions first --------------------------------------
@@ -2756,13 +2811,13 @@ def decide_child(slot: dict[str, Any], ctx: Context) -> Decision:
     if lane_entry is None:
         return ambiguous("LANE_RESULT_MISSING" if ctx.lane is None else "NO_RESULT_IN_BATCH",
                          problem=ctx.lane_problem)
-    if custody not in ("RESULT", "FAILED_TERMINAL"):
+    if effective_custody not in ("RESULT", "FAILED_TERMINAL"):
         return ambiguous("LANE_CUSTODY_" + str(custody))
     if lane_entry.get("child_key") != slot["child_key"] or lane_entry.get("request_id") != slot["request_id"]:
         return ambiguous("LANE_IDENTITY_INCOMPLETE")   # a result needs the exact identity, not an absent field
     # the broker's own record must not contradict a result
-    if bro["phase"] == "UNKNOWN" or (final and custody == "RESULT" and bro["outcome"] in BROKER_FAILURE_OUTCOMES) \
-            or (final and custody == "FAILED_TERMINAL" and bro["outcome"] == "PASSED"):
+    if bro["phase"] == "UNKNOWN" or (final and effective_custody == "RESULT" and bro["outcome"] in BROKER_FAILURE_OUTCOMES) \
+            or (final and effective_custody == "FAILED_TERMINAL" and bro["outcome"] == "PASSED"):
         return ambiguous("BROKER_STATE_CONTRADICTS_LANE", phase=bro["phase"], outcome=bro["outcome"])
     if attempt is None:
         d.alarms.append(("LEDGER_ATTEMPT_MISSING", sid))
@@ -2773,18 +2828,24 @@ def decide_child(slot: dict[str, Any], ctx: Context) -> Decision:
     resolved_as = attempt.get("reason") if status == "RESOLVED" else None
     resolved_failure = resolved_as in ("FAILED_TERMINAL", RESULT_REJECTED)
     if not (status in RESULT_OK_STATUSES or resolved_as == "RESULT_RECEIVED"
-            or (resolved_failure and custody == "FAILED_TERMINAL")):
+            or (resolved_failure and effective_custody == "FAILED_TERMINAL")):
         return ambiguous("LEDGER_STATUS_" + str(status))
     if ev.failed_problem:
         return ambiguous("INTEGRITY_LIST_UNREADABLE", detail=ev.failed_problem)
     if bproblem:
         return ambiguous(bproblem)
-    if len(receipts) != 1:
-        return ambiguous("RECEIPT_MISSING" if not receipts else "RECEIPT_DUPLICATE_SLOT")
-    staged_receipt = ctx.stage_afp / receipts[0].relative_to(Path(ctx.job["job_dir_path"]))
-    rec, problem = _parse_receipt(staged_receipt)
-    if rec is None:
-        return ambiguous(problem)
+    if batch_failed is not None:
+        rec = batch_failed
+        receipt_rel = ev.batch_receipts[0].relative_to(Path(ctx.job["job_dir_path"])).as_posix()
+        receipt_ref = f"{receipt_rel}#{batch_failed['__group']}"
+    else:
+        if len(receipts) != 1:
+            return ambiguous("RECEIPT_MISSING" if not receipts else "RECEIPT_DUPLICATE_SLOT")
+        staged_receipt = ctx.stage_afp / receipts[0].relative_to(Path(ctx.job["job_dir_path"]))
+        rec, problem = _parse_receipt(staged_receipt)
+        if rec is None:
+            return ambiguous(problem)
+        receipt_ref = receipts[0].relative_to(Path(ctx.job["job_dir_path"])).as_posix()
     if sid in ev.mapped:
         if _claimed_name(rec) != ev.mapped[sid]:
             if custody == "FAILED_TERMINAL" and clips and _status_class(rec) == "failed":
@@ -2836,7 +2897,7 @@ def decide_child(slot: dict[str, Any], ctx: Context) -> Decision:
             or (resolved_as == RESULT_REJECTED and rejected is None)):
         return ambiguous("LEDGER_CONTRADICTS_RECEIPT", ledger_reason=str(resolved_as))
     if cls == "failed":
-        if custody != "FAILED_TERMINAL":
+        if effective_custody != "FAILED_TERMINAL":
             return ambiguous("LANE_RECEIPT_DISAGREE")
         if final and (ctx.submitted_reconcile or rejected is not None):
             expected_spend = bro.get("amount") if rejected is not None else 0.0
@@ -2848,7 +2909,9 @@ def decide_child(slot: dict[str, Any], ctx: Context) -> Decision:
         d.ledger_status = "RESOLVED"
         d.ledger_reason = RESULT_REJECTED if rejected is not None else "FAILED_TERMINAL"
         failed_receipt = {"request_id": slot["request_id"], "receipt_status": d.evidence["receipt_status"],
-                          "receipt": receipts[0].relative_to(Path(ctx.job["job_dir_path"])).as_posix()}
+                          "receipt": receipt_ref}
+        if batch_failed is not None:
+            failed_receipt["batch_failed_shots_only"] = True
         if rejected is not None:
             d.quarantine.append((rejected, clips[0].name))
             d.evidence["rejected_clip_sha256"] = failed_receipt["rejected_clip_sha256"] = sha.lower()
