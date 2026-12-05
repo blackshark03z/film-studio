@@ -1575,7 +1575,7 @@ class HeadlessMuseClient:
                 )
             if not sid:
                 return ""
-            hist = await muse_rpc.rpc_read(page, "chat.history", {"session_id": sid, "limit": 1000})
+            hist = await muse_rpc.rpc_read(page, "chat.history", {"session_id": sid, "limit": 1000}, timeout_ms=25000)
             if handoff not in muse_rpc._user_attachment_names(hist):
                 return ""
             variant_url = muse_rpc.result_file_variant_url(hist, expected_zip_name)
@@ -2246,6 +2246,11 @@ class HeadlessMuseClient:
                 got_dl = await _download(card)
                 if got_dl is not None:
                     return got_dl
+                if expired_vm_reason:
+                    # Clicking the attachment card opened the preview overlay; reload main chat cleanly before Activity scan.
+                    await self._close_task_dialog(page, account_id)
+                    await page.goto(self.muse_url, timeout=45000, wait_until="domcontentloaded")
+                    await self._wait_chat_ready(page, account_id, initial_wait_s=2.0, allow_onboarding_pending=True)
             # 2) The Activity panel: open the tasks that fit this batch, best first.
             items = await self.list_activity_items(page, account_id)
             out["activity_items"] = len(items)
@@ -2287,6 +2292,11 @@ class HeadlessMuseClient:
                 got_dl = await _download(card)
                 if got_dl is not None:
                     return got_dl
+                if expired_vm_reason:
+                    # Clicking the attachment card opened the preview overlay; reload main chat cleanly before Activity scan.
+                    await self._close_task_dialog(page, account_id)
+                    await page.goto(self.muse_url, timeout=45000, wait_until="domcontentloaded")
+                    await self._wait_chat_ready(page, account_id, initial_wait_s=2.0, allow_onboarding_pending=True)
             bid = re.compile(r"(?<![0-9a-z])" + re.escape(batch_id.lower()) + r"(?![0-9a-z])") if batch_id else None
 
             def _lines_name(lines: Any) -> bool:
