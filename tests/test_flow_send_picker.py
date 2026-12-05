@@ -593,3 +593,37 @@ def test_reconcile_bind_records_an_error_instead_of_raising(tmp_path, monkeypatc
     rec: dict = {"result": "UNBOUND"}
     assert not asyncio.run(fs.reconcile_bind(_Page(), None, PROMPT_R, tmp_path / "X_t1.mp4", rec, 0.0, 0, []))
     assert rec["result"] == "UNBOUND" and rec["reconcile_bind"]["error"].startswith("RuntimeError")
+
+
+def test_upload_autofill_polls_slot_bytes_until_settled_and_skips_scroll_search(tmp_path, monkeypatch):
+    still = tmp_path / "SHOT_019_CH01.png"
+    still.write_bytes(b"valid-still-bytes")
+    slot_reads = {"n": 0}
+
+    class _AutoFillPage(_SlotPage):
+        async def evaluate(self, js, *a):
+            if js == fs.JS_SLOT_BYTES:
+                slot_reads["n"] += 1
+                # Simulate ~2.4s proxy upload spinner before slot <img> appears on read #3
+                return None if slot_reads["n"] < 3 else list(b"settled-slot-bytes")
+            if js == fs.JS_SLOT_TOKEN_AT:
+                return "ZZZZZYYYYYXXXXX111119876543210"
+            return await super().evaluate(js, *a)
+
+    async def fake_upload(_page, _f):
+        return "AUTO_FILLED"
+
+    async def forbidden_scroll(*_a, **_k):
+        raise AssertionError("_picker_find_image must never run during newest_k upload mode")
+
+    monkeypatch.setattr(fs, "_upload_in_picker", fake_upload)
+    monkeypatch.setattr(fs, "_picker_find_image", forbidden_scroll)
+    monkeypatch.setattr(fs, "slot_diff", lambda _d, _s: 1.1)
+
+    rec: dict = {}
+    assert asyncio.run(fs._fill_frame_slot(_AutoFillPage(), "start", "", still, rec, newest_k=1)) is None
+    assert slot_reads["n"] == 3
+    assert rec["start_found_by"] == "upload_autofill"
+    assert rec["start_slot_diff"] == 1.1
+    assert rec["uploaded_" + "start_token"] == "tok" + ":9876543210"
+
