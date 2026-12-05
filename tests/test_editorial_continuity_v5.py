@@ -643,7 +643,7 @@ def test_expired_metaaivm_sandbox_and_download_start_timeout(tmp_path: Path, mon
     from types import SimpleNamespace
     from muse_studio.core import headless_muse_client as hmc, muse_rpc
 
-    assert hmc.download_start_timeout_ms({}) == 30000
+    assert hmc.download_start_timeout_ms({}) == 60000
     assert hmc.download_start_timeout_ms({"AFP_DOWNLOAD_TIMEOUT_MS": "15000"}) == 15000
     assert hmc.download_start_timeout_ms({"AFP_DOWNLOAD_START_TIMEOUT_MS": "20000"}) == 20000
 
@@ -745,6 +745,48 @@ def test_expired_metaaivm_sandbox_and_download_start_timeout(tmp_path: Path, mon
             _FakePage(), batch_dir / "d5fa9291eef7_kf_result.zip", "d5fa9291eef7_kf_result.zip", "acc_test"
         )
     )
-    assert reason == "sandbox_vm_expired_http_502"
+    assert reason == "sandbox_vm_expired_unreachable"
+
+    # Fresh (<2h) batch must NEVER be marked expired even if download failed once
+    import time as _time
+    hmc.write_dispatch_receipt(
+        batch_dir,
+        {
+            "account_id": "acc_test",
+            "handoff_zip": "d5fa9291eef7_kf_handoff.zip",
+            "expected_result_zip": "d5fa9291eef7_kf_result.zip",
+            "muse_session_id": "2941ebf5-b528-478b-bd18-a2b334e306da",
+            "submitted_epoch": _time.time() - 300.0,
+        },
+    )
+    fresh_reason = asyncio.run(
+        client._probe_expired_sandbox_zip(
+            _FakePage(), batch_dir / "d5fa9291eef7_kf_result.zip", "d5fa9291eef7_kf_result.zip", "acc_test"
+        )
+    )
+    assert fresh_reason == ""
+
+    # Verify read_sandbox_file retries after cold-VM timeout on attempt 1 and succeeds on attempt 2
+    import base64 as _b64
+    monkeypatch.setattr(muse_rpc, "FS_RAW_RETRY_SLEEP_S", 0.01)
+    payload_bytes = b"PK\x03\x04testzippayload"
+    open_calls = {"n": 0}
+
+    class _WakePage:
+        async def evaluate(self, js, arg):
+            if "fs.raw" in js:
+                open_calls["n"] += 1
+                if open_calls["n"] == 1:
+                    raise RuntimeError("GatewayRequestError: media request timed out: fs.raw")
+                return {"size": len(payload_bytes)}
+            if "delete window" in js:
+                return True
+            return _b64.b64encode(payload_bytes).decode("ascii")
+
+    got_bytes = asyncio.run(
+        muse_rpc.read_sandbox_file(_WakePage(), "workspace/test_result.zip", expected_size=len(payload_bytes), timeout_ms=30000)
+    )
+    assert got_bytes == payload_bytes
+    assert open_calls["n"] == 2
 
 

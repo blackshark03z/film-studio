@@ -149,7 +149,7 @@ DOWNLOAD_BUTTON_POLL_S = 0.5
 DOWNLOAD_BUTTON_WAIT_S_ENV = "AFP_DOWNLOAD_BUTTON_WAIT_S"
 DOWNLOAD_TIMEOUT_MS = 600000
 DOWNLOAD_TIMEOUT_MS_ENV = "AFP_DOWNLOAD_TIMEOUT_MS"
-DOWNLOAD_START_TIMEOUT_MS = 30000
+DOWNLOAD_START_TIMEOUT_MS = 60000
 DOWNLOAD_START_TIMEOUT_MS_ENV = "AFP_DOWNLOAD_START_TIMEOUT_MS"
 _READONLY_IGNORE_QUOTA = contextvars.ContextVar("_readonly_ignore_quota", default=False)
 
@@ -1554,11 +1554,15 @@ class HeadlessMuseClient:
 
     async def _probe_expired_sandbox_zip(self, page: Any, expected_result_zip: Path, expected_zip_name: str,
                                          account_id: Optional[str] = None) -> str:
-        """Read-only check when both button download and `fs.raw` failed: if the proven batch session's result zip
-        on `.metaaivm.com` returns HTTP 404/410/502/503/504, return ``sandbox_vm_expired_http_<code>``; else ``""``."""
+        """Read-only check after BOTH button download AND multi-attempt `fs.raw` failed: only when the batch was sent
+        at least 2 hours ago (7200 s) AND `chat.history` proves the result file entry exists yet `fs.raw` still could
+        not read it after retries, mark ``sandbox_vm_expired_unreachable``; never mark a fresh (<2h) batch expired."""
         expected_result_zip = Path(expected_result_zip)
         receipt = read_dispatch_receipt(expected_result_zip.parent)
         if not receipt:
+            return ""
+        sub_ep = receipt.get("submitted_epoch")
+        if not isinstance(sub_ep, (int, float)) or (time.time() - float(sub_ep)) < 7200.0:
             return ""
         handoff = receipt.get("handoff_zip")
         if not (isinstance(handoff, str) and handoff) or receipt.get("expected_result_zip") not in (None, expected_zip_name):
@@ -1571,30 +1575,22 @@ class HeadlessMuseClient:
             if not (isinstance(sid, str) and muse_rpc.SESSION_ID_RE.match(sid)):
                 sid = await muse_rpc.find_batch_session(
                     page, batch_id=batch_id, handoff_zip=handoff,
-                    submitted_epoch=receipt.get("submitted_epoch"), slack_s=600.0, timeout_ms=30000,
+                    submitted_epoch=sub_ep, slack_s=600.0, timeout_ms=30000,
                 )
             if not sid:
                 return ""
             hist = await muse_rpc.rpc_read(page, "chat.history", {"session_id": sid, "limit": 1000}, timeout_ms=25000)
             if handoff not in muse_rpc._user_attachment_names(hist):
                 return ""
-            variant_url = muse_rpc.result_file_variant_url(hist, expected_zip_name)
-            if not variant_url:
+            if muse_rpc.result_file_entry(hist, expected_zip_name) is None:
                 return ""
-            req_ctx = getattr(getattr(page, "context", None), "request", None)
-            if req_ctx is None:
-                return ""
-            resp = await req_ctx.get(variant_url, timeout=15000, max_redirects=0)
-            status = int(getattr(resp, "status", 0) or 0)
         except (BlockedException, QuotaExceededException, HaltedException):
             raise
         except Exception:
             await self._check_page_errors(page, account_id)
             return ""
         await self._check_page_errors(page, account_id)
-        if status in (404, 410, 502, 503, 504):
-            return f"sandbox_vm_expired_http_{status}"
-        return ""
+        return "sandbox_vm_expired_unreachable"
 
     async def _download_from_card(self, page: Page, found_card: Any, expected_result_zip: Path,
                                   expected_zip_name: str, account_id: Optional[str] = None,

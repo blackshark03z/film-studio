@@ -13,6 +13,7 @@ Used for:
 """
 from __future__ import annotations
 
+import asyncio
 import base64
 import re
 import secrets
@@ -20,6 +21,10 @@ from typing import Any, Dict, List, Optional
 
 READ_METHODS = frozenset({"sessions.list", "chat.history"})
 SESSION_ID_RE = re.compile(r"^[A-Za-z0-9_.:\-]{1,128}$")
+RPC_READ_RETRIES = 4
+RPC_READ_RETRY_SLEEP_S = 2.5
+FS_RAW_RETRIES = 3
+FS_RAW_RETRY_SLEEP_S = 3.5
 
 # The page side refuses any other method by itself (a second, independent allowlist).
 _RPC_JS = r"""async ([method, params, ms]) => {
@@ -41,16 +46,24 @@ class MuseRpcError(Exception):
 
 
 async def rpc_read(page: Any, method: str, params: Dict[str, Any], timeout_ms: int = 10000) -> Any:
-    """One allowlisted read call through the page's gateway runtime. Raises MuseRpcError on any failure."""
+    """One allowlisted read call through the page's gateway runtime, with transient WebSocket reconnect retries."""
     if method not in READ_METHODS:
         raise MuseRpcError(f"method not allowed: {method}")
-    try:
-        out = await page.evaluate(_RPC_JS, [method, params, int(timeout_ms)])
-    except Exception as exc:   # a page error, a gateway rejection, a timeout
-        raise MuseRpcError(f"{method}: {type(exc).__name__}: {str(exc)[:160]}") from None
-    if not isinstance(out, dict) or out.get("__muse_rpc_unavailable") or "value" not in out:
-        raise MuseRpcError(f"{method}: the page exposes no gateway runtime")
-    return out["value"]
+    last_err: Optional[MuseRpcError] = None
+    for attempt in range(RPC_READ_RETRIES):
+        try:
+            out = await page.evaluate(_RPC_JS, [method, params, int(timeout_ms)])
+            if not isinstance(out, dict) or out.get("__muse_rpc_unavailable") or "value" not in out:
+                raise MuseRpcError(f"{method}: the page exposes no gateway runtime")
+            return out["value"]
+        except MuseRpcError as exc:
+            last_err = exc
+        except Exception as exc:   # a page error, a gateway WebSocket reconnect, a timeout
+            last_err = MuseRpcError(f"{method}: {type(exc).__name__}: {str(exc)[:160]}")
+        if attempt + 1 < RPC_READ_RETRIES:
+            await asyncio.sleep(RPC_READ_RETRY_SLEEP_S)
+    assert last_err is not None
+    raise last_err
 
 
 def _user_attachment_names(history: Any) -> List[str]:
@@ -154,39 +167,49 @@ _RAW_DROP_JS = r"""([key]) => { try { delete window[key]; } catch (e) {} return 
 
 
 async def read_sandbox_file(page: Any, path: str, *, expected_size: int, timeout_ms: int = 600000) -> bytes:
-    """The bytes of ``path`` (``workspace/<file name>`` or ``workspace/your_files/<file name>``) in the Muse session
-    sandbox, through ``fs.raw``. The size must equal ``expected_size`` (the chat's ``byte_len``). Raises MuseRpcError
-    on any failure; returns only full bytes."""
+    """The bytes of ``path`` (``workspace/<file name>``, ``workspace/your_files/<file name>``, or
+    ``workspace/goals/<slug>/files/<file name>``) in the Muse session sandbox, through ``fs.raw``.
+    Retries up to ``FS_RAW_RETRIES`` times because Attempt 1 on a sleeping VM often wakes the container with
+    ``GatewayRequestError: media request timed out: fs.raw`` or ``Gateway WebSocket reconnecting`` and Attempt 2 succeeds."""
     if not (isinstance(path, str) and RAW_PATH_RE.match(path) and ".." not in path):
         raise MuseRpcError("fs.raw: path outside workspace/<file name>")
     if not (isinstance(expected_size, int) and not isinstance(expected_size, bool) and 0 < expected_size <= RAW_MAX_BYTES):
         raise MuseRpcError("fs.raw: expected size out of range")
-    key = "__afp_raw_" + secrets.token_hex(8)
-    try:
+    open_timeout_ms = min(int(timeout_ms), 120000)
+    last_err: Optional[MuseRpcError] = None
+    for attempt in range(FS_RAW_RETRIES):
+        key = "__afp_raw_" + secrets.token_hex(8)
         try:
-            meta = await page.evaluate(_RAW_OPEN_JS, [path, int(timeout_ms), key])
-        except Exception as exc:
-            raise MuseRpcError(f"fs.raw: {type(exc).__name__}: {str(exc)[:160]}") from None
-        if not isinstance(meta, dict) or meta.get("__muse_rpc_unavailable"):
-            raise MuseRpcError("fs.raw: the page exposes no gateway runtime")
-        size = meta.get("size")
-        if size != expected_size:
-            raise MuseRpcError(f"fs.raw: size {size!r} is not the announced {expected_size}")
-        buf = bytearray()
-        for start in range(0, size, RAW_CHUNK):
             try:
-                part = await page.evaluate(_RAW_SLICE_JS, [key, start, min(start + RAW_CHUNK, size)])
-                buf += base64.b64decode(part, validate=True)
+                meta = await page.evaluate(_RAW_OPEN_JS, [path, open_timeout_ms, key])
             except Exception as exc:
-                raise MuseRpcError(f"fs.raw slice: {type(exc).__name__}: {str(exc)[:160]}") from None
-        if len(buf) != expected_size:
-            raise MuseRpcError(f"fs.raw: read {len(buf)} bytes, announced {expected_size}")
-        return bytes(buf)
-    finally:
-        try:
-            await page.evaluate(_RAW_DROP_JS, [key])
-        except Exception:
-            pass
+                raise MuseRpcError(f"fs.raw: {type(exc).__name__}: {str(exc)[:160]}") from None
+            if not isinstance(meta, dict) or meta.get("__muse_rpc_unavailable"):
+                raise MuseRpcError("fs.raw: the page exposes no gateway runtime")
+            size = meta.get("size")
+            if size != expected_size:
+                raise MuseRpcError(f"fs.raw: size {size!r} is not the announced {expected_size}")
+            buf = bytearray()
+            for start in range(0, size, RAW_CHUNK):
+                try:
+                    part = await page.evaluate(_RAW_SLICE_JS, [key, start, min(start + RAW_CHUNK, size)])
+                    buf += base64.b64decode(part, validate=True)
+                except Exception as exc:
+                    raise MuseRpcError(f"fs.raw slice: {type(exc).__name__}: {str(exc)[:160]}") from None
+            if len(buf) != expected_size:
+                raise MuseRpcError(f"fs.raw: read {len(buf)} bytes, announced {expected_size}")
+            return bytes(buf)
+        except MuseRpcError as exc:
+            last_err = exc
+        finally:
+            try:
+                await page.evaluate(_RAW_DROP_JS, [key])
+            except Exception:
+                pass
+        if attempt + 1 < FS_RAW_RETRIES:
+            await asyncio.sleep(FS_RAW_RETRY_SLEEP_S)
+    assert last_err is not None
+    raise last_err
 
 
 def result_file_entry(history: Any, zip_name: str) -> Optional[Dict[str, Any]]:
