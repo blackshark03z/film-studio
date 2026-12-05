@@ -1568,7 +1568,10 @@ def _effective_max_flow_tabs(frg=None) -> int:
 
 
 async def run(args, before_submit=None) -> dict:
-    from patchright.async_api import async_playwright
+    try:
+        from patchright.async_api import async_playwright
+    except ImportError:
+        from playwright.async_api import async_playwright
 
     raw_guard = os.environ.get("AFP_FLOW_RATE_GUARD_V1")
     raw_guard_val = ("0" if os.environ.get("PYTEST_CURRENT_TEST") else "1") if raw_guard is None else raw_guard

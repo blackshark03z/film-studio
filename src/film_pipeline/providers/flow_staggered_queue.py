@@ -881,7 +881,10 @@ class FlowStaggeredQueue:
         }
 
     async def _default_reload_tab_over_cdp(self, endpoint: str, project_id: str) -> None:  # pragma: no cover - live browser
-        from patchright.async_api import async_playwright
+        try:
+            from patchright.async_api import async_playwright
+        except ImportError:
+            from playwright.async_api import async_playwright
 
         pw = await async_playwright().start()
         try:
@@ -989,7 +992,10 @@ class FlowStaggeredQueue:
         if str(flow_dir) not in sys.path:
             sys.path.insert(0, str(flow_dir))
         import flow_send as fs  # noqa: E402
-        from patchright.async_api import async_playwright
+        try:
+            from patchright.async_api import async_playwright
+        except ImportError:
+            from playwright.async_api import async_playwright
 
         async with acquire_endpoint_lock_async(
             endpoint,
@@ -1031,7 +1037,10 @@ class FlowStaggeredQueue:
         if str(flow_dir) not in sys.path:
             sys.path.insert(0, str(flow_dir))
         import flow_send as fs  # noqa: E402
-        from patchright.async_api import async_playwright
+        try:
+            from patchright.async_api import async_playwright
+        except ImportError:
+            from playwright.async_api import async_playwright
 
         pw = await async_playwright().start()
         try:
@@ -1085,7 +1094,10 @@ class FlowStaggeredQueue:
         import flow_bind as fb  # noqa: E402
         import flow_reconcile as fr  # noqa: E402
         import flow_send as fs  # noqa: E402
-        from patchright.async_api import async_playwright
+        try:
+            from patchright.async_api import async_playwright
+        except ImportError:
+            from playwright.async_api import async_playwright
 
         out_map: dict[str, dict[str, Any]] = {}
         async with acquire_endpoint_lock_async(

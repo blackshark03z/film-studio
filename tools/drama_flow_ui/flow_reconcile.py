@@ -339,7 +339,10 @@ async def download_nth(page, ctx, n: int, out: Path, *, media_id: str, prompt: s
 
 
 async def run(args) -> dict[str, dict]:
-    from patchright.async_api import async_playwright
+    try:
+        from patchright.async_api import async_playwright
+    except ImportError:
+        from playwright.async_api import async_playwright
     receipts, out_dir = Path(args.receipts), Path(args.out_dir)
     film = Path(args.takes_index).parent.parent
     manifests = Path(args.manifests) if args.manifests else film / "media" / "takes"
