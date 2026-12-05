@@ -1633,6 +1633,11 @@ class HeadlessMuseClient:
                     f"Thẻ kết quả đổi sau khi cuộn, không còn đúng tên {expected_zip_name}; không tải")
 
         await _halt_gate()
+        # RPC-first: read directly via verified `fs.raw` BEFORE clicking the UI card/Download button so React does not
+        # launch a competing un-cancellable `fs.raw` stream over the same WebSocket on throttled proxies.
+        if os.environ.get("MUSE_RPC_DOWNLOAD_FIRST", "1").strip() != "0":
+            if await self._rpc_fallback_download(page, expected_result_zip, expected_zip_name, account_id, _halt_gate):
+                return expected_result_zip
         try:
             await found_card.click(force=True, timeout=5000)
         except Exception:

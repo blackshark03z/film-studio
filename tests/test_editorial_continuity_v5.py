@@ -703,6 +703,27 @@ def test_expired_metaaivm_sandbox_and_download_start_timeout(tmp_path: Path, mon
         "path": "workspace/goals/video-batch-render-a6b4322665de-2/files/a6b4322665de_result.zip",
         "byte_len": 18791924,
     }
+    hist_sub = {
+        "chat_events": [
+            {
+                "role": "assistant",
+                "payload": {
+                    "data": {
+                        "file": {
+                            "byte_len": 11993913,
+                            "label": "8d015417609d_kf_result.zip",
+                            "missing": False,
+                            "path": "sandbox://workspace/kf_batch_8d015417609d/8d015417609d_kf_result.zip",
+                        }
+                    }
+                },
+            }
+        ]
+    }
+    assert muse_rpc.result_file_entry(hist_sub, "8d015417609d_kf_result.zip") == {
+        "path": "workspace/kf_batch_8d015417609d/8d015417609d_kf_result.zip",
+        "byte_len": 11993913,
+    }
     assert (
         muse_rpc.result_file_variant_url(hist_goals, "a6b4322665de_result.zip")
         == "https://661c0568-26f2-4548-a45f-9eb214883be1.metaaivm.com/media/raw/workspace/goals/video-batch-render-a6b4322665de-2/files/a6b4322665de_result.zip"

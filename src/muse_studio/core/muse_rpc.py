@@ -131,10 +131,10 @@ async def find_batch_session(page: Any, *, batch_id: str, handoff_zip: str, subm
 # base64 slices and dropped. Only this one method, only a `workspace/<file name>` or `workspace/your_files/<file name>` path;
 # never a URL, never a signed link.
 RAW_PATH_RE = re.compile(
-    r"^workspace/(?:your_files/|goals/[A-Za-z0-9_\-]{1,120}/files/)?[A-Za-z0-9_\-][A-Za-z0-9_.\-]{0,199}$"
+    r"^workspace/(?:[A-Za-z0-9_\-]{1,120}/){0,4}[A-Za-z0-9_\-][A-Za-z0-9_.\-]{0,199}$"
 )
 METAAIVM_RAW_URL_RE = re.compile(
-    r"^https://[a-z0-9\-]+\.metaaivm\.com/media/raw/workspace/(?:your_files/|goals/[A-Za-z0-9_\-]{1,120}/files/)?[A-Za-z0-9_\-][A-Za-z0-9_.\-]{0,199}$"
+    r"^https://[a-z0-9\-]+\.metaaivm\.com/media/raw/workspace/(?:[A-Za-z0-9_\-]{1,120}/){0,4}[A-Za-z0-9_\-][A-Za-z0-9_.\-]{0,199}$"
 )
 RAW_CHUNK = 512 * 1024
 RAW_MAX_BYTES = 1024 * 1024 * 1024
