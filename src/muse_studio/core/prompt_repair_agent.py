@@ -96,7 +96,20 @@ class PromptRepairAgent:
                 prompt = prompt.replace(old_dlg, clean_dlg)
                 updated["dialogue"] = clean_dlg
             prompt = cls._clean_prompt_stage_leaks(prompt)
-            if "articulating every english word clearly" not in prompt.lower() and "voice_character_id" not in updated:
+            raw_lip_vis = str(updated.get("lip_visibility") or "").strip().lower()
+            is_off_lip_coverage = (
+                "voice_character_id" in updated
+                or updated.get("speaker_in_frame") is False
+                or bool(updated.get("on_camera_listener"))
+                or raw_lip_vis in ("offscreen_speaker", "back_of_speaker", "distant_wide")
+            )
+            if is_off_lip_coverage:
+                if "audible" not in prompt.lower() and "articulating every english word clearly" not in prompt.lower():
+                    prompt = (
+                        f"{prompt.rstrip()} Spoken English line remains crisp, unhurried, and clearly audible "
+                        f"while the focal listener's mouth stays naturally closed."
+                    )
+            elif "articulating every english word clearly" not in prompt.lower():
                 prompt = (
                     f"{prompt.rstrip()} Character speaks facing steady forward-diagonal axis, "
                     f"articulating every English word clearly and unhurriedly with crisp audible voice and visible lip synchronization."

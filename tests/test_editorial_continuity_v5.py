@@ -1043,6 +1043,24 @@ def test_reset_breaker_clears_inactive_accounts_on_stopped_run(tmp_path: Path) -
     assert "inactive_accounts" not in after
 
 
+def test_prompt_repair_agent_preserves_editorial_v5_off_lip_coverage() -> None:
+    from muse_studio.core.prompt_repair_agent import PromptRepairAgent
+
+    for lv in ("offscreen_speaker", "back_of_speaker", "distant_wide"):
+        shot = {
+            "shot_id": f"SHOT_{lv}",
+            "lip_visibility": lv,
+            "dialogue": "You knew that seam failed acid etch.",
+            "compiled_prompt": "Locked-off static tripod shot. Elena listens in tense silence. Framed in 16:9.",
+        }
+        repaired = PromptRepairAgent.repair_shot(shot, ["DEFECT_DIALOGUE_MISMATCH"])
+        cp = repaired["compiled_prompt"]
+        assert "Character speaks facing steady forward-diagonal axis" not in cp
+        assert "visible lip synchronization" not in cp
+        assert "mouth stays naturally closed" in cp
+
+
+
 
 
 
