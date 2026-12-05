@@ -135,8 +135,8 @@ async def scan_gallery(page, n: int) -> list[dict]:
 
 def exhaustion_confirmed(first: list[dict], second: list[dict]) -> bool:
     """A short scan counts as the whole gallery only if a fresh rescan returns the same ordered media ids."""
-    a = [fb.media_id_from_url(d.get("url", "")).lower() for d in first]
-    b = [fb.media_id_from_url(d.get("url", "")).lower() for d in second]
+    a = [(fb.media_id_from_url(d.get("url", "")) or "").lower() for d in first]
+    b = [(fb.media_id_from_url(d.get("url", "")) or "").lower() for d in second]
     return bool(a) and all(a) and a == b
 
 
@@ -313,6 +313,13 @@ async def download_nth(page, ctx, n: int, out: Path, *, media_id: str, prompt: s
         return "NO_VIDEO_UNDER_TILE"
     try:
         await page.wait_for_timeout(3500)
+        try:
+            exp_btn = page.locator("button[aria-label*='Mở rộng câu lệnh'], button[aria-label*='Expand prompt']").first
+            if await exp_btn.count():
+                await exp_btn.click()
+                await page.wait_for_timeout(400)
+        except Exception:  # noqa: BLE001 - optional prompt expander on Angular CDK detail view
+            pass
         prefix = home.split('/edit/')[0].split('?')[0].rstrip('/') + '/edit/'
         if (fb.media_id_from_url(page.url) != media_id or not page.url.startswith(prefix)
                 or not fb.prompt_on_page(prompt, await page.evaluate("document.body.innerText"))):

@@ -466,10 +466,11 @@ JS_SCROLL_STEP = r"""(y) => { let moved = false;
             const was = e.scrollTop; e.scrollTop = y; if (e.scrollTop !== was) moved = true } });
     return moved }"""
 
-# mark the n-th video tile of the grid at scroll 0 (top-to-bottom, left-to-right)
+# mark the n-th finished video tile of the grid at scroll 0 (skip pending/failed tiles that lack an /edit/ page)
 JS_MARK_NTH = r"""(n) => { document.querySelectorAll('[data-vp-n]').forEach(e => e.removeAttribute('data-vp-n'));
     const cs = [...document.querySelectorAll('flow-grid-tile-container')]
-        .filter(c => c.querySelector('flow-video-tile'))
+        .filter(c => c.querySelector('flow-video-tile') && !c.querySelector('flow-pending-tile')
+            && !/Không thành công|Unsuccessful|Something went wrong/.test(c.innerText || ''))
         .map(c => { const r = c.getBoundingClientRect(); return [r.top, r.left, c] })
         .sort((a, b) => a[0] - b[0] || a[1] - b[1]);
     if (!cs[n]) return false; cs[n][2].setAttribute('data-vp-n', '1'); return true }"""
@@ -509,9 +510,10 @@ def has_account_warning(text: str) -> bool:
     return re.search(ACCOUNT_WARNING_PATTERN, text or "", re.I) is not None
 
 
-# Flow job state on the gallery page: a running job shows "NN%" (0-99), a rejected one "Không thành công"
+# Flow job state on the gallery page: a running job shows "NN%" (0-100) or <flow-pending-tile>, a rejected one "Không thành công"
 JS_JOB_STATE = r"""() => { const t = document.body.innerText;
-  return {running: /^\s*\d{1,2}%\s*$/m.test(t),
+  const hasPendingTile = typeof document.querySelector === 'function' && !!document.querySelector('flow-pending-tile');
+  return {running: /^\s*\d{1,3}%\s*$/m.test(t) || hasPendingTile,
           failed: 0,
           account_warning: 0,
           rate_limited: 0}; }"""
@@ -525,7 +527,9 @@ JS_JOB_STATE = JS_JOB_STATE.replace("rate_limited: 0", "rate_limited: /" + RATE_
 JS_VIDEO_KEYS = r"""() => { let top = 0;
     document.querySelectorAll('*').forEach(e => { if (e.clientHeight > 300 && e.scrollHeight > e.clientHeight + 50
         && getComputedStyle(e).overflowY !== 'visible' && e.scrollTop > top) top = e.scrollTop });
-    const keys = [...document.querySelectorAll('flow-grid-tile-container')].filter(c => c.querySelector('flow-video-tile'))
+    const keys = [...document.querySelectorAll('flow-grid-tile-container')]
+        .filter(c => c.querySelector('flow-video-tile') && !c.querySelector('flow-pending-tile')
+            && !/Không thành công|Unsuccessful|Something went wrong/.test(c.innerText || ''))
         .map(c => { const r = c.getBoundingClientRect(); return Math.round((r.top + top) / 40) + ':' + Math.round(r.left / 40) });
     return {top, keys} }"""
 
@@ -534,7 +538,8 @@ JS_MARK_KEY = r"""(key) => { document.querySelectorAll('[data-vp-n]').forEach(e 
     document.querySelectorAll('*').forEach(e => { if (e.clientHeight > 300 && e.scrollHeight > e.clientHeight + 50
         && getComputedStyle(e).overflowY !== 'visible' && e.scrollTop > top) top = e.scrollTop });
     for (const c of document.querySelectorAll('flow-grid-tile-container')) {
-        if (!c.querySelector('flow-video-tile')) continue;
+        if (!c.querySelector('flow-video-tile') || c.querySelector('flow-pending-tile')
+            || /Không thành công|Unsuccessful|Something went wrong/.test(c.innerText || '')) continue;
         const r = c.getBoundingClientRect();
         if (Math.round((r.top + top) / 40) + ':' + Math.round(r.left / 40) === key) { c.setAttribute('data-vp-n', '1'); return true } }
     return false }"""
@@ -690,6 +695,13 @@ async def read_nth_detail(page, n: int, home: str) -> dict | None:
         return None
     await page.locator("[data-vp-n] flow-video-tile").first.click(timeout=8000)
     await page.wait_for_timeout(3500)
+    try:
+        exp_btn = page.locator("button[aria-label*='Mở rộng câu lệnh'], button[aria-label*='Expand prompt']").first
+        if await exp_btn.count():
+            await exp_btn.click()
+            await page.wait_for_timeout(400)
+    except Exception:  # noqa: BLE001 - optional prompt expander on Angular CDK detail view
+        pass
     out = {"url": page.url, "text": await page.evaluate("document.body.innerText")}
     await page.goto(home, timeout=45000)
     await page.wait_for_timeout(4000)

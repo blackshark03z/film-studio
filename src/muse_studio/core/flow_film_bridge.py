@@ -176,8 +176,173 @@ def snap_duration_for_bridge(
     return dur
 
 
-def resolve_shot_prompt(shot: Mapping[str, Any]) -> str:
-    """Extract deterministic Flow video prompt from a manifest shot entry."""
+def _build_char_visual_map(story_bible: Mapping[str, Any] | None) -> tuple[dict[str, str], list[tuple[re.Pattern[str], str]]]:
+    """Build character ID -> concise visual role anchor (zero proper names) to prevent Veo celebrity-name false blocks."""
+    if not isinstance(story_bible, Mapping):
+        return {}, []
+    chars = story_bible.get("characters")
+    if not isinstance(chars, list) or not chars:
+        return {}, []
+    id_to_vis: dict[str, str] = {}
+    token_pairs: list[tuple[str, str]] = []
+    for ch in chars:
+        if not isinstance(ch, Mapping):
+            continue
+        cid = str(ch.get("id") or "").strip()
+        if not cid:
+            continue
+        age = ch.get("age")
+        gender = str(ch.get("gender") or "").strip().lower()
+        noun = "woman" if gender in ("female", "woman") else ("man" if gender in ("male", "man") else "person")
+        look = str(ch.get("look_verbatim") or ch.get("look") or "").strip()
+        # Extract wearing clause if available for crisp wardrobe anchor
+        wear_m = re.search(r"\bwearing\s+([^.,;]+)", look, re.I)
+        hair_m = re.search(r"\b([a-z-]+(?:gray|blonde|brown|white|black|silver|sandy|chestnut)[a-z-]*\s+hair)\b", look, re.I)
+        age_part = f"{int(age)}-year-old " if isinstance(age, (int, float)) and int(age) > 0 else ""
+        hair_part = f" with {hair_m.group(1).lower()}" if hair_m else ""
+        wear_part = f" in {wear_m.group(1).strip()}" if wear_m else ""
+        vis_label = f"the {age_part}{noun}{hair_part}{wear_part}".strip()
+        # Cap length cleanly
+        if len(vis_label) > 95:
+            vis_label = f"the {age_part}{noun}{hair_part}".strip()
+        id_to_vis[cid] = vis_label
+        token_pairs.append((cid, vis_label))
+        full_name = str(ch.get("name") or "").strip()
+        if full_name:
+            token_pairs.append((full_name, vis_label))
+            for part in full_name.split():
+                if len(part) >= 3:
+                    token_pairs.append((part, vis_label))
+        for al in ch.get("aliases") or []:
+            al_s = str(al or "").strip()
+            if len(al_s) >= 3 and al_s.lower() not in {"chief", "deputy", "coach", "sir", "ma'am"}:
+                token_pairs.append((al_s, vis_label))
+    # Longest tokens first so "Franklyn Olson" matches before "Franklyn"
+    seen_tok: set[str] = set()
+    compiled_subs: list[tuple[re.Pattern[str], str]] = []
+    for raw_tok, repl in sorted(token_pairs, key=lambda kv: -len(kv[0])):
+        k_low = raw_tok.lower()
+        if k_low in seen_tok:
+            continue
+        seen_tok.add(k_low)
+        compiled_subs.append((re.compile(rf"\b{re.escape(raw_tok)}\b"), repl))
+    return id_to_vis, compiled_subs
+
+
+def _sanitize_outside_quotes(text: str, subs: Sequence[tuple[re.Pattern[str], str]]) -> str:
+    """Replace proper character names/IDs ONLY outside double-quoted spoken dialogue spans."""
+    if not text or not subs:
+        return text
+    parts = re.split(r'("[^"]*")', text)
+    for idx in range(0, len(parts), 2):
+        seg = parts[idx]
+        for pat, repl in subs:
+            seg = pat.sub(repl, seg)
+        seg = re.sub(r"\b(?:Chief|Deputy|Chair|Coach|Mr\.|Ms\.|Mrs\.)\s+the\b", "the", seg)
+        parts[idx] = seg
+    return "".join(parts)
+
+
+def build_flow_cinema_prompt(
+    shot: Mapping[str, Any],
+    *,
+    beat: Mapping[str, Any] | None = None,
+    story_bible: Mapping[str, Any] | None = None,
+    duration_s: int | None = None,
+) -> str:
+    """Build a concise, celebrity-filter-safe Directing v3 Flow video prompt when `story_bible` has cast; else raw prompt."""
+    raw_prompt = str(shot.get("compiled_prompt") or shot.get("video_prompt") or shot.get("prompt") or "").strip()
+    id_to_vis, subs = _build_char_visual_map(story_bible)
+    if not id_to_vis:
+        return raw_prompt
+
+    src_b = beat if isinstance(beat, Mapping) else {}
+    dur = int(duration_s or shot.get("duration_s") or src_b.get("duration_s") or 8)
+    framing = str(shot.get("framing") or src_b.get("framing") or "Medium Wide Shot").strip()
+    angle = _sanitize_outside_quotes(str(shot.get("camera_angle") or src_b.get("camera_angle") or "").strip(), subs)
+    motion_doc = shot.get("intentional_camera_motion") or src_b.get("intentional_camera_motion") or {}
+    native_3d = bool(motion_doc.get("native_3d")) if isinstance(motion_doc, Mapping) else False
+    motion_kind = str(motion_doc.get("kind") or "static") if isinstance(motion_doc, Mapping) else "static"
+
+    if native_3d:
+        cam_lead = f"Smooth continuous 3D cinema camera movement ({motion_kind.replace('_', ' ')}), {dur} seconds, 16:9: {framing}, {angle}."
+    else:
+        cam_lead = f"Locked-off static 35mm cinema tripod shot, {dur} seconds, 16:9: {framing}, {angle}."
+
+    loc_id = str(shot.get("location") or src_b.get("location") or "").strip()
+    loc_desc = ""
+    amb_sound = "quiet natural room tone and winter air"
+    if isinstance(story_bible, Mapping):
+        for loc in story_bible.get("locations") or []:
+            if isinstance(loc, Mapping) and str(loc.get("id") or "").strip() == loc_id:
+                raw_loc = str(loc.get("look_verbatim") or loc.get("name") or "").strip()
+                # First concise clause of location look
+                loc_desc = _sanitize_outside_quotes(raw_loc.split(";")[0].strip().rstrip("."), subs)
+                amb_sound = str(loc.get("ambient_sound") or amb_sound).strip()
+                break
+
+    blk = shot.get("blocking") if isinstance(shot.get("blocking"), Mapping) else {}
+    in_frame = list(blk.get("in_frame") or []) if "in_frame" in blk else list(shot.get("characters_present") or [])
+    spatial_anchor = _sanitize_outside_quotes(str(blk.get("spatial_anchor") or "").strip(), subs)
+
+    action_raw = str(src_b.get("action_summary") or shot.get("action_summary") or shot.get("action") or "").strip()
+    action_clean = _sanitize_outside_quotes(action_raw, subs)
+    if not in_frame and re.search(r"\bthe \d+-year-old\b", action_clean):
+        # Faceless establishing/cutaway shot: drop trailing human action clause so empty plate stays human-free
+        action_clean = re.split(r"\s+(?:and|while|as)\s+the \d+-year-old\b", action_clean, maxsplit=1)[0].strip()
+
+    audio_mode = str(shot.get("audio_mode") or src_b.get("audio_mode") or "").strip().upper()
+    vo_text = str(shot.get("voiceover_text") or src_b.get("voiceover_text") or "").strip()
+    dlg_text = str(shot.get("dialogue") or src_b.get("dialogue") or "").strip()
+    spk_id = str(shot.get("speaker_id") or src_b.get("speaker_id") or shot.get("speaker") or "").strip()
+    addr_id = str(shot.get("addressee") or src_b.get("addressee") or "").strip()
+
+    if audio_mode == "NATIVE_OFFSCREEN_VO" or bool(shot.get("offscreen_narrator")):
+        spoken_text = vo_text or dlg_text
+        audio_clause = (
+            f'Off-screen voiceover by a calm, weathered 55-year-old American male narrator in a steady warm baritone voice says: '
+            f'"{spoken_text}". Any visible characters in frame keep their mouths completely closed with zero lip movement.'
+        )
+    elif audio_mode == "NATIVE_DIALOGUE" and dlg_text:
+        spk_vis = id_to_vis.get(spk_id, "the speaker")
+        addr_vis = id_to_vis.get(addr_id, "")
+        toward = f" toward {addr_vis}" if addr_vis and addr_id != spk_id else ""
+        audio_clause = (
+            f'{spk_vis.capitalize()} speaks clearly in natural American English{toward}: "{dlg_text}". '
+            f"Only the speaker moves their lips; any listener keeps their mouth closed."
+        )
+    else:
+        if not in_frame:
+            audio_clause = "Empty architectural/prop shot with zero people and no speech."
+        else:
+            audio_clause = "All visible characters keep their mouths completely closed, no speaking."
+
+    pieces = [cam_lead]
+    if loc_desc:
+        pieces.append(f"Setting: {loc_desc}.")
+    if action_clean:
+        pieces.append(action_clean if action_clean.endswith(".") else f"{action_clean}.")
+    if spatial_anchor:
+        pieces.append(spatial_anchor)
+    pieces.append(audio_clause)
+    pieces.append(
+        f"Ambient sound: {amb_sound}, no background music. Photorealistic 35mm cinema film, natural film grain, zero on-screen text or watermarks."
+    )
+    return " ".join(p for p in pieces if p).strip()
+
+
+def resolve_shot_prompt(
+    shot: Mapping[str, Any],
+    *,
+    beat: Mapping[str, Any] | None = None,
+    story_bible: Mapping[str, Any] | None = None,
+    duration_s: int | None = None,
+) -> str:
+    """Extract deterministic Flow video prompt from a manifest shot entry (celebrity-filter-safe when `story_bible` has cast)."""
+    if isinstance(story_bible, Mapping) and story_bible.get("characters"):
+        built = build_flow_cinema_prompt(shot, beat=beat, story_bible=story_bible, duration_s=duration_s)
+        if built:
+            return built
     return str(shot.get("compiled_prompt") or shot.get("video_prompt") or shot.get("prompt") or "").strip()
 
 
@@ -526,6 +691,18 @@ def prepare_bridge_jobs(
     scene_filter = _parse_filter_tokens(scene)
     shot_filter = _parse_filter_tokens(shot_ids)
     beat_scene_map = _load_beat_scene_map(project_dir)
+    raw_beats_doc = _read_json_optional(project_dir / "beats.json")
+    if isinstance(raw_beats_doc, Mapping):
+        raw_beats_list = raw_beats_doc.get("beats") or []
+    elif isinstance(raw_beats_doc, list):
+        raw_beats_list = raw_beats_doc
+    else:
+        raw_beats_list = []
+    beat_by_id: dict[str, Mapping[str, Any]] = {
+        str(b.get("beat_id") or "").strip(): b
+        for b in raw_beats_list
+        if isinstance(b, Mapping) and str(b.get("beat_id") or "").strip()
+    }
     story_bible = _read_json_optional(project_dir / "story_bible.json")
 
     prompts_dir = project_dir / "FLOW_JOBS" / "prompts"
@@ -570,16 +747,6 @@ def prepare_bridge_jobs(
             skipped.append({"shot_id": sid, "reason": f"ALREADY_{status_now}", "video_path": str(clip_mp4)})
             continue
 
-        prompt_text = resolve_shot_prompt(shot)
-        if not prompt_text:
-            raise ValueError(f"Shot {sid!r} has no compiled_prompt / video_prompt / prompt")
-        keyframe = resolve_shot_keyframe(shot, project_dir)
-        if keyframe is None:
-            raise FileNotFoundError(
-                f"Start keyframe not found for shot {sid!r} (checked keyframe_path, KEYFRAMES/{sid}.png, first_frame_path)"
-            )
-        end_frame = resolve_shot_end_frame(shot, project_dir)
-
         raw_dur = shot.get("duration_s", 8)
         has_dialogue = _shot_has_native_dialogue(shot)
         exact_req = bool(shot.get("exact_duration_required", False))
@@ -589,6 +756,22 @@ def prepare_bridge_jobs(
             has_dialogue=has_dialogue,
             exact_duration_required=exact_req,
         )
+
+        beat_obj = beat_by_id.get(str(shot.get("beat_id") or "").strip())
+        prompt_text = resolve_shot_prompt(
+            shot,
+            beat=beat_obj,
+            story_bible=story_bible,
+            duration_s=snapped_dur,
+        )
+        if not prompt_text:
+            raise ValueError(f"Shot {sid!r} has no compiled_prompt / video_prompt / prompt")
+        keyframe = resolve_shot_keyframe(shot, project_dir)
+        if keyframe is None:
+            raise FileNotFoundError(
+                f"Start keyframe not found for shot {sid!r} (checked keyframe_path, KEYFRAMES/{sid}.png, first_frame_path)"
+            )
+        end_frame = resolve_shot_end_frame(shot, project_dir)
 
         discovered = _discover_attempt_files(project_dir, sid)
         next_att = max((n for n, _, _ in discovered), default=0) + 1
