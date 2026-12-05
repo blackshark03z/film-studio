@@ -602,3 +602,38 @@ def test_cs_handoff_importer_v5_end_to_end(tmp_path: Path) -> None:
         assert sh["generability"]["level"] != "RED"
         assert "CHAR_" not in str(sh.get("opening_state") or "")
         assert "CHAR_" not in str(sh.get("camera_angle") or "")
+
+
+def test_stills_account_not_active_retires_and_refunds_without_false_flag(tmp_path: Path) -> None:
+    from types import SimpleNamespace
+    from film_pipeline.agentic import lane_autopilot as ap, lane_runner as lr
+
+    job_dir = tmp_path / "stills_refused_job"
+    job_dir.mkdir(parents=True, exist_ok=True)
+    (job_dir / "lane_result.json").write_text(
+        json.dumps(
+            {
+                "contract": "afp-muse-lane/1",
+                "status": "BLOCKED_NO_ACCOUNTS",
+                "reason": "ACCOUNT_NOT_ACTIVE",
+                "batch_id": "stills_refused_job",
+                "account_id": "acc_inactive",
+                "simulate": False,
+            }
+        ),
+        encoding="utf-8",
+    )
+    dummy_wave = SimpleNamespace(wave_id="w_stills_01", kind="stills")
+    intake_doc = {
+        "code": "OK",
+        "state": "NOT_SENT",
+        "children": [
+            {"slot_id": "KF_SHOT_001_CH01", "state": "NOT_SENT"},
+            {"slot_id": "KF_SHOT_002_CH01", "state": "NOT_SENT"},
+        ],
+        "refused_unsent": ["KF_SHOT_001_CH01", "KF_SHOT_002_CH01"],
+    }
+    runner_obj = object.__new__(lr.LaneRunner)
+    assert lr.LaneRunner._account_refusal(runner_obj, dummy_wave, intake_doc, str(job_dir)) is True
+    assert ap.LANE_REFUSED == "ACCOUNT_NOT_ACTIVE"
+

@@ -2384,7 +2384,7 @@ class LaneRunner:
         refused = proven and self._account_refusal(w, intake, jd_path)   # WP S (i): refused before any send
         if refused:   # the autopilot keys its refund / account exclusion on this marker, not on a bare NOT_SENT
             out_detail = {**out_detail, "lane_refused": "ACCOUNT_NOT_ACTIVE"}
-            if out_wave is None and not self._resend_block(rc_prod, intake):
+            if w.kind == "video" and out_wave is None and not self._resend_block(rc_prod, intake):
                 out_wave, reroute = self._reroute_wave(w, acct, intake)
                 out_detail = {**out_detail, **reroute}
         self._custody.pop(acct, None)
@@ -2424,14 +2424,14 @@ class LaneRunner:
             return f"retire:Muse reported quota-out on {acct} (parked with a backoff by intake, retried after it)"
         return "done"
 
-    # ---- ACCOUNT_NOT_ACTIVE re-route (WP S item i) -------------------------------------------------------------------
+    # ---- ACCOUNT_NOT_ACTIVE re-route (WP S item i + stills parity) --------------------------------------------------
     def _account_refusal(self, w: Wave, intake: Mapping[str, Any], jd_path: str) -> bool:
-        """True when the lane refused the WHOLE video batch with ACCOUNT_NOT_ACTIVE (the leased account is not ACTIVE in
-        Muse's own registry; the engine returns before it records or sends anything) AND intake proved every child
-        NOT_SENT through THAT refusal (``refused_unsent`` names each of them; NOT_SENT by any other route, or from an
-        earlier intake call, does not count). Both must hold: the lane result alone never proves it (D14: only intake's
-        proof may release a resend)."""
-        if w.kind != "video":
+        """True when the lane refused the WHOLE video or stills batch with ACCOUNT_NOT_ACTIVE (the leased account is not
+        ACTIVE in Muse's own registry; the engine returns before it records or sends anything) AND intake proved every
+        child NOT_SENT through THAT refusal (``refused_unsent`` names each of them; NOT_SENT by any other route, or from
+        an earlier intake call, does not count). Both must hold: the lane result alone never proves it (D14: only
+        intake's proof may release a resend)."""
+        if w.kind not in ("video", "stills"):
             return False
         kids = intake.get("children")
         if not isinstance(kids, list) or not kids or any(not isinstance(k, Mapping) or k.get("state") != "NOT_SENT"

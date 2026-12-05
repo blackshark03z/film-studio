@@ -1282,6 +1282,15 @@ class Ctx:
             if i in uncounted:
                 self._undelivered("stills", i, uncounted[i])
                 continue
+            if row.get("lane_refused") == LANE_REFUSED:
+                n = it["refused_unsent"] = int(it.get("refused_unsent") or 0) + 1
+                if n <= REFUSED_UNSENT_MAX:
+                    _refund(it)
+                    it["take_index"] = int(it["take_index"]) + 1
+                    it["reason"] = "NOT_SENT: the lane refused the batch before any send"
+                    continue
+                self._retry_or_cap("stills", i, "NOT_SENT: refused before send, again")
+                continue
             mine = [r for r in results if (r.get("shot_id") or r.get("slot_id")) == i]
             passes = [r for r in mine if str(r.get("verdict") or "").upper() == "PASS"]
             if self.ls_on and mine:   # S3 (D3): a take the provider returned off 16:9 is redone, not judged

@@ -647,9 +647,17 @@ class KeyframeComposer:
         )
 
         kf_index_path = kf_dir / "keyframes_index.json"
-        existing_index: Dict[str, str] = (
-            json.loads(kf_index_path.read_text(encoding="utf-8")) if kf_index_path.exists() else {}
-        )
+        existing_index: Dict[str, str] = {}
+        if kf_index_path.exists():
+            for _att_idx in range(3):
+                try:
+                    existing_index = json.loads(kf_index_path.read_text(encoding="utf-8"))
+                    break
+                except (OSError, ValueError):
+                    if _att_idx == 2:
+                        raise
+                    import time as _t_idx
+                    _t_idx.sleep(0.04)
 
         require_current_staging(manifest)
         from muse_studio.core.preprod_axis import pair_placement
