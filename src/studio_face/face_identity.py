@@ -999,6 +999,11 @@ def build_context(shot: dict[str, Any], chars: list[dict[str, Any]], anchors_dir
     ff = shot.get("first_frame_path")
     ffp = Path(ff) if isinstance(ff, str) and ff else None
     kf = [str(ffp), _sha(ffp)] if ffp is not None and ffp.is_file() else None
+    raw_exempt = unverified_by_design(shot, chars)
+    if raw_exempt and visible_cids:
+        verifiable_cids = [c for c in visible_cids if c not in raw_exempt]
+        if verifiable_cids:
+            lead_shot = {**shot, "characters_present": verifiable_cids}
     lead = shot_lead(lead_shot, chars, lead, lead_counts) if (lead and visible_cids) else None
     ctx: dict[str, Any] = {"anchors": anchors, "keyframe": kf, "lead": lead,
            "gate": GATE_VERSION + (REF_PACK_GATE_SUFFIX if ref_pack_v2 else "")}
@@ -1026,7 +1031,7 @@ def build_context(shot: dict[str, Any], chars: list[dict[str, Any]], anchors_dir
     )
     craft_tag = str(shot.get("shot_craft") or "").strip().lower()
     is_faceless_craft = craft_tag in _faceless_crafts and shot.get("lead_face_required") is False
-    exempt = {c: why for c, why in unverified_by_design(shot, chars).items() if c in anchors}
+    exempt = {c: why for c, why in raw_exempt.items() if c in anchors}
     if is_faceless_craft:
         for cid in list(anchors) + [str(x) for x in visible_cids if str(x) in by_id]:
             exempt.setdefault(cid, f"faceless_craft:{craft_tag}")

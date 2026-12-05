@@ -1,0 +1,604 @@
+"""End-to-end verification suite for Editorial & Continuity Grammar v5 (Shared + Muse + Flow + QC)."""
+from __future__ import annotations
+
+import json
+import subprocess
+from pathlib import Path
+from typing import Any, Dict, List
+
+import cv2
+import numpy as np
+
+from muse_studio.core import cinematic_camera_v2 as cam_v2
+from muse_studio.core import flow_film_bridge as ffb
+from muse_studio.core import kf_staging
+from muse_studio.core import preprod
+from muse_studio.core import preprod_review
+from muse_studio.core import sdh_subtitles
+from muse_studio.core.cs_handoff_importer import (
+    HANDOFF_SCHEMA_ID,
+    compute_dialogue_lock_sha256,
+    compute_story_truth_sha256,
+    import_fs_handoff_project,
+)
+from muse_studio.core.film_qc_engine import FilmQCEngine
+from muse_studio.core.keyframe_composer import KeyframeComposer
+from muse_studio.core.screenplay_compiler import ScreenplayCompiler
+from studio_face import design_exempt, face_identity, speaker_lip
+
+
+def _write_png(path: Path, color: tuple[int, int, int] = (90, 110, 130)) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    img = np.full((180, 320, 3), color, dtype=np.uint8)
+    cv2.rectangle(img, (90, 30), (230, 150), (195, 180, 165), -1)
+    assert cv2.imwrite(str(path), img)
+    return path
+
+
+def _make_clip(path: Path, *, dur_s: float = 3.0) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    cmd = [
+        "ffmpeg", "-y", "-v", "error",
+        "-f", "lavfi", "-i", f"testsrc2=s=1280x720:r=24:d={dur_s:.2f}",
+        "-f", "lavfi", "-i", f"sine=frequency=240:sample_rate=48000:duration={dur_s:.2f}",
+        "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
+        "-c:a", "aac", "-b:a", "128k", "-shortest", str(path),
+    ]
+    res = subprocess.run(cmd, capture_output=True, text=True)
+    assert res.returncode == 0, res.stderr
+    return path
+
+
+def _sample_bible() -> Dict[str, Any]:
+    return {
+        "film_title": "Editorial Continuity v5 Test",
+        "lead": "CHAR_MARCUS",
+        "world_rules": {
+            "cinematic_camera_v2": True,
+            "editorial_continuity_v5": True,
+            "flow_duration_plan_v1": True,
+            "blocking_v1": True,
+            "jl_speech_v1": True,
+        },
+        "characters": [
+            {
+                "id": "CHAR_MARCUS",
+                "name": "Marcus Holt",
+                "age": 48,
+                "gender": "male",
+                "role": "Lead",
+                "is_lead": True,
+                "axis_gaze": "looking screen-right",
+                "anchor_image": "CHAR_MARCUS.png",
+                "voice_profile": "low weathered baritone American male voice",
+                "look_verbatim": "A 48-year-old man with short silver-gray hair wearing a dark navy wool work coat.",
+            },
+            {
+                "id": "CHAR_ELENA",
+                "name": "Elena Vance",
+                "age": 39,
+                "gender": "female",
+                "role": "Lead",
+                "axis_gaze": "looking screen-left",
+                "anchor_image": "CHAR_ELENA.png",
+                "voice_profile": "clear steady contralto American female voice",
+                "look_verbatim": "A 39-year-old woman with dark brown hair wearing a slate-gray trench coat.",
+            },
+            {
+                "id": "CHAR_DISPATCH",
+                "name": "Dispatch Caller",
+                "age": 52,
+                "gender": "male",
+                "role": "Supporting",
+                "axis_gaze": "looking screen-left",
+                "anchor_image": "CHAR_DISPATCH.png",
+                "voice_profile": "crisp dispatch radio male voice",
+                "look_verbatim": "A 52-year-old man with black hair wearing a utility vest.",
+            },
+        ],
+        "locations": [
+            {
+                "id": "LOC_SHOP",
+                "name": "Shipyard Weld Bay",
+                "look_verbatim": " cavernous timber-and-steel shipyard bay with heavy oak workbenches and cold dawn light.",
+                "ambient_sound": "low coastal wind against steel siding",
+                "lighting_mood": "cold steel-blue dawn key light",
+            }
+        ],
+        "props_ledger": [],
+    }
+
+
+def test_two_pass_roster_beat1_arrival_remote_voice_and_departure() -> None:
+    beats: List[Dict[str, Any]] = [
+        # loc_i == 0: ONLY Marcus in the weld bay -> scene head business, NOT Elena pre-posed!
+        {
+            "beat_id": "B01",
+            "scene_id": "S01",
+            "chapter_id": "CH01",
+            "location": "LOC_SHOP",
+            "characters_present": ["CHAR_MARCUS"],
+            "speaker_id": "CHAR_MARCUS",
+            "speaker": "Marcus Holt",
+            "audio_mode": "NATIVE_DIALOGUE",
+            "dialogue": "Still twenty below along the keel blocks.",
+            "action_summary": "Marcus stands beside the main weld bench checking the cold bay.",
+        },
+        # loc_i == 1: Elena first appears in characters_present WITHOUT explicit scene_events -> MUST trigger arrival_eyeline_bridge!
+        {
+            "beat_id": "B02",
+            "scene_id": "S01",
+            "chapter_id": "CH01",
+            "location": "LOC_SHOP",
+            "characters_present": ["CHAR_MARCUS", "CHAR_ELENA"],
+            "scene_cast": ["CHAR_MARCUS", "CHAR_ELENA"],
+            "audio_mode": "SILENT_ACTION",
+            "dialogue": "",
+            "action_summary": "Elena steps inside from the frosty yard toward the bench.",
+        },
+        # Remote radio/phone voice must NOT add CHAR_DISPATCH to physical scene_cast or trigger arrival!
+        {
+            "beat_id": "B03",
+            "scene_id": "S01",
+            "chapter_id": "CH01",
+            "location": "LOC_SHOP",
+            "characters_present": ["CHAR_MARCUS", "CHAR_ELENA"],
+            "speaker_id": "CHAR_DISPATCH",
+            "speaker": "Dispatch Caller",
+            "addressee": "PHONE:CHAR_MARCUS",
+            "audio_mode": "NATIVE_DIALOGUE",
+            "dialogue": "Harbor gate closes at noon.",
+            "action_summary": "The radio speaker crackles from the wall console.",
+        },
+        # Mid-scene evidenced departure of Elena -> departure_eyeline_bridge & removed from B05 scene_cast!
+        {
+            "beat_id": "B04",
+            "scene_id": "S01",
+            "chapter_id": "CH01",
+            "location": "LOC_SHOP",
+            "characters_present": ["CHAR_MARCUS", "CHAR_ELENA"],
+            "audio_mode": "SILENT_ACTION",
+            "dialogue": "",
+            "action_summary": "Elena turns and walks out toward the dock office.",
+        },
+        {
+            "beat_id": "B05",
+            "scene_id": "S01",
+            "chapter_id": "CH01",
+            "location": "LOC_SHOP",
+            "characters_present": ["CHAR_MARCUS"],
+            "audio_mode": "SILENT_ACTION",
+            "dialogue": "",
+            "action_summary": "Marcus watches the bay threshold in quiet resolve.",
+        },
+    ]
+    names = {"CHAR_MARCUS": "Marcus Holt", "CHAR_ELENA": "Elena Vance", "CHAR_DISPATCH": "Dispatch Caller"}
+    cam_v2.plan_cinematic_coverage(beats, char_names=names)
+
+    b1, b2, b3, b4, b5 = beats
+    # Beat 0 did NOT retroactively include Elena in scene_cast!
+    assert b1["scene_cast"] == ["CHAR_MARCUS"]
+    assert b1.get("opening_state") and "work bay" in b1["opening_state"].lower()
+
+    # Beat 1 detected implicit arrival of Elena!
+    assert b2["shot_craft"] == "arrival_eyeline_bridge"
+    assert b2["continuity_role"] == "arrival_bridge"
+    assert b2["blocking"].get("enters") == ["CHAR_ELENA"]
+    assert "steps across the threshold" in b2["opening_state"].lower()
+
+    # Remote caller was NOT added to physical scene_cast!
+    assert "CHAR_DISPATCH" not in b3["scene_cast"]
+
+    # Beat 4 detected named departure of Elena (not Marcus!) and Beat 5 dropped Elena from active scene_cast!
+    assert b4["shot_craft"] == "departure_eyeline_bridge"
+    assert b4["blocking"].get("exits") == ["CHAR_ELENA"]
+    assert "CHAR_ELENA" not in b5["scene_cast"]
+
+
+def test_dialogue_coverage_v5_cadence_same_side_axis_and_zero_hard_findings() -> None:
+    bible = _sample_bible()
+    lines = [
+        ("CHAR_MARCUS", "CHAR_ELENA", "You walked past the drydock before sunrise.", "Marcus faces Elena beside the bay bench."),
+        ("CHAR_ELENA", "CHAR_MARCUS", "I wanted to see the hull seam before the crew arrived.", "Elena answers steadily from across the aisle."),
+        ("CHAR_MARCUS", "CHAR_ELENA", "Nobody signed off on grinding that weld.", "Marcus holds his ground beside the timber rig."),
+        ("CHAR_ELENA", "CHAR_MARCUS", "Your foreman left the torch warm on the rack.", "Elena watches Marcus closely."),
+        ("CHAR_MARCUS", "CHAR_ELENA", "He went home right after the evening bell.", "Marcus narrows his eyes slightly."),
+        ("CHAR_ELENA", "CHAR_MARCUS", "Then somebody else used his key after midnight.", "Elena speaks quietly across the cold space."),
+        ("CHAR_MARCUS", "CHAR_ELENA", "Only the yard owner carries the spare brass ring.", "Marcus steadies his posture."),
+        ("CHAR_ELENA", "CHAR_MARCUS", "And his truck was parked by the slipway.", "Elena keeps her gaze fixed on Marcus."),
+        ("CHAR_MARCUS", "CHAR_ELENA", "We bring this straight to the harbor board.", "Marcus nods once with quiet resolve."),
+        ("CHAR_ELENA", "CHAR_MARCUS", "Before they haul the vessel out at tide.", "Elena agrees without looking away."),
+    ]
+    beats: List[Dict[str, Any]] = []
+    for i, (spk, addr, dlg, act) in enumerate(lines, start=1):
+        beats.append(
+            {
+                "beat_id": f"B{i:02d}",
+                "scene_id": "S01",
+                "chapter_id": "CH01",
+                "location": "LOC_SHOP",
+                "characters_present": ["CHAR_MARCUS", "CHAR_ELENA"],
+                "speaker_id": spk,
+                "speaker": "Marcus Holt" if spk == "CHAR_MARCUS" else "Elena Vance",
+                "addressee": addr,
+                "audio_mode": "NATIVE_DIALOGUE",
+                "dialogue": dlg,
+                "action_summary": act,
+                "framing": "Over-the-Shoulder" if i == 3 else "Medium Shot",
+            }
+        )
+
+    cam_v2.plan_cinematic_coverage(beats, char_names={"CHAR_MARCUS": "Marcus Holt", "CHAR_ELENA": "Elena Vance"})
+
+    # 1) Voice/face anchoring: neither B01 (Marcus's first line) nor B02 (Elena's first line) can be off-lip!
+    assert beats[0]["lip_visibility"] == "on_camera"
+    assert beats[1]["lip_visibility"] == "on_camera"
+
+    # 2) ~25%-35% non-lipsync dialogue coverage, NEVER two consecutive off-lip beats!
+    off_lip_indices = [idx for idx, b in enumerate(beats) if b.get("lip_visibility") != "on_camera"]
+    assert 2 <= len(off_lip_indices) <= 4, f"Expected 2..4 off-lip beats out of 10, got {off_lip_indices}"
+    for a, b_next in zip(off_lip_indices, off_lip_indices[1:]):
+        assert b_next - a >= 2, f"Adjacent off-lip dialogue beats at {a} and {b_next}!"
+
+    off_crafts = {beats[idx]["shot_craft"] for idx in off_lip_indices}
+    assert "ots_listener_reaction" in off_crafts
+    assert ("offscreen_speaker_reaction" in off_crafts) or ("elevated_dialogue_geography" in off_crafts)
+
+    # 3) Every beat has grounded anti-mannequin opening_state & zero RED / zero HARD staging or look findings!
+    compiled = ScreenplayCompiler.compile_shots(bible, beats, strict_bible=False)
+    for b, sh in zip(beats, compiled["shots"]):
+        assert str(b.get("opening_state") or "").strip(), f"Missing opening_state on {b['beat_id']}"
+        for k_prop in ("lip_visibility", "on_camera_listener", "ots_shoulder_cid", "speaker_in_frame", "opening_state"):
+            if k_prop in b and k_prop not in sh:
+                sh[k_prop] = b[k_prop]
+
+    ratings = preprod.rate_manifest(compiled, bible)
+    for sh in compiled["shots"]:
+        sh["generability"] = ratings[sh["shot_id"]]
+        assert ratings[sh["shot_id"]]["level"] != "RED", f"RED shot {sh['shot_id']}: {ratings[sh['shot_id']]}"
+
+    staging_findings = kf_staging.check(beats, bible)
+    hard_staging = [f for f in staging_findings if f["severity"] == "HARD"]
+    assert hard_staging == [], f"Unexpected HARD kf_staging findings: {hard_staging}"
+
+    code_findings = preprod_review.code_checks(beats, bible, compiled)
+    hard_code = [f for f in code_findings if f["severity"] == "HARD"]
+    assert hard_code == [], f"Unexpected HARD preprod_review findings: {hard_code}"
+
+
+def test_muse_flow_keyframe_face_lip_qc_and_sdh_contracts_v5(tmp_path: Path) -> None:
+    bible = _sample_bible()
+    proj = tmp_path / "v5_proj"
+    anchors_dir = proj / "assets" / "anchors"
+    setups_dir = proj / "assets" / "setups"
+    _write_png(anchors_dir / "CHAR_MARCUS.png", (70, 90, 120))
+    _write_png(anchors_dir / "CHAR_ELENA.png", (120, 95, 85))
+    _write_png(setups_dir / "LOC_SHOP__master_plate.png", (55, 65, 75))
+
+    beats: List[Dict[str, Any]] = [
+        # B01: Speaker OTS (Marcus speaks on camera over Elena's shoulder)
+        {
+            "beat_id": "B01",
+            "scene_id": "S01",
+            "chapter_id": "CH01",
+            "location": "LOC_SHOP",
+            "characters_present": ["CHAR_MARCUS", "CHAR_ELENA"],
+            "speaker_id": "CHAR_MARCUS",
+            "speaker": "Marcus Holt",
+            "addressee": "CHAR_ELENA",
+            "audio_mode": "NATIVE_DIALOGUE",
+            "dialogue": "Look at the weld coupon under the lamp.",
+            "action_summary": "Marcus speaks firmly across the bench.",
+            "shot_craft": "dirty_ots_axis_pair",
+            "framing": "Over-the-Shoulder",
+            "lens_mm": 50,
+            "camera_angle": "180-degree axis dirty over-the-shoulder view past Elena's screen-right shoulder toward Marcus on screen-left",
+            "lip_visibility": "on_camera",
+            "ots_shoulder_cid": "CHAR_ELENA",
+            "speaker_in_frame": True,
+            "opening_state": "Elena is seen from behind in soft focus while Marcus faces forward mid-exchange, hands out of frame.",
+            "pre_action": "shifts posture subtly forward before speaking",
+            "pre_action_s": 0.5,
+            "blocking": {
+                "in_frame": ["CHAR_MARCUS", "CHAR_ELENA"],
+                "screen_positions": {"CHAR_MARCUS": "screen-left", "CHAR_ELENA": "screen-right"},
+            },
+        },
+        # B02: Listener OTS (Marcus speaks from foreground back-of-shoulder while camera focuses on Elena reacting silently!)
+        {
+            "beat_id": "B02",
+            "scene_id": "S01",
+            "chapter_id": "CH01",
+            "location": "LOC_SHOP",
+            "characters_present": ["CHAR_MARCUS", "CHAR_ELENA"],
+            "speaker_id": "CHAR_MARCUS",
+            "speaker": "Marcus Holt",
+            "addressee": "CHAR_ELENA",
+            "on_camera_listener": "CHAR_ELENA",
+            "ots_shoulder_cid": "CHAR_MARCUS",
+            "lip_visibility": "back_of_speaker",
+            "speaker_in_frame": True,
+            "audio_mode": "NATIVE_DIALOGUE",
+            "dialogue": "You knew that seam failed acid etch.",
+            "action_summary": "Elena absorbs the accusation in tense silence.",
+            "shot_craft": "ots_listener_reaction",
+            "framing": "Over-the-Shoulder",
+            "lens_mm": 50,
+            "camera_angle": "50mm over-the-shoulder reaction angle behind Marcus's screen-left shoulder onto Elena's silent reacting face on screen-right",
+            "opening_state": "Marcus is seen from behind in soft focus while Elena faces forward listening intently with mouth closed, hands out of frame.",
+            "blocking": {
+                "in_frame": ["CHAR_ELENA", "CHAR_MARCUS"],
+                "screen_positions": {"CHAR_MARCUS": "screen-left", "CHAR_ELENA": "screen-right"},
+            },
+        },
+        # B03: Off-screen speaker reaction single (Marcus speaks O.S., only Elena in frame)
+        {
+            "beat_id": "B03",
+            "scene_id": "S01",
+            "chapter_id": "CH01",
+            "location": "LOC_SHOP",
+            "characters_present": ["CHAR_MARCUS", "CHAR_ELENA"],
+            "speaker_id": "CHAR_MARCUS",
+            "speaker": "Marcus Holt",
+            "addressee": "CHAR_ELENA",
+            "on_camera_listener": "CHAR_ELENA",
+            "lip_visibility": "offscreen_speaker",
+            "speaker_in_frame": False,
+            "audio_mode": "NATIVE_DIALOGUE",
+            "dialogue": "Say it out loud for the record.",
+            "action_summary": "Elena holds her breath without speaking.",
+            "shot_craft": "offscreen_speaker_reaction",
+            "framing": "Medium Shot",
+            "lens_mm": 50,
+            "camera_angle": "50mm reaction single framing Elena on screen-right looking toward off-screen Marcus on screen-left",
+            "opening_state": "Elena holds steady eye contact listening intently with mouth closed, hands out of frame.",
+            "blocking": {
+                "in_frame": ["CHAR_ELENA"],
+                "screen_positions": {"CHAR_MARCUS": "screen-left", "CHAR_ELENA": "screen-right"},
+            },
+        },
+        # B04: Elevated dialogue geography (`distant_wide`)
+        {
+            "beat_id": "B04",
+            "scene_id": "S01",
+            "chapter_id": "CH01",
+            "location": "LOC_SHOP",
+            "characters_present": ["CHAR_MARCUS", "CHAR_ELENA"],
+            "speaker_id": "CHAR_ELENA",
+            "speaker": "Elena Vance",
+            "addressee": "CHAR_MARCUS",
+            "lip_visibility": "distant_wide",
+            "speaker_in_frame": True,
+            "audio_mode": "NATIVE_DIALOGUE",
+            "dialogue": "Close the bay doors first.",
+            "action_summary": "Both stand across the wide oak workbench.",
+            "shot_craft": "elevated_dialogue_geography",
+            "framing": "Medium Wide Two-Shot",
+            "lens_mm": 28,
+            "camera_angle": "30-degree elevated high-angle 28mm architectural two-shot looking down across Marcus and Elena",
+            "opening_state": "Continuing the active exchange across the space, hands out of frame.",
+            "blocking": {
+                "in_frame": ["CHAR_MARCUS", "CHAR_ELENA"],
+                "screen_positions": {"CHAR_MARCUS": "screen-left", "CHAR_ELENA": "screen-right"},
+            },
+        },
+    ]
+
+    compiled = ScreenplayCompiler.compile_shots(bible, beats, anchors_dir=anchors_dir, strict_bible=False)
+    s1, s2, s3, s4 = compiled["shots"]
+
+    # 1) Muse Compiler Contracts
+    assert "[0-1s] Before the line, no words yet: shifts posture subtly forward before speaking" in s1["compiled_prompt"]
+    assert s2["primary_character_id"] == "CHAR_ELENA"
+    assert s2["voice_character_id"] == "CHAR_MARCUS"
+    assert s2["lip_visibility"] == "back_of_speaker"
+    assert s2["speaker_in_frame"] is True
+    assert "never shown" not in s2["compiled_prompt"].lower()
+    assert "clear view of lips" not in s2["compiled_prompt"].lower()
+    assert "seen strictly from behind" in s2["compiled_prompt"].lower()
+    assert bible["characters"][1]["look_verbatim"] in s2["compiled_prompt"]  # Elena's look in prompt -> 0 LOOK_TOKEN_DRIFT!
+
+    assert s3["primary_character_id"] == "CHAR_ELENA"
+    assert s3["voice_character_id"] == "CHAR_MARCUS"
+    assert s3["lip_visibility"] == "offscreen_speaker"
+    assert s3["speaker_in_frame"] is False
+    assert "off screen, says verbatim" in s3["compiled_prompt"]
+
+    assert s4["lip_visibility"] == "distant_wide"
+    assert "clear view of lips" not in s4["compiled_prompt"].lower()
+
+    # Distinct keyframe_key between Speaker-OTS (s1) and Listener-OTS (s2)!
+    assert s1["keyframe_key"] != s2["keyframe_key"]
+
+    # 2) KeyframeComposer OTS & Offscreen Ref Isolation
+    kf_items = {it.kf_id: it for it in KeyframeComposer.plan_missing_scene_keyframes(bible, compiled, proj)}
+    kf_s2 = kf_items[s2["keyframe_key"]]
+    kf_s3 = kf_items[s3["keyframe_key"]]
+    assert "over-the-shoulder cinema composition" in kf_s2.prompt.lower()
+    assert any(Path(r).name == "CHAR_ELENA.png" for r in kf_s2.reference_images)
+    assert not any(Path(r).name == "CHAR_MARCUS.png" for r in kf_s2.reference_images)  # Marcus's frontal face excluded!
+    assert any(Path(r).name == "CHAR_ELENA.png" for r in kf_s3.reference_images)
+    assert not any(Path(r).name == "CHAR_MARCUS.png" for r in kf_s3.reference_images)
+
+    # 3) Face Identity Gate: Global film lead CHAR_MARCUS is back-to-camera in s2 -> UNVERIFIED_BY_DESIGN, lead switches to CHAR_ELENA!
+    ex_s2 = design_exempt.unverified_by_design(s2, bible["characters"])
+    assert "CHAR_MARCUS" in ex_s2
+    ctx_s2 = face_identity.build_context(s2, bible["characters"], anchors_dir, lead="CHAR_MARCUS")
+    assert ctx_s2["unverified_by_design"].get("CHAR_MARCUS")
+    assert ctx_s2["lead"] == "CHAR_ELENA"
+
+    # 4) SDH Subtitles: back-of-speaker OTS (s2, speaker_in_frame=True) is in-frame (""), whereas s3 (speaker_in_frame=False) tags [MARCUS HOLT]!
+    cmap = {c["id"]: c for c in bible["characters"]}
+    assert sdh_subtitles.resolve_speaker_label(s2, cmap) == ""
+    assert sdh_subtitles.resolve_speaker_label(s3, cmap) == "[MARCUS HOLT]"
+
+    # 5) Flow Bridge Prompts & Ref Selection
+    flow_p2 = ffb.build_flow_cinema_prompt(s2, beat=beats[1], story_bible=bible, duration_s=8)
+    flow_p3 = ffb.build_flow_cinema_prompt(s3, beat=beats[2], story_bible=bible, duration_s=8)
+    flow_p4 = ffb.build_flow_cinema_prompt(s4, beat=beats[3], story_bible=bible, duration_s=8)
+    assert "seen strictly from behind" in flow_p2.lower() and "48-year-old man" in flow_p2.lower()
+    assert "off-screen voice of the 48-year-old man" in flow_p3.lower()
+    assert "elevated wide architectural vantage" in flow_p4.lower()
+    assert "marcus" not in flow_p2.lower() and "elena" not in flow_p2.lower()  # celebrity-filter safe!
+
+    flow_refs_s2, _, flow_kept_s2 = ffb.resolve_keyframe_references(s2, bible, proj)
+    assert flow_kept_s2 == ["CHAR_ELENA"]
+    assert all("CHAR_MARCUS" not in p.name for p in flow_refs_s2)
+
+    # 6) Speaker Lip / Listener Silence Pure Verdict & FilmQCEngine Routing
+    quiet_res = speaker_lip.judge_listener_silence(
+        {"CHAR_ELENA": {"activity": 0.55, "pairs": 8, "seen": 9, "samples": 10}}, "CHAR_ELENA"
+    )
+    assert quiet_res["status"] == "PASS"
+    moving_res = speaker_lip.judge_listener_silence(
+        {"CHAR_ELENA": {"activity": 1.45, "pairs": 8, "seen": 9, "samples": 10}}, "CHAR_ELENA"
+    )
+    assert moving_res["status"] == speaker_lip.LISTENER_MOVING
+    assert "LISTENER_MOUTH_MOVING" in (speaker_lip.warning_message(moving_res) or "")
+
+    clip = _make_clip(tmp_path / "dummy_dlg.mp4", dur_s=3.2)
+    # Monkeypatch ASR to pass cleanly so we isolate Gate 5B/5D lip routing
+    orig_asr = FilmQCEngine.verify_native_dialogue
+    try:
+        FilmQCEngine.verify_native_dialogue = classmethod(  # type: ignore[assignment]
+            lambda cls, cp, txt, **kw: {
+                "passed": True,
+                "wer": 0.0,
+                "transcript": txt,
+                "speech_start_s": 0.5,
+                "speech_end_s": 2.4,
+                "words": [{"word": "test", "start": 0.5, "end": 2.4}],
+            }
+        )
+        qc_ots_listener = FilmQCEngine.evaluate_generated_clip(
+            clip,
+            {**s2, "enforce_lipsync_qc": True},
+            min_duration_s=2.0,
+        )
+        assert not any("LIPSYNC_FROZEN_MOUTH" in d for d in qc_ots_listener.get("defects", []))
+        assert not any("VENTRILOQUIST_LIPSYNC" in w for w in qc_ots_listener.get("warnings", []))
+
+        qc_distant = FilmQCEngine.evaluate_generated_clip(
+            clip,
+            {**s4, "enforce_lipsync_qc": True},
+            min_duration_s=2.0,
+        )
+        assert qc_distant["metrics"]["speaker_lip"] == {"status": "SKIPPED_BY_DESIGN", "reason": "DISTANT_WIDE"}
+    finally:
+        FilmQCEngine.verify_native_dialogue = orig_asr  # type: ignore[assignment]
+
+    # 7) preprod.rate_shot catches dangerous RED pre_action!
+    bad_shot = {**s1, "pre_action": "Marcus pours hot oil and drops his keys onto the floor."}
+    bad_rating = preprod.rate_shot(bad_shot, bible)
+    assert bad_rating["level"] == "RED"
+    assert any(r["phase"] == "pre_action" for r in bad_rating["reasons"])
+
+
+def test_cs_handoff_importer_v5_end_to_end(tmp_path: Path) -> None:
+    utts = [
+        {
+            "utt_id": f"U{i:02d}",
+            "beat_id": f"B{i:02d}",
+            "scene_id": "S01",
+            "role": "dialogue",
+            "speaker_id": "CHAR_MARCUS" if i % 2 == 1 else "CHAR_ELENA",
+            "speaker_name": "Marcus Holt" if i % 2 == 1 else "Elena Vance",
+            "addressee": "CHAR_ELENA" if i % 2 == 1 else "CHAR_MARCUS",
+            "text": line,
+            "track_owner": "video_native",
+        }
+        for i, line in enumerate(
+            [
+                "Morning frost settled thick across the drydock timbers.",
+                "Did the harbor inspector check the keel bolts yet?",
+                "He walked the starboard scaffolding before dawn.",
+                "And nobody moved the calibration ledger from the loft?",
+                "The loft door stayed latched since last evening.",
+                "Then we open the main bay together right now.",
+            ],
+            start=1,
+        )
+    ]
+    payload: Dict[str, Any] = {
+        "handoff_schema": HANDOFF_SCHEMA_ID,
+        "story_id": "STORY_V5",
+        "channel_id": "CH_V5",
+        "rev_no": 1,
+        "title": "Editorial v5 Handoff",
+        "cs_audio_mode": "native_drama",
+        "fs_audio_mode": "native_drama",
+        "packaging_directives": {"include_narration_in_srt": True},
+        "needs_backfill": False,
+        "ownership_policy": {"dialogue_lock_mode": "strict_hash_lock"},
+        "cast": [
+            {
+                "id": "CHAR_MARCUS",
+                "name": "Marcus Holt",
+                "role_archetype": "Lead",
+                "profession": "Shipwright",
+                "look_verbatim": "A 48-year-old man with silver-gray hair wearing a navy wool coat.",
+            },
+            {
+                "id": "CHAR_ELENA",
+                "name": "Elena Vance",
+                "role_archetype": "Lead",
+                "profession": "Surveyor",
+                "look_verbatim": "A 39-year-old woman with dark brown hair wearing a slate-gray coat.",
+            },
+        ],
+        "locations": [
+            {
+                "id": "LOC_SHOP",
+                "name": "Shipyard Weld Bay",
+                "look_verbatim": "Timber-and-steel shipyard bay with oak workbenches.",
+            }
+        ],
+        "props": [],
+        "scenes": [
+            {
+                "scene_id": "S01",
+                "chapter_id": "CH01",
+                "heading": "INT. SHIPYARD WELD BAY - DAWN",
+                "story_day": 1,
+                "beat_ids": [f"B{i:02d}" for i in range(1, 7)],
+            }
+        ],
+        "utterances": utts,
+        "beats": [
+            {
+                "beat_id": f"B{i:02d}",
+                "scene_id": "S01",
+                "chapter_id": "CH01",
+                "location_id": "LOC_SHOP",
+                "characters_present": ["CHAR_MARCUS"] if i == 1 else ["CHAR_MARCUS", "CHAR_ELENA"],
+                "speaker_id": "CHAR_MARCUS" if i % 2 == 1 else "CHAR_ELENA",
+                "speaker_name": "Marcus Holt" if i % 2 == 1 else "Elena Vance",
+                "addressee": "CHAR_ELENA" if i % 2 == 1 else "CHAR_MARCUS",
+                "audio_mode": "NATIVE_DIALOGUE",
+                "utterance_ids": [f"U{i:02d}"],
+                "action_summary": "Elena steps into the bay." if i == 2 else "Steady exchange beside the oak workbench.",
+                "estimated_screen_s": 6.0,
+            }
+            for i in range(1, 7)
+        ],
+    }
+    payload["story_truth_sha256"] = compute_story_truth_sha256(payload)
+    payload["dialogue_lock_sha256"] = compute_dialogue_lock_sha256(utts)
+
+    out = import_fs_handoff_project(payload, tmp_path / "imported_v5")
+    bible_doc = json.loads(Path(out["story_bible"]).read_text(encoding="utf-8"))
+    manifest_doc = json.loads(Path(out["shots_manifest"]).read_text(encoding="utf-8"))
+
+    assert bible_doc["world_rules"]["editorial_continuity_v5"] is True
+    assert bible_doc["world_rules"]["jl_speech_v1"] is True
+    shots = manifest_doc["shots"]
+    assert len(shots) == 6
+    # Beat 2 detected Elena's implicit arrival at loc_i == 1!
+    assert shots[1]["shot_craft"] == "arrival_eyeline_bridge"
+    # At least one subsequent beat selected off-lip listener coverage!
+    assert any(s.get("lip_visibility") in ("back_of_speaker", "offscreen_speaker", "distant_wide") for s in shots[3:])
+    for sh in shots:
+        assert sh.get("opening_state")
+        assert sh["generability"]["level"] != "RED"
+        assert "CHAR_" not in str(sh.get("opening_state") or "")
+        assert "CHAR_" not in str(sh.get("camera_angle") or "")

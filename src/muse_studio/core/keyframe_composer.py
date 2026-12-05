@@ -737,11 +737,32 @@ class KeyframeComposer:
                 blk_plate = tod_plate  # location_graph_v1: the drawn time-of-day plate beats a day blocking plate
 
             chars_present = extras_last(shot.get("characters_present"), char_map)
+            raw_shot_blk = shot.get("blocking") if isinstance(shot.get("blocking"), dict) else None
+            ots_shd_cid = str(shot.get("ots_shoulder_cid") or "").strip()
+            lip_vis_kf = str(shot.get("lip_visibility") or "").strip().lower()
+            if (
+                (cinema_v2_on or lip_vis_kf == "offscreen_speaker")
+                and raw_shot_blk is not None
+                and isinstance(raw_shot_blk.get("in_frame"), list)
+            ):
+                chars_for_still = extras_last(raw_shot_blk["in_frame"], char_map)
+            else:
+                chars_for_still = chars_present
+            # For Over-the-Shoulder stills, never pass a frontal portrait of the back-turned shoulder character unless back_ots exists
+            if ots_shd_cid and shot.get("primary_character_id") and ots_shd_cid != shot.get("primary_character_id"):
+                chars_for_still = [c for c in chars_for_still if c != ots_shd_cid]
+                if not chars_for_still and shot.get("primary_character_id"):
+                    chars_for_still = [str(shot["primary_character_id"])]
             if blk is not None:  # blocking v2: a wide group shot with 3+ in frame gets 3 identity refs
-                still_kept, still_dropped, still_cap = ref_pack.still_ref_ids(bible, shot, chars_present)
+                ots_filtered_shot = (
+                    {**shot, "blocking": {**blk, "in_frame": chars_for_still}}
+                    if (ots_shd_cid and ots_shd_cid != shot.get("primary_character_id"))
+                    else shot
+                )
+                still_kept, still_dropped, still_cap = ref_pack.still_ref_ids(bible, ots_filtered_shot, chars_for_still)
             else:
                 (still_kept, still_dropped), still_cap = (
-                    dropped_still_characters(identity_cast(chars_present, char_map)), MAX_STILL_CHARACTERS)
+                    dropped_still_characters(identity_cast(chars_for_still, char_map)), MAX_STILL_CHARACTERS)
             primary_cid = shot.get("primary_character_id")
             primary_char = char_map.get(primary_cid, {})
             framing = shot.get("framing", "Medium Shot")
@@ -926,6 +947,24 @@ class KeyframeComposer:
                         "object and the surface it rests on are in frame: no people, no figures, no hands, no faces, no "
                         f"heads, no eyes and no gaze.{opening_s}"
                     )
+            elif ots_shd_cid and primary_cid and ots_shd_cid != primary_cid:
+                shd_info = char_map.get(ots_shd_cid, {})
+                shd_w = ScreenplayCompiler._resolve_chapter_wardrobe(shd_info, chapter_id, shot.get("beat_id")) or ""
+                shd_desc = ScreenplayCompiler.wardrobe_sentence(shd_w) if shd_w else "matching current scene coat/shirt fabric"
+                scr_pos = (raw_shot_blk.get("screen_positions") or {}) if raw_shot_blk else {}
+                tgt_side = str(scr_pos.get(primary_cid) or "screen-left")
+                shd_side = str(scr_pos.get(ots_shd_cid) or ("screen-right" if tgt_side == "screen-left" else "screen-left"))
+                back_view = cls._find_view_file(shd_info, "back_ots", anchors_dir, view_gate_on)
+                if back_view is not None and back_view not in refs and len(refs) < 3:
+                    refs.append(back_view)
+                opening = shot.get("opening_state")
+                subject_desc = (
+                    f"Over-the-shoulder cinema composition: Sharp midground focus on {tgt_side} showing ONLY one visible face "
+                    f"matching the primary reference portrait: {char_look} ({gaze}, mouth naturally closed). "
+                    f"Extreme foreground {shd_side}: soft-focus back of head and shoulder seen strictly from behind with face and lips "
+                    f"turned completely away from camera ({shd_desc})."
+                    + (f" Opening state: {opening.rstrip('.')}." if opening else "")
+                )
             elif blk is not None and (
                 (blk.get("tier") == "wide" and len(blk.get("in_frame") or []) >= 2)
                 or ScreenplayCompiler.inframe_group_keyframe(blk, primary_cid, bool(shot.get("is_multi_person")), chars_present)

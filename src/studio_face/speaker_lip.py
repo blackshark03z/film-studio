@@ -49,6 +49,7 @@ WRONG_RATIO = 1.25         # ... and at least this x the speaker's activity = th
 
 PASS, NOT_RUN = "PASS", "NOT_RUN"
 IDLE, WRONG = "SPEAKER_MOUTH_IDLE", "WRONG_MOUTH_MOVING"
+LISTENER_MOVING = "LISTENER_MOUTH_MOVING"
 PARAMS = {"fps": FPS, "id_min": ID_MIN, "blur_sigma": BLUR_SIGMA, "face_min_height_px": FACE_MIN_HEIGHT_PX, "min_pairs": MIN_PAIRS,
           "idle_max": IDLE_MAX, "wrong_min": WRONG_MIN, "wrong_ratio": WRONG_RATIO}
 
@@ -294,6 +295,59 @@ def speaker_lip_check(clip: Path, shot: dict[str, Any], chars: list[dict[str, An
     return {**base, **res, "window_s": [round(float(speech_start_s), 2), round(float(speech_end_s), 2)]}
 
 
+def judge_listener_silence(
+    mouths: dict[str, dict[str, Any]],
+    listener: str,
+    *,
+    wrong_min: float = WRONG_MIN,
+    min_pairs: int = MIN_PAIRS,
+) -> dict[str, Any]:
+    """Pure verdict for listener-reaction coverage (`offscreen_speaker` / `back_of_speaker`):
+    the visible listener must keep their mouth quiet (`activity < wrong_min`) while the speaker's line plays."""
+    base = {"listener": listener, "mouths": mouths, "mode": "listener_silence"}
+    ls = mouths.get(listener) or {}
+    if ls.get("activity") is None or int(ls.get("pairs") or 0) < min_pairs:
+        return {**base, "status": NOT_RUN, "reason": "LISTENER_FACE_NOT_SEEN"}
+    act = float(ls["activity"])
+    if act >= wrong_min:
+        return {**base, "status": LISTENER_MOVING, "moving": [listener], "listener_activity": act}
+    return {**base, "status": PASS, "listener_activity": act}
+
+
+def listener_silence_check(
+    clip: Path,
+    shot: dict[str, Any],
+    ctx: dict[str, Any] | None,
+    speech_start_s: float | None,
+    speech_end_s: float | None,
+    *,
+    refs: dict[str, list[list[float]]] | None = None,
+    **kw: Any,
+) -> dict[str, Any]:
+    """Verify the on-camera listener (`on_camera_listener` or `primary_character_id`) stays silent during O.S./back-shoulder speech."""
+    base: dict[str, Any] = {"version": SPEAKER_LIP_VERSION, "params": PARAMS, "mode": "listener_silence"}
+    listener = str(shot.get("on_camera_listener") or shot.get("primary_character_id") or "").strip()
+    if not listener:
+        return {**base, "status": NOT_RUN, "reason": "NO_LISTENER"}
+    base["listener"] = listener
+    if speech_start_s is None or speech_end_s is None or float(speech_end_s) - float(speech_start_s) < 0.5:
+        return {**base, "status": NOT_RUN, "reason": "NO_SPEECH_WINDOW"}
+    if refs is None:
+        anchors = (ctx or {}).get("anchors") or {}
+        if not anchors.get(listener):
+            return {**base, "status": NOT_RUN, "reason": "NO_LISTENER_ANCHOR"}
+        from studio_face.backend import models_available
+        if not models_available():
+            return {**base, "status": NOT_RUN, "reason": "NO_FACE_MODELS"}
+        from studio_face.face_identity import reference_embeddings_from_paths
+        refs = reference_embeddings_from_paths({listener: [p for p, _sha in anchors[listener]]})
+    if not refs.get(listener):
+        return {**base, "status": NOT_RUN, "reason": "NO_LISTENER_ANCHOR"}
+    mouths = measure_mouths(Path(clip), refs, float(speech_start_s), float(speech_end_s), **kw)
+    res = judge_listener_silence(mouths, listener)
+    return {**base, **res, "window_s": [round(float(speech_start_s), 2), round(float(speech_end_s), 2)]}
+
+
 def warning_message(res: dict[str, Any]) -> str | None:
     """One-line QC message for a non-PASS, non-NOT_RUN result (None otherwise)."""
     st = res.get("status")
@@ -303,4 +357,7 @@ def warning_message(res: dict[str, Any]) -> str | None:
     if st == WRONG:
         return (f"WRONG_MOUTH_MOVING: {', '.join(res.get('moving') or [])} moves the mouth more than speaker "
                 f"{res.get('speaker')} ({res.get('speaker_activity')}) while the line is heard ({res.get('window_s')}).")
+    if st == LISTENER_MOVING:
+        return (f"LISTENER_MOUTH_MOVING: listener {res.get('listener')} mouth activity {res.get('listener_activity')} >= "
+                f"{WRONG_MIN} while speaker delivers the line off-camera/from behind ({res.get('window_s')}).")
     return None

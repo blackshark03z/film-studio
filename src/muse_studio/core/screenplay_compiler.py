@@ -1366,6 +1366,7 @@ class ScreenplayCompiler:
             is_hybrid_vo_beat = (beat_audio_mode == "HYBRID_VO")
             cinematic_cam_on = bool((bible.get("world_rules") or {}).get("cinematic_camera_v2"))
             flow_dur_on = bool((bible.get("world_rules") or {}).get("flow_duration_plan_v1"))
+            editorial_v5_on = bool((bible.get("world_rules") or {}).get("editorial_continuity_v5"))
             speaker = b.get("speaker")
             on_cam_speaker = None if is_offscreen_vo else speaker
             stage = b.get("staging_plan") or {}
@@ -1441,7 +1442,7 @@ class ScreenplayCompiler:
                     for _r in _rep:
                         causal_warnings.append(f"SPEECH_REPEAT_COLLAPSED ({beat_id}): '{_r}' became '{_r.split()[0]}'")
             narration = b.get("narration")
-            pre_s, pre_text = cls.pre_action_plan(b, request_10s)
+            pre_s, pre_text = cls.pre_action_plan(b, request_10s or editorial_v5_on or flow_dur_on)
             action_raw = b.get("action_summary") or "Character maintains composed presence in the scene."
             action_safe = action_raw if source_action else cls.sanitize_hand_action(action_raw)
             if wording_on and cls._BLOOD_LOOK_RE.search(action_safe):
@@ -1675,6 +1676,13 @@ class ScreenplayCompiler:
                     want = math.ceil((speech_end + cls.SPEECH_TAIL_S) * 2) / 2
                     if want <= cls.DIALOGUE_FIT_MAX_S:
                         target_trim_s = max(cls.DIALOGUE_FIT_MIN_S, want)
+                lip_vis_b = str(
+                    b.get("lip_visibility")
+                    or ("offscreen_speaker" if listen_cast else "on_camera")
+                ).strip().lower()
+                is_ots_listener = (lip_vis_b == "back_of_speaker") and bool(listen_cast)
+                is_distant_wide_dlg = (lip_vis_b == "distant_wide")
+
                 if is_offscreen_vo:
                     pre_window = (
                         f"Before narration begins: {pre_text} Any characters visible in frame keep mouths completely closed. "
@@ -1683,6 +1691,14 @@ class ScreenplayCompiler:
                     )
                     shot_audio_mode = "NATIVE_OFFSCREEN_VO"
                     voiceover_text = vo_text_b or spoken_line_text
+                elif is_distant_wide_dlg:
+                    pre_window = (
+                        f"[0-{speech_start:g}s] Before the line, no words yet: {pre_text} Grounded room posture across the space. "
+                        if pre_s
+                        else "[0-0.5s] Elevated spatial two-shot settles naturally across the room before the line. "
+                    )
+                    shot_audio_mode = "NATIVE_DIALOGUE"
+                    voiceover_text = None
                 else:
                     if pre_s:
                         pre_window = (
@@ -1776,12 +1792,34 @@ class ScreenplayCompiler:
                 else:
                     speech_lead = f"Speaking directly in English ({voice_prof}{subtext_clause}), the character says verbatim:"
                     tail_text = "Mouth closes cleanly and lingering gaze holds quiet emotional weight."
-                # blocking_v1 (WP-O): the speaker is not in the picture, so nothing asks for their lips or body
+                # blocking_v1 (WP-O) + Editorial v5: separate clean off-screen listener singles from back-of-shoulder OTS listener shots
                 speaker_off = bool(
                     (not is_offscreen_vo)
+                    and (not is_ots_listener)
                     and (listen_cast or (blk and primary_cid and primary_cid not in (blk.get("in_frame") or [])))
                 )
-                if speaker_off:
+                if is_ots_listener:
+                    listener_nm = str((char_map.get(primary_cid) or {}).get("name") or "").strip() or str(primary_cid)
+                    spk_nm = str(voice_char.get("name") or "").strip() or str(speaker or b.get("ots_shoulder_cid") or "the speaker")
+                    pre_window = (
+                        f"[0-{speech_start:g}s] Before the line, no words yet: {pre_text} {listener_nm} holds steady eye contact with lips closed while {spk_nm}'s back shoulder stays anchored in soft foreground focus. "
+                        if pre_s
+                        else f"[0-0.5s] Quiet tense beat before the line; {listener_nm} keeps lips resting closed in sharp midground focus past {spk_nm}'s foreground back shoulder. "
+                    )
+                    speech_lead = (
+                        f"From foreground with back of head and shoulder to the camera (face and mouth unseen), "
+                        f"{spk_nm} speaks directly in English ({voice_prof}{subtext_clause}) saying verbatim:"
+                    )
+                    tail_text = f"The voice finishes cleanly while {listener_nm} holds a silent emotional reaction with lips closed."
+                    subject_block = (
+                        f"Subject (facing camera in sharp midground focus): {char_desc_punct}{persona_cue} "
+                        f"Foreground shoulder (seen strictly from behind, face and mouth unseen): {spk_nm}."
+                    )
+                    off_line = (
+                        f" {spk_nm}'s mouth remains turned away from the camera, while {listener_nm} listens and reacts "
+                        "silently with lips resting completely closed."
+                    )
+                elif speaker_off:
                     pname = str((char_map.get(primary_cid) or {}).get("name") or "").strip() or str(primary_cid)
                     heard_by = pname
                     if listen_cast:   # line_split_v1: the voice off screen is the speaker, not the character drawn
@@ -2139,6 +2177,13 @@ class ScreenplayCompiler:
                 ctx_parts.append("tod_" + lg_variant)
             if gaze.get("eyeline"):  # addressee_v1: a still drawn with other eyelines never serves this shot (before ps_)
                 ctx_parts.append("ey_" + hashlib.sha256(gaze["eyeline"].encode("utf-8")).hexdigest()[:8])
+            b_lv_tag = str(b.get("lip_visibility") or "").strip().lower()
+            if b_lv_tag in ("offscreen_speaker", "back_of_speaker", "distant_wide"):
+                ctx_parts.append("lv_" + b_lv_tag[:4])
+            if b.get("ots_shoulder_cid"):
+                shd_tok = re.sub(r"[^a-z0-9]+", "_", str(b["ots_shoulder_cid"]).lower()).strip("_")[:10]
+                if shd_tok:
+                    ctx_parts.append("shd_" + shd_tok)
             if prop_state_carried: # D2: a prop gone since an earlier beat must not reuse a keyframe drawn with it
                 ctx_parts.append("ps_" + hashlib.sha256(prop_state_carried.encode("utf-8")).hexdigest()[:8])
             ctx_suffix = ("__" + "__".join(ctx_parts)) if ctx_parts else ""
@@ -2242,6 +2287,11 @@ class ScreenplayCompiler:
                 "characters_present": chars_present,
                 "primary_character_id": primary_cid,
                 **({"voice_character_id": voice_char.get("id") or ""} if listen_cast else {}),   # line_split_v1
+                **({"on_camera_listener": str(b["on_camera_listener"])} if b.get("on_camera_listener") else {}),
+                **({"lip_visibility": str(b["lip_visibility"])} if b.get("lip_visibility") else {}),
+                **({"ots_shoulder_cid": str(b["ots_shoulder_cid"])} if b.get("ots_shoulder_cid") else {}),
+                **({"speaker_in_frame": bool(b["speaker_in_frame"])} if "speaker_in_frame" in b else {}),
+                **({"speaker_id": str(b["speaker_id"])} if b.get("speaker_id") else {}),
                 "duration_s": shot_duration_s,
                 "target_trim_duration_s": target_trim_s,
                 "framing": framing,
@@ -2447,13 +2497,18 @@ class ScreenplayCompiler:
                 b, allow_flow_durations=bool((bible.get("world_rules") or {}).get("flow_duration_plan_v1")) or bool(b.get("flow_model_hint"))
             )
         )
+        allow_pre_any = (
+            request_10s
+            or bool((bible.get("world_rules") or {}).get("editorial_continuity_v5"))
+            or bool((bible.get("world_rules") or {}).get("flow_duration_plan_v1"))
+        )
         coverage_warnings.extend(
             f"PRE_ACTION_IGNORED ({b.get('beat_id') or b.get('shot_id') or i}): pre_action / pre_action_s need a dialogue "
             f"beat in a project that requests 10 s clips, pre_action_s in (0, {cls.PRE_ACTION_MAX_S:g}] and a text; "
             f"the business is not in the prompt"
             for i, b in enumerate(authored_beats, start=1)
             if isinstance(b, dict) and ("pre_action" in b or "pre_action_s" in b)
-            and not cls.pre_action_plan(b, request_10s)[1]
+            and not cls.pre_action_plan(b, allow_pre_any)[1]
         )
         by_shot = {s["shot_id"]: s for s in shots}
         if request_10s:   # QC: the kept window of a short use is cut from a 10 s take (min_duration_for_shot)

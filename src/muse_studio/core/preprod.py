@@ -2219,6 +2219,7 @@ def rate_shot(shot: Dict[str, Any], bible: Dict[str, Any]) -> Dict[str, Any]:
     reasons: List[Dict[str, str]] = []
     action = shot.get("action_summary") or ""
     opening = shot.get("opening_state") or ""
+    pre_act = shot.get("pre_action") or ""
     stage_kind = (shot.get("staging") or {}).get("kind")
     present = shot.get("characters_present") or []
     prop_kw = sorted({k.lower() for p in bible.get("props_ledger", []) for k in p.get("keywords") or [] if k},
@@ -2234,7 +2235,10 @@ def rate_shot(shot: Dict[str, Any], bible: Dict[str, Any]) -> Dict[str, Any]:
     if bp:  # D17: a body-part-only frame (shins and feet) is restored to a full figure by the image-to-video model
         add(bp["level"], "opening", "body-part-only frame" if bp["level"] == "RED" else "hands/eyes-only frame",
             bp["evidence"])
-    for phase, text in (("action", action), ("opening", opening)):
+    phase_pairs = [("action", action), ("opening", opening)]
+    if pre_act:
+        phase_pairs.append(("pre_action", pre_act))
+    for phase, text in phase_pairs:
         clean = _strip_no_hand_phrases(text)
         for fam, rx in RED_RULES:
             m = rx.search(clean)
@@ -2290,7 +2294,7 @@ def rate_manifest(manifest: Dict[str, Any], bible: Dict[str, Any]) -> Dict[str, 
 
 
 RULES_RATER = "preprod-rules/1"
-_RATED_FIELDS = ("action_summary", "opening_state", "framing", "staging", "characters_present", "dialogue")
+_RATED_FIELDS = ("action_summary", "opening_state", "pre_action", "framing", "staging", "characters_present", "dialogue")
 
 
 def keep_ratings(project_dir: Path, manifest: Dict[str, Any], bible: Dict[str, Any]) -> bool:

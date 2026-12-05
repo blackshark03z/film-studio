@@ -296,11 +296,38 @@ def build_flow_cinema_prompt(
         # Faceless establishing/cutaway shot: drop trailing human action clause so empty plate stays human-free
         action_clean = re.split(r"\s+(?:and|while|as)\s+the \d+-year-old\b", action_clean, maxsplit=1)[0].strip()
 
+    opening_raw = str(shot.get("opening_state") or src_b.get("opening_state") or "").strip()
+    opening_clean = _sanitize_outside_quotes(opening_raw, subs) if opening_raw else ""
+    pre_act_raw = str(shot.get("pre_action") or src_b.get("pre_action") or "").strip()
+    pre_act_clean = _sanitize_outside_quotes(pre_act_raw, subs) if pre_act_raw else ""
+    try:
+        pre_act_s = max(0.0, float(shot.get("pre_action_s") or src_b.get("pre_action_s") or 0.0))
+    except (TypeError, ValueError):
+        pre_act_s = 0.0
+
     audio_mode = str(shot.get("audio_mode") or src_b.get("audio_mode") or "").strip().upper()
     vo_text = str(shot.get("voiceover_text") or src_b.get("voiceover_text") or "").strip()
     dlg_text = str(shot.get("dialogue") or src_b.get("dialogue") or "").strip()
-    spk_id = str(shot.get("speaker_id") or src_b.get("speaker_id") or shot.get("speaker") or "").strip()
+    spk_id = str(
+        shot.get("voice_character_id")
+        or shot.get("speaker_id")
+        or src_b.get("speaker_id")
+        or shot.get("speaker")
+        or ""
+    ).strip()
     addr_id = str(shot.get("addressee") or src_b.get("addressee") or "").strip()
+    listener_id = str(
+        shot.get("on_camera_listener")
+        or src_b.get("on_camera_listener")
+        or shot.get("primary_character_id")
+        or addr_id
+        or ""
+    ).strip()
+    lip_vis = str(
+        shot.get("lip_visibility")
+        or src_b.get("lip_visibility")
+        or ("offscreen_speaker" if (shot.get("on_camera_listener") or src_b.get("on_camera_listener")) else "on_camera")
+    ).strip().lower()
 
     if audio_mode == "NATIVE_OFFSCREEN_VO" or bool(shot.get("offscreen_narrator")):
         spoken_text = vo_text or dlg_text
@@ -312,12 +339,36 @@ def build_flow_cinema_prompt(
     elif audio_mode == "NATIVE_DIALOGUE" and dlg_text:
         spk_vis = id_to_vis.get(spk_id, "the speaker")
         addr_vis = id_to_vis.get(addr_id, "")
-        toward = f" toward {addr_vis}" if addr_vis and addr_id != spk_id else ""
-        audio_clause = (
-            f'{spk_vis.capitalize()} speaks clearly in natural American English{toward}: "{dlg_text}". '
-            f"Only the speaker moves their lips; any listener keeps their mouth closed. "
-            f"Strictly no subtitles, no closed captions, and no burned-in text on screen."
-        )
+        lst_vis = id_to_vis.get(listener_id, addr_vis or "the listener")
+        if lip_vis == "offscreen_speaker":
+            audio_clause = (
+                f'Off-screen voice of {spk_vis} speaks clearly in natural American English: "{dlg_text}". '
+                f"In frame, {lst_vis} listens and reacts silently with mouth completely closed and zero lip movement; "
+                f"the speaker remains completely off screen. "
+                f"Strictly no subtitles, no closed captions, and no burned-in text on screen."
+            )
+        elif lip_vis == "back_of_speaker":
+            audio_clause = (
+                f"Over the foreground back shoulder of {spk_vis} (seen strictly from behind with face and mouth unseen), "
+                f'{spk_vis} speaks clearly in natural American English: "{dlg_text}", while the camera holds sharp focus '
+                f"on {lst_vis} listening and reacting silently with mouth completely closed. "
+                f"Strictly no subtitles, no closed captions, and no burned-in text on screen."
+            )
+        elif lip_vis == "distant_wide":
+            toward = f" across the space toward {addr_vis}" if addr_vis and addr_id != spk_id else ""
+            audio_clause = (
+                f'From an elevated wide architectural vantage, {spk_vis} speaks clearly in natural American English{toward}: "{dlg_text}", '
+                f"while any listener holds grounded posture with mouth closed. "
+                f"Strictly no subtitles, no closed captions, and no burned-in text on screen."
+            )
+        else:
+            toward = f" toward {addr_vis}" if addr_vis and addr_id != spk_id else ""
+            pre_lead = f"[0-{pre_act_s:g}s] Before speaking: {pre_act_clean.rstrip('.')}. " if (pre_act_clean and pre_act_s > 0) else ""
+            audio_clause = (
+                f'{pre_lead}{spk_vis.capitalize()} speaks clearly in natural American English{toward}: "{dlg_text}". '
+                f"Only the speaker moves their lips; any listener keeps their mouth closed. "
+                f"Strictly no subtitles, no closed captions, and no burned-in text on screen."
+            )
     else:
         if not in_frame:
             audio_clause = "Empty architectural/prop shot with zero people and no speech."
@@ -327,6 +378,8 @@ def build_flow_cinema_prompt(
     pieces = [cam_lead]
     if loc_desc:
         pieces.append(f"Setting: {loc_desc}.")
+    if opening_clean and in_frame:
+        pieces.append(f"Opening state: {opening_clean.rstrip('.')}.")
     if action_clean:
         pieces.append(action_clean if action_clean.endswith(".") else f"{action_clean}.")
     if spatial_anchor:
@@ -429,11 +482,15 @@ def resolve_keyframe_references(
     blk = shot.get("blocking") if isinstance(shot.get("blocking"), Mapping) else {}
     raw_present = list(blk.get("in_frame") or []) if "in_frame" in blk else list(shot.get("characters_present") or [])
     primary = str(shot.get("primary_character_id") or "").strip()
+    ots_shd = str(shot.get("ots_shoulder_cid") or "").strip()
     ordered_chars: list[str] = []
     if primary and primary in raw_present:
         ordered_chars.append(primary)
     for cid in raw_present:
         cs = str(cid or "").strip()
+        # Never attach a frontal reference portrait for the back-turned OTS shoulder actor (prevents two-face swaps)
+        if ots_shd and cs == ots_shd and cs != primary:
+            continue
         if cs and cs not in ordered_chars:
             ordered_chars.append(cs)
 
@@ -519,6 +576,18 @@ def build_flow_keyframe_prompt(
     in_frame = list(blk.get("in_frame") or []) if "in_frame" in blk else list(shot.get("characters_present") or [])
     spatial_anchor = _sanitize_outside_quotes(str(blk.get("spatial_anchor") or "").strip(), subs)
     fg = _sanitize_outside_quotes(str(shot.get("foreground_element") or "").strip(), subs)
+    opening_raw_kf = re.sub(r"'[^']*'|\"[^\"]*\"", "plain unlettered", str(shot.get("opening_state") or "").strip())
+    opening_clean_kf = _sanitize_outside_quotes(opening_raw_kf, subs) if opening_raw_kf else ""
+    ots_shd_kf = str(shot.get("ots_shoulder_cid") or "").strip()
+    primary_kf = str(shot.get("primary_character_id") or "").strip()
+    ots_clause_kf = ""
+    if ots_shd_kf and primary_kf and ots_shd_kf != primary_kf:
+        shd_vis = id_to_vis.get(ots_shd_kf, "the foreground person")
+        tgt_vis = id_to_vis.get(primary_kf, "the facing subject")
+        ots_clause_kf = (
+            f"Over-the-shoulder staging: {shd_vis} is seen strictly from behind in soft foreground focus with face and mouth unseen, "
+            f"while {tgt_vis} faces forward in sharp midground focus."
+        )
     action_raw = str(shot.get("action_summary") or shot.get("action") or "").strip()
     # Strip any quoted text stamps from prop descriptions so image model never renders gibberish text
     action_no_quotes = re.sub(r"'[^']*'|\"[^\"]*\"", "plain unlettered", action_raw)
@@ -535,6 +604,10 @@ def build_flow_keyframe_prompt(
         pieces.append(f"Setting: {loc_desc}.")
     if fg:
         pieces.append(f"Foreground depth: {fg}.")
+    if ots_clause_kf:
+        pieces.append(ots_clause_kf)
+    if opening_clean_kf and in_frame:
+        pieces.append(f"Opening posture & state: {opening_clean_kf.rstrip('.')}.")
     if action_clean:
         pieces.append(action_clean if action_clean.endswith(".") else f"{action_clean}.")
     if spatial_anchor:

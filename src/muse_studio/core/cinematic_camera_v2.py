@@ -424,6 +424,25 @@ CRAFT_TECHNIQUES_V4: Tuple[str, ...] = (
     "tight_single_clean_wall_anchor",
 )
 
+CRAFT_TECHNIQUES_V5: Tuple[str, ...] = (
+    *CRAFT_TECHNIQUES_V4,
+    "ots_listener_reaction",
+    "offscreen_speaker_reaction",
+    "elevated_dialogue_geography",
+    "shot_reverse_shot_counter",
+    "departure_eyeline_bridge",
+)
+
+_REMOTE_VOICE_RE = re.compile(
+    r"\b(?:phone|telephone|caller|remote|radio|intercom|dispatch|pa\s+system|loudspeaker|off[- ]?screen\s+voice)\b",
+    re.I,
+)
+_DEPARTURE_INTENT_RE = re.compile(
+    r"\b(exits?|walks?\s+(?:out|away)|steps?\s+(?:out|away|back\s+toward\s+the\s+door)|leaves?\s+(?:the\s+room|the\s+hall|the\s+shop|the\s+office|frame)|"
+    r"heads?\s+(?:out|for\s+the\s+door)|turns?\s+to\s+leave|drives?\s+off|pulls?\s+away)\b",
+    re.I,
+)
+
 _CLEAN_WALL_ANCHORS: Tuple[str, ...] = (
     "solid matte plaster wall",
     "structural load-bearing pillar",
@@ -520,22 +539,174 @@ def compute_camera_setup_cache_key(
     prop_visual_sig: str = "",
     framing: str = "",
     camera_angle: str = "",
+    visual_primary_cid: str = "",
+    lip_visibility: str = "",
+    ots_shoulder_cid: str = "",
+    opening_state_sig: str = "",
 ) -> str:
-    """Deterministic 16-hex-char setup key enabling intra-scene keyframe reuse across recurring camera setups."""
+    """Deterministic 16-hex-char setup key enabling intra-scene keyframe reuse across compatible visual states."""
     in_frame_sorted = ",".join(sorted(str(c).strip() for c in (in_frame or []) if str(c).strip()))
-    canonical = "|".join(
-        [
-            str(scene_id or "").strip(),
-            str(location or "").strip(),
-            str(time_of_day or "").strip(),
-            in_frame_sorted,
-            str(camera_setup_tag or "").strip(),
-            " ".join(str(framing or "").strip().lower().split()),
-            " ".join(str(camera_angle or "").strip().lower().split()),
-            str(prop_visual_sig or "").strip(),
-        ]
-    )
+    parts = [
+        str(scene_id or "").strip(),
+        str(location or "").strip(),
+        str(time_of_day or "").strip(),
+        in_frame_sorted,
+        str(camera_setup_tag or "").strip(),
+        " ".join(str(framing or "").strip().lower().split()),
+        " ".join(str(camera_angle or "").strip().lower().split()),
+        str(prop_visual_sig or "").strip(),
+    ]
+    if visual_primary_cid or lip_visibility or ots_shoulder_cid or opening_state_sig:
+        parts.extend(
+            [
+                str(visual_primary_cid or "").strip(),
+                str(lip_visibility or "").strip(),
+                str(ots_shoulder_cid or "").strip(),
+                str(opening_state_sig or "").strip(),
+            ]
+        )
+    canonical = "|".join(parts)
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:16]
+
+
+def _named_actor_in_text(
+    text: str,
+    candidates: Sequence[str],
+    disp_names: Mapping[str, str],
+) -> Optional[str]:
+    """Return the candidate character ID named earliest in ``text``, or None if none is named."""
+    if not text or not candidates:
+        return None
+    best: Optional[Tuple[int, str]] = None
+    for cid in candidates:
+        label = _human_char_label(cid, disp_names)
+        tokens = {cid, label}
+        if label and " " in label:
+            tokens.add(label.split()[0])
+        for tok in sorted((t for t in tokens if len(t) >= 3), key=len, reverse=True):
+            m = re.search(rf"(?<!\w){re.escape(tok)}(?!\w)", text, re.I)
+            if m and (best is None or m.start() < best[0]):
+                best = (m.start(), cid)
+                break
+    return best[1] if best else None
+
+
+def _location_stage_business(loc_str: str, *, multi: bool) -> str:
+    """Grounded, 100% RED-free / kf_staging-safe opening activity in progress for scene heads."""
+    low = (loc_str or "").lower()
+    if any(k in low for k in ("kitchen", "diner", "cook", "galley", "cafe", "bakery")):
+        return (
+            "Stationed mid-shift in the work area, posture already engaged in kitchen prep before attention turns across the room, hands out of frame."
+            if multi
+            else "Already mid-shift in the kitchen workspace, posture grounded and attentive in the room light, hands out of frame."
+        )
+    if any(k in low for k in ("weld", "shop", "shipyard", "bay", "mill", "garage", "barn", "shed", "hangar", "forge", "bench")):
+        return (
+            "Already positioned in the work bay mid-task, posture grounded beside the bench before turning attention to the exchange, hands below the bottom frame."
+            if multi
+            else "Already stationed in the work bay mid-task, posture grounded and focused in the space, hands below the bottom frame."
+        )
+    if any(k in low for k in ("office", "hall", "court", "board", "chamber", "desk", "study", "atelier", "loft", "lobby")):
+        return (
+            "Already mid-discussion inside the room, posture attentive and angled into the exchange, hands still and out of frame."
+            if multi
+            else "Positioned attentively inside the room mid-review, posture composed and focused, hands still and out of frame."
+        )
+    if any(k in low for k in ("ext", "yard", "road", "line", "dock", "field", "porch", "lot", "bridge", "gate", "county")):
+        return (
+            "Already standing out in the open air mid-exchange, posture braced against the weather and angled toward the partner, hands in pockets."
+            if multi
+            else "Positioned out in the open air, posture braced and attentive to the surroundings, hands in pockets."
+        )
+    return (
+        "Already engaged in the space mid-exchange, posture grounded and attentive toward the partner, hands out of frame."
+        if multi
+        else "Already settled in the space with grounded, attentive posture, hands out of frame."
+    )
+
+
+def _synthesize_safe_opening_state(
+    *,
+    shot_craft: str,
+    continuity_role: str,
+    loc_i: int,
+    is_last_in_scene: bool,
+    loc_str: str,
+    in_frame: Sequence[str],
+    visual_primary_cid: str,
+    ots_shoulder_cid: str,
+    arriving_here: Sequence[str],
+    leaving_here: Sequence[str],
+    lip_visibility: str,
+    framing: str,
+    disp_names: Mapping[str, str],
+) -> str:
+    """Synthesize a non-mannequin, continuity-aware ``opening_state`` free of RED and kf_staging conflicts."""
+    if shot_craft in FACELESS_CRAFTS or not in_frame:
+        return ""
+    f_low = (framing or "").lower()
+    is_tight = ("close" in f_low and "medium wide" not in f_low) or "mcu" in f_low
+
+    # 1) OTS shots (speaker OTS or listener OTS): put foreground shoulder character explicitly 'seen from behind'
+    #    so studio_face.design_exempt marks the back-turned actor UNVERIFIED_BY_DESIGN and gates the facing actor!
+    if shot_craft in ("dirty_ots_axis_pair", "ots_listener_reaction") and ots_shoulder_cid and visual_primary_cid:
+        shd_nm = _human_char_label(ots_shoulder_cid, disp_names)
+        tgt_nm = _human_char_label(visual_primary_cid, disp_names)
+        if lip_visibility == "back_of_speaker":
+            return (
+                f"{shd_nm} is seen from behind in soft focus while {tgt_nm} faces forward listening intently "
+                "with mouth closed and posture engaged, hands out of frame."
+            )
+        return (
+            f"{shd_nm} is seen from behind in soft focus while {tgt_nm} faces forward mid-exchange "
+            "with grounded posture, hands out of frame."
+        )
+
+    # 2) Arrival threshold bridge: dynamic mid-stride entrance orientation
+    if arriving_here:
+        arr_nm = _human_char_label(arriving_here[0], disp_names)
+        others = [_human_char_label(c, disp_names) for c in in_frame if c != arriving_here[0]]
+        if others:
+            return (
+                f"{arr_nm} steps across the threshold into the space while {others[0]} turns attention toward the entrance, "
+                "hands at sides."
+            )
+        return f"{arr_nm} steps across the entry threshold into the space with purposeful momentum, hands at sides."
+
+    # 3) Evidenced departure bridge
+    if leaving_here:
+        lv_nm = _human_char_label(leaving_here[0], disp_names)
+        rem = [_human_char_label(c, disp_names) for c in in_frame if c != leaving_here[0]]
+        if rem:
+            return (
+                f"{lv_nm} turns away from the exchange to depart while {rem[0]} watches in quiet tension, hands at sides."
+            )
+        return f"{lv_nm} turns away from the space preparing to depart, posture resolute, hands at sides."
+
+    # 4) Off-screen speaker reaction single: listener already engaged, silent closed mouth
+    if lip_visibility == "offscreen_speaker" and visual_primary_cid:
+        lst_nm = _human_char_label(visual_primary_cid, disp_names)
+        return (
+            f"{lst_nm} holds steady eye contact across the axis listening intently with mouth closed, "
+            "shoulders settled, hands out of frame."
+        )
+
+    # 5) Scene head (loc_i == 0): diegetic stage business already underway (never wax-statue mannequin pose)
+    if loc_i == 0:
+        if is_tight:
+            return "Attention already engaged mid-moment before speaking, natural posture, hands out of frame."
+        return _location_stage_business(loc_str, multi=(len(in_frame) >= 2))
+
+    # 6) Scene tail (is_last_in_scene): lingering emotional consequence
+    if is_last_in_scene or continuity_role == "scene_exit_beat":
+        if is_tight:
+            return "Holding the emotional weight of the exchange in tense stillness, mouth closed, hands out of frame."
+        return "Holding the quiet aftermath of the exchange across the space as the moment settles, hands still."
+
+    # 7) Intra-scene continuity carry (loc_i > 0): carry engaged conversational posture from prior beat
+    if len(in_frame) >= 2:
+        return "Continuing the active exchange across the space without breaking eyeline, posture engaged, hands out of frame."
+    return "Continuing the exchange with steady eyeline and engaged upper-body presence, hands out of frame."
 
 
 def _count_spoken_words(beat: Mapping[str, Any]) -> Tuple[int, float]:
@@ -688,6 +859,7 @@ def plan_cinematic_coverage(
     prev_angle = ""
     prev_craft = ""
     emitted_crafts: set[str] = set()
+    voice_anchored_cids: set[str] = set()
 
     # Group beats into contiguous scenes to separate initial scene_cast from mid-scene enter/exit events
     scenes: List[Tuple[int, int, str]] = []
@@ -716,23 +888,33 @@ def plan_cinematic_coverage(
         exit_at: Dict[int, List[str]] = {}
         first_seen: Dict[str, int] = {}
 
+        def _is_remote_voice(b_item: Mapping[str, Any]) -> bool:
+            addr_s = str(b_item.get("addressee") or "").strip()
+            act_c = str(b_item.get("action_summary") or "").strip()
+            return bool(_REMOTE_VOICE_RE.search(f"{addr_s} {act_c}"))
+
         def _beat_cids(b_item: Mapping[str, Any]) -> List[str]:
             raw = [str(c).strip() for c in (b_item.get("characters_present") or []) if str(c).strip()]
             spk = str(b_item.get("speaker_id") or b_item.get("speaker") or "").strip()
-            if spk and spk not in ("OFFSCREEN_NARRATOR", "NARRATOR") and spk not in raw:
+            if (
+                spk
+                and spk not in ("OFFSCREEN_NARRATOR", "NARRATOR")
+                and not _is_remote_voice(b_item)
+                and spk not in raw
+            ):
                 raw.append(spk)
             return raw
 
+        # Pass 1: Authoritative two-pass scene roster & entrance/departure resolution.
+        # Only Beat 0's scene_cast/characters_present establish initial_scene_cast; later appearances at loc_i >= 1
+        # become explicit or implicit entrances rather than retroactively seeding Beat 0!
+        beat0_authored_sc: List[str] = []
+        if sc_beats:
+            asc0 = sc_beats[0].get("scene_cast")
+            if isinstance(asc0, Sequence) and not isinstance(asc0, (str, bytes)):
+                beat0_authored_sc = [str(x).strip() for x in asc0 if str(x).strip()]
+
         for loc_i, sb in enumerate(sc_beats):
-            # Explicit authored scene_cast on opening beats
-            authored_sc = sb.get("scene_cast")
-            if isinstance(authored_sc, Sequence) and not isinstance(authored_sc, (str, bytes)):
-                for cid in authored_sc:
-                    cs = str(cid).strip()
-                    if cs and cs not in all_scene_cids:
-                        all_scene_cids.append(cs)
-                        first_seen.setdefault(cs, 0)
-            # Explicit scene_events
             evs = sb.get("scene_events")
             if isinstance(evs, Sequence) and not isinstance(evs, (str, bytes)):
                 for ev in evs:
@@ -741,56 +923,128 @@ def plan_cinematic_coverage(
                     ecid = str(ev["character_id"]).strip()
                     etype = str(ev.get("type") or ev.get("event") or "").strip().lower()
                     if etype == "enter":
-                        enter_at.setdefault(loc_i, []).append(ecid)
+                        if ecid not in enter_at.setdefault(loc_i, []):
+                            enter_at[loc_i].append(ecid)
                         first_seen.setdefault(ecid, loc_i)
                     elif etype == "exit":
-                        exit_at.setdefault(loc_i, []).append(ecid)
+                        if ecid not in exit_at.setdefault(loc_i, []):
+                            exit_at[loc_i].append(ecid)
+                    if ecid and ecid not in all_scene_cids:
+                        all_scene_cids.append(ecid)
+            if loc_i == 0:
+                for cs0 in beat0_authored_sc:
+                    if cs0 not in all_scene_cids:
+                        all_scene_cids.append(cs0)
+                    if cs0 not in enter_at.get(0, []):
+                        first_seen.setdefault(cs0, 0)
+            else:
+                asc_later = sb.get("scene_cast")
+                if isinstance(asc_later, Sequence) and not isinstance(asc_later, (str, bytes)):
+                    for csl in asc_later:
+                        cs_s = str(csl).strip()
+                        if cs_s and cs_s not in all_scene_cids:
+                            all_scene_cids.append(cs_s)
+                        if cs_s:
+                            first_seen.setdefault(cs_s, loc_i)
             for cs in _beat_cids(sb):
                 if cs not in all_scene_cids:
                     all_scene_cids.append(cs)
                 first_seen.setdefault(cs, loc_i)
 
-        # Detect implicit mid-scene arrival / departure from action verbs OR late first appearance (loc_i >= 2)
-        explicit_authored_sc: set[str] = set()
-        for sb0 in sc_beats[:2]:
-            asc0 = sb0.get("scene_cast")
-            if isinstance(asc0, Sequence) and not isinstance(asc0, (str, bytes)):
-                explicit_authored_sc.update(str(x).strip() for x in asc0 if str(x).strip())
+        explicit_enter_0 = set(enter_at.get(0, []))
+        beat0_cids = _beat_cids(sc_beats[0]) if sc_beats else []
+        initial_scene_cast = [
+            c
+            for c in dict.fromkeys([*beat0_authored_sc, *beat0_cids])
+            if c and c not in explicit_enter_0
+        ]
 
+        # Detect implicit mid-scene arrivals (loc_i >= 1) and evidenced departures
+        known_in_scene: set[str] = set(initial_scene_cast) | set(enter_at.get(0, []))
         for loc_i, sb in enumerate(sc_beats):
             act_s = str(sb.get("action_summary") or "").strip()
             cids_here = _beat_cids(sb)
-            if loc_i > 0 and (_ARRIVAL_ENTER_RE.search(act_s) or loc_i >= 2):
+            asc_here_raw = sb.get("scene_cast")
+            asc_here = (
+                [str(x).strip() for x in asc_here_raw if str(x).strip()]
+                if isinstance(asc_here_raw, Sequence) and not isinstance(asc_here_raw, (str, bytes))
+                else []
+            )
+            present_candidates = list(dict.fromkeys([*cids_here, *asc_here]))
+
+            if loc_i == 0 and _ARRIVAL_ENTER_RE.search(act_s) and not enter_at.get(0):
+                named_in0 = _named_actor_in_text(act_s, cids_here, disp_names)
+                if named_in0 and len(cids_here) >= 2:
+                    enter_at.setdefault(0, []).append(named_in0)
+                    if named_in0 in initial_scene_cast and len(initial_scene_cast) > 1:
+                        initial_scene_cast.remove(named_in0)
+                    known_in_scene.add(named_in0)
+            elif loc_i >= 1:
                 arriving = [
                     c
-                    for c in cids_here
-                    if first_seen.get(c, 0) == loc_i
-                    and c not in explicit_authored_sc
-                    and c not in enter_at.get(loc_i, [])
+                    for c in present_candidates
+                    if c not in known_in_scene and c not in enter_at.get(loc_i, [])
                 ]
                 if arriving:
                     enter_at.setdefault(loc_i, []).extend(arriving)
-            if _EXIT_LEAVE_RE.search(act_s) and not exit_at.get(loc_i):
-                leaving = [c for c in cids_here if c not in exit_at.get(loc_i, [])]
-                if leaving:
-                    exit_at.setdefault(loc_i, []).extend(leaving[:1])
+                for c_known in (*present_candidates, *enter_at.get(loc_i, [])):
+                    known_in_scene.add(c_known)
 
-        entered_set = {c for lst in enter_at.values() for c in lst}
-        initial_scene_cast = [c for c in all_scene_cids if c not in entered_set]
-        if not initial_scene_cast and all_scene_cids:
-            # First beat cast starts present unless beat 0 itself explicitly arrived
-            explicit_0 = set(enter_at.get(0, []))
-            initial_scene_cast = [c for c in all_scene_cids if c not in explicit_0]
+            if (_EXIT_LEAVE_RE.search(act_s) or _DEPARTURE_INTENT_RE.search(act_s)) and not exit_at.get(loc_i):
+                named_ex = _named_actor_in_text(act_s, cids_here, disp_names)
+                if named_ex:
+                    cand_ex = [named_ex]
+                elif len(cids_here) == 1 and _EXIT_LEAVE_RE.search(act_s):
+                    cand_ex = [cids_here[0]]
+                else:
+                    cand_ex = []
+                # Confirm implicit departure: either explicit _EXIT_LEAVE_RE, or absent from remaining beats of scene
+                for ex_c in cand_ex:
+                    later_appears = any(
+                        ex_c in _beat_cids(sc_beats[j]) and ex_c not in enter_at.get(j, [])
+                        for j in range(loc_i + 1, sc_len)
+                    )
+                    if _EXIT_LEAVE_RE.search(act_s) or not later_appears:
+                        exit_at.setdefault(loc_i, []).append(ex_c)
+                        for j_rem in range(loc_i + 1, sc_len):
+                            if ex_c in enter_at.get(j_rem, []):
+                                break
+                            known_in_scene.discard(ex_c)
 
-        # Lock 180-degree screen side per scene cast member
+        if not initial_scene_cast and all_scene_cids and not enter_at.get(0):
+            first_c = all_scene_cids[0]
+            if first_seen.get(first_c, 0) == 0:
+                initial_scene_cast = [first_c]
+
+        # Lock 180-degree screen side per scene cast member (respecting any pre-authored blocking.marks)
         screen_sides: Dict[str, str] = {}
         z_defaults: Dict[str, str] = {}
+        for sb_m in sc_beats:
+            blk_m = sb_m.get("blocking")
+            marks_m = blk_m.get("marks") if isinstance(blk_m, Mapping) else None
+            if isinstance(marks_m, Mapping):
+                for mc_id, mc_info in marks_m.items():
+                    if isinstance(mc_info, Mapping) and str(mc_info.get("side") or "") in ("left", "right"):
+                        screen_sides.setdefault(str(mc_id).strip(), str(mc_info["side"]))
         for k_c, cid in enumerate(all_scene_cids):
-            screen_sides[cid] = "left" if (k_c % 2 == 0) else "right"
+            if cid not in screen_sides:
+                used_sides = set(screen_sides.values())
+                if "left" not in used_sides:
+                    screen_sides[cid] = "left"
+                elif "right" not in used_sides:
+                    screen_sides[cid] = "right"
+                else:
+                    screen_sides[cid] = "left" if (k_c % 2 == 0) else "right"
             z_defaults[cid] = "mid" if k_c < 2 else ("bg" if k_c % 2 == 0 else "fore")
 
         active_scene_cast: List[str] = list(initial_scene_cast)
         exited_earlier: List[str] = []
+        sc_dlg_count = 0
+        sc_off_lip_count = 0
+        last_elevated_dlg_idx = -999
+        prev_was_off_lip_dlg = False
+        prev_dlg_speaker = ""
+        prev_dlg_craft = ""
 
         for loc_i, b in enumerate(sc_beats):
             idx = sc_start + loc_i
@@ -873,6 +1127,14 @@ def plan_cinematic_coverage(
             lead_face_required = True
             director_angle_locked = True
             setup_tag = ""
+            leaving_here = list(exit_at.get(loc_i, []))
+            visual_primary_cid = primary_cid
+            lip_visibility = str(b.get("lip_visibility") or ("on_camera" if has_on_camera_dlg else "none")).strip().lower()
+            on_camera_listener_cid: Optional[str] = (
+                str(b.get("on_camera_listener")).strip() if b.get("on_camera_listener") else None
+            )
+            ots_shoulder_cid = ""
+            speaker_in_frame_flag: Optional[bool] = True if has_on_camera_dlg else None
 
             # Allow explicit override of pre-populated blocking.in_frame ONLY if already authored intentionally
             existing_blk = b.get("blocking") if isinstance(b.get("blocking"), Mapping) else {}
@@ -1137,9 +1399,50 @@ def plan_cinematic_coverage(
                 c_left = next((c for c in pair if screen_sides.get(c) == "left"), pair[0])
                 c_right = next((c for c in pair if c != c_left), pair[-1])
                 spk_cid = primary_cid if primary_cid in pair else c_left
-                lst_cid = c_right if spk_cid == c_left else c_left
+                addr_cand = str(b.get("addressee") or "").strip()
+                if (
+                    addr_cand
+                    and addr_cand != spk_cid
+                    and addr_cand in active_scene_cast
+                    and not _REMOTE_VOICE_RE.search(addr_cand)
+                ):
+                    lst_cid = addr_cand
+                else:
+                    lst_cid = c_right if spk_cid == c_left else c_left
                 slot = loc_i % 6
                 text_probe = f"{act} {dlg} {vo_txt}"
+                dlg_words_here = len(re.findall(r"\S+", dlg)) if has_on_camera_dlg else 0
+                if has_on_camera_dlg:
+                    sc_dlg_count += 1
+
+                # Editorial & Continuity v5: Eligible Route-A Non-Lip-Sync Dialogue Coverage (~30% of multi-char turns)
+                eligible_off_lip = (
+                    has_on_camera_dlg
+                    and len(beat_cids) >= 2
+                    and bool(spk_cid)
+                    and bool(lst_cid)
+                    and spk_cid != lst_cid
+                    and spk_cid in voice_anchored_cids
+                    and not prev_was_off_lip_dlg
+                    and not arriving_here
+                    and not leaving_here
+                    and loc_i > 0
+                    and not loc_changed
+                    and not is_turn
+                    and not is_explicit_high_intensity
+                    and not re.search(r"\d", dlg)
+                    and not _STANDOFF_RE.search(text_probe)
+                    and not _FG_ARCHITECTURAL_RE.search(act)
+                    and authored_in_frame is None
+                    and not on_camera_listener_cid
+                )
+                # Target ~30% share across multi-character dialogue turns (1 out of every 3 turns once anchored)
+                wants_off_lip = (
+                    eligible_off_lip
+                    and sc_dlg_count >= 3
+                    and ((sc_dlg_count % 3 == 0) or (sc_off_lip_count == 0 and sc_dlg_count >= 4))
+                    and ((sc_off_lip_count + 1) / max(1, sc_dlg_count) <= 0.36)
+                )
 
                 if loc_i == 0 or loc_changed:
                     # Scene opened with dialogue or location transition: deep-focus wide master establishing geography & cast
@@ -1153,6 +1456,29 @@ def plan_cinematic_coverage(
                         z_depth[extra_c] = "bg"
                     angle = f"{lens_mm}mm deep-focus wide master establishing room geography and cast positions"
                     setup_tag = f"WIDE_MASTER_OPEN_{loc_str}"
+                    prev_was_closeup = False
+                elif leaving_here and not has_on_camera_dlg:
+                    shot_craft = "departure_eyeline_bridge"
+                    camera_craft_v4 = "departure_hold_lingering"
+                    continuity_role = "departure_bridge"
+                    framing = "Medium Wide Shot"
+                    lens_mm = 35
+                    native_3d = True
+                    motion_kind = "departure_hold_lingering"
+                    lv_c = leaving_here[0]
+                    stay_c = next((c for c in active_scene_cast if c != lv_c), "")
+                    lv_side = screen_sides.get(lv_c, "right")
+                    cam_motion_str = f"smooth 35mm architectural tracking hold as {_d(lv_c)} turns to depart toward screen-{lv_side}"
+                    angle = (
+                        f"35mm medium-wide departure bridge on the viewer side of the 180-degree axis watching "
+                        f"{_d(lv_c)} turn toward screen-{lv_side}"
+                        + (f" while {_d(stay_c)} holds eyeline" if stay_c else "")
+                    )
+                    in_frame = list(dict.fromkeys([lv_c, *[c for c in active_scene_cast if c != lv_c]]))[:2]
+                    for ci in in_frame:
+                        z_depth[ci] = "mid"
+                    setup_tag = f"DEPART_{lv_c}_{loc_str}"
+                    prev_was_closeup = False
                 elif (
                     _STANDOFF_RE.search(text_probe)
                     and len(pair) >= 2
@@ -1169,15 +1495,126 @@ def plan_cinematic_coverage(
                         f"(screen-{screen_sides.get(c_left, 'left')}) facing {_d(c_right)} (screen-{screen_sides.get(c_right, 'right')})"
                     )
                     setup_tag = f"PROFILE_STANDOFF_{c_left}_{c_right}"
+                    prev_was_closeup = False
+                elif wants_off_lip:
+                    sc_off_lip_count += 1
+                    # Rotate across Listener OTS -> Off-screen Speaker Reaction Single -> Elevated Geography (when concise)
+                    can_elevated = (
+                        dlg_words_here <= 12
+                        and (sc_dlg_count - last_elevated_dlg_idx) >= 8
+                        and "ots" not in hint_low
+                        and "over-the-shoulder" not in hint_low
+                    )
+                    off_choice = sc_off_lip_count % 3
+                    if off_choice == 0 and can_elevated:
+                        last_elevated_dlg_idx = sc_dlg_count
+                        shot_craft = "elevated_dialogue_geography"
+                        camera_craft_v4 = "high_angle_vulnerability"
+                        continuity_role = "spatial_geography"
+                        framing = "Medium Wide Two-Shot"
+                        lens_mm = 28 if (idx % 2 == 0) else 35
+                        in_frame = [c_left, c_right]
+                        z_depth = {c_left: "mid", c_right: "mid"}
+                        lip_visibility = "distant_wide"
+                        speaker_in_frame_flag = True
+                        visual_primary_cid = spk_cid
+                        angle = (
+                            f"30-degree elevated high-angle {lens_mm}mm architectural two-shot from the viewer side of the "
+                            f"180-degree axis looking down across {_d(c_left)} (screen-left) and {_d(c_right)} (screen-right)"
+                        )
+                        setup_tag = f"ELEVATED_GEO_{c_left}_{c_right}"
+                        prev_was_closeup = False
+                    elif off_choice == 1 or "ots" in hint_low or "over-the-shoulder" in hint_low:
+                        # Over-the-Shoulder Favoring Listener: camera behind speaker's shoulder onto listener's face!
+                        shot_craft = "ots_listener_reaction"
+                        camera_craft_v4 = "dirty_ots_axis_pair"
+                        continuity_role = "listener_reaction_ots"
+                        framing = "Over-the-Shoulder"
+                        lens_mm = 50
+                        target_c = lst_cid
+                        shoulder_c = spk_cid
+                        visual_primary_cid = target_c
+                        on_camera_listener_cid = target_c
+                        ots_shoulder_cid = shoulder_c
+                        lip_visibility = "back_of_speaker"
+                        speaker_in_frame_flag = True
+                        in_frame = [target_c, shoulder_c]
+                        z_depth = {target_c: "mid", shoulder_c: "fore"}
+                        t_side = screen_sides.get(target_c, "left")
+                        s_side = "right" if t_side == "left" else "left"
+                        fg_elem = (
+                            f"soft-focus foreground back shoulder and neck of {_d(shoulder_c)} on screen-{s_side} "
+                            "(seen strictly from behind, mouth unseen)"
+                        )
+                        angle = (
+                            f"50mm 180-degree axis over-the-shoulder reaction angle on the viewer side of the line, "
+                            f"filmed from behind {_d(shoulder_c)}'s screen-{s_side} shoulder holding sharp focus on "
+                            f"{_d(target_c)}'s silent reacting face on screen-{t_side}"
+                        )
+                        setup_tag = f"OTS_LISTENER_{target_c}_BEHIND_{shoulder_c}"
+                        prev_was_closeup = False
+                    else:
+                        # Clean Off-Screen Speaker Reaction Single: listener reacts silently while speaker talks O.S.
+                        shot_craft = "offscreen_speaker_reaction"
+                        camera_craft_v4 = "tight_single_clean_wall_anchor"
+                        continuity_role = "listener_reaction_single"
+                        if not prev_was_closeup and used_closeups < max_closeups and intensity >= 3:
+                            framing = "Medium Close-up"
+                            used_closeups += 1
+                            prev_was_closeup = True
+                        else:
+                            framing = "Medium Shot"
+                            prev_was_closeup = False
+                        lens_mm = 50
+                        visual_primary_cid = lst_cid
+                        on_camera_listener_cid = lst_cid
+                        lip_visibility = "offscreen_speaker"
+                        speaker_in_frame_flag = False
+                        in_frame = [lst_cid]
+                        z_depth = {lst_cid: "mid"}
+                        t_side = screen_sides.get(lst_cid, "left")
+                        s_side = "right" if t_side == "left" else "left"
+                        wall_anchor_rx = _CLEAN_WALL_ANCHORS[idx % len(_CLEAN_WALL_ANCHORS)]
+                        fg_elem = f"clean architectural edge ({wall_anchor_rx}) closing the off-screen-{s_side} margin"
+                        angle = (
+                            f"50mm complementary reaction single on the viewer side of the 180-degree axis framing "
+                            f"{_d(lst_cid)} on screen-{t_side} looking toward off-screen {_d(spk_cid)} on screen-{s_side}"
+                        )
+                        setup_tag = f"RX_SINGLE_{lst_cid}_OS_{spk_cid}"
                 elif slot == 1 and len(beat_cids) >= 2:
-                    shot_craft = "deep_focus_z_staging"
-                    framing = "Medium Wide Two-Shot"
-                    lens_mm = 28
-                    in_frame = [c_left, c_right]
-                    z_depth = {c_left: "mid", c_right: "fore"}
-                    angle = "deep-focus 28mm angled two-shot staging foreground-right against midground-left depth"
-                    post_move = "pan_left" if (idx % 2 == 1) else "static"
-                    setup_tag = f"DEEP_TWO_{c_left}_{c_right}"
+                    if (
+                        has_on_camera_dlg
+                        and prev_dlg_speaker
+                        and prev_dlg_speaker != spk_cid
+                        and prev_dlg_craft in ("dirty_ots_axis_pair", "ots_listener_reaction")
+                    ):
+                        # Complementary Shot / Reverse-Shot Counter-Angle (same viewer side of 180-degree axis, >=40-deg shift)
+                        shot_craft = "shot_reverse_shot_counter"
+                        camera_craft_v4 = "tight_single_clean_wall_anchor"
+                        continuity_role = "reverse_counter_shot"
+                        framing = "Medium Shot"
+                        lens_mm = 50
+                        in_frame = [spk_cid]
+                        z_depth = {spk_cid: "mid"}
+                        s_side = screen_sides.get(spk_cid, "left")
+                        l_side = "right" if s_side == "left" else "left"
+                        wall_anchor_rc = _CLEAN_WALL_ANCHORS[idx % len(_CLEAN_WALL_ANCHORS)]
+                        fg_elem = f"clean architectural edge ({wall_anchor_rc}) closing the off-screen-{l_side} margin"
+                        angle = (
+                            f"50mm complementary 40-degree reverse counter-angle on the viewer side of the 180-degree axis "
+                            f"framing {_d(spk_cid)} on screen-{s_side} angled toward {_d(lst_cid)} off-screen {l_side}"
+                        )
+                        setup_tag = f"REV_COUNTER_{spk_cid}_{idx % len(_CLEAN_WALL_ANCHORS)}"
+                    else:
+                        shot_craft = "deep_focus_z_staging"
+                        framing = "Medium Wide Two-Shot"
+                        lens_mm = 28
+                        in_frame = [c_left, c_right]
+                        z_depth = {c_left: "mid", c_right: "fore"}
+                        angle = "deep-focus 28mm angled two-shot staging foreground-right against midground-left depth"
+                        post_move = "pan_left" if (idx % 2 == 1) else "static"
+                        setup_tag = f"DEEP_TWO_{c_left}_{c_right}"
+                    prev_was_closeup = False
                 elif (
                     _FG_ARCHITECTURAL_RE.search(act)
                     and "ots" not in hint_low
@@ -1195,6 +1632,7 @@ def plan_cinematic_coverage(
                         f"window mullion toward {_d(spk_cid)}"
                     )
                     setup_tag = f"FRAME_{spk_cid}"
+                    prev_was_closeup = False
                 elif slot == 4 and len(beat_cids) == 1 and _WORKBENCH_RE.search(act):
                     shot_craft = "workbench_hip_level"
                     framing = "Medium Wide Shot"
@@ -1204,22 +1642,25 @@ def plan_cinematic_coverage(
                     fg_elem = "waist-high workbench surface and foreground tools/equipment"
                     angle = f"workbench hip-level 35mm upward oblique view skimming past tools toward {_d(spk_cid)}"
                     setup_tag = f"WORKBENCH_{spk_cid}"
+                    prev_was_closeup = False
                 elif slot in (2, 4) and (len(beat_cids) >= 2 or "ots" in hint_low or "over-the-shoulder" in hint_low):
                     shot_craft = "dirty_ots_axis_pair"
                     framing = "Over-the-Shoulder"
                     lens_mm = 50
                     target_c = spk_cid
                     shoulder_c = lst_cid
+                    ots_shoulder_cid = shoulder_c
                     in_frame = [target_c, shoulder_c]
                     z_depth = {target_c: "mid", shoulder_c: "fore"}
                     t_side = screen_sides.get(target_c, "left")
                     s_side = "right" if t_side == "left" else "left"
                     fg_elem = f"soft-focus foreground shoulder of {_d(shoulder_c)} anchored on screen-{s_side}"
                     angle = (
-                        f"180-degree axis dirty over-the-shoulder three-quarter view past {_d(shoulder_c)}'s "
-                        f"screen-{s_side} shoulder toward {_d(target_c)} on screen-{t_side}"
+                        f"180-degree axis dirty over-the-shoulder three-quarter view on the viewer side of the line "
+                        f"past {_d(shoulder_c)}'s screen-{s_side} shoulder toward {_d(target_c)} on screen-{t_side}"
                     )
                     setup_tag = f"OTS_{target_c}_OVER_{shoulder_c}"
+                    prev_was_closeup = False
                 elif slot == 3 or len(beat_cids) == 1:
                     if _AUTHORITY_RE.search(text_probe) or intensity >= 4:
                         use_v4_auth = (
@@ -1284,8 +1725,35 @@ def plan_cinematic_coverage(
                             f"backed cleanly against {wall_anchor} on screen-{off_side}"
                         )
                         setup_tag = f"CLEAN_WALL_{spk_cid}_{idx % len(_CLEAN_WALL_ANCHORS)}"
+                    prev_was_closeup = False
                 else:  # slot == 5 or 0 mid-scene
-                    if _FG_ARCHITECTURAL_RE.search(act) or _FRAME_WITHIN_RE.search(act):
+                    if (
+                        has_on_camera_dlg
+                        and prev_dlg_speaker
+                        and prev_dlg_speaker != spk_cid
+                        and len(beat_cids) >= 2
+                        and not _FG_ARCHITECTURAL_RE.search(act)
+                        and not _FRAME_WITHIN_RE.search(act)
+                        and not _WORKBENCH_RE.search(act)
+                    ):
+                        # Alternate into clean 50mm counter-angle reverse shot instead of jumping unexpectedly to 24mm wide
+                        shot_craft = "shot_reverse_shot_counter"
+                        camera_craft_v4 = "tight_single_clean_wall_anchor"
+                        continuity_role = "reverse_counter_shot"
+                        framing = "Medium Shot"
+                        lens_mm = 50
+                        in_frame = [spk_cid]
+                        z_depth = {spk_cid: "mid"}
+                        s_side = screen_sides.get(spk_cid, "left")
+                        l_side = "right" if s_side == "left" else "left"
+                        wall_anchor_rc2 = _CLEAN_WALL_ANCHORS[idx % len(_CLEAN_WALL_ANCHORS)]
+                        fg_elem = f"clean architectural edge ({wall_anchor_rc2}) closing the off-screen-{l_side} margin"
+                        angle = (
+                            f"50mm complementary 40-degree reverse counter-angle on the viewer side of the 180-degree axis "
+                            f"framing {_d(spk_cid)} on screen-{s_side} angled toward {_d(lst_cid)} off-screen {l_side}"
+                        )
+                        setup_tag = f"REV_COUNTER_{spk_cid}_{idx % len(_CLEAN_WALL_ANCHORS)}"
+                    elif _FG_ARCHITECTURAL_RE.search(act) or _FRAME_WITHIN_RE.search(act):
                         use_v4_fg = bool(_FG_ARCHITECTURAL_RE.search(act)) or ("frame_within_a_frame" in emitted_crafts)
                         shot_craft = "deep_focus_foreground_frame" if use_v4_fg else "frame_within_a_frame"
                         camera_craft_v4 = "deep_focus_foreground_frame"
@@ -1313,7 +1781,7 @@ def plan_cinematic_coverage(
                         z_depth = {c_left: "fore", c_right: "bg"}
                         angle = "deep-focus 24mm diagonal wide staging separating foreground actor from background environment"
                         setup_tag = f"DEEP_WIDE_{loc_str}"
-                prev_was_closeup = False
+                    prev_was_closeup = False
 
             # 10) Single-character motivated beat (never flat static eye-level!)
             else:
@@ -1382,16 +1850,30 @@ def plan_cinematic_coverage(
                     setup_tag = f"DEEP_SOLO_{subj or loc_str}"
                 prev_was_closeup = False
 
-            # Respect pre-authored blocking.in_frame if explicitly supplied on input beat
+            # Respect pre-authored blocking.in_frame if explicitly supplied on input beat;
+            # otherwise ensure visual_primary_cid (the on-camera visual subject, NOT an off-screen voice!) is in frame.
             if authored_in_frame is not None:
                 in_frame = authored_in_frame
                 if not in_frame and shot_craft in FACELESS_CRAFTS:
                     lead_face_required = False
-            elif primary_cid and primary_cid not in in_frame and shot_craft not in FACELESS_CRAFTS:
+            elif visual_primary_cid and visual_primary_cid not in in_frame and shot_craft not in FACELESS_CRAFTS:
                 if in_frame:
-                    in_frame = [primary_cid, *[c for c in in_frame if c != primary_cid][: max(0, len(in_frame) - 1)]]
+                    in_frame = [
+                        visual_primary_cid,
+                        *[c for c in in_frame if c != visual_primary_cid][: max(0, len(in_frame) - 1)],
+                    ]
                 else:
-                    in_frame = [primary_cid]
+                    in_frame = [visual_primary_cid]
+
+            # Track speaker voice/face anchoring & dialogue turn continuity
+            if has_on_camera_dlg:
+                if lip_visibility == "on_camera" and spk and spk in in_frame and "wide" not in framing.lower():
+                    voice_anchored_cids.add(spk)
+                prev_was_off_lip_dlg = (lip_visibility != "on_camera")
+                prev_dlg_speaker = spk
+                prev_dlg_craft = shot_craft
+            else:
+                prev_was_off_lip_dlg = False
 
             # Enforce 30-degree rule: adjacent beats NEVER get identical camera_angle string
             if angle == prev_angle:
@@ -1400,14 +1882,51 @@ def plan_cinematic_coverage(
             prev_craft = shot_craft
             emitted_crafts.add(shot_craft)
 
+            # Synthesize grounded anti-mannequin opening_state & safe pre-speech motivation when unauthored
+            if not str(b.get("opening_state") or "").strip():
+                synth_open = _synthesize_safe_opening_state(
+                    shot_craft=shot_craft,
+                    continuity_role=continuity_role,
+                    loc_i=loc_i,
+                    is_last_in_scene=is_last_in_scene,
+                    loc_str=loc_str,
+                    in_frame=in_frame,
+                    visual_primary_cid=visual_primary_cid,
+                    ots_shoulder_cid=ots_shoulder_cid,
+                    arriving_here=arriving_here,
+                    leaving_here=leaving_here,
+                    lip_visibility=lip_visibility,
+                    framing=framing,
+                    disp_names=disp_names,
+                )
+                if synth_open:
+                    b["opening_state"] = synth_open
+
+            if (
+                has_on_camera_dlg
+                and lip_visibility == "on_camera"
+                and not str(b.get("pre_action") or "").strip()
+                and not b.get("pre_action_s")
+            ):
+                dlg_w_cnt = len(re.findall(r"\S+", dlg))
+                if dlg_w_cnt <= 11 and (loc_i == 0 or (idx % 3 == 0)):
+                    b["pre_action"] = (
+                        "shifts posture subtly forward and steadies attention across the space before speaking"
+                        if (idx % 2 == 0)
+                        else "draws a quiet breath and settles steady focus toward the listener before speaking"
+                    )
+                    b["pre_action_s"] = 0.50
+
             # Build spatial anchor text for intra-scene cuts where part of scene_cast is off-frame
             off_frame = [c for c in active_scene_cast if c not in in_frame]
             spatial_anchor = ""
-            if shot_craft == "dirty_ots_axis_pair" and len(in_frame) >= 2:
+            if shot_craft in ("dirty_ots_axis_pair", "ots_listener_reaction") and len(in_frame) >= 2:
                 tgt, shd = in_frame[0], in_frame[1]
+                role_lbl = "Listener reaction OTS anchor" if shot_craft == "ots_listener_reaction" else "Dirty OTS foreground anchor"
                 spatial_anchor = (
-                    f"Dirty OTS foreground anchor: {_d(shd)} holds extreme foreground screen-{screen_sides.get(shd, 'right')} "
-                    f"(soft-focus shoulder/temple) while {_d(tgt)} occupies midground screen-{screen_sides.get(tgt, 'left')} facing {_d(shd)}."
+                    f"{role_lbl}: {_d(shd)} holds extreme foreground screen-{screen_sides.get(shd, 'right')} "
+                    f"(soft-focus back of shoulder, seen from behind) while {_d(tgt)} occupies midground "
+                    f"screen-{screen_sides.get(tgt, 'left')} facing {_d(shd)}."
                 )
             elif in_frame and off_frame:
                 foc = in_frame[0]
@@ -1439,6 +1958,7 @@ def plan_cinematic_coverage(
                 spatial_anchor = "Z-depth spatial staging: " + "; ".join(pos_bits) + "."
 
             prop_sig = _prop_signature(b, act, craft=shot_craft)
+            open_sig = hashlib.sha256(str(b.get("opening_state") or "").strip().lower().encode("utf-8")).hexdigest()[:8] if b.get("opening_state") else ""
             cache_key = compute_camera_setup_cache_key(
                 scene_id=sc_id,
                 location=loc_str,
@@ -1448,6 +1968,10 @@ def plan_cinematic_coverage(
                 prop_visual_sig=prop_sig,
                 framing=framing,
                 camera_angle=angle,
+                visual_primary_cid=visual_primary_cid,
+                lip_visibility=lip_visibility,
+                ots_shoulder_cid=ots_shoulder_cid,
+                opening_state_sig=open_sig,
             )
 
             # Populate beat fields cleanly
@@ -1462,6 +1986,13 @@ def plan_cinematic_coverage(
             b["camera_setup_cache_key"] = cache_key
             b["scene_cast"] = list(active_scene_cast)
             b["intentional_camera_motion"] = {"kind": motion_kind, "native_3d": bool(native_3d)}
+            b["lip_visibility"] = lip_visibility
+            if on_camera_listener_cid:
+                b["on_camera_listener"] = on_camera_listener_cid
+            if ots_shoulder_cid:
+                b["ots_shoulder_cid"] = ots_shoulder_cid
+            if speaker_in_frame_flag is not None:
+                b["speaker_in_frame"] = bool(speaker_in_frame_flag)
 
             # Blocking contract payload (preserving any authored keys)
             blk_out = dict(existing_blk)
@@ -1470,6 +2001,12 @@ def plan_cinematic_coverage(
             blk_out["scene_cast"] = list(active_scene_cast)
             blk_out["screen_positions"] = {c: f"screen-{screen_sides[c]}" for c in active_scene_cast if c in screen_sides}
             blk_out["z_depth"] = {c: z_depth.get(c, z_defaults.get(c, "mid")) for c in in_frame}
+            if arriving_here:
+                blk_out["enters"] = list(arriving_here)
+                blk_out["enter_side"] = {c: screen_sides.get(c, "left") for c in arriving_here}
+            if leaving_here:
+                blk_out["exits"] = list(leaving_here)
+                blk_out["exit_side"] = {c: screen_sides.get(c, "right") for c in leaving_here}
             if spatial_anchor:
                 blk_out["spatial_anchor"] = spatial_anchor
             b["blocking"] = blk_out

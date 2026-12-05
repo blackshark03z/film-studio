@@ -239,6 +239,8 @@ def import_fs_handoff_project(
     world_rules: Dict[str, Any] = {
         "camera_stabilize_v1": True,
         "cinematic_camera_v2": True,
+        "editorial_continuity_v5": True,
+        "jl_speech_v1": True,
         "flow_native_all_v1": bool(flow_native_all),
         "flow_duration_plan_v1": True,
         "blocking_v1": True,
@@ -479,6 +481,8 @@ def import_fs_handoff_project(
             "blocking": {"marks": marks},
             "transition_out": transition_out,
         }
+        if b.get("opening_state"):
+            beat_entry["opening_state"] = _restage_figurative_red_action(str(b["opening_state"]).strip())
         if b.get("scene_cast") is not None:
             beat_entry["scene_cast"] = list(b.get("scene_cast") or [])
         if b.get("scene_events") is not None:
@@ -520,7 +524,7 @@ def import_fs_handoff_project(
     if char_first_by_id:
         cid_pat = re.compile(r"\b(" + "|".join(re.escape(k) for k in sorted(char_first_by_id, key=len, reverse=True)) + r")\b")
         for be_h in fs_beats:
-            for fld_h in ("camera_angle", "foreground_element"):
+            for fld_h in ("camera_angle", "foreground_element", "opening_state", "pre_action"):
                 val_h = be_h.get(fld_h)
                 if isinstance(val_h, str) and "CHAR_" in val_h:
                     be_h[fld_h] = cid_pat.sub(lambda m: char_first_by_id.get(m.group(1), m.group(1)), val_h)
@@ -586,9 +590,19 @@ def import_fs_handoff_project(
             "flow_model_hint",
             "lens_mm",
             "scene_cast",
+            "lip_visibility",
+            "on_camera_listener",
+            "ots_shoulder_cid",
+            "speaker_id",
+            "opening_state",
+            "pre_action",
         ):
             if src_b.get(k_copy) is not None and not shot.get(k_copy):
                 shot[k_copy] = src_b[k_copy]
+        if "speaker_in_frame" in src_b and "speaker_in_frame" not in shot:
+            shot["speaker_in_frame"] = bool(src_b["speaker_in_frame"])
+        if src_b.get("pre_action_s") and not shot.get("pre_action_s"):
+            shot["pre_action_s"] = float(src_b["pre_action_s"])
         if src_b.get("allow_post_zoom") is True:
             shot["allow_post_zoom"] = True
         if "director_angle_locked" in src_b and "director_angle_locked" not in shot:

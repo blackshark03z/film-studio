@@ -2642,7 +2642,18 @@ class FilmQCEngine:
             or ""
         ).strip()
         has_dialogue = cls.is_spoken_line(expected_dialogue)
-        is_on_camera_lips = has_dialogue and not is_offscreen_vo
+        raw_lip_vis = str(shot_spec.get("lip_visibility") or "").strip().lower()
+        if not raw_lip_vis:
+            has_split_listener = (
+                bool(shot_spec.get("on_camera_listener"))
+                or (
+                    "voice_character_id" in shot_spec
+                    and bool(shot_spec.get("voice_character_id"))
+                    and shot_spec.get("voice_character_id") != shot_spec.get("primary_character_id")
+                )
+            )
+            raw_lip_vis = "offscreen_speaker" if has_split_listener else "on_camera"
+        is_on_camera_lips = has_dialogue and (not is_offscreen_vo) and (raw_lip_vis == "on_camera")
         staging_kind = (shot_spec.get("staging") or {}).get("kind")
 
         # Gate 2 & Gate 3 (Luma / Freeze / Flicker)
@@ -2818,10 +2829,26 @@ class FilmQCEngine:
         except Exception as ale:
             metrics["audio_lipsync_error"] = str(ale)
 
-        # Gate 5D: per-speaker lip check (studio_face.speaker_lip). Skipped for NATIVE_OFFSCREEN_VO where no visible
-        # character mouth speaks on camera.
+        # Gate 5D: per-speaker lip check (studio_face.speaker_lip) or listener-silence check for non-lipsync dialogue coverage.
         if is_offscreen_vo and has_dialogue:
             metrics["speaker_lip"] = {"status": "SKIPPED_BY_DESIGN", "reason": "NATIVE_OFFSCREEN_VO"}
+        elif has_dialogue and raw_lip_vis == "distant_wide":
+            metrics["speaker_lip"] = {"status": "SKIPPED_BY_DESIGN", "reason": "DISTANT_WIDE"}
+        elif has_dialogue and raw_lip_vis in ("offscreen_speaker", "back_of_speaker"):
+            if not isinstance(face_gate_ctx, dict):
+                metrics["speaker_lip"] = {"status": "NOT_RUN", "reason": f"NO_FACE_GATE_CONTEXT_{raw_lip_vis.upper()}"}
+            else:
+                try:
+                    from studio_face import speaker_lip as _sl
+                    ls_res = _sl.listener_silence_check(clip_path, shot_spec, face_gate_ctx, speech_start_s, speech_end_s)
+                except Exception as lse:
+                    ls_res = {"status": "NOT_RUN", "reason": f"CHECK_ERROR: {type(lse).__name__}: {lse}"[:200]}
+                metrics["speaker_lip"] = ls_res
+                ls_msg = _sl.warning_message(ls_res) if ls_res.get("status") not in ("NOT_RUN", "PASS") else None
+                if ls_msg:
+                    warnings.append(ls_msg)
+                    if shot_spec.get("enforce_speaker_lip_qc") is True:
+                        defects.append(f"DEFECT_{ls_msg}")
         elif is_on_camera_lips and not isinstance(face_gate_ctx, dict):
             metrics["speaker_lip"] = {"status": "NOT_RUN", "reason": "NO_FACE_GATE_CONTEXT"}
             if shot_spec.get("enforce_speaker_lip_qc") is True:
