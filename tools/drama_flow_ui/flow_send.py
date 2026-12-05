@@ -113,8 +113,19 @@ JS_SLOT_BYTES = r"""async ([x, y]) => { let i = null, best = 60;
         if (!(r.width > 0)) continue;
         const d = Math.hypot(r.x + r.width / 2 - x, r.y + r.height / 2 - y);
         if (d < best) { best = d; i = m } }
-    if (!i) return null; const r = await fetch(i.currentSrc || i.src);
+    if (!i) return null;
+    const opt = (typeof AbortSignal !== 'undefined' && AbortSignal.timeout) ? { signal: AbortSignal.timeout(8000) } : {};
+    const r = await fetch(i.currentSrc || i.src, opt);
     return Array.from(new Uint8Array(await r.arrayBuffer())) }"""
+
+JS_SLOT_TOKEN_AT = r"""([x, y]) => { let i = null, best = 60;
+    for (const m of document.images) { const r = m.getBoundingClientRect();
+        if (!(r.width > 0)) continue;
+        const d = Math.hypot(r.x + r.width / 2 - x, r.y + r.height / 2 - y);
+        if (d < best) { best = d; i = m } }
+    if (!i) return null;
+    const hit = (i.currentSrc || i.src || '').match(/(?:\/asb\/|flow-content\.google\/image\/)([A-Za-z0-9_\-]{24,})/);
+    return hit ? hit[1] : null }"""
 
 # centre of the visible frame-slot button by its text ("Bắt đầu" start, "Kết thúc" end); the GPM window size changes
 JS_FRAME_SLOT = r"""(arg) => { const labels = Array.isArray(arg) ? arg : [arg]; const b = [...document.querySelectorAll('button')].find(b => {
@@ -259,6 +270,26 @@ async def _fill_frame_slot(page, which: str, tok: str, still: Path | None, rec: 
             uploaded = await _upload_in_picker(page, Path(still))
             if not uploaded:   # picker not open: the first click only cleared an old frame
                 continue
+            if uploaded == "AUTO_FILLED" and still and Path(still).is_file():
+                try:
+                    data = await page.evaluate(JS_SLOT_BYTES, list(slot))
+                except Exception:  # noqa: BLE001
+                    data = None
+                diff = slot_diff(bytes(data), Path(still)) if data else None
+                if diff is not None and diff <= SLOT_DIFF_MAX:
+                    rec[f"{which}_found_by"] = "upload_autofill"
+                    rec[f"{which}_slot_diff"] = round(diff, 1)
+                    try:
+                        raw_tok = await page.evaluate(JS_SLOT_TOKEN_AT, list(slot))
+                        if isinstance(raw_tok, str) and raw_tok.strip():
+                            clean_tok = raw_tok.strip().removeprefix("tok:")
+                            tail = clean_tok[-10:] if len(clean_tok) >= 10 else clean_tok
+                            if tail:
+                                rec[f"uploaded_{which}_token"] = "tok" + f":{tail}"
+                    except Exception:  # noqa: BLE001
+                        pass
+                    return None
+                continue
         over = await _list_xy(page)
         if newest_k is not None:
             xy = await _picker_newest(page, Path(still), over, newest_k)
@@ -379,10 +410,18 @@ async def _picker_find_image(page, still: Path, over: tuple[int, int],
     the same room scores about 7). Otherwise None. The slot is checked again
     after the click (start_slot_diff)."""
     await _picker_to_top(page, over)
+    empty_runs = 0
     for _ in range(scrolls + 1):
         await page.wait_for_timeout(300)
+        raw_thumbs = await page.evaluate(JS_PICKER_THUMBS)
+        if not raw_thumbs:
+            empty_runs += 1
+            if empty_runs >= 2:
+                break
+        else:
+            empty_runs = 0
         scored = []
-        for x, y, data in await page.evaluate(JS_PICKER_THUMBS):
+        for x, y, data in raw_thumbs:
             if abs(x - over[0]) > LIST_COLUMN_TOL:
                 continue
             try:
@@ -1505,7 +1544,7 @@ def _shrink_for_flow_upload(f: Path, *, force: bool = False) -> Path:
         return src
 
 
-async def _upload_in_picker(page, f: Path) -> bool:
+async def _upload_in_picker(page, f: Path) -> bool | str:
     """Upload one local file through the open frame picker's "Tải nội dung" button; False when no picker is open."""
     btn = page.locator("text=/Tải nội dung|Upload media/ >> visible=true")
     if not await btn.count():
@@ -1514,26 +1553,35 @@ async def _upload_in_picker(page, f: Path) -> bool:
     async with page.expect_file_chooser(timeout=15000) as fc:
         await btn.last.click()
     await (await fc.value).set_files([str(up_path)])
-    await page.wait_for_timeout(3000)
+    await page.wait_for_timeout(2800)
     eval_fn = getattr(page, "evaluate", None)
     if callable(eval_fn):
-        fname = up_path.name
+        stem_prefix = up_path.stem[:16]
         for _ in range(18):
             try:
-                ready = await eval_fn(
-                    r"""(name) => [...document.querySelectorAll('button')].some(b => {
-                        if (!(b.innerText || '').includes(name)) return false;
-                        const img = b.querySelector('img');
-                        return !!(img && img.complete && img.naturalWidth > 0 && (img.currentSrc || img.src || '').startsWith('http'));
-                    })""",
-                    fname,
+                state = await eval_fn(
+                    r"""(prefix) => {
+                        const vis = e => { const r = e.getBoundingClientRect(); return r.width > 0 && r.height > 0 && getComputedStyle(e).visibility !== 'hidden'; };
+                        const pickerOpen = [...document.querySelectorAll('button, div, span')].some(e => vis(e) && /Tải nội dung|Upload media/.test(e.innerText || ''));
+                        if (!pickerOpen) return 'PICKER_CLOSED';
+                        const ready = [...document.querySelectorAll('button')].some(b => {
+                            if (!vis(b) || !(b.innerText || '').includes(prefix)) return false;
+                            const img = b.querySelector('img');
+                            return !!(img && img.complete && img.naturalWidth > 0 && (img.currentSrc || img.src || '').startsWith('http'));
+                        });
+                        return ready ? 'READY_IN_PICKER' : 'WAITING';
+                    }""",
+                    stem_prefix,
                 )
-                if ready:
+                if state == "PICKER_CLOSED":
+                    await page.wait_for_timeout(600)
+                    return "AUTO_FILLED"
+                if state == "READY_IN_PICKER":
                     await page.wait_for_timeout(400)
                     return True
             except Exception:  # noqa: BLE001
                 break
-            await page.wait_for_timeout(1500)
+            await page.wait_for_timeout(1200)
     else:
         await page.wait_for_timeout(12000)
     return True
