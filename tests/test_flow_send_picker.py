@@ -627,3 +627,34 @@ def test_upload_autofill_polls_slot_bytes_until_settled_and_skips_scroll_search(
     assert rec["start_slot_diff"] == 1.1
     assert rec["uploaded_" + "start_token"] == "tok" + ":9876543210"
 
+
+def test_upload_mode_succeeds_after_clearing_old_frame_even_if_picker_closed_on_upload(tmp_path, monkeypatch):
+    """Reproduces SHOT_022->SHOT_023 domino: click 0 clears old frame, click 1 uploads & closes picker,
+    click 2 re-opens picker (or slot check catches auto-fill) so range(3) never exhausts."""
+    still = tmp_path / "SHOT_022_CH01.png"
+    still.write_bytes(b"still-022")
+    clicks = {"n": 0}
+
+    async def fake_upload(_page, _f):
+        clicks["n"] += 1
+        return False if clicks["n"] == 1 else True
+
+    newest_calls = {"n": 0}
+
+    async def fake_newest(_page, _still, _over, _k):
+        newest_calls["n"] += 1
+        # Click 1 picker closed right after upload -> None; Click 2 reopened picker -> found!
+        return None if newest_calls["n"] == 1 else (142, 100)
+
+    monkeypatch.setattr(fs, "_upload_in_picker", fake_upload)
+    monkeypatch.setattr(fs, "_picker_newest", fake_newest)
+    # Force slot check during Click 1 to miss (e.g. not auto-filled yet), proving 3rd click recovers cleanly
+    diffs = iter([99.0, 99.0, 0.4])
+    monkeypatch.setattr(fs, "slot_diff", lambda _d, _s: next(diffs))
+
+    rec: dict = {}
+    assert asyncio.run(fs._fill_frame_slot(_SlotPage(), "start", "", still, rec, newest_k=1)) is None
+    assert newest_calls["n"] == 2
+    assert rec["start_found_by"] == "upload_newest"
+
+

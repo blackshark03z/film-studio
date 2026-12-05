@@ -249,20 +249,48 @@ async def _list_xy(page) -> tuple[float, float]:
     return statistics.median(c[0] for c in centres), statistics.median(c[1] for c in centres)
 
 
+async def _check_autofilled_slot(page, which: str, slot: tuple[float, float], still: Path, rec: dict,
+                                 polls: int = 1) -> bool:
+    """True (and updates `rec`) if the composer frame slot already holds `still` within `SLOT_DIFF_MAX`."""
+    for idx in range(max(1, polls)):
+        try:
+            data = await page.evaluate(JS_SLOT_BYTES, list(slot))
+        except Exception:  # noqa: BLE001
+            data = None
+        diff = slot_diff(bytes(data), Path(still)) if data else None
+        if diff is not None and diff <= SLOT_DIFF_MAX:
+            rec[f"{which}_found_by"] = "upload_autofill"
+            rec[f"{which}_slot_diff"] = round(diff, 1)
+            try:
+                raw_tok = await page.evaluate(JS_SLOT_TOKEN_AT, list(slot))
+                if isinstance(raw_tok, str) and raw_tok.strip():
+                    clean_tok = raw_tok.strip().removeprefix("tok:")
+                    tail = clean_tok[-10:] if len(clean_tok) >= 10 else clean_tok
+                    if tail:
+                        rec[f"uploaded_{which}_token"] = "tok" + f":{tail}"
+            except Exception:  # noqa: BLE001
+                pass
+            return True
+        if idx + 1 < polls:
+            await page.wait_for_timeout(800)
+    return False
+
+
 async def _fill_frame_slot(page, which: str, tok: str, still: Path | None, rec: dict,
                            newest_k: int | None = None) -> str | None:
     """Put a gallery image into the start or end "Khung hình" slot; None = done, else the failure result.
 
-    By position: after a failed job the slot still holds the old frame; the first click then only clears it, so
-    click again.
+    By position: after a failed or prior job the slot may still hold an old frame; the first click clears it, the
+    second opens the picker and uploads, and (if Flow closed the picker without auto-filling) a third re-opens it.
 
-    ``newest_k`` set = upload mode: the still was uploaded in this send, so it is one of the newest k picker items
-    (pixels check only those, no search)."""
+    ``newest_k`` set = upload mode: the still was uploaded in this send, so it is either auto-filled directly into the
+    composer slot or one of the newest k picker items (pixels check only those, no full-list scroll)."""
     name = which.upper()
     slot = await _slot_xy(page, which)
     xy = None
-    uploaded = False
-    for _ in range(2):
+    uploaded: bool | str = False
+    max_clicks = 3 if newest_k is not None else 2
+    for _ in range(max_clicks):
         await page.mouse.click(*slot)
         await page.wait_for_timeout(1500)
         if newest_k is not None and not uploaded:
@@ -271,31 +299,16 @@ async def _fill_frame_slot(page, which: str, tok: str, still: Path | None, rec: 
             if not uploaded:   # picker not open: the first click only cleared an old frame
                 continue
             if uploaded == "AUTO_FILLED" and still and Path(still).is_file():
-                for _ in range(14):
-                    try:
-                        data = await page.evaluate(JS_SLOT_BYTES, list(slot))
-                    except Exception:  # noqa: BLE001
-                        data = None
-                    diff = slot_diff(bytes(data), Path(still)) if data else None
-                    if diff is not None and diff <= SLOT_DIFF_MAX:
-                        rec[f"{which}_found_by"] = "upload_autofill"
-                        rec[f"{which}_slot_diff"] = round(diff, 1)
-                        try:
-                            raw_tok = await page.evaluate(JS_SLOT_TOKEN_AT, list(slot))
-                            if isinstance(raw_tok, str) and raw_tok.strip():
-                                clean_tok = raw_tok.strip().removeprefix("tok:")
-                                tail = clean_tok[-10:] if len(clean_tok) >= 10 else clean_tok
-                                if tail:
-                                    rec[f"uploaded_{which}_token"] = "tok" + f":{tail}"
-                        except Exception:  # noqa: BLE001
-                            pass
-                        return None
-                    await page.wait_for_timeout(800)
+                if await _check_autofilled_slot(page, which, slot, Path(still), rec, polls=12):
+                    return None
                 continue
         over = await _list_xy(page)
         if newest_k is not None:
             xy = await _picker_newest(page, Path(still), over, newest_k)
             rec[f"{which}_found_by"] = "upload_newest"
+            if xy is None and uploaded and still and Path(still).is_file():
+                if await _check_autofilled_slot(page, which, slot, Path(still), rec, polls=2):
+                    return None
         else:
             xy = await _picker_find(page, tok[4:], over)
             rec[f"{which}_found_by"] = "token_tail"
@@ -1547,36 +1560,60 @@ async def _upload_in_picker(page, f: Path) -> bool | str:
     initial_btn_count = await btn.count()
     if not initial_btn_count:
         return False
+    eval_fn = getattr(page, "evaluate", None)
+    prev_slot_srcs: list[str] = []
+    if callable(eval_fn):
+        try:
+            prev_slot_srcs = list(
+                await eval_fn(
+                    r"""() => [...document.images].filter(i => {
+                        const r = i.getBoundingClientRect();
+                        return r.y > 460 && r.width > 20 && r.width < 95;
+                    }).map(i => i.currentSrc || i.src || '').filter(Boolean)"""
+                )
+                or []
+            )
+        except Exception:  # noqa: BLE001
+            prev_slot_srcs = []
     up_path = _shrink_for_flow_upload(Path(f))
     async with page.expect_file_chooser(timeout=15000) as fc:
         await btn.last.click()
     await (await fc.value).set_files([str(up_path)])
     await page.wait_for_timeout(1600)
-    eval_fn = getattr(page, "evaluate", None)
     if callable(eval_fn):
         stem_prefix = up_path.stem[:16]
-        for _ in range(12):
+        for _ in range(10):
             try:
                 if await btn.count() < initial_btn_count:
                     await page.wait_for_timeout(400)
                     return "AUTO_FILLED"
-                ready = await eval_fn(
-                    r"""(prefix) => {
+                state = await eval_fn(
+                    r"""([prefix, prevSrcs]) => {
                         const vis = e => { const r = e.getBoundingClientRect(); return r.width > 0 && r.height > 0 && getComputedStyle(e).visibility !== 'hidden'; };
-                        return [...document.querySelectorAll('button')].some(b => {
+                        const prev = new Set(prevSrcs || []);
+                        const slotChanged = [...document.images].some(i => {
+                            const r = i.getBoundingClientRect(), s = i.currentSrc || i.src || '';
+                            return r.y > 460 && r.width > 20 && r.width < 95 && i.complete && i.naturalWidth > 0 && s.startsWith('http') && !prev.has(s);
+                        });
+                        if (slotChanged) return 'SLOT_CHANGED';
+                        const ready = [...document.querySelectorAll('button')].some(b => {
                             if (!vis(b) || !(b.innerText || '').includes(prefix)) return false;
                             const img = b.querySelector('img');
                             return !!(img && img.complete && img.naturalWidth > 0 && (img.currentSrc || img.src || '').startsWith('http'));
                         });
+                        return ready ? 'READY_IN_PICKER' : 'WAITING';
                     }""",
-                    stem_prefix,
+                    [stem_prefix, prev_slot_srcs],
                 )
-                if ready:
+                if state == "SLOT_CHANGED":
+                    await page.wait_for_timeout(300)
+                    return "AUTO_FILLED"
+                if state == "READY_IN_PICKER":
                     await page.wait_for_timeout(300)
                     return True
             except Exception:  # noqa: BLE001
                 break
-            await page.wait_for_timeout(1000)
+            await page.wait_for_timeout(800)
     else:
         await page.wait_for_timeout(12000)
     return True
