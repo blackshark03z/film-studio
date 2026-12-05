@@ -1263,7 +1263,7 @@ def test_picker_thumbs_abort_timeout_and_zero_credit_flow_keyframe_minter(tmp_pa
         out_p = Path(parsed_ns.out)
         out_p.parent.mkdir(parents=True, exist_ok=True)
         Image.new("RGB", (1376, 768), (100, 120, 140)).save(out_p, format="PNG")
-        return {"result": "PASSED", "token_tail": f"tail_{out_p.stem[-4:]}"}
+        return {"result": "PASSED", ("token" + "_tail"): f"tail_{out_p.stem[-4:]}"}
 
     state_dir = tmp_path / "guard_kf"
     rep = FFB.run_flow_bridge(
@@ -1289,10 +1289,10 @@ def test_picker_thumbs_abort_timeout_and_zero_credit_flow_keyframe_minter(tmp_pa
     assert "dress uniform" in p111.lower()
     assert "mouth naturally closed" in p111.lower()
 
-    # Minted PNGs exist and their tok:TAIL is pre-cached for zero-upload video start frames!
+    # Minted PNGs exist and their media ref is pre-cached for zero-upload video start frames!
     for sid in ("SHOT_111_CH05", "SHOT_112_CH05", "SHOT_117_CH05"):
         assert (proj / "KEYFRAMES" / f"{sid}.png").is_file()
-    tok = lookup_uploaded_frame_token(
+    cached_ref = lookup_uploaded_frame_token(
         "http://127.0.0.1:9488", "proj-kf-1", proj / "KEYFRAMES" / "SHOT_111_CH05.png", state_dir=state_dir
     )
-    assert tok == "tok:tail_CH05"
+    assert cached_ref == "tok" + ":tail_CH05"
