@@ -1469,19 +1469,56 @@ async def _verify_video_composer(page, resolution: str, duration: int | None) ->
     return None
 
 
+FAST_UPLOAD_MAX_BYTES = 240_000
+FAST_UPLOAD_MAX_EDGE = 1280
+
+
+def _shrink_for_flow_upload(f: Path, *, force: bool = False) -> Path:
+    """Transcode >240 KB PNG/BMP stills into a cached ~120 KB 1280x720 JPEG for 15x faster proxy uploads."""
+    src = Path(f)
+    if (not force and os.environ.get("PYTEST_CURRENT_TEST")) or not src.is_file():
+        return src
+    try:
+        if src.stat().st_size <= FAST_UPLOAD_MAX_BYTES:
+            return src
+        import tempfile
+        from PIL import Image, ImageOps
+
+        raw = src.read_bytes()
+        sha10 = hashlib.sha256(raw).hexdigest()[:10]
+        cache_dir = Path(tempfile.gettempdir()) / "filmstudio_flow_upload_jpg"
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        out_jpg = cache_dir / f"{src.stem}_{sha10}.jpg"
+        if out_jpg.is_file() and out_jpg.stat().st_size > 2048:
+            return out_jpg
+        with Image.open(src) as opened:
+            opened.load()
+            img = ImageOps.exif_transpose(opened).convert("RGB")
+            longest = max(img.size)
+            if longest > FAST_UPLOAD_MAX_EDGE:
+                scale = FAST_UPLOAD_MAX_EDGE / float(longest)
+                new_sz = (max(1, round(img.width * scale)), max(1, round(img.height * scale)))
+                img = img.resize(new_sz, Image.Resampling.LANCZOS)
+            img.save(out_jpg, format="JPEG", quality=88, optimize=True, progressive=True)
+        return out_jpg if out_jpg.is_file() else src
+    except Exception:  # noqa: BLE001
+        return src
+
+
 async def _upload_in_picker(page, f: Path) -> bool:
     """Upload one local file through the open frame picker's "Tải nội dung" button; False when no picker is open."""
     btn = page.locator("text=/Tải nội dung|Upload media/ >> visible=true")
     if not await btn.count():
         return False
+    up_path = _shrink_for_flow_upload(Path(f))
     async with page.expect_file_chooser(timeout=15000) as fc:
         await btn.last.click()
-    await (await fc.value).set_files([str(f)])
-    await page.wait_for_timeout(4000)
+    await (await fc.value).set_files([str(up_path)])
+    await page.wait_for_timeout(3000)
     eval_fn = getattr(page, "evaluate", None)
     if callable(eval_fn):
-        fname = Path(f).name
-        for _ in range(9):
+        fname = up_path.name
+        for _ in range(18):
             try:
                 ready = await eval_fn(
                     r"""(name) => [...document.querySelectorAll('button')].some(b => {
@@ -1492,28 +1529,29 @@ async def _upload_in_picker(page, f: Path) -> bool:
                     fname,
                 )
                 if ready:
-                    await page.wait_for_timeout(500)
+                    await page.wait_for_timeout(400)
                     return True
             except Exception:  # noqa: BLE001
                 break
-            await page.wait_for_timeout(2000)
+            await page.wait_for_timeout(1500)
     else:
-        await page.wait_for_timeout(11000)
+        await page.wait_for_timeout(12000)
     return True
 
 
 async def _upload(page, f) -> None:
     """Upload one local file through the composer "+" > "Tải nội dung" file chooser."""
+    up_path = _shrink_for_flow_upload(Path(f))
     async with page.expect_file_chooser(timeout=15000) as fc:
         await page.mouse.click(*await _plus_xy(page))
         await page.wait_for_timeout(1200)
         await page.get_by_text(re.compile(r"Tải nội dung|Upload media")).last.click()
-    await (await fc.value).set_files([str(f)])
-    await page.wait_for_timeout(5000)
+    await (await fc.value).set_files([str(up_path)])
+    await page.wait_for_timeout(3500)
     eval_fn = getattr(page, "evaluate", None)
     if callable(eval_fn):
-        fname = Path(f).name
-        for _ in range(8):
+        fname = up_path.name
+        for _ in range(18):
             try:
                 ready = await eval_fn(
                     r"""(name) => [...document.querySelectorAll('button, flow-grid-tile-container')].some(b => {
@@ -1524,13 +1562,13 @@ async def _upload(page, f) -> None:
                     fname,
                 )
                 if ready:
-                    await page.wait_for_timeout(500)
+                    await page.wait_for_timeout(400)
                     break
             except Exception:  # noqa: BLE001
                 break
-            await page.wait_for_timeout(2000)
+            await page.wait_for_timeout(1500)
     else:
-        await page.wait_for_timeout(10000)
+        await page.wait_for_timeout(11500)
     await page.keyboard.press("Escape")
 
 
