@@ -30,7 +30,6 @@ try:
     from .design_stills import DESIGN_STILLS_NAME, NAME_RE, load_design_items, validate_item
     from .film_ledger_lock import film_ledger_lock
     from .job_dir import video_prompt
-    from .keyframe_composer import KeyframeComposer
 except ImportError:  # dual-import fallback (muse_studio dir on sys.path)
     from core.design_check import (WaveInFlightError, load_shots, outstanding_wave_conflicts, render_fingerprint,
                                    resolve_paths)
@@ -38,7 +37,25 @@ except ImportError:  # dual-import fallback (muse_studio dir on sys.path)
     from core.design_stills import DESIGN_STILLS_NAME, NAME_RE, load_design_items, validate_item
     from core.film_ledger_lock import film_ledger_lock
     from core.job_dir import video_prompt
-    from core.keyframe_composer import KeyframeComposer
+
+
+def _kf_composer():
+    """Lazy-load KeyframeComposer (pulls Playwright/numpy/PIL) only for `plan` and `promote`, never `spec`."""
+    kc = globals().get("KeyframeComposer")
+    if kc is not None:
+        return kc
+    try:
+        from .keyframe_composer import KeyframeComposer as _KC
+    except ImportError:
+        from core.keyframe_composer import KeyframeComposer as _KC
+    globals()["KeyframeComposer"] = _KC
+    return _KC
+
+
+def __getattr__(name: str) -> Any:
+    if name == "KeyframeComposer":
+        return _kf_composer()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 BIBLE_NAME = "story_bible.json"
 MANIFEST_NAME = "shots_manifest.json"
@@ -115,18 +132,19 @@ def _wanted_designs(project: Path, items: Dict[str, Dict[str, Any]]) -> Dict[str
 
 def _planned(project: Path, bible: Dict[str, Any], manifest: Dict[str, Any], group: str):
     """``(design_kind, KeyframeItem, target, design_id)`` of the planner's missing stills of one group."""
-    dirs = KeyframeComposer.ensure_asset_dirs(project)
+    kc = _kf_composer()
+    dirs = kc.ensure_asset_dirs(project)
     if group == "anchors":
-        targets = {KeyframeComposer._anchor_path(c["anchor_image"], dirs["anchors"]).stem:
-                   KeyframeComposer._anchor_path(c["anchor_image"], dirs["anchors"])
+        targets = {kc._anchor_path(c["anchor_image"], dirs["anchors"]).stem:
+                   kc._anchor_path(c["anchor_image"], dirs["anchors"])
                    for c in bible.get("characters", []) if c.get("anchor_image")}
-        for item in KeyframeComposer.plan_missing_character_anchors(bible, dirs["anchors"]):
+        for item in kc.plan_missing_character_anchors(bible, dirs["anchors"]):
             yield "anchor", item, targets[item.kf_id], item.kf_id
     elif group == "turnarounds":
-        for item in KeyframeComposer.plan_missing_character_turnarounds(bible, dirs["anchors"], manifest=manifest):
+        for item in kc.plan_missing_character_turnarounds(bible, dirs["anchors"], manifest=manifest):
             yield "turnaround", item, dirs["anchors"] / f"{item.kf_id}.png", item.kf_id
     elif group == "plates":
-        for item in KeyframeComposer.plan_missing_location_plates(bible, dirs["setups"], manifest=manifest):
+        for item in kc.plan_missing_location_plates(bible, dirs["setups"], manifest=manifest):
             yield "plate", item, dirs["setups"] / f"{item.kf_id}.png", item.kf_id
     elif group == "scenes":
         # a scene keyframe is drawn as a plate-kind design still named after the first manifest shot of its key
@@ -135,7 +153,7 @@ def _planned(project: Path, bible: Dict[str, Any], manifest: Dict[str, Any], gro
             if isinstance(shot, dict) and shot.get("keyframe_key") and shot.get("shot_id"):
                 first_shot.setdefault(shot["keyframe_key"], shot["shot_id"])
         try:
-            scene_items = KeyframeComposer.plan_missing_scene_keyframes(bible, manifest, project)
+            scene_items = kc.plan_missing_scene_keyframes(bible, manifest, project)
         except (OSError, ValueError) as exc:
             raise LanePlanError("MANIFEST_INVALID", f"scene keyframe planner: {type(exc).__name__}: {exc}") from None
         for item in scene_items:
@@ -256,8 +274,9 @@ def _write_ref_pack_manifest(project: Path) -> None:
     """Flag ON only: record the tier of every character / location and why (``ref_pack_manifest.json``)."""
     try:
         bible = _read_json(project / BIBLE_NAME, "BIBLE_INVALID")
-        if isinstance(bible, dict) and KeyframeComposer.ref_pack_on(bible):
-            KeyframeComposer.write_ref_pack_manifest(project, bible, _load_manifest(project))
+        kc = _kf_composer()
+        if isinstance(bible, dict) and kc.ref_pack_on(bible):
+            kc.write_ref_pack_manifest(project, bible, _load_manifest(project))
     except (LanePlanError, OSError):
         pass            # a report only: it never blocks the plan
 
@@ -472,7 +491,7 @@ def promote(project: Path, shot_id: str, take: Path, *, replace: bool = False,
     take = Path(take)
     if not take.is_file():
         raise LanePlanError("TAKE_MISSING", f"{take} is not a file")
-    ok, errors, _ = KeyframeComposer.verify_keyframe_image(take)
+    ok, errors, _ = _kf_composer().verify_keyframe_image(take)
     if not ok:
         raise LanePlanError("TAKE_REJECTED", f"{take.name}: {', '.join(map(str, errors))[:300]}")
     data = take.read_bytes()
@@ -521,8 +540,8 @@ def promote(project: Path, shot_id: str, take: Path, *, replace: bool = False,
             bible_path = project / BIBLE_NAME
             bible = _read_json(bible_path, "BIBLE_INVALID")
             report: Dict[str, Any] = {"rejected": [], "turnarounds_generated": []}
-            KeyframeComposer.save_character_turnarounds(bible_path, bible, project / "assets" / "anchors", [], [],
-                                                        report)
+            _kf_composer().save_character_turnarounds(bible_path, bible, project / "assets" / "anchors", [], [],
+                                                      report)
     return {"ok": True, "status": status, "shot_id": shot_id, "design_target": str(dest), "sha256": _sha(data),
             **extra, **({"face_precheck": precheck} if precheck is not None else {})}
 

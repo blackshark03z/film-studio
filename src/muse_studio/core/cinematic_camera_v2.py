@@ -327,12 +327,23 @@ SUBPIXEL_MOVES = frozenset(
 _AUTHORITY_RE = re.compile(
     r"\b(demand\w*|order\w*|fire\w*|terminat\w*|accuse\w*|confront\w*|warn\w*|refus\w*|insist\w*|"
     r"authority|dean|director|professor|inspector|chief|captain|ruling|command\w*|tower\w*|stand\w*\s+over|"
-    r"heavy\s+(?:truck|rig|engine|apparatus)|resolve|firmly)\b",
+    r"heavy\s+(?:truck|rig|engine|apparatus)|resolve|firmly|ultimatum|verdict)\b",
+    re.I,
+)
+_ULTIMATUM_RE = re.compile(
+    r"\b(ultimatum|verdict|ruling|command\w*|assert\w*|dean|director|chief|captain|inspector|supervisor|"
+    r"final\s+warning|badge|subpoena|court|gavel|decree|declare[sd]?)\b",
     re.I,
 )
 _VULNERABLE_RE = re.compile(
     r"\b(quiet\w*|alone|lonely|hesitat\w*|trembl\w*|ashamed|exhausted|slump\w*|seated|sitting\s+alone|"
-    r"whisper\w*|plead\w*|breath|sigh\w*|regret\w*|doubt\w*|pressure|weigh\w*\s+down|isolated)\b",
+    r"whisper\w*|plead\w*|breath|sigh\w*|regret\w*|doubt\w*|pressure(?!\s+(?:test|gauge|valve|reading|line|check))|weigh\w*\s+down|isolated|"
+    r"grief|mourn\w*|cornered|trapped|devastat\w*|defeated|heartbroken)\b",
+    re.I,
+)
+_GRIEF_CORNERED_RE = re.compile(
+    r"\b(grief|mourn\w*|tear\w*|sob\w*|cornered|trapped|quiet\s+realization|devastat\w*|defeated|"
+    r"heartbroken|ashamed|trembl\w*|crushed|regret|breaks?\s+down|shaken)\b",
     re.I,
 )
 _PROP_INSERT_RE = re.compile(
@@ -352,7 +363,17 @@ _WORKBENCH_RE = re.compile(
 )
 _FRAME_WITHIN_RE = re.compile(
     r"\b(doorway|threshold|window|frosted|glass|apparatus\s+bay|bay\s+door|archway|hallway|porch|"
-    r"railing|shelving|rack|cab\s+door|corridor|mirror|frame)\b",
+    r"railing|shelving|rack|cab\s+door|corridor|mirror|frame|jamb|mullion|beam)\b",
+    re.I,
+)
+_FG_ARCHITECTURAL_RE = re.compile(
+    r"\b(door(?:way)?\s+jamb|window\s+mullion|mullion|workshop\s+beam|ceiling\s+beam|support\s+beam|"
+    r"structural\s+pillar|archway|balustrade|glass\s+partition)\b",
+    re.I,
+)
+_STANDOFF_RE = re.compile(
+    r"\b(standoff|face[- ]off|confront(?:s|ed|ing|ation)?|across\s+the\s+(?:table|aisle|counter|booth|hall)|"
+    r"facing\s+each\s+other\s+across|squares?\s+off|stare[- ]down|head[- ]to[- ]head|deadlock)\b",
     re.I,
 )
 _TILT_REVEAL_RE = re.compile(
@@ -388,6 +409,39 @@ CRAFT_TECHNIQUES: Tuple[str, ...] = (
     "workbench_hip_level",
     "motivated_dolly_or_pullback",
 )
+
+CRAFT_TECHNIQUES_V4: Tuple[str, ...] = (
+    *CRAFT_TECHNIQUES,
+    "establishing_wide_master",
+    "arrival_eyeline_bridge",
+    "pull_back_isolation_wide",
+    "departure_hold_lingering",
+    "dolly_push_in_realization",
+    "low_angle_authority",
+    "high_angle_vulnerability",
+    "deep_focus_foreground_frame",
+    "profile_two_shot_standoff",
+    "tight_single_clean_wall_anchor",
+)
+
+_CLEAN_WALL_ANCHORS: Tuple[str, ...] = (
+    "solid matte plaster wall",
+    "structural load-bearing pillar",
+    "tall wooden booth back",
+    "painted vertical door jamb",
+)
+
+
+def _human_char_label(cid: str, disp_names: Mapping[str, str]) -> str:
+    raw = str(cid or "").strip()
+    if not raw:
+        return "subject"
+    if raw in disp_names and disp_names[raw]:
+        return disp_names[raw]
+    if raw.upper().startswith("CHAR_"):
+        stem = raw[5:].replace("_", " ").strip()
+        return stem.title() if stem else "subject"
+    return raw
 
 FACELESS_CRAFTS = frozenset(
     {
@@ -547,9 +601,17 @@ def assign_flow_duration_and_model(beats: List[Dict[str, Any]]) -> None:
                     b["duration_s"] = 6 if needed_s <= 6.0 else 8
                     b["flow_model_hint"] = "veo_lite"
         else:
-            if role == "arrival_bridge":
+            if role in ("arrival_bridge",):
                 dur_int = 8 if (pre_action_s > 0.5 or act_words > 16) else 6
-            elif craft in ("env_pan_to_subject_reveal", "prop_tilt_up_to_face_reveal", "architectural_establishing"):
+            elif role in ("scene_establish", "scene_exit_beat") or craft in (
+                "env_pan_to_subject_reveal",
+                "prop_tilt_up_to_face_reveal",
+                "architectural_establishing",
+                "establishing_wide_master",
+                "arrival_eyeline_bridge",
+                "pull_back_isolation_wide",
+                "departure_hold_lingering",
+            ):
                 dur_int = 6
             elif craft in ("pillow_atmospheric_cutaway", "overhead_90_tabletop", "macro_prop_insert"):
                 dur_int = 6 if (pre_action_s > 0.6 or act_words > 26) else 4
@@ -581,14 +643,21 @@ def _record_angle_provenance(beat: Dict[str, Any], pass_name: str, angle: str, r
     beat["camera_angle_provenance"] = prov
 
 
-def plan_cinematic_coverage(beats: List[Dict[str, Any]], *, apply_duration_plan: bool = True) -> None:
-    """In-place directing, 180-degree spatial blocking, 12-craft coverage, and Flow duration pass over ``fs_beats``.
+def plan_cinematic_coverage(
+    beats: List[Dict[str, Any]],
+    *,
+    apply_duration_plan: bool = True,
+    char_names: Optional[Mapping[str, str]] = None,
+) -> None:
+    """In-place directing, 180-degree spatial blocking, v4 craft coverage, and Flow duration pass over ``fs_beats``.
 
     Guarantees:
     - Close-Up + Medium Close-Up <= 12% of total beats, never two consecutive beats.
-    - Explicit motivated camera craft across all 12 directing techniques (never collapsing to repetitive eye-level).
+    - Explicit motivated camera craft across v3/v4 directing techniques (0% bare eye-level).
     - Separates ``scene_cast`` from shot ``blocking.in_frame``, tracks ``enter``/``exit`` ``scene_events`` and
-      180-degree ``screen-left``/``screen-right`` + Z-depth (`fore`/`mid`/`bg`) spatial anchors.
+      180-degree ``screen-left``/``screen-right`` + Z-depth (`fore`/`mid`/`bg`) + clean wall anchors.
+    - Never drops ``primary_cid`` from ``in_frame`` on non-faceless shots and never leaks raw ``CHAR_*`` IDs
+      into human-readable camera/anchor fields.
     - Emits deterministic ``camera_setup_cache_key`` (sha256[:16]), ``camera_angle_provenance``,
       ``intentional_camera_motion`` (`native_3d`), ``director_angle_locked``, ``lead_face_required``, and
       smart Flow durations (`4/6/8s` `veo_lite` + `9..15s` `omni_flash`).
@@ -597,11 +666,28 @@ def plan_cinematic_coverage(beats: List[Dict[str, Any]], *, apply_duration_plan:
     if n_total == 0:
         return
 
+    disp_names: Dict[str, str] = {}
+    if isinstance(char_names, Mapping):
+        for k, v in char_names.items():
+            ks = str(k or "").strip()
+            vs = str(v or "").strip()
+            if ks and vs:
+                disp_names[ks] = vs.split()[0]
+    for b_scan in beats:
+        sp_id = str(b_scan.get("speaker_id") or "").strip()
+        sp_nm = str(b_scan.get("speaker") or "").strip()
+        if sp_id and sp_nm and not sp_nm.upper().startswith("CHAR_") and sp_nm.upper() not in ("OFFSCREEN_NARRATOR", "NARRATOR"):
+            disp_names.setdefault(sp_id, sp_nm.split()[0])
+
+    def _d(cid: str) -> str:
+        return _human_char_label(cid, disp_names)
+
     max_closeups = max(1, int(math.floor(n_total * MAX_CLOSEUP_RATIO)))
     used_closeups = 0
     prev_was_closeup = False
     prev_angle = ""
     prev_craft = ""
+    emitted_crafts: set[str] = set()
 
     # Group beats into contiguous scenes to separate initial scene_cast from mid-scene enter/exit events
     scenes: List[Tuple[int, int, str]] = []
@@ -751,19 +837,31 @@ def plan_cinematic_coverage(beats: List[Dict[str, Any]], *, apply_duration_plan:
             primary_cid = spk or (beat_cids[0] if beat_cids else (active_scene_cast[0] if active_scene_cast else ""))
             n_scene = len(active_scene_cast)
 
-            # Determine dramatic intensity (0..5)
-            intensity = 2
-            if is_turn:
-                intensity = max(intensity, 4)
-            if _AUTHORITY_RE.search(f"{act} {dlg} {vo_txt}"):
-                intensity = max(intensity, 4)
-            if "!" in dlg:
-                intensity = max(intensity, 3)
-            if isinstance(b.get("dramatic_intensity"), (int, float)):
-                intensity = int(max(0, min(5, int(b["dramatic_intensity"]))))
+            # Determine dramatic intensity (`0..5` legacy + `0.0..1.0` normalized scale)
+            intensity_raw = b.get("dramatic_intensity")
+            is_explicit_high_intensity = False
+            if isinstance(intensity_raw, (int, float)) and not isinstance(intensity_raw, bool):
+                val_f = float(intensity_raw)
+                if val_f <= 1.0:
+                    intensity_norm = max(0.0, min(1.0, val_f))
+                    intensity = int(round(intensity_norm * 5.0))
+                else:
+                    intensity = int(max(0, min(5, round(val_f))))
+                    intensity_norm = intensity / 5.0
+                is_explicit_high_intensity = intensity_norm >= 0.78
+            else:
+                intensity = 2
+                if is_turn:
+                    intensity = max(intensity, 4)
+                if _AUTHORITY_RE.search(f"{act} {dlg} {vo_txt}"):
+                    intensity = max(intensity, 4)
+                if "!" in dlg:
+                    intensity = max(intensity, 3)
+                intensity_norm = intensity / 5.0
 
             # Defaults
             shot_craft = "deep_focus_z_staging"
+            camera_craft_v4: Optional[str] = None
             continuity_role = "dramatic_beat"
             native_3d = False
             motion_kind = "locked_static"
@@ -785,7 +883,7 @@ def plan_cinematic_coverage(beats: List[Dict[str, Any]], *, apply_duration_plan:
                 else None
             )
 
-            # --- 12-CRAFT DECISION TREE ---
+            # --- V4 CINEMATOGRAPHY & STAGING DECISION TREE ---
             # 1) Overhead 90-degree tabletop / Macro prop insert (faceless by design)
             if "insert" in hint_low or (is_silent_lips and n_scene == 0 and _PROP_INSERT_RE.search(act)):
                 if _OVERHEAD_RE.search(f"{act} {vo_txt}"):
@@ -807,19 +905,27 @@ def plan_cinematic_coverage(beats: List[Dict[str, Any]], *, apply_duration_plan:
                 continuity_role = "prop_detail"
                 prev_was_closeup = False
 
-            # 2) Mid-scene arrival bridge (`enter` event)
+            # 2) Mid-scene arrival bridge (`enter` event -> explicit threshold & eyeline orientation)
             elif arriving_here:
-                shot_craft = "env_pan_to_subject_reveal"
+                shot_craft = "arrival_eyeline_bridge"
                 continuity_role = "arrival_bridge"
-                framing = "Wide Shot"
-                lens_mm = 24
+                framing = "Medium Wide Shot"
+                lens_mm = 35
                 native_3d = True
-                motion_kind = "arrival_pan_reveal"
-                cam_motion_str = "smooth 3D architectural pan across the threshold to track the arriving character onto their mark"
+                motion_kind = "arrival_eyeline_bridge"
+                cam_motion_str = "smooth 3D 35mm architectural pan across the entry threshold orienting eyelines toward cast"
                 arr_c = arriving_here[0]
-                angle = (
-                    f"24mm threshold-to-room 3D panoramic pan revealing {arr_c} entering from screen-{screen_sides.get(arr_c, 'left')}"
+                target_cast = next((c for c in active_scene_cast if c != arr_c), "")
+                eyeline_clause = (
+                    f" orienting {_d(arr_c)}'s eyeline toward {_d(target_cast)} on screen-{screen_sides.get(target_cast, 'right')}"
+                    if target_cast
+                    else ""
                 )
+                angle = (
+                    f"35mm medium-wide entry threshold angle capturing {_d(arr_c)} entering from "
+                    f"screen-{screen_sides.get(arr_c, 'left')}{eyeline_clause}"
+                )
+                fg_elem = "entry threshold jamb anchoring depth between doorway and existing interior cast"
                 in_frame = list(dict.fromkeys([arr_c, *[c for c in active_scene_cast if c != arr_c]]))[:3]
                 for ci in in_frame:
                     z_depth[ci] = "bg" if ci == arr_c else "mid"
@@ -829,8 +935,7 @@ def plan_cinematic_coverage(beats: List[Dict[str, Any]], *, apply_duration_plan:
 
             # 3) Scene opener (`loc_i == 0`) or location/time shift without urgent lip dialogue
             elif (loc_i == 0 or loc_changed) and is_silent_lips:
-                # Alternate environment-only architectural establishing vs env-pan reveal
-                if len(beat_cids) == 0 or sc_num % 2 == 0 or n_scene == 0:
+                if len(beat_cids) == 0 or n_scene == 0 or (sc_num == 0 and not is_offscreen_vo):
                     shot_craft = "architectural_establishing"
                     continuity_role = "scene_establish"
                     framing = "Wide Shot"
@@ -839,68 +944,131 @@ def plan_cinematic_coverage(beats: List[Dict[str, Any]], *, apply_duration_plan:
                     lead_face_required = False
                     native_3d = True
                     motion_kind = "architectural_drift"
-                    cam_motion_str = "slow sweeping 3D 24mm architectural establishing drift across empty space and structure"
+                    cam_motion_str = "slow sweeping 3D 24mm deep-focus architectural establishing drift across space and structure"
                     angle = (
-                        "24mm elevated architectural establishing wide view sweeping across space before figures dominate"
+                        "24mm elevated architectural establishing wide view sweeping across geography before figures dominate"
                         if (idx % 2 == 0)
                         else "24mm low-slung wide architectural exterior/room geometry sweep"
                     )
-                    fg_elem = "architectural foreground threshold, snowbank, or structural bay frame"
+                    fg_elem = "architectural foreground threshold or structural bay frame"
                     setup_tag = f"ESTABLISH_{loc_str}"
-                else:
+                elif sc_num % 2 == 1:
                     shot_craft = "env_pan_to_subject_reveal"
                     continuity_role = "scene_establish"
                     framing = "Wide Shot"
-                    lens_mm = 24
+                    lens_mm = 35
                     in_frame = list(active_scene_cast[:2]) if active_scene_cast else list(beat_cids[:2])
                     lead_face_required = len(in_frame) > 0
                     native_3d = True
                     motion_kind = "env_pan_to_subject_reveal"
-                    cam_motion_str = "smooth native 3D architectural pan starting on empty location detail and revealing the subject"
-                    angle = "24mm environment-first panoramic reveal gliding across the set onto the subject"
+                    cam_motion_str = "smooth native 3D 35mm pan gliding from architectural/prop anchor to reveal the subject"
+                    subj_r = primary_cid or (in_frame[0] if in_frame else "")
+                    angle = (
+                        f"35mm environment-first panoramic reveal gliding from environmental prop anchor onto {_d(subj_r)}"
+                        if subj_r
+                        else "35mm environment-first panoramic reveal gliding across the set"
+                    )
                     for ci_idx, ci in enumerate(in_frame):
                         z_depth[ci] = "mid" if ci_idx == 0 else "bg"
                     setup_tag = f"ENV_PAN_{loc_str}_{'_'.join(in_frame) or 'OPEN'}"
+                else:
+                    shot_craft = "establishing_wide_master"
+                    continuity_role = "scene_establish"
+                    framing = "Wide Shot"
+                    lens_mm = 28 if (sc_num % 4 == 2) else 24
+                    in_frame = list(active_scene_cast[:3]) if active_scene_cast else list(beat_cids[:3])
+                    lead_face_required = len(in_frame) > 0
+                    native_3d = True
+                    motion_kind = "establishing_wide_master"
+                    cam_motion_str = f"slow native 3D {lens_mm}mm deep-focus master drift establishing geography and cast positions"
+                    angle = f"{lens_mm}mm deep-focus wide master establishing room geography and cast positions"
+                    for ci_idx, ci in enumerate(in_frame):
+                        z_depth[ci] = "mid" if ci_idx == 0 else ("fore" if ci_idx == 1 else "bg")
+                    setup_tag = f"MASTER_{loc_str}_{'_'.join(in_frame) or 'OPEN'}"
                 prev_was_closeup = False
 
-            # 4) Peak realization turn (`motivated_dolly_or_pullback` -> `dolly_push_in`) within <= 12% closeup budget
-            elif is_turn and not prev_was_closeup and used_closeups < max_closeups:
-                shot_craft = "motivated_dolly_or_pullback"
+            # 4) Peak realization turn / high dramatic intensity (>= 0.78) -> 50mm slow push-in
+            elif (is_turn or is_explicit_high_intensity) and (
+                (not prev_was_closeup and used_closeups < max_closeups) or is_explicit_high_intensity
+            ):
+                side_tok = screen_sides.get(primary_cid, "left" if idx % 2 == 0 else "right")
+                use_legacy_dolly = (
+                    is_turn
+                    and "close-up" in hint_low
+                    and "medium" not in hint_low
+                    and not is_explicit_high_intensity
+                    and "motivated_dolly_or_pullback" not in emitted_crafts
+                )
+                if use_legacy_dolly:
+                    shot_craft = "motivated_dolly_or_pullback"
+                    camera_craft_v4 = "dolly_push_in_realization"
+                    framing = "Close-up"
+                    lens_mm = 85
+                    motion_kind = "dolly_push_in"
+                    cam_motion_str = "slow, inexorable native 3D dolly push-in tightening toward the subject's eyes on the realization beat"
+                    angle = (
+                        f"intimate 85mm slight low-angle three-quarter dolly push-in on screen-{side_tok}"
+                        if (idx % 2 == 0)
+                        else f"intimate 85mm slight elevated three-quarter dolly push-in from screen-{side_tok}"
+                    )
+                    used_closeups += 1
+                    prev_was_closeup = True
+                else:
+                    shot_craft = "dolly_push_in_realization"
+                    lens_mm = 50
+                    if not prev_was_closeup and used_closeups < max_closeups:
+                        framing = "Medium Close-up"
+                        used_closeups += 1
+                        prev_was_closeup = True
+                    else:
+                        framing = "Medium Shot"
+                        prev_was_closeup = False
+                    motion_kind = "dolly_push_in_realization"
+                    cam_motion_str = "subtle slow native 3D 50mm dolly push-in tightening toward the subject on the realization beat"
+                    angle = (
+                        f"50mm subtle slow three-quarter dolly push-in on {_d(primary_cid or 'subject')} at screen-{side_tok}"
+                    )
                 continuity_role = "realization_turn"
-                framing = "Close-up" if ("close-up" in hint_low and "medium" not in hint_low) else "Medium Close-up"
-                lens_mm = 85
                 in_frame = [primary_cid] if primary_cid else list(beat_cids[:1])
                 lead_face_required = len(in_frame) > 0
                 native_3d = True
-                motion_kind = "dolly_push_in"
-                cam_motion_str = "slow, inexorable native 3D dolly push-in tightening toward the subject's eyes on the realization beat"
-                side_tok = screen_sides.get(primary_cid, "left" if idx % 2 == 0 else "right")
-                angle = (
-                    f"intimate 85mm slight low-angle three-quarter dolly push-in on screen-{side_tok}"
-                    if (idx % 2 == 0)
-                    else f"intimate 85mm slight elevated three-quarter dolly push-in from screen-{side_tok}"
-                )
                 for ci in in_frame:
                     z_depth[ci] = "fore"
                 setup_tag = f"DOLLY_PUSH_{primary_cid or 'LEAD'}"
-                used_closeups += 1
-                prev_was_closeup = True
 
-            # 5) Scene closing beat (`is_last_in_scene` without on-camera dialogue) -> `pull_back_isolation`
-            elif is_last_in_scene and is_silent_lips:
-                shot_craft = "motivated_dolly_or_pullback"
+            # 5) Scene closing silent / HYBRID_VO aftermath beat -> pull_back_isolation_wide or departure_hold_lingering
+            elif is_last_in_scene and (is_silent_lips or audio_mode_up == "HYBRID_VO"):
                 continuity_role = "scene_exit_beat"
                 framing = "Wide Shot" if n_scene >= 2 else "Medium Wide Shot"
-                lens_mm = 24 if n_scene >= 2 else 35
+                lens_mm = 35
                 in_frame = list(active_scene_cast[:2]) if active_scene_cast else list(beat_cids[:2])
+                if primary_cid and primary_cid not in in_frame and in_frame:
+                    in_frame = [primary_cid, *[c for c in in_frame if c != primary_cid][:1]]
+                elif primary_cid and not in_frame:
+                    in_frame = [primary_cid]
                 lead_face_required = len(in_frame) > 0
                 native_3d = True
-                motion_kind = "pull_back_isolation"
-                cam_motion_str = "slow native 3D pull-back widening the surrounding environment to isolate the figure"
-                angle = "wide pull-back isolation perspective receding across the room at scene end"
+                act_low = act.lower()
+                prefer_hold = (
+                    bool(_EXIT_LEAVE_RE.search(act))
+                    or audio_mode_up == "HYBRID_VO"
+                    or sc_num % 2 == 1
+                    or any(k in act_low for k in ("linger", "hold", "waits", "stays", "watches"))
+                )
+                if prefer_hold:
+                    shot_craft = "departure_hold_lingering"
+                    motion_kind = "departure_hold_lingering"
+                    cam_motion_str = "slow lingering 35mm hold settling across the room before cross-dissolve"
+                    angle = "35mm lingering elevated three-quarter wide hold before cross-dissolve"
+                    setup_tag = f"LINGER_HOLD_{loc_str}"
+                else:
+                    shot_craft = "pull_back_isolation_wide"
+                    motion_kind = "pull_back_isolation_wide"
+                    cam_motion_str = "slow native 3D 35mm pull-back widening the surrounding environment to isolate the figure before cross-dissolve"
+                    angle = "35mm slow pull-back isolation perspective receding across the room before cross-dissolve"
+                    setup_tag = f"PULLBACK_{loc_str}"
                 for ci in in_frame:
                     z_depth[ci] = "mid"
-                setup_tag = f"PULLBACK_{loc_str}"
                 prev_was_closeup = False
 
             # 6) Prop/Hands tilt-up to face reveal (silent / VO beat)
@@ -920,13 +1088,13 @@ def plan_cinematic_coverage(beats: List[Dict[str, Any]], *, apply_duration_plan:
                 native_3d = True
                 motion_kind = "prop_tilt_up_to_face_reveal"
                 cam_motion_str = "smooth native 3D pedestal tilt-up starting on foreground hands/prop and rising to the subject's eyes"
-                angle = "low-to-eye-line 50mm pedestal tilt-up reveal from foreground hands up to the face"
+                angle = f"low-to-eye-line 50mm pedestal tilt-up reveal from foreground hands up to {_d(subj)}'s face"
                 for ci in in_frame:
                     z_depth[ci] = "mid"
                 setup_tag = f"TILT_REVEAL_{subj or 'SUBJ'}"
                 prev_was_closeup = False
 
-            # 7) Overhead tabletop on non-dialogue inspection action (even without "insert" framing hint)
+            # 7) Overhead tabletop on non-dialogue inspection action
             elif (
                 is_silent_lips
                 and _OVERHEAD_RE.search(act)
@@ -971,19 +1139,37 @@ def plan_cinematic_coverage(beats: List[Dict[str, Any]], *, apply_duration_plan:
                 spk_cid = primary_cid if primary_cid in pair else c_left
                 lst_cid = c_right if spk_cid == c_left else c_left
                 slot = loc_i % 6
+                text_probe = f"{act} {dlg} {vo_txt}"
 
-                if loc_i == 0:
-                    # Scene opened with urgent dialogue: open wide with deep-focus Z-staging
-                    shot_craft = "deep_focus_z_staging"
+                if loc_i == 0 or loc_changed:
+                    # Scene opened with dialogue or location transition: deep-focus wide master establishing geography & cast
+                    shot_craft = "establishing_wide_master"
+                    continuity_role = "scene_establish"
                     framing = "Wide Shot"
-                    lens_mm = 24
-                    in_frame = list(active_scene_cast[:3])
+                    lens_mm = 24 if (sc_num % 2 == 0) else 28
+                    in_frame = list(active_scene_cast[:3]) or list(beat_cids[:3])
                     z_depth = {c_left: "mid", c_right: "fore"}
                     for extra_c in in_frame[2:]:
                         z_depth[extra_c] = "bg"
-                    angle = "deep-focus 24mm diagonal Z-axis room composition establishing foreground and midground stakes"
-                    setup_tag = f"WIDE_DEEP_OPEN_{loc_str}"
-                elif slot == 1:
+                    angle = f"{lens_mm}mm deep-focus wide master establishing room geography and cast positions"
+                    setup_tag = f"WIDE_MASTER_OPEN_{loc_str}"
+                elif (
+                    _STANDOFF_RE.search(text_probe)
+                    and len(pair) >= 2
+                    and "ots" not in hint_low
+                    and "over-the-shoulder" not in hint_low
+                ):
+                    shot_craft = "profile_two_shot_standoff"
+                    framing = "Two-Shot"
+                    lens_mm = 50
+                    in_frame = [c_left, c_right]
+                    z_depth = {c_left: "mid", c_right: "mid"}
+                    angle = (
+                        f"90-degree lateral profile two-shot across the table/aisle framing {_d(c_left)} "
+                        f"(screen-{screen_sides.get(c_left, 'left')}) facing {_d(c_right)} (screen-{screen_sides.get(c_right, 'right')})"
+                    )
+                    setup_tag = f"PROFILE_STANDOFF_{c_left}_{c_right}"
+                elif slot == 1 and len(beat_cids) >= 2:
                     shot_craft = "deep_focus_z_staging"
                     framing = "Medium Wide Two-Shot"
                     lens_mm = 28
@@ -992,6 +1178,23 @@ def plan_cinematic_coverage(beats: List[Dict[str, Any]], *, apply_duration_plan:
                     angle = "deep-focus 28mm angled two-shot staging foreground-right against midground-left depth"
                     post_move = "pan_left" if (idx % 2 == 1) else "static"
                     setup_tag = f"DEEP_TWO_{c_left}_{c_right}"
+                elif (
+                    _FG_ARCHITECTURAL_RE.search(act)
+                    and "ots" not in hint_low
+                    and "over-the-shoulder" not in hint_low
+                ):
+                    shot_craft = "deep_focus_foreground_frame"
+                    camera_craft_v4 = "deep_focus_foreground_frame"
+                    framing = "Medium Wide Shot"
+                    lens_mm = 28 if (idx % 2 == 0) else 35
+                    in_frame = [c_left, c_right] if len(beat_cids) >= 2 else [spk_cid]
+                    z_depth = {c_left: "mid", c_right: "bg"} if len(in_frame) >= 2 else {spk_cid: "mid"}
+                    fg_elem = "architectural doorway jamb, window mullion, or workshop beam framing foreground depth"
+                    angle = (
+                        f"deep-focus {lens_mm}mm frame-within-a-frame view looking past doorway jamb or "
+                        f"window mullion toward {_d(spk_cid)}"
+                    )
+                    setup_tag = f"FRAME_{spk_cid}"
                 elif slot == 4 and len(beat_cids) == 1 and _WORKBENCH_RE.search(act):
                     shot_craft = "workbench_hip_level"
                     framing = "Medium Wide Shot"
@@ -999,9 +1202,9 @@ def plan_cinematic_coverage(beats: List[Dict[str, Any]], *, apply_duration_plan:
                     in_frame = [spk_cid]
                     z_depth = {spk_cid: "mid"}
                     fg_elem = "waist-high workbench surface and foreground tools/equipment"
-                    angle = f"workbench hip-level 35mm upward oblique view skimming past tools toward {spk_cid}"
+                    angle = f"workbench hip-level 35mm upward oblique view skimming past tools toward {_d(spk_cid)}"
                     setup_tag = f"WORKBENCH_{spk_cid}"
-                elif slot in (2, 4):
+                elif slot in (2, 4) and (len(beat_cids) >= 2 or "ots" in hint_low or "over-the-shoulder" in hint_low):
                     shot_craft = "dirty_ots_axis_pair"
                     framing = "Over-the-Shoulder"
                     lens_mm = 50
@@ -1011,46 +1214,87 @@ def plan_cinematic_coverage(beats: List[Dict[str, Any]], *, apply_duration_plan:
                     z_depth = {target_c: "mid", shoulder_c: "fore"}
                     t_side = screen_sides.get(target_c, "left")
                     s_side = "right" if t_side == "left" else "left"
-                    fg_elem = f"soft-focus foreground shoulder of {shoulder_c} anchored on screen-{s_side}"
+                    fg_elem = f"soft-focus foreground shoulder of {_d(shoulder_c)} anchored on screen-{s_side}"
                     angle = (
-                        f"180-degree axis dirty over-the-shoulder three-quarter view past {shoulder_c}'s screen-{s_side} shoulder toward {target_c} on screen-{t_side}"
+                        f"180-degree axis dirty over-the-shoulder three-quarter view past {_d(shoulder_c)}'s "
+                        f"screen-{s_side} shoulder toward {_d(target_c)} on screen-{t_side}"
                     )
                     setup_tag = f"OTS_{target_c}_OVER_{shoulder_c}"
-                elif slot == 3:
-                    if _AUTHORITY_RE.search(f"{act} {dlg} {vo_txt}") or intensity >= 4:
-                        shot_craft = "low_angle_dominance"
+                elif slot == 3 or len(beat_cids) == 1:
+                    if _AUTHORITY_RE.search(text_probe) or intensity >= 4:
+                        use_v4_auth = (
+                            bool(_ULTIMATUM_RE.search(text_probe))
+                            or "low_angle_dominance" in emitted_crafts
+                            or (
+                                isinstance(intensity_raw, (int, float))
+                                and not isinstance(intensity_raw, bool)
+                                and intensity_norm >= 0.70
+                            )
+                        )
+                        shot_craft = "low_angle_authority" if use_v4_auth else "low_angle_dominance"
+                        camera_craft_v4 = "low_angle_authority"
                         framing = "Medium Wide Shot"
                         lens_mm = 32
                         in_frame = [spk_cid]
                         z_depth = {spk_cid: "mid"}
-                        angle = f"motivated 20-degree low-angle heroic framing looking up toward {spk_cid} on screen-{screen_sides.get(spk_cid, 'left')}"
+                        angle = (
+                            f"subtle 12-degree low-angle three-quarter setup looking up toward {_d(spk_cid)} "
+                            f"on screen-{screen_sides.get(spk_cid, 'left')}"
+                        )
                         setup_tag = f"LOW_{spk_cid}"
-                    elif _VULNERABLE_RE.search(f"{act} {dlg} {vo_txt}"):
-                        shot_craft = "high_angle_isolation"
+                    elif _VULNERABLE_RE.search(text_probe):
+                        use_v4_vuln = bool(_GRIEF_CORNERED_RE.search(text_probe)) or ("high_angle_isolation" in emitted_crafts)
+                        shot_craft = "high_angle_vulnerability" if use_v4_vuln else "high_angle_isolation"
+                        camera_craft_v4 = "high_angle_vulnerability"
                         framing = "Medium Wide Shot"
                         lens_mm = 35
                         in_frame = [spk_cid]
                         z_depth = {spk_cid: "mid"}
-                        angle = f"motivated 25-degree elevated high-angle perspective looking down on {spk_cid} at screen-{screen_sides.get(spk_cid, 'left')}"
+                        angle = (
+                            f"subtle 12-degree high-angle three-quarter setup looking down gently toward {_d(spk_cid)} "
+                            f"at screen-{screen_sides.get(spk_cid, 'left')}"
+                        )
                         setup_tag = f"HIGH_{spk_cid}"
-                    else:
-                        shot_craft = "frame_within_a_frame"
+                    elif _FG_ARCHITECTURAL_RE.search(act) or _FRAME_WITHIN_RE.search(act):
+                        use_v4_fg = bool(_FG_ARCHITECTURAL_RE.search(act)) or ("frame_within_a_frame" in emitted_crafts)
+                        shot_craft = "deep_focus_foreground_frame" if use_v4_fg else "frame_within_a_frame"
+                        camera_craft_v4 = "deep_focus_foreground_frame"
                         framing = "Medium Wide Shot"
-                        lens_mm = 35
+                        lens_mm = 28 if (idx % 2 == 0) else 35
                         in_frame = [spk_cid]
                         z_depth = {spk_cid: "mid"}
-                        fg_elem = "architectural doorway edge or frosted bay glass framing the foreground"
-                        angle = f"frame-within-a-frame 35mm angled view looking past doorway geometry toward {spk_cid}"
+                        fg_elem = "architectural doorway jamb, window mullion, or workshop beam framing foreground depth"
+                        angle = (
+                            f"deep-focus {lens_mm}mm frame-within-a-frame view looking past doorway jamb or "
+                            f"window mullion toward {_d(spk_cid)}"
+                        )
                         setup_tag = f"FRAME_{spk_cid}"
+                    else:
+                        shot_craft = "tight_single_clean_wall_anchor"
+                        framing = "Medium Shot"
+                        lens_mm = 50
+                        in_frame = [spk_cid]
+                        z_depth = {spk_cid: "mid"}
+                        wall_anchor = _CLEAN_WALL_ANCHORS[idx % len(_CLEAN_WALL_ANCHORS)]
+                        s_side = screen_sides.get(spk_cid, "left")
+                        off_side = "right" if s_side == "left" else "left"
+                        fg_elem = f"clean architectural edge ({wall_anchor}) closing the off-screen-{off_side} margin"
+                        angle = (
+                            f"50mm tight three-quarter single on {_d(spk_cid)} at screen-{s_side} "
+                            f"backed cleanly against {wall_anchor} on screen-{off_side}"
+                        )
+                        setup_tag = f"CLEAN_WALL_{spk_cid}_{idx % len(_CLEAN_WALL_ANCHORS)}"
                 else:  # slot == 5 or 0 mid-scene
-                    if _FRAME_WITHIN_RE.search(act):
-                        shot_craft = "frame_within_a_frame"
+                    if _FG_ARCHITECTURAL_RE.search(act) or _FRAME_WITHIN_RE.search(act):
+                        use_v4_fg = bool(_FG_ARCHITECTURAL_RE.search(act)) or ("frame_within_a_frame" in emitted_crafts)
+                        shot_craft = "deep_focus_foreground_frame" if use_v4_fg else "frame_within_a_frame"
+                        camera_craft_v4 = "deep_focus_foreground_frame"
                         framing = "Medium Wide Shot"
-                        lens_mm = 35
+                        lens_mm = 28 if (idx % 2 == 0 and use_v4_fg) else 35
                         in_frame = [c_left, c_right]
                         z_depth = {c_left: "mid", c_right: "bg"}
-                        fg_elem = "structural bay frame, window mullion, or shelving flanking foreground depth"
-                        angle = "architectural frame-within-a-frame wide composition layering two characters across foreground and background"
+                        fg_elem = "structural doorway jamb, window mullion, or workshop beam flanking foreground depth"
+                        angle = f"architectural {lens_mm}mm frame-within-a-frame wide composition layering two characters across foreground and background"
                         setup_tag = f"FRAME_TWO_{loc_str}"
                     elif _WORKBENCH_RE.search(act) or (slot == 5 and idx % 2 == 0):
                         shot_craft = "workbench_hip_level"
@@ -1059,7 +1303,7 @@ def plan_cinematic_coverage(beats: List[Dict[str, Any]], *, apply_duration_plan:
                         in_frame = [spk_cid]
                         z_depth = {spk_cid: "mid"}
                         fg_elem = "waist-high workbench surface and foreground tools/equipment"
-                        angle = f"workbench hip-level 35mm upward oblique view skimming past tools toward {spk_cid}"
+                        angle = f"workbench hip-level 35mm upward oblique view skimming past tools toward {_d(spk_cid)}"
                         setup_tag = f"WORKBENCH_{spk_cid}"
                     else:
                         shot_craft = "deep_focus_z_staging"
@@ -1079,47 +1323,62 @@ def plan_cinematic_coverage(beats: List[Dict[str, Any]], *, apply_duration_plan:
                 if subj:
                     z_depth[subj] = "mid"
                 s_side = screen_sides.get(subj, "left")
+                text_probe = f"{act} {dlg} {vo_txt}"
 
                 if is_silent_lips and is_offscreen_vo and idx % 3 == 0:
                     shot_craft = "env_pan_to_subject_reveal"
                     framing = "Wide Shot"
-                    lens_mm = 24
+                    lens_mm = 35
                     native_3d = True
                     motion_kind = "env_pan_to_subject_reveal"
-                    cam_motion_str = "slow sweeping native 3D pan gliding across the environment onto the solitary subject"
-                    angle = f"24mm wide environmental pan revealing {subj or 'subject'} on screen-{s_side}"
+                    cam_motion_str = "slow sweeping native 3D 35mm pan gliding from environment anchor onto the solitary subject"
+                    angle = f"35mm wide environmental pan revealing {_d(subj) if subj else 'subject'} on screen-{s_side}"
                     setup_tag = f"SOLO_ENV_PAN_{subj or loc_str}"
-                elif _AUTHORITY_RE.search(f"{act} {dlg} {vo_txt}") or intensity >= 4:
-                    shot_craft = "low_angle_dominance"
+                elif _AUTHORITY_RE.search(text_probe) or intensity >= 4:
+                    use_v4_auth = (
+                        bool(_ULTIMATUM_RE.search(text_probe))
+                        or "low_angle_dominance" in emitted_crafts
+                        or (
+                            isinstance(intensity_raw, (int, float))
+                            and not isinstance(intensity_raw, bool)
+                            and intensity_norm >= 0.70
+                        )
+                    )
+                    shot_craft = "low_angle_authority" if use_v4_auth else "low_angle_dominance"
+                    camera_craft_v4 = "low_angle_authority"
                     framing = "Medium Wide Shot"
                     lens_mm = 32
-                    angle = f"motivated 20-degree low-angle perspective looking up toward {subj or 'subject'} on screen-{s_side}"
+                    angle = f"subtle 12-degree low-angle three-quarter setup looking up toward {_d(subj) if subj else 'subject'} on screen-{s_side}"
                     setup_tag = f"LOW_{subj or loc_str}"
-                elif _VULNERABLE_RE.search(f"{act} {dlg} {vo_txt}"):
-                    shot_craft = "high_angle_isolation"
+                elif _VULNERABLE_RE.search(text_probe):
+                    use_v4_vuln = bool(_GRIEF_CORNERED_RE.search(text_probe)) or ("high_angle_isolation" in emitted_crafts)
+                    shot_craft = "high_angle_vulnerability" if use_v4_vuln else "high_angle_isolation"
+                    camera_craft_v4 = "high_angle_vulnerability"
                     framing = "Medium Wide Shot"
                     lens_mm = 35
-                    angle = f"motivated 25-degree elevated high-angle perspective looking down over {subj or 'subject'}"
+                    angle = f"subtle 12-degree high-angle three-quarter setup looking down gently over {_d(subj) if subj else 'subject'}"
                     setup_tag = f"HIGH_{subj or loc_str}"
-                elif _FRAME_WITHIN_RE.search(act):
-                    shot_craft = "frame_within_a_frame"
+                elif _FG_ARCHITECTURAL_RE.search(act) or _FRAME_WITHIN_RE.search(act):
+                    use_v4_fg = bool(_FG_ARCHITECTURAL_RE.search(act)) or ("frame_within_a_frame" in emitted_crafts)
+                    shot_craft = "deep_focus_foreground_frame" if use_v4_fg else "frame_within_a_frame"
+                    camera_craft_v4 = "deep_focus_foreground_frame"
                     framing = "Medium Wide Shot"
-                    lens_mm = 35
-                    fg_elem = "doorframe, frosted window, or workshop beam framing foreground depth"
-                    angle = f"frame-within-a-frame 35mm diagonal angle peering past doorway structure onto {subj or 'subject'}"
+                    lens_mm = 28 if (idx % 2 == 0 and use_v4_fg) else 35
+                    fg_elem = "doorway jamb, window mullion, or workshop beam framing foreground depth"
+                    angle = f"deep-focus {lens_mm}mm frame-within-a-frame diagonal angle peering past doorway jamb onto {_d(subj) if subj else 'subject'}"
                     setup_tag = f"FRAME_{subj or loc_str}"
                 elif _WORKBENCH_RE.search(act) or (idx % 2 == 1):
                     shot_craft = "workbench_hip_level"
                     framing = "Medium Wide Shot"
                     lens_mm = 35
                     fg_elem = "workbench tools, rig surface, or mug in immediate foreground"
-                    angle = f"workbench hip-level 35mm upward angle across foreground tools toward {subj or 'subject'}"
+                    angle = f"workbench hip-level 35mm upward angle across foreground tools toward {_d(subj) if subj else 'subject'}"
                     setup_tag = f"WORKBENCH_{subj or loc_str}"
                 else:
                     shot_craft = "deep_focus_z_staging"
                     framing = "Wide Shot"
                     lens_mm = 28
-                    angle = f"deep-focus 28mm angled three-quarter workspace view placing {subj or 'subject'} against room depth"
+                    angle = f"deep-focus 28mm angled three-quarter workspace view placing {_d(subj) if subj else 'subject'} against room depth"
                     setup_tag = f"DEEP_SOLO_{subj or loc_str}"
                 prev_was_closeup = False
 
@@ -1128,14 +1387,18 @@ def plan_cinematic_coverage(beats: List[Dict[str, Any]], *, apply_duration_plan:
                 in_frame = authored_in_frame
                 if not in_frame and shot_craft in FACELESS_CRAFTS:
                     lead_face_required = False
-            elif primary_cid and in_frame and primary_cid not in in_frame and shot_craft not in FACELESS_CRAFTS:
-                in_frame = [primary_cid, *[c for c in in_frame if c != primary_cid][: max(0, len(in_frame) - 1)]]
+            elif primary_cid and primary_cid not in in_frame and shot_craft not in FACELESS_CRAFTS:
+                if in_frame:
+                    in_frame = [primary_cid, *[c for c in in_frame if c != primary_cid][: max(0, len(in_frame) - 1)]]
+                else:
+                    in_frame = [primary_cid]
 
             # Enforce 30-degree rule: adjacent beats NEVER get identical camera_angle string
             if angle == prev_angle:
                 angle = f"{angle} (oblique 30-degree shifted setup)"
             prev_angle = angle
             prev_craft = shot_craft
+            emitted_crafts.add(shot_craft)
 
             # Build spatial anchor text for intra-scene cuts where part of scene_cast is off-frame
             off_frame = [c for c in active_scene_cast if c not in in_frame]
@@ -1143,25 +1406,34 @@ def plan_cinematic_coverage(beats: List[Dict[str, Any]], *, apply_duration_plan:
             if shot_craft == "dirty_ots_axis_pair" and len(in_frame) >= 2:
                 tgt, shd = in_frame[0], in_frame[1]
                 spatial_anchor = (
-                    f"Dirty OTS foreground anchor: {shd} holds extreme foreground screen-{screen_sides.get(shd, 'right')} "
-                    f"(soft-focus shoulder/temple) while {tgt} occupies midground screen-{screen_sides.get(tgt, 'left')} facing {shd}."
+                    f"Dirty OTS foreground anchor: {_d(shd)} holds extreme foreground screen-{screen_sides.get(shd, 'right')} "
+                    f"(soft-focus shoulder/temple) while {_d(tgt)} occupies midground screen-{screen_sides.get(tgt, 'left')} facing {_d(shd)}."
                 )
             elif in_frame and off_frame:
                 foc = in_frame[0]
                 f_side = screen_sides.get(foc, "left")
                 off_desc = "; ".join(
-                    f"{oc} off-screen {screen_sides.get(oc, 'right')} ({z_defaults.get(oc, 'mid')})"
+                    f"{_d(oc)} off-screen {screen_sides.get(oc, 'right')} ({z_defaults.get(oc, 'mid')})"
                     for oc in off_frame
                 )
                 target_off = off_frame[0]
                 t_side = screen_sides.get(target_off, "right")
+                wall_anchor_sa = _CLEAN_WALL_ANCHORS[idx % len(_CLEAN_WALL_ANCHORS)]
+                clean_margin_note = ""
+                if len(in_frame) == 1:
+                    clean_margin_note = (
+                        f" Clean architectural margin anchor: keep screen-{t_side} border backed solidly by {wall_anchor_sa} "
+                        f"with zero stray off-screen hair or shoulder edge intrusion."
+                    )
+                    if not fg_elem:
+                        fg_elem = f"clean architectural edge ({wall_anchor_sa}) closing screen-{t_side} margin"
                 spatial_anchor = (
-                    f"180-degree spatial anchor: {foc} on screen-{f_side} ({z_depth.get(foc, 'mid')} plane) "
-                    f"keeps eyeline angled toward {target_off} off-screen {t_side}; {off_desc}."
+                    f"180-degree spatial anchor: {_d(foc)} on screen-{f_side} ({z_depth.get(foc, 'mid')} plane) "
+                    f"keeps eyeline angled toward {_d(target_off)} off-screen {t_side}; {off_desc}.{clean_margin_note}"
                 )
             elif len(in_frame) >= 2:
                 pos_bits = [
-                    f"{ci} screen-{screen_sides.get(ci, 'left')} ({z_depth.get(ci, z_defaults.get(ci, 'mid'))})"
+                    f"{_d(ci)} screen-{screen_sides.get(ci, 'left')} ({z_depth.get(ci, z_defaults.get(ci, 'mid'))})"
                     for ci in in_frame
                 ]
                 spatial_anchor = "Z-depth spatial staging: " + "; ".join(pos_bits) + "."
@@ -1180,6 +1452,7 @@ def plan_cinematic_coverage(beats: List[Dict[str, Any]], *, apply_duration_plan:
 
             # Populate beat fields cleanly
             b["shot_craft"] = shot_craft
+            b["camera_craft_v4"] = camera_craft_v4 or shot_craft
             b["continuity_role"] = continuity_role
             b["framing"] = framing
             b["lens_mm"] = lens_mm
@@ -1208,7 +1481,7 @@ def plan_cinematic_coverage(beats: List[Dict[str, Any]], *, apply_duration_plan:
                 b,
                 "cinematic_camera_v2",
                 angle,
-                f"craft={shot_craft}; role={continuity_role}; intensity={intensity}",
+                f"craft={shot_craft}; v4={b['camera_craft_v4']}; role={continuity_role}; intensity={intensity_norm:.2f}",
             )
 
             if native_3d:

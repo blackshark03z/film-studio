@@ -505,17 +505,18 @@ def import_fs_handoff_project(
                 }
             )
 
+    char_first_by_id = {
+        str(c["id"]): (str(c.get("name") or c["id"]).split()[0].strip() or str(c["id"]))
+        for c in characters
+        if isinstance(c, dict) and c.get("id")
+    }
     use_flow_dur = bool(world_rules.get("flow_duration_plan_v1"))
     if world_rules.get("cinematic_camera_v2") is True:
-        _cam_v2.plan_cinematic_coverage(fs_beats, apply_duration_plan=use_flow_dur)
+        _cam_v2.plan_cinematic_coverage(fs_beats, apply_duration_plan=use_flow_dur, char_names=char_first_by_id)
     elif use_flow_dur:
         _cam_v2.assign_flow_duration_and_model(fs_beats)
 
     # Humanize any internal CHAR_XXX IDs placed into camera_angle / foreground_element / spatial_anchor by camera_v2
-    char_first_by_id = {
-        str(c["id"]): (str(c.get("name") or c["id"]).split()[0].strip() or str(c["id"]))
-        for c in characters
-    }
     if char_first_by_id:
         cid_pat = re.compile(r"\b(" + "|".join(re.escape(k) for k in sorted(char_first_by_id, key=len, reverse=True)) + r")\b")
         for be_h in fs_beats:
@@ -539,7 +540,15 @@ def import_fs_handoff_project(
             is_native_reveal = (
                 (isinstance(icm_be, dict) and icm_be.get("native_3d") is True)
                 or str(be.get("continuity_role") or "") in ("arrival_bridge", "scene_establish", "scene_exit_beat", "reveal_action")
-                or str(be.get("shot_craft") or "") in ("architectural_establishing", "env_pan_to_subject_reveal", "prop_tilt_up_to_face_reveal")
+                or str(be.get("shot_craft") or "") in (
+                    "architectural_establishing",
+                    "establishing_wide_master",
+                    "env_pan_to_subject_reveal",
+                    "arrival_eyeline_bridge",
+                    "pull_back_isolation_wide",
+                    "departure_hold_lingering",
+                    "prop_tilt_up_to_face_reveal",
+                )
             )
             if mode_be == "SILENT_ACTION" or (
                 is_native_reveal and mode_be not in ("NATIVE_DIALOGUE", "NATIVE_OFFSCREEN_VO", "HYBRID_VO")
@@ -569,6 +578,7 @@ def import_fs_handoff_project(
             "foreground_element",
             "scene_card_overlay",
             "shot_craft",
+            "camera_craft_v4",
             "continuity_role",
             "camera_setup_cache_key",
             "camera_angle_provenance",

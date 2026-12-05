@@ -21,7 +21,9 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import os
 import re
+import threading
 from functools import lru_cache
 from pathlib import Path
 from statistics import median
@@ -667,17 +669,131 @@ def yaw_ratio(landmarks: list[float]) -> float | None:
     return None if eye <= 1e-6 else round((nx - (rx + lx) / 2) / eye, 3)
 
 
-def reference_embeddings_from_paths(paths: dict[str, list[str]]) -> dict[str, list[list[float]]]:
-    """Per character, the embedding of the best face of each reference image (anchor + turnarounds)."""
+_FACE_CACHE_LOCK = threading.RLock()
+_MAX_FACE_CACHE_ENTRIES = 1024
+_REF_EMB_CACHE: dict[tuple[str, int, int, int, int], list[float] | None] = {}
+_KF_FACES_CACHE: dict[tuple[str, int, int, int, int], tuple[dict[str, Any], ...] | None] = {}
+_FACE_CACHE_STATS: dict[str, int] = {
+    "ref_hits": 0,
+    "ref_misses": 0,
+    "kf_hits": 0,
+    "kf_misses": 0,
+}
+
+
+def _file_stat_key(path: Path) -> tuple[str, int, int] | None:
+    try:
+        resolved = os.path.normcase(str(path.resolve()))
+        st = path.stat()
+        return resolved, int(st.st_mtime_ns), int(st.st_size)
+    except OSError:
+        return None
+
+
+def clear_caches() -> None:
+    """Clear in-memory reference & keyframe face embedding caches (and flag LRU caches)."""
+    with _FACE_CACHE_LOCK:
+        _REF_EMB_CACHE.clear()
+        _KF_FACES_CACHE.clear()
+        for k in _FACE_CACHE_STATS:
+            _FACE_CACHE_STATS[k] = 0
+    _image_faces.cache_clear()
+    _ref_pack_flag.cache_clear()
+    _gap_g4_flag.cache_clear()
+
+
+def cache_stats() -> dict[str, int]:
+    """Snapshot of reference & keyframe face embedding cache counters."""
+    with _FACE_CACHE_LOCK:
+        return {
+            **_FACE_CACHE_STATS,
+            "ref_cached": len(_REF_EMB_CACHE),
+            "kf_cached": len(_KF_FACES_CACHE),
+        }
+
+
+def _cache_put(cache: dict, key: Any, val: Any) -> None:
+    if key not in cache and len(cache) >= _MAX_FACE_CACHE_ENTRIES:
+        try:
+            del cache[next(iter(cache))]
+        except StopIteration:
+            pass
+    cache[key] = val
+
+
+def cached_image_faces(path: Path | str, *, allow_none: bool = False) -> list[dict[str, Any]] | None:
+    """Detect & embed faces of an image file once per ``(resolved_path, mtime_ns, size)``.
+
+    Returns fresh copies of face dicts so callers cannot mutate cached embeddings.
+    When ``allow_none=True`` and ``cv2.imread`` returns ``None``, returns ``None`` instead of ``[]``.
+    """
     import cv2
-    from studio_face.backend import detect_faces, face_embedding
+    from studio_face import backend as _backend
+
+    p = Path(path)
+    stat_k = _file_stat_key(p)
+    fn_k = (id(_backend.detect_faces), id(_backend.face_embedding))
+    ck = (*stat_k, *fn_k) if stat_k is not None else None
+    if ck is not None:
+        with _FACE_CACHE_LOCK:
+            if ck in _KF_FACES_CACHE:
+                _FACE_CACHE_STATS["kf_hits"] += 1
+                cached = _KF_FACES_CACHE[ck]
+                if cached is None:
+                    return None if allow_none else []
+                return [{**f, "emb": list(f["emb"])} for f in cached]
+    img = cv2.imread(str(p))
+    if img is None:
+        if ck is not None:
+            with _FACE_CACHE_LOCK:
+                _FACE_CACHE_STATS["kf_misses"] += 1
+                _cache_put(_KF_FACES_CACHE, ck, None)
+        return None if allow_none else []
+    faces = real_faces(img)
+    frozen = tuple({**f, "emb": list(f["emb"])} for f in faces)
+    if ck is not None:
+        with _FACE_CACHE_LOCK:
+            _FACE_CACHE_STATS["kf_misses"] += 1
+            _cache_put(_KF_FACES_CACHE, ck, frozen)
+    return [{**f, "emb": list(f["emb"])} for f in frozen]
+
+
+def reference_embeddings_from_paths(paths: dict[str, list[str]]) -> dict[str, list[list[float]]]:
+    """Per character, the embedding of the best face of each reference image (anchor + turnarounds).
+
+    Cached in-memory by ``(resolved_path, mtime_ns, size)`` so shared anchors across takes/shots never
+    re-decode or re-embed the same PNG twice.
+    """
+    import cv2
+    from studio_face import backend as _backend
+
+    detect_faces = _backend.detect_faces
+    face_embedding = _backend.face_embedding
+    fn_k = (id(detect_faces), id(face_embedding))
     out: dict[str, list[list[float]]] = {}
     for cid, names in paths.items():
         for p in names:
+            pp = Path(str(p))
+            stat_k = _file_stat_key(pp)
+            ck = (*stat_k, *fn_k) if stat_k is not None else None
+            if ck is not None:
+                with _FACE_CACHE_LOCK:
+                    if ck in _REF_EMB_CACHE:
+                        _FACE_CACHE_STATS["ref_hits"] += 1
+                        hit = _REF_EMB_CACHE[ck]
+                        if hit is not None:
+                            out.setdefault(cid, []).append(list(hit))
+                        continue
             img = cv2.imread(str(p))
             found = detect_faces(img, min_score=REF_MIN_SCORE) if img is not None else []
-            if found:
-                out.setdefault(cid, []).append(face_embedding(img, max(found, key=lambda b: b.score)))
+            emb = face_embedding(img, max(found, key=lambda b: b.score)) if found else None
+            emb_copy = list(emb) if emb is not None else None
+            if ck is not None:
+                with _FACE_CACHE_LOCK:
+                    _FACE_CACHE_STATS["ref_misses"] += 1
+                    _cache_put(_REF_EMB_CACHE, ck, emb_copy)
+            if emb_copy is not None:
+                out.setdefault(cid, []).append(list(emb_copy))
     return out
 
 
@@ -1229,9 +1345,7 @@ def _run_gate(clip: Path, ctx: dict[str, Any] | None, *, needed_s: float | None 
         kf_faces = None
         kf = ctx.get("keyframe")
         if kf and faces_fn is None:
-            import cv2
-            img = cv2.imread(str(kf[0]))
-            kf_faces = real_faces(img) if img is not None else None
+            kf_faces = cached_image_faces(str(kf[0]), allow_none=True)
         heights: dict[str, list[list[Any]]] = {}
         profiles: dict[str, list[list[Any]]] = {}
         g4 = ctx.get("gap_g4_v1") is True

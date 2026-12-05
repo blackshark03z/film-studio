@@ -106,9 +106,8 @@ def check_shots(shots: Sequence[Dict[str, Any]], bible: Dict[str, Any], project_
             return [], summary
     if faces_fn is None:
         def faces_fn(path: Path) -> List[Dict[str, Any]]:  # noqa: E306 - the take gate's own detector on the still
-            import cv2
-            img = cv2.imread(str(path))
-            return fi.real_faces(img) if img is not None else []
+            res = fi.cached_image_faces(path, allow_none=False)
+            return list(res) if res else []
     refs_fn = refs_fn or fi.reference_embeddings_from_paths
     anchors_dir = Path(project_dir) / "assets" / "anchors"
     pack_v2 = fi.ref_pack_v2_for_project(Path(project_dir))

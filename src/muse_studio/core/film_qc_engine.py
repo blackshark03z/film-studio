@@ -31,13 +31,11 @@ try:
     from . import exposure as exposure_mod
     from . import trim_quality as trim_quality_mod
     from .spoken_line import expected_spoken_text
-    from .keyframe_composer import KeyframeComposer
     from .staging import is_legacy_generated_cutaway
 except ImportError:
     from core import exposure as exposure_mod
     from core import trim_quality as trim_quality_mod
     from core.spoken_line import expected_spoken_text
-    from core.keyframe_composer import KeyframeComposer
     from core.staging import is_legacy_generated_cutaway
 
 
@@ -161,6 +159,71 @@ class FilmQCEngine:
     _whisper_lock = threading.Lock()
     _whisper_transcribe_lock = threading.Lock()
 
+    _CACHE_LOCK = threading.RLock()
+    _MAX_CACHE_ENTRIES = 2048
+    _PROBE_CACHE: Dict[Tuple[str, int, int, int], Dict[str, Any]] = {}
+    _REF_VISUAL_CACHE: Dict[Tuple[str, int, int], Tuple[np.ndarray, np.ndarray]] = {}
+    _CACHE_STATS: Dict[str, int] = {
+        "probe_hits": 0,
+        "probe_misses": 0,
+        "ref_visual_hits": 0,
+        "ref_visual_misses": 0,
+    }
+    _HAAR_LOCK = threading.Lock()
+    _HAAR_CASCADE: Any = None
+    _HAAR_PATH: Optional[str] = None
+
+    @classmethod
+    def clear_caches(cls) -> None:
+        """Clear in-memory QC probe/visual/face embedding caches."""
+        with cls._CACHE_LOCK:
+            cls._PROBE_CACHE.clear()
+            cls._REF_VISUAL_CACHE.clear()
+            for k in cls._CACHE_STATS:
+                cls._CACHE_STATS[k] = 0
+        try:
+            from studio_face import face_identity as _fid
+            _fid.clear_caches()
+        except Exception:
+            pass
+
+    @classmethod
+    def cache_stats(cls) -> Dict[str, Any]:
+        """Return cache hit/miss counters across probe, visual ref, and face embeddings."""
+        with cls._CACHE_LOCK:
+            out: Dict[str, Any] = {
+                **cls._CACHE_STATS,
+                "probe_cached": len(cls._PROBE_CACHE),
+                "ref_visual_cached": len(cls._REF_VISUAL_CACHE),
+            }
+        try:
+            from studio_face import face_identity as _fid
+            out["face_identity"] = _fid.cache_stats()
+        except Exception:
+            out["face_identity"] = {}
+        return out
+
+    @staticmethod
+    def _stat_cache_key(path: Path) -> Optional[Tuple[str, int, int]]:
+        try:
+            resolved = os.path.normcase(str(path.resolve()))
+            st = path.stat()
+            return resolved, int(st.st_mtime_ns), int(st.st_size)
+        except OSError:
+            return None
+
+    @staticmethod
+    def get_reference_face_embeddings(paths: Dict[str, List[str]]) -> Dict[str, List[List[float]]]:
+        """Lazy-load studio face embedder and return cached embeddings keyed by ``(path, mtime_ns, size)``."""
+        from studio_face import face_identity as _fid
+        return _fid.reference_embeddings_from_paths(paths)
+
+    @staticmethod
+    def get_cached_keyframe_faces(image_path: Path) -> Optional[List[Dict[str, Any]]]:
+        """Lazy-load studio face detector/embedder and return cached faces for a keyframe PNG."""
+        from studio_face import face_identity as _fid
+        return _fid.cached_image_faces(image_path, allow_none=True)
+
     # `MUSE_ASR_DEVICE`: auto (default: CUDA when ctranslate2 sees a device, else CPU), cuda, or cpu.
     ASR_DEVICE_ENV = "MUSE_ASR_DEVICE"
     # Extra folders holding cuBLAS 12 / cuDNN 9 DLLs (os.pathsep-separated). The `nvidia-cublas-cu12` and
@@ -245,7 +308,15 @@ class FilmQCEngine:
                             from faster_whisper import WhisperModel
                             kw: Dict[str, Any] = {"device": device, "compute_type": compute_type}
                             if device == "cpu":
-                                kw["cpu_threads"] = cpu_threads
+                                try:
+                                    import inspect
+                                    _sig = inspect.signature(WhisperModel.__init__)
+                                    if "cpu_threads" in _sig.parameters or any(
+                                        _p.kind == inspect.Parameter.VAR_KEYWORD for _p in _sig.parameters.values()
+                                    ):
+                                        kw["cpu_threads"] = cpu_threads
+                                except Exception:
+                                    pass
                             model = WhisperModel(model_size, **kw)
                             if device != "cpu":
                                 # A CUDA model can load and still fail on the first transcribe (missing cuBLAS/cuDNN).
@@ -296,6 +367,11 @@ class FilmQCEngine:
         if ff_path and str(ff_path) not in [str(r) for r in refs]:
             refs.insert(0, str(ff_path))
 
+        if refs:
+            try:
+                from .keyframe_composer import KeyframeComposer
+            except ImportError:
+                from core.keyframe_composer import KeyframeComposer
         for r in refs:
             if not r:
                 continue
@@ -474,12 +550,21 @@ class FilmQCEngine:
         return [{"shot_id": sid, "severity": "HARD", "error": error}]
 
     # ----------------- 2. HẬU KIỂM KỸ THUẬT & QUANG HỌC (GATE 1-4) -----------------
-    @staticmethod
-    def probe_clip(clip_path: Path) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
-        """Phân tích luồng video & audio qua ffprobe."""
+    @classmethod
+    def probe_clip(cls, clip_path: Path) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
+        """Phân tích luồng video & audio qua ffprobe (cached in-memory by ``(resolved_path, mtime_ns, size)``)."""
         p = Path(clip_path)
         if not p.is_file() or p.stat().st_size == 0:
             return None, "File video không tồn tại hoặc có dung lượng 0 bytes."
+
+        stat_k = cls._stat_cache_key(p)
+        ck = (*stat_k, id(subprocess.run)) if stat_k is not None else None
+        if ck is not None:
+            with cls._CACHE_LOCK:
+                hit = cls._PROBE_CACHE.get(ck)
+                if hit is not None:
+                    cls._CACHE_STATS["probe_hits"] += 1
+                    return dict(hit), None
 
         cmd = [
             "ffprobe", "-v", "error",
@@ -509,6 +594,15 @@ class FilmQCEngine:
                 info["audio_codec"] = a_stream.get("codec_name")
                 info["audio_sample_rate"] = int(a_stream.get("sample_rate", 0))
                 info["audio_channels"] = int(a_stream.get("channels", 1))
+            if ck is not None:
+                with cls._CACHE_LOCK:
+                    cls._CACHE_STATS["probe_misses"] += 1
+                    if ck not in cls._PROBE_CACHE and len(cls._PROBE_CACHE) >= cls._MAX_CACHE_ENTRIES:
+                        try:
+                            del cls._PROBE_CACHE[next(iter(cls._PROBE_CACHE))]
+                        except StopIteration:
+                            pass
+                    cls._PROBE_CACHE[ck] = dict(info)
             return info, None
         except Exception as e:
             return None, f"Lỗi ffprobe: {e}"
@@ -991,19 +1085,36 @@ class FilmQCEngine:
         return output_path
 
     @classmethod
-    def _detect_face_rects(cls, frame_bgr: np.ndarray) -> List[Tuple[int, int, int, int]]:
-        """Dò khung mặt qua CascadeClassifier (nếu có) hoặc fallback phân vùng da mặt YCrCb trên OpenCV 5+."""
+    def _get_haar_cascade(cls) -> Any:
         cascade_cls = getattr(cv2, "CascadeClassifier", None)
-        if cascade_cls is not None:
+        if cascade_cls is None:
+            return None
+        haar_dir = getattr(getattr(cv2, "data", None), "haarcascades", "") or ""
+        xml_path = haar_dir + "haarcascade_frontalface_default.xml"
+        with cls._HAAR_LOCK:
+            if cls._HAAR_CASCADE is not None and cls._HAAR_PATH == xml_path:
+                return cls._HAAR_CASCADE
             try:
-                haar_dir = getattr(getattr(cv2, "data", None), "haarcascades", "") or ""
-                cascade = cascade_cls(haar_dir + "haarcascade_frontalface_default.xml")
+                cascade = cascade_cls(xml_path)
                 if not hasattr(cascade, "empty") or not cascade.empty():
-                    gray = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2GRAY)
-                    rects = cascade.detectMultiScale(gray, scaleFactor=1.1, minNeighbors=4, minSize=(30, 30))
-                    if rects is not None and len(rects) > 0:
-                        return [(int(x), int(y), int(bw), int(bh)) for (x, y, bw, bh) in rects]
-                    return []
+                    cls._HAAR_CASCADE = cascade
+                    cls._HAAR_PATH = xml_path
+                    return cascade
+            except Exception:
+                return None
+        return None
+
+    @classmethod
+    def _detect_face_rects(cls, frame_bgr: np.ndarray) -> List[Tuple[int, int, int, int]]:
+        """Dò khung mặt qua CascadeClassifier (cached singleton) hoặc fallback phân vùng da mặt YCrCb trên OpenCV 5+."""
+        cascade = cls._get_haar_cascade()
+        if cascade is not None:
+            try:
+                gray = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2GRAY)
+                rects = cascade.detectMultiScale(gray, scaleFactor=1.1, minNeighbors=4, minSize=(30, 30))
+                if rects is not None and len(rects) > 0:
+                    return [(int(x), int(y), int(bw), int(bh)) for (x, y, bw, bh) in rects]
+                return []
             except Exception:
                 pass
 
@@ -1109,16 +1220,36 @@ class FilmQCEngine:
 
         if reference_image_path is not None and Path(reference_image_path).is_file():
             try:
-                with Image.open(reference_image_path) as pil_ref:
-                    ref_rgb = np.array(pil_ref.convert("RGB"))
-                ref_bgr = cv2.cvtColor(ref_rgb, cv2.COLOR_RGB2BGR)
+                ref_p = Path(reference_image_path)
+                ref_k = cls._stat_cache_key(ref_p)
+                ref_hist = ref_lab = None
+                if ref_k is not None:
+                    with cls._CACHE_LOCK:
+                        cached_ref = cls._REF_VISUAL_CACHE.get(ref_k)
+                        if cached_ref is not None:
+                            cls._CACHE_STATS["ref_visual_hits"] += 1
+                            ref_hist = cached_ref[0].copy()
+                            ref_lab = cached_ref[1].copy()
+                if ref_hist is None or ref_lab is None:
+                    with Image.open(ref_p) as pil_ref:
+                        ref_rgb = np.array(pil_ref.convert("RGB"))
+                    ref_bgr = cv2.cvtColor(ref_rgb, cv2.COLOR_RGB2BGR)
 
-                ref_hsv = cv2.cvtColor(cv2.resize(ref_bgr, (160, 90)), cv2.COLOR_BGR2HSV)
-                ref_hist = cv2.calcHist([ref_hsv], [0, 1], None, [12, 12], [0, 180, 0, 256])
-                ref_hist = cv2.GaussianBlur(ref_hist, (3, 3), 0.8)
-                cv2.normalize(ref_hist, ref_hist, 0, 1, cv2.NORM_MINMAX)
+                    ref_hsv = cv2.cvtColor(cv2.resize(ref_bgr, (160, 90)), cv2.COLOR_BGR2HSV)
+                    ref_hist = cv2.calcHist([ref_hsv], [0, 1], None, [12, 12], [0, 180, 0, 256])
+                    ref_hist = cv2.GaussianBlur(ref_hist, (3, 3), 0.8)
+                    cv2.normalize(ref_hist, ref_hist, 0, 1, cv2.NORM_MINMAX)
 
-                ref_lab = cv2.cvtColor(cv2.resize(ref_bgr, (64, 36)), cv2.COLOR_BGR2LAB).astype(np.float32)
+                    ref_lab = cv2.cvtColor(cv2.resize(ref_bgr, (64, 36)), cv2.COLOR_BGR2LAB).astype(np.float32)
+                    if ref_k is not None:
+                        with cls._CACHE_LOCK:
+                            cls._CACHE_STATS["ref_visual_misses"] += 1
+                            if ref_k not in cls._REF_VISUAL_CACHE and len(cls._REF_VISUAL_CACHE) >= 512:
+                                try:
+                                    del cls._REF_VISUAL_CACHE[next(iter(cls._REF_VISUAL_CACHE))]
+                                except StopIteration:
+                                    pass
+                            cls._REF_VISUAL_CACHE[ref_k] = (ref_hist.copy(), ref_lab.copy())
 
                 hsv_corrs: List[float] = []
                 lab_sims: List[float] = []

@@ -1521,13 +1521,16 @@ class ScreenplayCompiler:
                               else "shallow macro depth of field with the prop and fingers in focus")
             elif face_free_insert:
                 dof_clause = dof_clause.replace("isolating facial emotion", "isolating the detail in focus")
-            camera_angle = (b.get("camera_angle") or "").strip() or None
+            raw_cam_ang = (b.get("camera_angle") or "").strip()
+            if cinematic_cam_on and raw_cam_ang.lower() in ("", "eye-level", "eye level", "neutral"):
+                raw_cam_ang = ""
+            camera_angle = raw_cam_ang or None
             extra_angle_prov = None
             if not camera_angle and cinematic_cam_on:
                 camera_angle = (
                     "angled three-quarter medium perspective"
                     if (idx % 2 == 1)
-                    else "subtle low-angle three-quarter perspective"
+                    else "subtle 12-degree low-angle three-quarter setup"
                 )
                 extra_angle_prov = {
                     "pass": "screenplay_compiler",
@@ -1704,6 +1707,18 @@ class ScreenplayCompiler:
                 if blk:  # blocking_v1: the solo lock only for one person in frame; the others listen, mouth closed
                     cast_clause = cls._inframe_cast_clause(cast_clause, blk, primary_cid, char_map, spoken=True,
                                                        action_text=f"{action_safe} {opening_state}")
+                    if b.get("shot_craft") == "tight_single_clean_wall_anchor" or (
+                        len(blk.get("in_frame") or []) == 1
+                        and len(blk.get("off_frame") or []) >= 1
+                        and (
+                            "clean architectural" in str(blk.get("spatial_anchor") or "").lower()
+                            or "clean architectural" in str(b.get("foreground_element") or "").lower()
+                        )
+                    ):
+                        cast_clause = (
+                            f"{cast_clause} Keep the off-screen margin backed cleanly by a solid architectural surface "
+                            "with zero stray hair, ear, or shoulder intrusion along frame edges."
+                        ).strip()
                 if addressee_on and not no_face and not is_offscreen_vo:
                     gaze = cls.addressee_plan(
                         bible, b, voice_char.get("id") if listen_cast else primary_cid, char_map,
@@ -1929,6 +1944,18 @@ class ScreenplayCompiler:
                 if blk:  # blocking_v1: the solo lock only for one person in frame; the others listen, mouth closed
                     cast_clause = cls._inframe_cast_clause(cast_clause, blk, primary_cid, char_map,
                                                        action_text=f"{action_safe} {opening_state}")
+                    if b.get("shot_craft") == "tight_single_clean_wall_anchor" or (
+                        len(blk.get("in_frame") or []) == 1
+                        and len(blk.get("off_frame") or []) >= 1
+                        and (
+                            "clean architectural" in str(blk.get("spatial_anchor") or "").lower()
+                            or "clean architectural" in str(b.get("foreground_element") or "").lower()
+                        )
+                    ):
+                        cast_clause = (
+                            f"{cast_clause} Keep the off-screen margin backed cleanly by a solid architectural surface "
+                            "with zero stray hair, ear, or shoulder intrusion along frame edges."
+                        ).strip()
                 dur_int = int(shot_duration_s)
                 if allow_camera_motion:
                     cam_motion_clause = (
@@ -2274,6 +2301,8 @@ class ScreenplayCompiler:
                 shots[-1]["continuity_role"] = str(b["continuity_role"])
             if b.get("shot_craft"):
                 shots[-1]["shot_craft"] = str(b["shot_craft"])
+            if b.get("camera_craft_v4"):
+                shots[-1]["camera_craft_v4"] = str(b["camera_craft_v4"])
             if force_native_cam or "force_native_camera_motion" in b:
                 shots[-1]["force_native_camera_motion"] = bool(force_native_cam)
             if isinstance(b.get("scene_cast"), list):

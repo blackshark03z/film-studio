@@ -337,6 +337,22 @@ def load_plan(raw: Mapping[str, Any]) -> Dict[str, Any]:
     return out
 
 
+DEFAULT_REPROBE_MAX_WORKERS = 3
+
+
+def _reprobe_max_workers(env: Optional[Mapping[str, Any]], count: int, parallel: bool) -> int:
+    if not parallel or count <= 1:
+        return 1
+    raw = (env or {}).get("AFP_REPROBE_MAX_WORKERS")
+    if raw is None:
+        raw = os.environ.get("AFP_REPROBE_MAX_WORKERS")
+    try:
+        cap = int(str(raw).strip()) if raw is not None and str(raw).strip() else DEFAULT_REPROBE_MAX_WORKERS
+    except ValueError:
+        cap = DEFAULT_REPROBE_MAX_WORKERS
+    return max(1, min(max(1, cap), count))
+
+
 def reprobe_accounts_parallel(reprobe: Callable[[str], str], accts: Sequence[str], *, stop_event: threading.Event,
                               max_workers: int, halt_check: Optional[Callable[[], bool]] = None) -> Dict[str, str]:
     """Run ``reprobe(account) -> 'ok' | 'retire:<why>' | 'halt'`` for each account on up to ``max_workers`` threads
@@ -3071,7 +3087,8 @@ class LaneRunner:
             return bool(code)
 
         res = reprobe_accounts_parallel(lambda a: self._reprobe(a, why, strict_login=True), accts,
-                                        stop_event=self.stop_event, max_workers=len(accts) if par else 1,
+                                        stop_event=self.stop_event,
+                                        max_workers=_reprobe_max_workers(self.env, len(accts), par),
                                         halt_check=halted)
         for a, r in res.items():
             if r.startswith("retire:"):

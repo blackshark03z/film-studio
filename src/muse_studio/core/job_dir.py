@@ -33,10 +33,10 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 try:
-    from .autoprod_orchestrator import _render_fingerprint
+    from .design_check import render_fingerprint as _render_fingerprint
     from .design_stills import load_design_items, merge_into
 except ImportError:  # dual-import fallback (muse_studio dir on sys.path)
-    from core.autoprod_orchestrator import _render_fingerprint
+    from core.design_check import render_fingerprint as _render_fingerprint
     from core.design_stills import load_design_items, merge_into
 
 CONTRACT = "afp-muse-lane/1"

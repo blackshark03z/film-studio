@@ -17,7 +17,25 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
 import numpy as np
-from scipy import signal
+
+
+class _LazyScipySignal:
+    """Defer importing ``scipy.signal`` (~1.2s cold import) until audio DSP synthesis runs."""
+
+    def __init__(self) -> None:
+        self._mod: Any = None
+
+    def _load(self) -> Any:
+        if self._mod is None:
+            from scipy import signal as _scipy_signal
+            self._mod = _scipy_signal
+        return self._mod
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._load(), name)
+
+
+signal: Any = _LazyScipySignal()
 
 
 def _write_stereo_wav_48k(

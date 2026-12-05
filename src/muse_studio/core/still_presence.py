@@ -230,10 +230,9 @@ def check_shots(shots: Sequence[Mapping[str, Any]], bible: Mapping[str, Any], pr
         return [], summary
     if faces_fn is None:
         def faces_fn(path: Path) -> List[Dict[str, Any]]:  # noqa: E306 - the take gate's own detector on the still
-            import cv2
             from studio_face import face_identity as fi
-            img = cv2.imread(str(path))
-            return fi.real_faces(img) if img is not None else []
+            res = fi.cached_image_faces(path, allow_none=False)
+            return list(res) if res else []
     try:
         refs = _all_refs(Path(project_dir), chars, refs_fn)
     except Exception as exc:  # noqa: BLE001 - never a silent pass: every row is UNKNOWN

@@ -22,10 +22,9 @@ except ImportError:
     import _runtime_bootstrap  # dual-import fallback (script run / muse_studio dir on sys.path)
 
 import argparse
-import asyncio
 import copy
-from concurrent.futures import ThreadPoolExecutor
 import hashlib
+import importlib
 import json
 import math
 import os
@@ -44,71 +43,91 @@ from typing import Any, Dict, List, Optional, Set, Tuple
 if __name__ == "__main__" and sys.argv[1:2] == ["run-pool"] and not _runtime_bootstrap.lane_mode():
     _runtime_bootstrap.require_data_marker()
 
-try:
-    from .core.account_manager import AccountManager
-    from .core.animatic_builder import AnimaticBuilder
-    from .core.batch_packager import BatchPackager, ShotItem
-    from .core.config import PROJECTS_DIR
-    from .core.delivery_packager import DeliveryPackager
-    from .core.film_qc_engine import QC_ENGINE_VERSION, FilmQCEngine
-    from .core import send_halt
-    from .core import scene_row_review as _scene_review
-    from .core import still_presence as _still_presence
-    from .core import take_review as _take_review
-    from .core import take_verdict as _take_verdict
-    from .core import trim_quality as _trim_quality
-    from .core import stage_timings
-    from .core.headless_muse_client import (
-        GenerationFailedException,
-        HeadlessMuseClient,
-        QuotaExceededException,
-        SessionInvalidException,
-    )
-    from .core.keyframe_composer import KeyframeComposer
-    from .core import director_wiring, framing_gate, kf_face_check, kf_staging
-    from .core.design_check import WaveInFlightError, resolve_paths
-    from .core.lane_leases import LeaseRegistry
-    from .core.master_assembler import MasterAssembler
-    from .core.autoprod_orchestrator import (
-        NO_FINGERPRINT, SessionConflictError, SessionLock, _render_fingerprint, _write_json_atomic,
-        current_render_fingerprints, resolve_eval_shot, stale_audit_shots,
-    )
-    from .core.parallel_pool_engine import BATCH_FINGERPRINTS_FILE, ParallelPoolEngine
-    from .core.screenplay_compiler import ScreenplayCompiler
-    from .core.srt_normalizer import SRTNormalizer
-except ImportError:
-    sys.path.insert(0, str(Path(__file__).resolve().parent))
-    from core.account_manager import AccountManager
-    from core.animatic_builder import AnimaticBuilder
-    from core.batch_packager import BatchPackager, ShotItem
-    from core.config import PROJECTS_DIR
-    from core.delivery_packager import DeliveryPackager
-    from core.film_qc_engine import QC_ENGINE_VERSION, FilmQCEngine
-    from core import send_halt
-    from core import scene_row_review as _scene_review
-    from core import still_presence as _still_presence
-    from core import take_review as _take_review
-    from core import take_verdict as _take_verdict
-    from core import trim_quality as _trim_quality
-    from core import stage_timings
-    from core.headless_muse_client import (
-        GenerationFailedException,
-        HeadlessMuseClient,
-        QuotaExceededException,
-        SessionInvalidException,
-    )
-    from core.keyframe_composer import KeyframeComposer
-    from core import director_wiring, framing_gate, kf_face_check, kf_staging
-    from core.design_check import WaveInFlightError, resolve_paths
-    from core.lane_leases import LeaseRegistry
-    from core.master_assembler import MasterAssembler
-    from core.autoprod_orchestrator import (
-        NO_FINGERPRINT, SessionConflictError, SessionLock, _render_fingerprint, _write_json_atomic,
-        current_render_fingerprints, resolve_eval_shot, stale_audit_shots,
-    )
-    from core.parallel_pool_engine import BATCH_FINGERPRINTS_FILE, ParallelPoolEngine
-    from core.screenplay_compiler import ScreenplayCompiler
-    from core.srt_normalizer import SRTNormalizer
+_LAZY_CORE: Dict[str, Tuple[str, str]] = {
+    "AccountManager": ("account_manager", "AccountManager"),
+    "AnimaticBuilder": ("animatic_builder", "AnimaticBuilder"),
+    "BatchPackager": ("batch_packager", "BatchPackager"),
+    "ShotItem": ("batch_packager", "ShotItem"),
+    "PROJECTS_DIR": ("config", "PROJECTS_DIR"),
+    "DeliveryPackager": ("delivery_packager", "DeliveryPackager"),
+    "QC_ENGINE_VERSION": ("film_qc_engine", "QC_ENGINE_VERSION"),
+    "FilmQCEngine": ("film_qc_engine", "FilmQCEngine"),
+    "send_halt": ("send_halt", ""),
+    "_scene_review": ("scene_row_review", ""),
+    "_still_presence": ("still_presence", ""),
+    "_take_review": ("take_review", ""),
+    "_take_verdict": ("take_verdict", ""),
+    "_trim_quality": ("trim_quality", ""),
+    "stage_timings": ("stage_timings", ""),
+    "GenerationFailedException": ("headless_muse_client", "GenerationFailedException"),
+    "HeadlessMuseClient": ("headless_muse_client", "HeadlessMuseClient"),
+    "QuotaExceededException": ("headless_muse_client", "QuotaExceededException"),
+    "SessionInvalidException": ("headless_muse_client", "SessionInvalidException"),
+    "KeyframeComposer": ("keyframe_composer", "KeyframeComposer"),
+    "director_wiring": ("director_wiring", ""),
+    "framing_gate": ("framing_gate", ""),
+    "kf_face_check": ("kf_face_check", ""),
+    "kf_staging": ("kf_staging", ""),
+    "WaveInFlightError": ("design_check", "WaveInFlightError"),
+    "resolve_paths": ("design_check", "resolve_paths"),
+    "LeaseRegistry": ("lane_leases", "LeaseRegistry"),
+    "MasterAssembler": ("master_assembler", "MasterAssembler"),
+    "NO_FINGERPRINT": ("autoprod_orchestrator", "NO_FINGERPRINT"),
+    "SessionConflictError": ("autoprod_orchestrator", "SessionConflictError"),
+    "SessionLock": ("autoprod_orchestrator", "SessionLock"),
+    "_render_fingerprint": ("autoprod_orchestrator", "_render_fingerprint"),
+    "_write_json_atomic": ("autoprod_orchestrator", "_write_json_atomic"),
+    "current_render_fingerprints": ("autoprod_orchestrator", "current_render_fingerprints"),
+    "resolve_eval_shot": ("autoprod_orchestrator", "resolve_eval_shot"),
+    "stale_audit_shots": ("autoprod_orchestrator", "stale_audit_shots"),
+    "BATCH_FINGERPRINTS_FILE": ("parallel_pool_engine", "BATCH_FINGERPRINTS_FILE"),
+    "ParallelPoolEngine": ("parallel_pool_engine", "ParallelPoolEngine"),
+    "ScreenplayCompiler": ("screenplay_compiler", "ScreenplayCompiler"),
+    "SRTNormalizer": ("srt_normalizer", "SRTNormalizer"),
+}
+_LAZY_STDLIB: Dict[str, Tuple[str, str]] = {
+    "asyncio": ("asyncio", ""),
+    "ThreadPoolExecutor": ("concurrent.futures", "ThreadPoolExecutor"),
+}
+
+
+def _lazy(name: str) -> Any:
+    """Resolve a lazily imported CLI dependency, honoring module-level monkeypatches in ``globals()``."""
+    g = globals()
+    if name in g:
+        return g[name]
+    if name in _LAZY_STDLIB:
+        mod_name, attr = _LAZY_STDLIB[name]
+        mod = importlib.import_module(mod_name)
+        val = getattr(mod, attr) if attr else mod
+        g[name] = val
+        return val
+    if name in _LAZY_CORE:
+        submod, attr = _LAZY_CORE[name]
+        pkg = __package__
+        if pkg:
+            try:
+                mod = importlib.import_module(f".core.{submod}", package=pkg)
+            except ImportError:
+                here = str(Path(__file__).resolve().parent)
+                if here not in sys.path:
+                    sys.path.insert(0, here)
+                mod = importlib.import_module(f"core.{submod}")
+        else:
+            here = str(Path(__file__).resolve().parent)
+            if here not in sys.path:
+                sys.path.insert(0, here)
+            mod = importlib.import_module(f"core.{submod}")
+        val = getattr(mod, attr) if attr else mod
+        g[name] = val
+        return val
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def __getattr__(name: str) -> Any:
+    if name in _LAZY_CORE or name in _LAZY_STDLIB:
+        return _lazy(name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 def _load_manifest_and_bible(project_dir: Path) -> Tuple[Dict[str, Any], Optional[Dict[str, Any]]]:
@@ -126,6 +145,7 @@ def _clip_integrity_bad(clip: Path, qc_rec: Optional[Dict[str, Any]] = None) -> 
     quarantined, or its content differs from the receipt (older batches unpacked before quarantine existed). A
     canonical copy (`<project>/verified_clips/<sid>.mp4`) is judged through its audit record `qc_rec`: the copy's SHA
     must match the recorded one and the source batch clip must pass this same check."""
+    BatchPackager = _lazy("BatchPackager")
     clip = Path(clip)
     bdir = _batch_dir_of(clip)
     if bdir is None:
@@ -263,6 +283,7 @@ def sync_project_to_web_ui(
     project_id: Optional[str] = None,
 ) -> Optional[Path]:
     """Đồng bộ tiến độ dự án `shots_manifest.json` & `qc_audit_report.json` lên Web UI Muse Studio."""
+    PROJECTS_DIR = _lazy("PROJECTS_DIR")
     project_dir = Path(project_dir)
     if project_id is None:
         try:
@@ -296,6 +317,7 @@ def sync_project_to_web_ui(
 
 
 def _sync_project_to_web_ui_locked(project_dir: Path, project_id: str, atomic: bool) -> Optional[Path]:
+    PROJECTS_DIR = _lazy("PROJECTS_DIR")
     manifest_p = project_dir / "shots_manifest.json"
     if not manifest_p.exists():
         raise FileNotFoundError(f"Chưa có {manifest_p}")
@@ -395,6 +417,7 @@ def _sync_project_to_web_ui_locked(project_dir: Path, project_id: str, atomic: b
 
 
 def cmd_accounts_import(args) -> int:
+    AccountManager = _lazy("AccountManager")
     mgr = AccountManager()
     raw = Path(args.source).read_text(encoding="utf-8") if Path(args.source).exists() else args.source
     res = mgr.bulk_import_accounts(raw)
@@ -403,6 +426,9 @@ def cmd_accounts_import(args) -> int:
 
 
 def cmd_accounts_verify(args) -> int:
+    AccountManager = _lazy("AccountManager")
+    LeaseRegistry = _lazy("LeaseRegistry")
+    send_halt = _lazy("send_halt")
     mgr = AccountManager()
     accounts = mgr.list_accounts()
     if args.account_id:
@@ -438,6 +464,9 @@ def cmd_accounts_verify(args) -> int:
 def cmd_accounts_onboard(args) -> int:
     """One account's login check and Muse onboarding with stored cookies only (no password, no mail code), for
     ``afp-film lane accounts onboard``. The last line is a JSON object naming the account id and nothing personal."""
+    AccountManager = _lazy("AccountManager")
+    LeaseRegistry = _lazy("LeaseRegistry")
+    send_halt = _lazy("send_halt")
     mgr = AccountManager()
     aid = args.account_id
 
@@ -464,6 +493,7 @@ def cmd_accounts_onboard(args) -> int:
 
 
 def cmd_accounts_redeem(args) -> int:
+    AccountManager = _lazy("AccountManager")
     mgr = AccountManager()
     accounts = mgr.list_accounts()
     if args.account_id:
@@ -482,6 +512,10 @@ def cmd_accounts_redeem(args) -> int:
 
 
 def cmd_compile(args) -> int:
+    ScreenplayCompiler = _lazy("ScreenplayCompiler")
+    WaveInFlightError = _lazy("WaveInFlightError")
+    director_wiring = _lazy("director_wiring")
+    kf_staging = _lazy("kf_staging")
     pdir = Path(args.project_dir)
     try:
         j_out, c_out, manifest = ScreenplayCompiler.compile_project_dir(
@@ -600,6 +634,7 @@ def _resolve_srt_and_chapters(
 
 
 def cmd_normalize_srt(args) -> int:
+    SRTNormalizer = _lazy("SRTNormalizer")
     data = SRTNormalizer.normalize_srt_to_beats_skeleton(
         srt_path=Path(args.srt),
         chapters_path=Path(args.chapters) if args.chapters else None,
@@ -805,6 +840,7 @@ def cmd_preprod(args) -> int:
 
 
 def cmd_srt_audit(args) -> int:
+    SRTNormalizer = _lazy("SRTNormalizer")
     target = Path(args.target)
     if target.is_dir():
         pdir = target
@@ -856,6 +892,7 @@ def _keyframe_gate_errors(pdir: Path, manifest: Dict[str, Any]) -> Tuple[str, Li
 def cmd_framing_gate(args) -> int:
     """T2: report (or with ``--apply`` settle) every lead framing the take face gate cannot verify. Exit 1 when an
     UNRESOLVED item remains (or, without --apply, when anything is left to settle)."""
+    framing_gate = _lazy("framing_gate")
     pdir = Path(args.project_dir)
     if args.apply:
         rep = framing_gate.apply_project(pdir)
@@ -884,12 +921,22 @@ def cmd_framing_gate(args) -> int:
 def _strict_face_arg(args, bible: Optional[Dict[str, Any]]) -> bool:
     """T2: ``--strict-face`` / ``--no-strict-face`` win; else the film's ``story_bible.json`` ``face_gate.strict``;
     else strict (the default for lead video shots)."""
+    framing_gate = _lazy("framing_gate")
     cli: Optional[bool] = True if getattr(args, "strict_face", False) else (
         False if getattr(args, "no_strict_face", False) else None)
     return framing_gate.strict_face(bible, cli)
 
 
 def cmd_preflight(args) -> int:
+    ScreenplayCompiler = _lazy("ScreenplayCompiler")
+    FilmQCEngine = _lazy("FilmQCEngine")
+    director_wiring = _lazy("director_wiring")
+    framing_gate = _lazy("framing_gate")
+    kf_staging = _lazy("kf_staging")
+    kf_face_check = _lazy("kf_face_check")
+    _scene_review = _lazy("_scene_review")
+    _still_presence = _lazy("_still_presence")
+    SRTNormalizer = _lazy("SRTNormalizer")
     pdir = Path(args.project_dir)
     manifest, bible = _load_manifest_and_bible(pdir)
     all_errors: List[Any] = []
@@ -1052,6 +1099,11 @@ POOL_KEYFRAMES_CMD = "python -m muse_studio.pool_runner keyframes <project_dir> 
 
 
 def cmd_keyframes(args) -> int:
+    AccountManager = _lazy("AccountManager")
+    LeaseRegistry = _lazy("LeaseRegistry")
+    HeadlessMuseClient = _lazy("HeadlessMuseClient")
+    asyncio = _lazy("asyncio")
+    KeyframeComposer = _lazy("KeyframeComposer")
     pdir = Path(args.project_dir)
     if not args.simulate:
         # One production send path: the pool engine (keyframe ledger, machine-wide halt, leases, failover).
@@ -1106,6 +1158,7 @@ def cmd_keyframes(args) -> int:
 
 
 def cmd_animatic(args) -> int:
+    AnimaticBuilder = _lazy("AnimaticBuilder")
     pdir = Path(args.project_dir)
     out_p = Path(args.output) if args.output else None
     rep = AnimaticBuilder.build_animatic(project_dir=pdir, output_mp4=out_p, fps=int(args.fps))
@@ -1214,6 +1267,7 @@ def _qc_scope(args, shots: List[Dict[str, Any]], prev: Dict[str, Any]) -> Option
     """WP-S1 wave-scoped audit: the manifest shots ``qc-audit --shots`` re-audits, or None for today's full audit (no
     ``--shots``, or no usable previous report to carry the other shots from: missing, unreadable or another engine
     version). A manifest shot the previous report has no record of is always audited, so every shot keeps a verdict."""
+    QC_ENGINE_VERSION = _lazy("QC_ENGINE_VERSION")
     raw = getattr(args, "shots", None)
     if raw is None:
         return None
@@ -1268,6 +1322,7 @@ def _prev_candidate_index(prev: Dict[str, Any]) -> Dict[str, Dict[str, Any]]:
 
 def _candidate_info(sid: str, clip: Path, prev_idx: Dict[str, Dict[str, Any]]) -> Dict[str, Any]:
     """Design fingerprint + take metadata of one clip candidate (None fingerprint = unknown, e.g. legacy batch)."""
+    BATCH_FINGERPRINTS_FILE = _lazy("BATCH_FINGERPRINTS_FILE")
     bdir = _batch_dir_of(clip)
     meta = prev_idx.get(_resolved(clip)) or {}
     fp = None
@@ -1305,6 +1360,7 @@ def _copy_integrity_bad(cp: Path, info: Dict[str, Any], prev_rec: Dict[str, Any]
     The copy is judged by its OWN SHA-256 against the recorded one (the source's batch receipt, else the SHA recorded
     by promote-take or an earlier audit), so an intact copy survives its source going missing or corrupt. Without any
     recorded SHA it inherits the source's integrity state."""
+    BatchPackager = _lazy("BatchPackager")
     src = info.get("clip_path")
     if not src or _resolved(src) == _resolved(cp):
         return False  # not a copy: batch clips are filtered by discovery
@@ -1352,10 +1408,12 @@ QC_LOCK_BACKOFF_MAX_S = 30.0
 
 
 def _acquire_lock_with_wait(project_dir: Path, session_tag: str, wait_s: float, *,
-                            sleep=time.sleep, clock=time.monotonic) -> Tuple[SessionLock, float]:
+                            sleep=time.sleep, clock=time.monotonic) -> "Tuple[SessionLock, float]":
     """Take the project `SessionLock`, retrying with bounded exponential backoff (1 s .. 30 s) while another session
     holds it, for at most `wait_s` seconds. Returns (the held lock, seconds waited); raises the last
     `SessionConflictError` once the wait is over. The lock itself is unchanged: this only retries `acquire()`."""
+    SessionLock = _lazy("SessionLock")
+    SessionConflictError = _lazy("SessionConflictError")
     t0 = clock()
     deadline = t0 + max(0.0, float(wait_s))
     delay = 1.0
@@ -1385,6 +1443,8 @@ def _read_bible_quiet(pdir: Path) -> Any:
 
 def cmd_qc_audit(args) -> int:
     # Every project-state writer holds the project lock (generation, keyframes, qc-audit, promote-take).
+    stage_timings = _lazy("stage_timings")
+    SessionConflictError = _lazy("SessionConflictError")
     with stage_timings.timed(Path(args.project_dir), "qc_audit") as span:
         stats: Dict[str, Any] = {}
         prefetched: Optional[Dict[str, Dict[str, Any]]] = None
@@ -1471,6 +1531,7 @@ def _qc_cache_key(clip_sha: str, shot: Dict[str, Any], render_fp: str, min_dur: 
     record (every field the gates read) and its render fingerprint (which hashes the first-frame / extra-ref files the
     identity gate compares against), and the minimum duration. The clip's path is not part of it: the engine only
     reads the file, so a byte-identical copy (the canonical `verified_clips/<shot>.mp4`) shares its source's result."""
+    QC_ENGINE_VERSION = _lazy("QC_ENGINE_VERSION")
     payload = {
         "engine": QC_ENGINE_VERSION, "clip_sha256": clip_sha, "shot": shot,
         "render_fingerprint": render_fp, "min_duration_s": min_dur,
@@ -1483,6 +1544,7 @@ def _qc_cache_key(clip_sha: str, shot: Dict[str, Any], render_fp: str, min_dur: 
 
 
 def _load_qc_cache(path: Path) -> Dict[str, Dict[str, Any]]:
+    QC_ENGINE_VERSION = _lazy("QC_ENGINE_VERSION")
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
@@ -1552,6 +1614,7 @@ def _with_face_gate(shot: Dict[str, Any], pdir: Path, chars: List[Dict[str, Any]
     A shot that lists characters whose context cannot be prepared gets an explicit NOT_RUN block (reason recorded by the
     engine), never none. Shots with no character at all, or no anchored human character, are returned unchanged.
     ``identity_v1`` (``_identity_v1_on``): the block also carries the SO3 identity verdict context (this film's stills)."""
+    framing_gate = _lazy("framing_gate")
     if not shot.get("characters_present"):
         return shot
 
@@ -1581,6 +1644,8 @@ def _qc_eval_shot(resolved_shot: Dict[str, Any], pdir: Path, bible: Any, bible_c
                   lead_id: Optional[str], gate_setup_error: Optional[str], lead_counts: Optional[Dict[str, int]],
                   turn_tail: bool) -> Dict[str, Any]:
     """The shot record a candidate is evaluated against (and so part of its QC cache key)."""
+    FilmQCEngine = _lazy("FilmQCEngine")
+    _trim_quality = _lazy("_trim_quality")
     qc_shot = _with_face_gate(resolved_shot, pdir, bible_chars, lead_id, gate_setup_error, lead_counts,
                               identity_v1=_identity_v1_on(bible))
     if turn_tail:   # part of the QC cache key, so switching the flag re-evaluates the take
@@ -1598,6 +1663,7 @@ def _qc_eval_shot(resolved_shot: Dict[str, Any], pdir: Path, bible: Any, bible_c
 
 
 def _qc_evaluate(cp: Path, s: Dict[str, Any], min_dur: float) -> Dict[str, Any]:
+    FilmQCEngine = _lazy("FilmQCEngine")
     res = FilmQCEngine.evaluate_generated_clip(cp, shot_spec=s, min_duration_s=min_dur, strip_output_path=None)
     # JSON round trip: fresh and cached results then have the same types, and the cache gets its own copy.
     return json.loads(json.dumps(res, ensure_ascii=False, default=str))
@@ -1625,6 +1691,7 @@ def _qc_parallel_on(bible: Any) -> bool:
 
 
 def _qc_store_read(store: Path, key: str) -> Optional[Dict[str, Any]]:
+    QC_ENGINE_VERSION = _lazy("QC_ENGINE_VERSION")
     try:
         data = json.loads((store / f"{key}.json").read_text(encoding="utf-8"))
     except (OSError, ValueError):
@@ -1716,6 +1783,10 @@ def _qc_prefetch(args, stats: Dict[str, Any], *, sleep=time.sleep, clock=time.mo
     report, the cache, canonical clips or quarantine (phase B does all of that under the lock). Canonical copies
     (`verified_clips/`, rewritten by phase B and promote-take) are left to phase B, which owns them under the lock.
     `deadline` (clock time) bounds the wait for other audits' claims."""
+    FilmQCEngine = _lazy("FilmQCEngine")
+    resolve_eval_shot = _lazy("resolve_eval_shot")
+    _render_fingerprint = _lazy("_render_fingerprint")
+    current_render_fingerprints = _lazy("current_render_fingerprints")
     pdir = Path(args.project_dir)
     manifest, bible = _load_manifest_and_bible(pdir)
     cand_map = _discover_all_clip_candidates(pdir, manifest, prefer_canonical=True)
@@ -1804,6 +1875,9 @@ def _qc_singleflight(store: Path, cache_path: Path, jobs: Dict[str, Tuple[Path, 
     the result (consumed into the cache, past the deadline, evaluation failed or clip changed) are the caller's: phase
     B reads the cache under the lock and evaluates whatever is still missing itself. This audit never waits on a
     claim while it holds one (owned keys are evaluated and released before the next poll), so audits cannot deadlock."""
+    _write_json_atomic = _lazy("_write_json_atomic")
+    QC_ENGINE_VERSION = _lazy("QC_ENGINE_VERSION")
+    ThreadPoolExecutor = _lazy("ThreadPoolExecutor")
     out: Dict[str, Dict[str, Any]] = {}
     if not jobs:
         return out
@@ -1885,6 +1959,7 @@ def _qc_singleflight(store: Path, cache_path: Path, jobs: Dict[str, Tuple[Path, 
 def _qc_write_json_shared(path: Path, payload: Dict[str, Any], *, sleep=time.sleep) -> None:
     """qc_parallel_v1: `_write_json_atomic` for a file other audits read without the lock. On Windows os.replace fails
     (sharing violation) while a reader has the target open; reads take milliseconds, so retry for a few seconds."""
+    _write_json_atomic = _lazy("_write_json_atomic")
     delay = 0.02
     for attempt in range(12):
         try:
@@ -1931,6 +2006,13 @@ def _qc_audit(args, stats: Optional[Dict[str, Any]] = None,
               claim_deadline: Optional[float] = None) -> int:
     """`prefetched` (qc_parallel_v1 only, None = OFF): results phase A evaluated outside the lock, by cache key.
     `claim_deadline` (time.monotonic; None = do not wait): until when a key another audit is evaluating is awaited."""
+    FilmQCEngine = _lazy("FilmQCEngine")
+    QC_ENGINE_VERSION = _lazy("QC_ENGINE_VERSION")
+    ThreadPoolExecutor = _lazy("ThreadPoolExecutor")
+    _render_fingerprint = _lazy("_render_fingerprint")
+    _write_json_atomic = _lazy("_write_json_atomic")
+    current_render_fingerprints = _lazy("current_render_fingerprints")
+    resolve_eval_shot = _lazy("resolve_eval_shot")
     stats = {} if stats is None else stats
     pdir = Path(args.project_dir)
     manifest, bible = _load_manifest_and_bible(pdir)
@@ -2317,6 +2399,8 @@ def _qc_audit(args, stats: Optional[Dict[str, Any]] = None,
 
 def cmd_promote_take(args) -> int:
     """Make a self-reviewed passing take the shot's canonical clip, strip and audit record (read by `assemble`)."""
+    SessionLock = _lazy("SessionLock")
+    SessionConflictError = _lazy("SessionConflictError")
     if getattr(args, "judge_proposal", None):
         from .core import inrun_judge as _ij
         if not _ij.enabled(_ij._load(Path(args.project_dir) / "story_bible.json", {})):
@@ -2335,6 +2419,9 @@ def cmd_promote_take(args) -> int:
 
 
 def _promote_take(args) -> int:
+    FilmQCEngine = _lazy("FilmQCEngine")
+    _write_json_atomic = _lazy("_write_json_atomic")
+    current_render_fingerprints = _lazy("current_render_fingerprints")
     pdir = Path(args.project_dir)
     sid = args.shot_id
 
@@ -2634,6 +2721,9 @@ def _promote_take(args) -> int:
 
 
 def cmd_package(args) -> int:
+    BatchPackager = _lazy("BatchPackager")
+    ShotItem = _lazy("ShotItem")
+    resolve_eval_shot = _lazy("resolve_eval_shot")
     pdir = Path(args.project_dir)
     manifest, _ = _load_manifest_and_bible(pdir)
     audit_path = pdir / "qc_audit_report.json"
@@ -2646,7 +2736,7 @@ def cmd_package(args) -> int:
     else:
         done_ids = set(_discover_existing_clip_map(pdir, manifest).keys())
 
-    pending_items: List[ShotItem] = []
+    pending_items: List["ShotItem"] = []
     for s in manifest.get("shots", []):
         sid = s["shot_id"]
         if not args.all and sid in done_ids:
@@ -2680,8 +2770,9 @@ def cmd_package(args) -> int:
     return 0
 
 
-def _sorted_ready_account_ids(mgr: AccountManager) -> List[str]:
+def _sorted_ready_account_ids(mgr: "AccountManager") -> List[str]:
     """Lấy danh sách tài khoản READY ưu tiên tổng hạn mức (weekly + bonus) còn lại cao nhất trước."""
+    AccountManager = _lazy("AccountManager")
     accs = [a for a in mgr.list_accounts() if a.get("status") == "READY"]
     accs.sort(
         key=AccountManager.get_effective_quota_pct,
@@ -2692,6 +2783,9 @@ def _sorted_ready_account_ids(mgr: AccountManager) -> List[str]:
 
 def cmd_run_pool(args) -> int:
     """Ủy quyền điều phối sang `ParallelPoolEngine` (SessionLock + BusyAccountDetector + Dynamic Nx6 Queue + Self-Heal)."""
+    AccountManager = _lazy("AccountManager")
+    ParallelPoolEngine = _lazy("ParallelPoolEngine")
+    send_halt = _lazy("send_halt")
     pdir = Path(args.project_dir)
     mgr = AccountManager()
     engine = ParallelPoolEngine(account_manager=mgr, sync_ui=True)
@@ -2727,6 +2821,7 @@ def cmd_run_pool(args) -> int:
 
 
 def cmd_assemble(args) -> int:
+    stage_timings = _lazy("stage_timings")
     with stage_timings.timed(Path(args.project_dir), "assemble") as span:
         code = int(_assemble(args) or 0)
         span.set(stage_timings.status_for_exit(code), exit_code=code)
@@ -2749,6 +2844,7 @@ def cmd_assemble_prewarm(args) -> int:
 
 def cmd_scene_review(args) -> int:
     """S1 group 14: build the per-scene contact sheets + facts, check the recorded verdicts, record one verdict."""
+    _scene_review = _lazy("_scene_review")
     pdir = Path(args.project_dir)
     manifest, _bible = _load_manifest_and_bible(pdir)
     if args.action == "build":
@@ -2784,6 +2880,8 @@ def cmd_scene_review(args) -> int:
 
 def cmd_still_row(args) -> int:
     """WP G8 (gap_g8_v1): the scene-row review on the approved stills, before video spend. build | check | record."""
+    _scene_review = _lazy("_scene_review")
+    _still_presence = _lazy("_still_presence")
     pdir = Path(args.project_dir)
     manifest, _bible = _load_manifest_and_bible(pdir)
     if not _scene_review.g8_enabled(_bible):
@@ -2848,6 +2946,7 @@ def _kept_takes(pdir: Path, manifest: Dict[str, Any]) -> Tuple[Dict[str, Path], 
 
 def cmd_take_review(args) -> int:
     """take_drift_gate_v1: list the kept takes that need a verdict on their kept span, or record one verdict."""
+    _take_review = _lazy("_take_review")
     pdir = Path(args.project_dir)
     manifest, _bible = _load_manifest_and_bible(pdir)
     try:
@@ -2872,6 +2971,8 @@ def cmd_take_review(args) -> int:
 
 def cmd_take_verdict(args) -> int:
     """take_verdict_v1: list the verdict status of every kept take, or record one verdict file."""
+    _take_verdict = _lazy("_take_verdict")
+    _trim_quality = _lazy("_trim_quality")
     pdir = Path(args.project_dir)
     manifest, _bible = _load_manifest_and_bible(pdir)
     try:
@@ -2918,6 +3019,8 @@ def cmd_trim_facts(args) -> int:
     <project>/trim_facts/. The reviewer picks the window from these and records it with `take-verdict record
     --window-start/--window-end`."""
     import subprocess
+    _trim_quality = _lazy("_trim_quality")
+    _take_verdict = _lazy("_take_verdict")
     pdir = Path(args.project_dir)
     manifest, bible = _load_manifest_and_bible(pdir)
     if not _trim_quality.enabled(bible):
@@ -2983,6 +3086,13 @@ def cmd_temporal_check(args) -> int:
 
 
 def _assemble(args) -> int:
+    MasterAssembler = _lazy("MasterAssembler")
+    NO_FINGERPRINT = _lazy("NO_FINGERPRINT")
+    _scene_review = _lazy("_scene_review")
+    _take_review = _lazy("_take_review")
+    _take_verdict = _lazy("_take_verdict")
+    _trim_quality = _lazy("_trim_quality")
+    stale_audit_shots = _lazy("stale_audit_shots")
     pdir = Path(args.project_dir)
     manifest, bible = _load_manifest_and_bible(pdir)
     audit_path = pdir / "qc_audit_report.json"
@@ -3409,6 +3519,7 @@ def cmd_halt_resume(args) -> int:
     publication through ``send_halt.publish_halt`` (Muse writer lock first, then the AFP lock, the normal lock timeout);
     it never blocks like ``finish_publication`` and never removes a ``halt_pending`` marker. One JSON line on stdout:
     exit 0 PUBLISHED / ALREADY_HALTED, exit 4 anything else."""
+    send_halt = _lazy("send_halt")
     path = Path(args.job_dir) / "lane_result.json"
     try:
         lane = json.loads(path.read_text(encoding="utf-8"))
@@ -3430,6 +3541,7 @@ def cmd_halt_resume(args) -> int:
 def cmd_clear_halt(args) -> int:
     """AFP ``halt clear`` also clears the Muse halt (contract s11 'Clearing'): ``send_halt.clear_halt`` under the halt
     lock; ``halt_pending`` markers are never removed. One JSON line ``{"cleared": bool}``; exit 1 on an error."""
+    send_halt = _lazy("send_halt")
     try:
         cleared = send_halt.clear_halt(Path(args.project) if args.project else None)
     except Exception as exc:  # noqa: BLE001 - the caller must see the Muse halt as still set
@@ -3440,6 +3552,8 @@ def cmd_clear_halt(args) -> int:
 
 
 def cmd_deliver(args) -> int:
+    MasterAssembler = _lazy("MasterAssembler")
+    DeliveryPackager = _lazy("DeliveryPackager")
     pdir = Path(args.project_dir)
     manifest, bible = _load_manifest_and_bible(pdir)
     audit_path = pdir / "qc_audit_report.json"

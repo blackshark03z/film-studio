@@ -21,6 +21,7 @@ import os
 import re
 import subprocess
 import tempfile
+import threading
 import time
 import wave
 from concurrent.futures import ThreadPoolExecutor
@@ -264,15 +265,38 @@ class MasterAssembler:
         return bool(res.stdout.strip())
 
     @staticmethod
+    def _probe_clip_meta_fast(media_path: Path) -> Tuple[float, bool]:
+        """Single-spawn ffprobe returning ``(duration_s, has_audio)`` for ``assemble_fast_v1``."""
+        cmd = [
+            "ffprobe", "-v", "error",
+            "-show_entries", "format=duration:stream=codec_type",
+            "-of", "json",
+            str(media_path),
+        ]
+        res = subprocess.run(cmd, capture_output=True, text=True)
+        if res.returncode != 0 or not res.stdout.strip():
+            return MasterAssembler._probe_duration(media_path), MasterAssembler._probe_has_audio(media_path)
+        try:
+            data = json.loads(res.stdout)
+        except ValueError:
+            return MasterAssembler._probe_duration(media_path), MasterAssembler._probe_has_audio(media_path)
+        dur = float((data.get("format") or {}).get("duration") or 0.0)
+        streams = data.get("streams") or []
+        has_audio = any(s.get("codec_type") == "audio" for s in streams if isinstance(s, dict))
+        return dur, has_audio
+
+    @staticmethod
     def _measure_clip_color_stats(clip_path: Path) -> Tuple[float, float, float, float]:
         """Đo trung bình (Y, R, G, B) trong dải 0..255 trên 3 khung hình đại diện của clip (in-memory OpenCV ưu tiên, fallback FFmpeg)."""
         return MasterAssembler._measure_clip_color_samples(clip_path)[0]
 
     @staticmethod
-    def _measure_clip_color_samples(clip_path: Path) -> Tuple[Tuple[float, float, float, float], bool]:
+    def _measure_clip_color_samples(
+        clip_path: Path, *, dur: Optional[float] = None
+    ) -> Tuple[Tuple[float, float, float, float], bool]:
         """``_measure_clip_color_stats`` plus whether every planned sample frame was read (``False``: partial or
         fallback measurement, which assemble_fast_v1 never caches)."""
-        dur = max(1.0, MasterAssembler._probe_duration(clip_path))
+        dur = max(1.0, float(dur) if dur is not None else MasterAssembler._probe_duration(clip_path))
         samples = sorted([0.3, dur * 0.5, max(0.4, dur - 0.3)])
         ys: List[float] = []
         rs: List[float] = []
@@ -421,21 +445,28 @@ class MasterAssembler:
             return ""
 
     @classmethod
-    def _fast_norm_cache_key(cls, job: Dict[str, Any], scene_grade_on: bool, ffmpeg_version: str) -> str:
+    def _fast_norm_cache_key(
+        cls,
+        job: Dict[str, Any],
+        scene_grade_on: bool,
+        ffmpeg_version: str,
+        sha_fn: Optional[Any] = None,
+    ) -> str:
         """Content key of one normalised clip: the pre-probe command with every input file replaced by its sha256
         and the output path dropped, plus everything the exposure relift reads. Same key = same encode."""
+        hash_file = sha_fn or cls._file_sha256
         cmd = [str(a) for a in job["cmd_norm"]]
         norm_cmd: List[str] = []
         for i, a in enumerate(cmd):
             if i > 0 and cmd[i - 1] == "-i" and Path(a).is_file():
-                norm_cmd.append("sha256:" + cls._file_sha256(Path(a)))
+                norm_cmd.append("sha256:" + hash_file(Path(a)))
             elif i == len(cmd) - 1:
                 norm_cmd.append("<OUT>")
             else:
                 norm_cmd.append(a)
         _st0 = Path(job["raw_clip"]).stat()
         job["_raw_stat"] = (_st0.st_size, _st0.st_mtime_ns)
-        raw_sha = cls._file_sha256(Path(job["raw_clip"]))
+        raw_sha = hash_file(Path(job["raw_clip"]))
         job["_raw_sha"] = raw_sha   # atomic encodes re-check it after ffmpeg (a re-pick can swap the file under us)
         payload = {
             "v": cls.FAST_NORM_CACHE_VERSION,
@@ -519,7 +550,7 @@ class MasterAssembler:
     @classmethod
     def _prewarm_report(
         cls, norm_jobs: List[Dict[str, Any]], shots: List[Dict[str, Any]], open_shots: Set[str], scene_grade_on: bool,
-        stage_marks: List[Tuple[str, float]], *, nvenc: bool = False,
+        stage_marks: List[Tuple[str, float]], *, nvenc: bool = False, sha_fn: Optional[Any] = None,
     ) -> Dict[str, Any]:
         """Phase B for the settled colour scenes only, then stop: no prune, no loudness, no mux, no master output."""
         t0 = time.perf_counter()
@@ -537,7 +568,7 @@ class MasterAssembler:
         stats: Dict[str, Any] = {}
         if jobs:
             workers = max(1, min((os.cpu_count() or 4) // 2, len(jobs)))
-            res = cls._fast_normalise(jobs, scene_grade_on, workers, atomic=True, nvenc=nvenc)
+            res = cls._fast_normalise(jobs, scene_grade_on, workers, atomic=True, nvenc=nvenc, sha_fn=sha_fn)
             stats = {k: v for k, v in res.items() if k not in ("durs", "means")}
         return {
             "success": True,
@@ -580,10 +611,17 @@ class MasterAssembler:
 
     @classmethod
     def _fast_colour_stats(
-        cls, clips: List[Path], norm_dir: Path, workers: int
+        cls,
+        clips: List[Path],
+        norm_dir: Path,
+        workers: int,
+        *,
+        dur_by_path: Optional[Dict[str, float]] = None,
+        sha_fn: Optional[Any] = None,
     ) -> List[Tuple[float, float, float, float]]:
         """``_measure_clip_color_stats`` per clip, cached by clip sha256 in one JSON file in the build dir. The file is
         rewritten with the current cut's clips only, so it never grows past one small entry per shot."""
+        hash_file = sha_fn or cls._file_sha256
         cache_path = norm_dir / "colour_stats.fastcache.json"
         stamp = {"v": cls.FAST_NORM_CACHE_VERSION, "cv2": getattr(cv2, "__version__", None) if cv2 is not None else None,
                  "ffmpeg": cls._ffmpeg_version_line()}
@@ -595,11 +633,18 @@ class MasterAssembler:
         entries = entries if isinstance(entries, dict) else {}
 
         def one(clip: Path) -> Tuple[str, Tuple[float, float, float, float], bool]:
-            sha = cls._file_sha256(clip)
+            sha = hash_file(clip)
             hit = entries.get(sha)
             if isinstance(hit, list) and len(hit) == 4 and all(isinstance(v, (int, float)) for v in hit):
                 return sha, (float(hit[0]), float(hit[1]), float(hit[2]), float(hit[3])), True
-            stats, complete = cls._measure_clip_color_samples(clip)
+            d_hint = dur_by_path.get(str(clip)) if dur_by_path else None
+            if d_hint is not None:
+                try:
+                    stats, complete = cls._measure_clip_color_samples(clip, dur=d_hint)
+                except TypeError:
+                    stats, complete = cls._measure_clip_color_samples(clip)
+            else:
+                stats, complete = cls._measure_clip_color_samples(clip)
             if complete and cls._file_sha256(clip) != sha:
                 complete = False   # the clip was swapped while sampling: used this run, never cached under the old sha
             return sha, stats, complete
@@ -778,7 +823,7 @@ class MasterAssembler:
     @classmethod
     def _fast_normalise(
         cls, norm_jobs: List[Dict[str, Any]], scene_grade_on: bool, workers: int, atomic: bool = False,
-        *, nvenc: bool = False,
+        *, nvenc: bool = False, sha_fn: Optional[Any] = None,
     ) -> Dict[str, Any]:
         """assemble_fast_v1 Phase B: per clip, ONE pipelined job (cache check -> exposure probe on the filter graph
         -> one encode with the decided lift -> measure -> black-start check -> duration). Replaces encode-all,
@@ -826,7 +871,7 @@ class MasterAssembler:
             norm_out: Path = job["norm_out"]
             sidecar = norm_out.with_name(norm_out.name + ".fastcache.json")
             job["cmd_norm"] = cls._fast_encode_settings(job["cmd_norm"], nvenc=nvenc)   # before the key: settings are in it
-            key = cls._fast_norm_cache_key(job, scene_grade_on, ffv)
+            key = cls._fast_norm_cache_key(job, scene_grade_on, ffv, sha_fn=sha_fn)
             rec = cls._fast_cache_load(sidecar, key, norm_out)
             if rec is not None:
                 job["cmd_norm"], job["base_vf"] = rec["cmd"], rec["vf"]
@@ -1907,13 +1952,45 @@ class MasterAssembler:
         )
 
         _stage_marks: List[Tuple[str, float]] = [("start", time.perf_counter())]
+        _sha_lock = threading.Lock()
+        _sha_memo: Dict[Tuple[str, int, int], str] = {}
+
+        def _memo_sha256(path: Path) -> str:
+            try:
+                resolved = os.path.normcase(str(path.resolve()))
+                st = path.stat()
+                sk = (resolved, int(st.st_mtime_ns), int(st.st_size))
+            except OSError:
+                return cls._file_sha256(path)
+            with _sha_lock:
+                hit = _sha_memo.get(sk)
+            if hit is not None:
+                return hit
+            digest = cls._file_sha256(path)
+            with _sha_lock:
+                _sha_memo[sk] = digest
+            return digest
+
         # 1. Đo (Y, R, G, B) theo từng cảnh (chapter_id + location) để cân bằng DI Color Match (song song đa luồng)
+        raw_probe: Dict[str, Tuple[float, bool]] = {}
         color_by_shot: Dict[str, Tuple[float, float, float, float]] = {}
         color_by_scene: Dict[Tuple[str, ...], List[Tuple[float, float, float, float]]] = {}
         color_workers = min(6, max(1, os.cpu_count() or 2), max(1, len(usable_shots)))
         if fast_on:
+            uniq_raw = list(dict.fromkeys(str(Path(clip_paths_by_shot[sh["shot_id"]])) for sh in usable_shots))
+            probe_workers = max(1, min(4, len(uniq_raw)))
+            if probe_workers > 1:
+                with ThreadPoolExecutor(max_workers=probe_workers) as pool:
+                    raw_probe = dict(zip(uniq_raw, pool.map(lambda rp: cls._probe_clip_meta_fast(Path(rp)), uniq_raw)))
+            else:
+                raw_probe = {rp: cls._probe_clip_meta_fast(Path(rp)) for rp in uniq_raw}
+            dur_by_path = {rp: meta[0] for rp, meta in raw_probe.items()}
             measured_stats = cls._fast_colour_stats(
-                [Path(clip_paths_by_shot[sh["shot_id"]]) for sh in usable_shots], norm_dir, color_workers
+                [Path(clip_paths_by_shot[sh["shot_id"]]) for sh in usable_shots],
+                norm_dir,
+                color_workers,
+                dur_by_path=dur_by_path,
+                sha_fn=_memo_sha256,
             )
         elif color_workers > 1:
             with ThreadPoolExecutor(max_workers=color_workers) as pool:
@@ -2011,20 +2088,26 @@ class MasterAssembler:
 
         # Phase A: Chuẩn bị tuần tự Audio/Tag/Timbre/J-L Cut (bảo toàn thứ tự nhân vật & hồ sơ giọng)
         norm_jobs: List[Dict[str, Any]] = []
-        # assemble_fast_v1: the raw-clip probes run up front in parallel, and the per-shot audio extractions (dialogue
-        # cleanup, J/L pre/post) are queued and run in parallel after the loop; the timbre lock then replays the
-        # loop's rule in shot order (first successful profile per character), and only the matches run in parallel.
-        raw_probe: Dict[str, Tuple[float, bool]] = {}
+        # assemble_fast_v1: the raw-clip probes ran up front in parallel, and the per-shot audio extractions (dialogue
+        # cleanup, J/L pre/post, HYBRID_VO cleanup) are queued and run in parallel after the loop; the timbre lock then
+        # replays the loop's rule in shot order (first successful profile per character), and only the matches run in parallel.
         a_cmds: List[Tuple[List[str], bool]] = []
         a_laps: List[Tuple[int, str, Path]] = []
         a_timbre: List[Tuple[int, str, Optional[str], Path]] = []
+        tag_probe_tasks: List[Dict[str, Any]] = []
+        vo_dur_by_path: Dict[str, float] = {}
         a_workers = max(1, min(os.cpu_count() or 4, 8, len(usable_shots)))
         if fast_on:
-            uniq_raw = list(dict.fromkeys(str(Path(clip_paths_by_shot[sh["shot_id"]])) for sh in usable_shots))
-            with ThreadPoolExecutor(max_workers=a_workers) as pool:
-                raw_probe = dict(zip(uniq_raw, pool.map(
-                    lambda rp: (cls._probe_duration(Path(rp)), cls._probe_has_audio(Path(rp))), uniq_raw
-                )))
+            uniq_pre_vo = list(dict.fromkeys(
+                str(Path(str(sh["voiceover_path"])))
+                for sh in usable_shots
+                if sh.get("audio_mode") == "HYBRID_VO" and sh.get("voiceover_path") and Path(str(sh["voiceover_path"])).is_file()
+            ))
+            if len(uniq_pre_vo) > 1:
+                with ThreadPoolExecutor(max_workers=min(4, len(uniq_pre_vo))) as pool:
+                    vo_dur_by_path = dict(zip(uniq_pre_vo, pool.map(lambda vp: cls._probe_duration(Path(vp)), uniq_pre_vo)))
+            elif uniq_pre_vo:
+                vo_dur_by_path = {uniq_pre_vo[0]: cls._probe_duration(Path(uniq_pre_vo[0]))}
         for shot_idx, s in enumerate(usable_shots):
             sid = s["shot_id"]
             raw_clip = Path(clip_paths_by_shot[sid])
@@ -2067,7 +2150,7 @@ class MasterAssembler:
             pre_vo_raw = s.get("voiceover_path")
             pre_vo = Path(str(pre_vo_raw)) if pre_vo_raw and Path(str(pre_vo_raw)).is_file() else None
             if s.get("audio_mode") == "HYBRID_VO" and pre_vo is not None:
-                vo_dur = cls._probe_duration(pre_vo)
+                vo_dur = vo_dur_by_path[str(pre_vo)] if (fast_on and str(pre_vo) in vo_dur_by_path) else cls._probe_duration(pre_vo)
                 vo_file = pre_vo
                 ceiling = (raw_dur - trim_in) / shot_sf
                 if tw.get("drift_cap_s") is not None:
@@ -2177,13 +2260,14 @@ class MasterAssembler:
                 # trim_by_quality_v1: the picture keeps its passing window; the VO runs on the narration lane (it may
                 # span the next shots) and the shot's own audio is silence, as when the VO replaced it
                 lane_wav = audio_dir / f"vo_lane_{sid}.wav"
-                subprocess.run(
-                    ["ffmpeg", "-y", "-i", str(vo_file), "-af", CinemaAudioEngine.build_dialogue_cleanup_af(clip_dur=vo_dur),
-                     "-ar", "48000", "-ac", "2", str(lane_wav)],
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                    check=True,
-                )
+                vo_lane_cmd = [
+                    "ffmpeg", "-y", "-i", str(vo_file), "-af", CinemaAudioEngine.build_dialogue_cleanup_af(clip_dur=vo_dur),
+                    "-ar", "48000", "-ac", "2", str(lane_wav),
+                ]
+                if fast_on:
+                    a_cmds.append((vo_lane_cmd, True))
+                else:
+                    subprocess.run(vo_lane_cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
                 narration_vo[sid] = (lane_wav, float(vo_dur))
                 vo_file = None
 
@@ -2192,12 +2276,11 @@ class MasterAssembler:
                     f"{CinemaAudioEngine.build_dialogue_cleanup_af(clip_dur=clip_dur)},"
                     f"apad=whole_dur={clip_dur:.3f},atrim=0:{clip_dur:.3f}"
                 )
-                subprocess.run(
-                    ["ffmpeg", "-y", "-i", str(vo_file), "-af", af_vo, "-ar", "48000", "-ac", "2", str(dlg_wav)],
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                    check=True,
-                )
+                vo_cmd = ["ffmpeg", "-y", "-i", str(vo_file), "-af", af_vo, "-ar", "48000", "-ac", "2", str(dlg_wav)]
+                if fast_on:
+                    a_cmds.append((vo_cmd, True))
+                else:
+                    subprocess.run(vo_cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
             elif has_raw_audio and not lane_vo and not bool(s.get("mute_raw_audio")):
                 raw_audio_in_dur = min(raw_dur - trim_in, clip_dur * shot_sf)
                 atempo_parts: List[str] = []
@@ -2341,44 +2424,67 @@ class MasterAssembler:
                     or qc_m.get("faces")
                     or (qc_m.get("actor_consistency") or {}).get("face_boxes")
                 )
-                if fb:
-                    _, raw_w, _ = DeliveryPackager._probe_video_info(raw_clip)
-                    tag_x = DeliveryPackager.choose_face_aware_tag_x(
-                        fb, ref_width=raw_w, default_gaze=s.get("gaze") or ""
-                    )
-                else:
-                    det_fb, raw_w = DeliveryPackager.extract_clip_face_boxes(
-                        raw_clip, sample_ts=trim_in + min(1.0, clip_dur * 0.35)
-                    )
-                    tag_x = DeliveryPackager.choose_face_aware_tag_x(
-                        det_fb, ref_width=raw_w, default_gaze=s.get("gaze") or ""
-                    )
                 tag_y = 210
-                if text_only_tag_on:
+                if fast_on:
+                    tag_x_tok = "__TAG_X_PLACEHOLDER__"
                     blk_marks = ((s.get("blocking") or {}).get("marks") or {}) if isinstance(s.get("blocking"), dict) else {}
                     c_mark = blk_marks.get(primary_cid) if isinstance(blk_marks, dict) else None
                     c_side = str((c_mark or {}).get("side") or "").strip().lower() if isinstance(c_mark, dict) else ""
-                    try:
-                        with Image.open(tag_png) as _tim:
-                            tag_w = _tim.size[0]
-                    except Exception:
-                        tag_w = 260
-                    if c_side == "left":
-                        tag_x = 110
-                        tag_y = 800
-                    elif c_side == "right" or tag_x > 960:
-                        tag_x = max(110, 1920 - tag_w - 110)
-                        tag_y = 800
+                    tag_probe_tasks.append({
+                        "job_idx": len(norm_jobs),
+                        "raw_clip": raw_clip,
+                        "fb": fb,
+                        "sample_ts": trim_in + min(1.0, clip_dur * 0.35),
+                        "gaze": s.get("gaze") or "",
+                        "text_only": text_only_tag_on,
+                        "c_side": c_side,
+                        "tag_png": tag_png,
+                        "tag_y": tag_y,
+                    })
+                    tag_x = tag_x_tok
+                else:
+                    if fb:
+                        _, raw_w, _ = DeliveryPackager._probe_video_info(raw_clip)
+                        tag_x = DeliveryPackager.choose_face_aware_tag_x(
+                            fb, ref_width=raw_w, default_gaze=s.get("gaze") or ""
+                        )
                     else:
-                        tag_x = 110
-                        tag_y = 800
+                        det_fb, raw_w = DeliveryPackager.extract_clip_face_boxes(
+                            raw_clip, sample_ts=trim_in + min(1.0, clip_dur * 0.35)
+                        )
+                        tag_x = DeliveryPackager.choose_face_aware_tag_x(
+                            det_fb, ref_width=raw_w, default_gaze=s.get("gaze") or ""
+                        )
+                    if text_only_tag_on:
+                        blk_marks = ((s.get("blocking") or {}).get("marks") or {}) if isinstance(s.get("blocking"), dict) else {}
+                        c_mark = blk_marks.get(primary_cid) if isinstance(blk_marks, dict) else None
+                        c_side = str((c_mark or {}).get("side") or "").strip().lower() if isinstance(c_mark, dict) else ""
+                        try:
+                            with Image.open(tag_png) as _tim:
+                                tag_w = _tim.size[0]
+                        except Exception:
+                            tag_w = 260
+                        if c_side == "left":
+                            tag_x = 110
+                            tag_y = 800
+                        elif c_side == "right" or tag_x > 960:
+                            tag_x = max(110, 1920 - tag_w - 110)
+                            tag_y = 800
+                        else:
+                            tag_x = 110
+                            tag_y = 800
                 filter_chains.append(
                     f"[{t_idx}:v]format=rgba,fade=in:st={tag_t0:.2f}:d=0.3:alpha=1,"
                     f"fade=out:st={tag_t1 - 0.3:.2f}:d=0.3:alpha=1[tagv]"
                 )
-                filter_chains.append(
-                    f"{v_cur}[tagv]overlay={tag_x}:{tag_y}:enable='between(t,{tag_t0:.2f},{tag_t1:.2f})'[vtag]"
-                )
+                if fast_on:
+                    filter_chains.append(
+                        f"{v_cur}[tagv]overlay=__TAG_X_PLACEHOLDER__:__TAG_Y_PLACEHOLDER__:enable='between(t,{tag_t0:.2f},{tag_t1:.2f})'[vtag]"
+                    )
+                else:
+                    filter_chains.append(
+                        f"{v_cur}[tagv]overlay={tag_x}:{tag_y}:enable='between(t,{tag_t0:.2f},{tag_t1:.2f})'[vtag]"
+                    )
                 v_cur = "[vtag]"
 
             if card_png is not None:
@@ -2448,6 +2554,48 @@ class MasterAssembler:
                 "cam_stab_on": cam_stab_on,
             })
 
+        if tag_probe_tasks:
+            def _resolve_tag_coords(tk: Dict[str, Any]) -> Tuple[int, int]:
+                if tk["fb"]:
+                    _, raw_w, _ = DeliveryPackager._probe_video_info(tk["raw_clip"])
+                    tx = DeliveryPackager.choose_face_aware_tag_x(
+                        tk["fb"], ref_width=raw_w, default_gaze=tk["gaze"]
+                    )
+                else:
+                    det_fb, raw_w = DeliveryPackager.extract_clip_face_boxes(
+                        tk["raw_clip"], sample_ts=tk["sample_ts"]
+                    )
+                    tx = DeliveryPackager.choose_face_aware_tag_x(
+                        det_fb, ref_width=raw_w, default_gaze=tk["gaze"]
+                    )
+                ty = tk["tag_y"]
+                if tk["text_only"]:
+                    try:
+                        with Image.open(tk["tag_png"]) as _tim:
+                            tag_w = _tim.size[0]
+                    except Exception:
+                        tag_w = 260
+                    c_side = tk["c_side"]
+                    if c_side == "left":
+                        tx, ty = 110, 800
+                    elif c_side == "right" or tx > 960:
+                        tx, ty = max(110, 1920 - tag_w - 110), 800
+                    else:
+                        tx, ty = 110, 800
+                return tx, ty
+
+            if len(tag_probe_tasks) > 1:
+                with ThreadPoolExecutor(max_workers=min(4, len(tag_probe_tasks))) as pool:
+                    tag_coords = list(pool.map(_resolve_tag_coords, tag_probe_tasks))
+            else:
+                tag_coords = [_resolve_tag_coords(tag_probe_tasks[0])]
+            for tk, (tx, ty) in zip(tag_probe_tasks, tag_coords):
+                job_t = norm_jobs[tk["job_idx"]]
+                fc_i = job_t["cmd_norm"].index("-filter_complex") + 1
+                job_t["cmd_norm"][fc_i] = job_t["cmd_norm"][fc_i].replace(
+                    "overlay=__TAG_X_PLACEHOLDER__:__TAG_Y_PLACEHOLDER__:", f"overlay={tx}:{ty}:", 1
+                )
+
         if cinema_v2_on and norm_jobs:
             from . import cinematic_camera_v2 as _cam_v2_mod
             cam_v2_dir = norm_dir / "_cam_v2"
@@ -2475,7 +2623,7 @@ class MasterAssembler:
                 if not do_stab and not do_subpx:
                     return None
 
-                raw_sha = cls._file_sha256(rc_path)
+                raw_sha = _memo_sha256(rc_path)
                 cache_payload = {
                     "v": "cam_v2_cache_v1",
                     "raw_sha256": raw_sha,
@@ -2578,7 +2726,7 @@ class MasterAssembler:
                             "key": c_key,
                             "out": final_out.name,
                             "out_size": final_out.stat().st_size,
-                            "out_sha256": cls._file_sha256(final_out),
+                            "out_sha256": _memo_sha256(final_out),
                         }
                         meta_tmp = cam_v2_dir / f"{s_id}.camcache.json.tmp.{os.getpid()}"
                         meta_tmp.write_text(json.dumps(meta_doc, sort_keys=True), encoding="utf-8")
@@ -2641,13 +2789,16 @@ class MasterAssembler:
             # median, so a scene with an open shot would be normalised with a grade the final pass will not use). The
             # keys come from the real Phase A of the current cut, so a changed trim / take / grade / tag is a plain miss.
             return cls._prewarm_report(
-                norm_jobs, shots, set(map(str, prewarm_open_shots)), scene_grade_on, _stage_marks, nvenc=nvenc_on
+                norm_jobs, shots, set(map(str, prewarm_open_shots)), scene_grade_on, _stage_marks,
+                nvenc=nvenc_on, sha_fn=_memo_sha256,
             )
         if fast_on:
             # assemble_fast_v1: one pipelined job per clip (cache, exposure probe, one encode, checks).
             _t_norm = time.perf_counter()
             fast_workers = max(1, min((os.cpu_count() or 4) // 2, len(norm_jobs)))
-            fast_norm = cls._fast_normalise(norm_jobs, scene_grade_on, fast_workers, atomic=prewarm_on, nvenc=nvenc_on)
+            fast_norm = cls._fast_normalise(
+                norm_jobs, scene_grade_on, fast_workers, atomic=prewarm_on, nvenc=nvenc_on, sha_fn=_memo_sha256
+            )
             norm_durs = fast_norm["durs"]
             clip_means: List[Optional[float]] = fast_norm["means"]
             exposure_retried: List[str] = fast_norm["relifted"]
@@ -2728,16 +2879,30 @@ class MasterAssembler:
                         _run_norm_job(j)
                 for i, y in zip(redo_idx, _exposure_pass(redo_jobs) if redo_jobs else []):
                     clip_means[i] = y
-                norm_durs = [cls._probe_duration(job["norm_out"]) for job in norm_jobs]
+                if len(norm_jobs) > 1:
+                    with ThreadPoolExecutor(max_workers=min(4, len(norm_jobs))) as pool:
+                        norm_durs = list(pool.map(lambda j: cls._probe_duration(j["norm_out"]), norm_jobs))
+                else:
+                    norm_durs = [cls._probe_duration(job["norm_out"]) for job in norm_jobs]
 
             # Post-normalise guard: a clip must not open on black frames its source does not have.
-            black_starts = [
-                job["shot_id"]
-                for job in norm_jobs
-                if cls._unwanted_black_start(
-                    job["norm_out"], job["raw_clip"], job["trim_in"], fade_in_requested=job["add_fade_in"]
-                )
-            ]
+            if len(norm_jobs) > 1:
+                with ThreadPoolExecutor(max_workers=min(4, len(norm_jobs))) as pool:
+                    black_flags = list(pool.map(
+                        lambda job: cls._unwanted_black_start(
+                            job["norm_out"], job["raw_clip"], job["trim_in"], fade_in_requested=job["add_fade_in"]
+                        ),
+                        norm_jobs,
+                    ))
+                black_starts = [job["shot_id"] for job, bad in zip(norm_jobs, black_flags) if bad]
+            else:
+                black_starts = [
+                    job["shot_id"]
+                    for job in norm_jobs
+                    if cls._unwanted_black_start(
+                        job["norm_out"], job["raw_clip"], job["trim_in"], fade_in_requested=job["add_fade_in"]
+                    )
+                ]
 
         if black_starts:
             raise RuntimeError(
@@ -2770,6 +2935,30 @@ class MasterAssembler:
             )
         else:
             jl_laps = jl_speech_mod.laps_for_boundaries(norm_jobs) if jl_speech_on else []
+
+        foley_prefetched: Dict[int, Tuple[List[Tuple[float, str]], str]] = {}
+        if foley_action_on and norm_jobs:
+            _cur_c = timeline_cursor_s
+            _foley_tasks: List[Tuple[int, str, float, float, Path, float]] = []
+            for idx_j, (job_j, seg_d_j) in enumerate(zip(norm_jobs, norm_durs)):
+                seg_st_j = _cur_c - ov_in[idx_j]
+                act_j = str(job_j["shot"].get("action_summary") or "")
+                if CinemaAudioEngine.foley_kinds_for_text(act_j):
+                    _foley_tasks.append((idx_j, act_j, seg_st_j, seg_d_j, job_j["raw_clip"], job_j["trim_in"]))
+                _cur_c = seg_st_j + seg_d_j
+            if len(_foley_tasks) > 1:
+                with ThreadPoolExecutor(max_workers=min(4, len(_foley_tasks))) as pool:
+                    _foley_res = list(pool.map(
+                        lambda t: foley_timing_mod.events_for_shot(t[1], t[2], t[3], t[4], t[5]),
+                        _foley_tasks,
+                    ))
+                for t_item, res_f in zip(_foley_tasks, _foley_res):
+                    foley_prefetched[t_item[0]] = res_f
+            elif _foley_tasks:
+                t_item = _foley_tasks[0]
+                foley_prefetched[t_item[0]] = foley_timing_mod.events_for_shot(
+                    t_item[1], t_item[2], t_item[3], t_item[4], t_item[5]
+                )
 
         lane_items: List[Dict[str, Any]] = []
         for idx_job, (job, actual_seg_dur) in enumerate(zip(norm_jobs, norm_durs)):
@@ -2830,9 +3019,12 @@ class MasterAssembler:
             fired = CinemaAudioEngine.foley_kinds_for_text(action_text)
             foley_log[sid] = fired
             if foley_action_on and fired:
-                foley_events, foley_how = foley_timing_mod.events_for_shot(
-                    action_text, seg_start, actual_seg_dur, norm_jobs[idx_job]["raw_clip"], norm_jobs[idx_job]["trim_in"]
-                )
+                if idx_job in foley_prefetched:
+                    foley_events, foley_how = foley_prefetched[idx_job]
+                else:
+                    foley_events, foley_how = foley_timing_mod.events_for_shot(
+                        action_text, seg_start, actual_seg_dur, norm_jobs[idx_job]["raw_clip"], norm_jobs[idx_job]["trim_in"]
+                    )
                 foley_timing_log[sid] = foley_how
                 sfx_events.extend(foley_events)
             else:
