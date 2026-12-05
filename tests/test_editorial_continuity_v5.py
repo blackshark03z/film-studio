@@ -1009,5 +1009,17 @@ def test_kf_check_editorial_v5_ots_offscreen_and_distant_wide() -> None:
     assert r_wide["items"]["speaker"]["reasons"] == ["SPEAKER_DISTANT_WIDE:CHAR_ELENA"]
 
 
+def test_pre_enter_quota_banner_checked_after_upload_before_lease_guard() -> None:
+    import inspect
+    from muse_studio.core import headless_muse_client as hmc
+
+    src = inspect.getsource(hmc.HeadlessMuseClient)
+    idx_prompt_send = src.index('ph.begin("prompt_send")')
+    idx_gate = src.index("await pre_submit_gate(page, account_id, lease_guard)", idx_prompt_send)
+    between = src[idx_prompt_send:idx_gate]
+    assert between.count("await self._check_page_errors(page, account_id)") >= 2
+
+
+
 
 

@@ -1341,10 +1341,15 @@ class HeadlessMuseClient:
 
                 # 2. Nhập relay message & gửi
                 ph.begin("prompt_send")
+                # Catch any quota / error banner that surfaced asynchronously during the 30-40s upload settle BEFORE
+                # consulting BrokerLeaseGuard (`before_enter`), so a quota-out account fails NOT_SENT_PROVEN (0 spend,
+                # 0 quarantine) instead of marking broker children SUBMITTING and locking slots for 2 hours!
+                await self._check_page_errors(page, account_id)
                 box = page.locator('textarea[placeholder*="Message" i], textarea').first
                 await box.click()
                 await box.fill(relay_message)
                 await asyncio.sleep(0.8)
+                await self._check_page_errors(page, account_id)
                 # The one pre-Enter gate: page challenge, machine-wide halt, lease. Nothing awaits between its
                 # synchronous checks and the keystroke.
                 await pre_submit_gate(page, account_id, lease_guard)
