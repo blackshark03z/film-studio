@@ -169,36 +169,50 @@ async def _recover_locked(job_dir: Path, client: Any, *, release_lock: Callable[
         req = lp.load_request(job_dir / lp.REQUEST_NAME)
     except Exception as exc:  # LaneRefusal / unreadable
         return _out("NOT_APPLICABLE", f"batch_request.json unreadable: {exc}")
-    old = lp._load_json(job_dir / lp.LANE_RESULT_NAME)
-    if not isinstance(old, dict):
-        return _out("NOT_APPLICABLE", "lane_result.json is missing or unreadable")
-    if not lp.is_late_result_recoverable(old):
-        return _out("NOT_APPLICABLE", f"status {old.get('status')}/{old.get('reason')} is not a sent batch without "
-                                      "result")
-    if old.get("simulate") or old.get("halted"):
-        return _out("NOT_APPLICABLE", "simulated or halted run")
+    lane_path = job_dir / lp.LANE_RESULT_NAME
+    old = lp._load_json(lane_path)
+    lane_present = isinstance(old, dict)
+    if lane_present:
+        if not lp.is_late_result_recoverable(old):
+            return _out("NOT_APPLICABLE", f"status {old.get('status')}/{old.get('reason')} is not a sent batch without "
+                                          "result")
+        if old.get("simulate") or old.get("halted"):
+            return _out("NOT_APPLICABLE", "simulated or halted run")
+    elif lane_path.exists() or lane_path.is_symlink():
+        return _out("NOT_APPLICABLE", "lane_result.json is unreadable")
     batch_id = str(req.get("batch_id") or "")
     kind = str(req.get("kind") or "video")
     slots = [s for s in (req.get("slots") or []) if isinstance(s, dict)]
-    if not batch_id or kind not in lp.OUTPUT_FOLDER or not slots or old.get("batch_id") not in (None, batch_id):
+    if (not batch_id or kind not in lp.OUTPUT_FOLDER or not slots
+            or (lane_present and old.get("batch_id") not in (None, batch_id))):
         return _out("NOT_APPLICABLE", "request has no usable batch_id / kind / slots")
     if batch_id != job_dir.name:   # the lane contract: <film>/jobs/<batch_id>; also no path components in the id
         return _out("NOT_APPLICABLE", "batch_id differs from the job dir name")
-    account_id = str(old.get("account_id") or "")
     batch_dir = job_dir / lp.BATCHES_DIR / batch_id
     if not batch_dir.resolve().is_relative_to(job_dir / lp.BATCHES_DIR):
         return _out("NOT_APPLICABLE", "batch dir escapes the job dir")
-    if not account_id or not batch_dir.is_dir():
-        return _out("NOT_APPLICABLE", "no account_id in lane_result or no batch dir")
-    if not lp.is_late_result_recoverable(old, batch_dir):
-        return _out("NOT_APPLICABLE", f"status {old.get('status')}/{old.get('reason')} has no dispatch receipt proving "
-                                      "a sent batch")
+    if not batch_dir.is_dir():
+        return _out("NOT_APPLICABLE", "no batch dir")
     zip_name = result_zip_name(batch_id, kind)
     result_zip = batch_dir / zip_name
 
     receipt = read_dispatch_receipt(batch_dir) or {}
-    if receipt and str(receipt.get("account_id") or "") != account_id:
-        return _out("ACCOUNT_MISMATCH", "dispatch receipt names another account")
+    if lane_present:
+        account_id = str(old.get("account_id") or "")
+        if not account_id:
+            return _out("NOT_APPLICABLE", "no account_id in lane_result or no batch dir")
+        if not lp.is_late_result_recoverable(old, batch_dir):
+            return _out("NOT_APPLICABLE", f"status {old.get('status')}/{old.get('reason')} has no dispatch receipt proving "
+                                          "a sent batch")
+        if receipt and str(receipt.get("account_id") or "") != account_id:
+            return _out("ACCOUNT_MISMATCH", "dispatch receipt names another account")
+    else:
+        account_id = str(receipt.get("account_id") or "")
+        if not account_id:
+            return _out("NOT_APPLICABLE", "no dispatch receipt naming the account: the account that sent the batch "
+                                          "cannot be proven")
+        if req.get("account_id") not in (None, "", account_id):
+            return _out("ACCOUNT_MISMATCH", "dispatch receipt names another account")
     if receipt and receipt.get("expected_result_zip") not in (None, "", zip_name):
         return _out("ACCOUNT_MISMATCH", "dispatch receipt names another result zip")
     if chat_url_override:
@@ -224,12 +238,10 @@ async def _recover_locked(job_dir: Path, client: Any, *, release_lock: Callable[
             # --discover: a recorded chat URL is only the first look. When it holds no result, the Activity tasks are
             # searched as well (D29c: a chat-URL check alone proves nothing, and every dispatched job has a receipt URL).
             if got is None and discover:
-                subs = [s.get("submitted_epoch") for s in (old.get("unconfirmed_submissions") or [])
-                        if isinstance(s, dict)]
-                subs = [float(x) for x in subs if isinstance(x, (int, float)) and not isinstance(x, bool) and x > 0]
+                sends = _stale_send_epochs(old, receipt)
                 discovery = await client.discover_result_zip(
                     account_id, result_zip, max_chats=max_chats, batch_id=batch_id, kind=kind,
-                    slot_count=len(slots), submitted_epoch=min(subs) if subs else None)
+                    slot_count=len(slots), submitted_epoch=min(sends) if sends else None)
                 got = discovery.get("path")
                 chat_url, source = str(discovery.get("chat_url") or ""), "discovered"
         except BlockedException as exc:

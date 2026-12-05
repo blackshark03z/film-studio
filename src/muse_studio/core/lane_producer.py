@@ -24,6 +24,7 @@ from __future__ import annotations
 import asyncio
 import contextvars
 import hashlib
+import importlib
 import io
 import json
 import os
@@ -41,7 +42,6 @@ try:
     from .design_check import DESIGN_CHANGED, SHOT_REMOVED, design_mark, load_shots
     from .autoprod_orchestrator import SessionConflictError, SessionLock, _render_fingerprint
     from .batch_packager import INTEGRITY_FAILED_FILE, BatchPackager
-    from .film_qc_engine import FilmQCEngine
     from .job_dir import (CONTRACT, FINGERPRINTS_NAME, MANIFEST_NAME, REQUEST_NAME, STILLS_INPUTS_NAME, JobDirError,
                               build_job_dir)
     from . import stage_timings
@@ -51,10 +51,40 @@ except ImportError:  # dual-import fallback (muse_studio dir on sys.path)
     from core.design_check import DESIGN_CHANGED, SHOT_REMOVED, design_mark, load_shots
     from core.autoprod_orchestrator import SessionConflictError, SessionLock, _render_fingerprint
     from core.batch_packager import INTEGRITY_FAILED_FILE, BatchPackager
-    from core.film_qc_engine import FilmQCEngine
     from core.job_dir import (CONTRACT, FINGERPRINTS_NAME, MANIFEST_NAME, REQUEST_NAME, STILLS_INPUTS_NAME, JobDirError,
                                 build_job_dir)
     from core import stage_timings
+
+_LAZY_SIBLINGS: Dict[str, Tuple[str, str]] = {
+    "FilmQCEngine": ("film_qc_engine", "FilmQCEngine"),
+}
+
+
+def _lazy(name: str) -> Any:
+    """Resolve a lazily imported heavy dependency, honoring module-level monkeypatches in ``globals()``."""
+    g = globals()
+    if name in g:
+        return g[name]
+    if name in _LAZY_SIBLINGS:
+        submod, attr = _LAZY_SIBLINGS[name]
+        pkg = __package__
+        if pkg:
+            try:
+                mod = importlib.import_module(f".{submod}", package=pkg)
+            except ImportError:
+                mod = importlib.import_module(f"core.{submod}")
+        else:
+            mod = importlib.import_module(f"core.{submod}")
+        val = getattr(mod, attr)
+        g[name] = val
+        return val
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def __getattr__(name: str) -> Any:
+    if name in _LAZY_SIBLINGS:
+        return _lazy(name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 LANE_RESULT_NAME = "lane_result.json"
 LEDGER_NAME = "unconfirmed_submissions.json"
@@ -386,7 +416,7 @@ def _load_json(path: Path) -> Optional[Any]:
 
 def _probe(path: Path) -> Dict[str, Any]:
     try:
-        info, err = FilmQCEngine.probe_clip(path)
+        info, err = _lazy("FilmQCEngine").probe_clip(path)
     except Exception as exc:  # ffprobe missing etc.: evidence only, never a custody decision
         return {"probe": None, "probe_error": type(exc).__name__}
     if not info:
@@ -1050,11 +1080,31 @@ def reclassify_job(job_dir: Path, *, film_project: Optional[Path] = None, now: O
     result_path = job_dir / LANE_RESULT_NAME
     batch_dir = job_dir / BATCHES_DIR / batch_id
 
-    def read_state() -> Tuple[Dict[str, Any], Dict[str, Any], Dict[str, str]]:
-        old = _load_json(result_path)
-        if not isinstance(old, dict) or not isinstance(old.get("children"), list):
-            raise LaneRefusal("RECLASSIFY_NO_RESULT", f"{LANE_RESULT_NAME} is missing or unreadable")
-        late_ok = bool(late_result) and is_late_result_recoverable(old, batch_dir)
+    def read_state() -> Tuple[Dict[str, Any], Dict[str, Any], Dict[str, str], bool]:
+        lane_present = result_path.exists() or result_path.is_symlink()
+        old = _load_json(result_path) if lane_present else None
+        if lane_present:
+            if not isinstance(old, dict) or not isinstance(old.get("children"), list):
+                raise LaneRefusal("RECLASSIFY_NO_RESULT", f"{LANE_RESULT_NAME} is missing or unreadable")
+        else:
+            if not late_result:
+                raise LaneRefusal("RECLASSIFY_NO_RESULT", f"{LANE_RESULT_NAME} is missing or unreadable")
+            receipt = _load_json(batch_dir / "dispatch_receipt.json")
+            if not isinstance(receipt, dict) or not _nonempty_str(receipt.get("account_id")):
+                raise LaneRefusal("RECLASSIFY_NO_RESULT", f"{LANE_RESULT_NAME} is missing or unreadable")
+            old = {
+                "status": "FAILED",
+                "reason": "PRODUCER_CRASHED_NO_LANE_RESULT",
+                "children": [],
+                "batch_id": batch_id,
+                "account_id": str(receipt["account_id"]),
+                "muse_tag": req.get("muse_tag"),
+                "muse_commit": req.get("muse_commit"),
+                "runtime_manifest_sha256": req.get("runtime_manifest_sha256"),
+                "incarnation_id": str(receipt.get("incarnation_id") or ""),
+                "simulate": False,
+            }
+        late_ok = bool(late_result) and (not lane_present or is_late_result_recoverable(old, batch_dir))
         if (old.get("status") not in RECLASSIFY_STATUSES and not late_ok) or old.get("halted"):
             raise LaneRefusal("RECLASSIFY_NOT_APPLICABLE",
                               f"status {old.get('status')!r} is not a finished run (only COMPLETED/INCOMPLETE)")
@@ -1073,7 +1123,7 @@ def reclassify_job(job_dir: Path, *, film_project: Optional[Path] = None, now: O
         for e in ledger["entries"]:
             if isinstance(e, dict) and e.get(INELIGIBLE_KEY) and e.get("slot_id"):
                 marks[str(e["slot_id"])] = str(e[INELIGIBLE_KEY])
-        return old, ledger, marks
+        return old, ledger, marks, lane_present
 
     read_state()   # refusals before the lock is taken
     lock = None
@@ -1086,7 +1136,7 @@ def reclassify_job(job_dir: Path, *, film_project: Optional[Path] = None, now: O
             raise LaneRefusal("RECLASSIFY_BATCH_LOCKED", "another run holds this batch") from None
     try:
         # Re-read under the batch lock: a concurrent rejudge may have cleared a mark since the first read.
-        old, ledger, marks = read_state()
+        old, ledger, marks, lane_present = read_state()
         children, problems = classify_children(
             slots, batch_dir, batch_id, kind=kind,
             content_identity=lane_stability_on(Path(film_project).resolve() if film_project else job_dir.parent.parent))
@@ -1117,6 +1167,8 @@ def reclassify_job(job_dir: Path, *, film_project: Optional[Path] = None, now: O
                            reason="ALL_SLOTS_RESULT" if clean else "SLOTS_NOT_ALL_RESULT", children=children,
                            ident=ident, incarnation_id=str(old.get("incarnation_id") or ""),
                            simulate=bool(old.get("simulate")), ledger=ledger, batch_errors=problems)
+        if not new.get("account_id") and old.get("account_id"):
+            new["account_id"] = old["account_id"]
         for k in _CARRIED_KEYS:
             if k in old:
                 new[k] = old[k]
@@ -1142,13 +1194,15 @@ def reclassify_job(job_dir: Path, *, film_project: Optional[Path] = None, now: O
             keep = {k: old_rec[k] for k in ("result_zip", "result_zip_sha256") if k in old_rec} \
                 if old_rec is not None and "result_zip_sha256" in old_rec else cite
             new["reclassified"] = {"at": at, "from_status": old.get("status"), **keep}
-        prev = _prev_copy_path(job_dir, "lane_result", stamp)
-        _copy_durable(result_path, prev)
+        prev: Optional[Path] = None
+        if lane_present:
+            prev = _prev_copy_path(job_dir, "lane_result", stamp)
+            _copy_durable(result_path, prev)
         if settled and prev_ledger is not None:   # ledger first, then the result (see the docstring)
             _copy_durable(job_dir / LEDGER_NAME, prev_ledger)
             write_json_durable(job_dir / LEDGER_NAME, ledger)
         write_json_durable(result_path, new)
-        return {"changed": True, "batch_id": batch_id, "prev": prev.name, "before": before, "after": after}
+        return {"changed": True, "batch_id": batch_id, "prev": prev.name if prev else None, "before": before, "after": after}
     finally:
         if lock is not None:
             lock.__exit__(None, None, None)

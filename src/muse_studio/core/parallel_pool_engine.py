@@ -9,6 +9,7 @@ Thiết kế chuyên biệt để Gemini Agent gọi tuần tự từng khâu tr
 
 import asyncio
 import hashlib
+import importlib
 import inspect
 import io
 import json
@@ -33,7 +34,6 @@ try:
     from .film_ledger_lock import write_design_bytes
     from .batch_packager import (BatchPackager, HandoffTooLargeError, IntegrityUnpersistedError, KeyframeItem,
                                  ShotItem, compute_sha256)
-    from .film_qc_engine import FilmQCEngine
     from .headless_muse_client import (
         BlockedException,
         GenerationFailedException,
@@ -46,10 +46,8 @@ try:
         read_dispatch_receipt,
     )
     from .job_dir import video_prompt
-    from .keyframe_composer import KeyframeComposer
     from .muse_rpc import SESSION_ID_RE
     from .lane_leases import LaneContext, LeaseRegistry, heartbeat_interval_s
-    from .prompt_repair_agent import PromptRepairAgent
     from . import lane_producer, send_halt, stage_timings
     from .send_halt import CLEAR_HALT_HINT, HALT_FILE, halt_info, record_block  # noqa: F401 (re-export)
     from .staging import require_current_staging
@@ -62,7 +60,6 @@ except ImportError:
     from core.film_ledger_lock import write_design_bytes
     from core.batch_packager import (BatchPackager, HandoffTooLargeError, IntegrityUnpersistedError, KeyframeItem,
                                      ShotItem, compute_sha256)
-    from core.film_qc_engine import FilmQCEngine
     from core.headless_muse_client import (
         BlockedException,
         GenerationFailedException,
@@ -75,13 +72,49 @@ except ImportError:
         read_dispatch_receipt,
     )
     from core.job_dir import video_prompt
-    from core.keyframe_composer import KeyframeComposer
     from core.muse_rpc import SESSION_ID_RE
     from core.lane_leases import LaneContext, LeaseRegistry, heartbeat_interval_s
-    from core.prompt_repair_agent import PromptRepairAgent
     from core import lane_producer, send_halt, stage_timings
     from core.send_halt import CLEAR_HALT_HINT, HALT_FILE, halt_info, record_block  # noqa: F401 (re-export)
     from core.staging import require_current_staging
+
+
+_LAZY_SIBLINGS: Dict[str, Tuple[str, str]] = {
+    "FilmQCEngine": ("film_qc_engine", "FilmQCEngine"),
+    "KeyframeComposer": ("keyframe_composer", "KeyframeComposer"),
+    "PromptRepairAgent": ("prompt_repair_agent", "PromptRepairAgent"),
+}
+
+
+def _lazy(name: str) -> Any:
+    """Resolve a lazily imported heavy dependency, honoring module-level monkeypatches in ``globals()``."""
+    g = globals()
+    if name in g:
+        return g[name]
+    if name in _LAZY_SIBLINGS:
+        submod, attr = _LAZY_SIBLINGS[name]
+        pkg = __package__
+        if pkg:
+            try:
+                mod = importlib.import_module(f".{submod}", package=pkg)
+            except ImportError:
+                mod = importlib.import_module(f"core.{submod}")
+        else:
+            mod = importlib.import_module(f"core.{submod}")
+        val = getattr(mod, attr)
+        g[name] = val
+        return val
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def __getattr__(name: str) -> Any:
+    if name in _LAZY_SIBLINGS:
+        return _lazy(name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def _default_qc_evaluator(*args: Any, **kwargs: Any) -> Dict[str, Any]:
+    return _lazy("FilmQCEngine").evaluate_generated_clip(*args, **kwargs)
 
 
 VIDEO_BATCH_SIZE = 6
@@ -381,7 +414,7 @@ class ParallelPoolEngine:
     ):
         self.account_manager = account_manager or AccountManager()
         self.client_factory = client_factory or HeadlessMuseClient
-        self.qc_evaluator = qc_evaluator or FilmQCEngine.evaluate_generated_clip
+        self.qc_evaluator = qc_evaluator or _default_qc_evaluator
         self.sync_ui = sync_ui
         # With a lane: only that lane's leased accounts are eligible. Without: skip every live-leased account.
         self.lane = lane
@@ -886,7 +919,7 @@ class ParallelPoolEngine:
                     "contact_sheets": [],
                 }
 
-            dirs = KeyframeComposer.ensure_asset_dirs(project_dir)
+            dirs = _lazy("KeyframeComposer").ensure_asset_dirs(project_dir)
             # Images sent by an earlier invocation and never reconciled (crash mid-send, failure or block after the
             # submit keystroke) are withheld. Released only when the image arrived, or by an explicit
             # `release_unconfirmed` (all, or a list of kf ids); `--clear-halt` never releases them.
@@ -954,7 +987,7 @@ class ParallelPoolEngine:
 
                 # 0. Sinh song song Master Location Plates nếu bật include_setups hoặc generate_location_plates
                 if include_setups or bool(bible.get("generate_location_plates")):
-                    missing_plates = KeyframeComposer.plan_missing_location_plates(bible, dirs["setups"])
+                    missing_plates = _lazy("KeyframeComposer").plan_missing_location_plates(bible, dirs["setups"])
                     planned_items.extend(missing_plates)
                     if missing_plates:
                         plate_bs = self._compute_balanced_batch_size(len(missing_plates), len(active_ids), KEYFRAME_BATCH_SIZE)
@@ -973,7 +1006,7 @@ class ParallelPoolEngine:
                         for res in plate_results:
                             for kf_id, kinfo in res.get("keyframes", {}).items():
                                 src_p = Path(kinfo["path"])
-                                ok, errs, _ = KeyframeComposer.verify_keyframe_image(src_p)
+                                ok, errs, _ = _lazy("KeyframeComposer").verify_keyframe_image(src_p)
                                 if ok:
                                     dest_p = dirs["setups"] / f"{kf_id}.png"
                                     write_design_bytes(project_dir, dest_p, src_p.read_bytes())
@@ -982,14 +1015,14 @@ class ParallelPoolEngine:
                                     report["rejected"].append({"id": kf_id, "errors": errs})
                     all_setups = sorted(dirs["setups"].glob("*.png"))
                     if all_setups:
-                        cs_s = KeyframeComposer.build_contact_sheet(
+                        cs_s = _lazy("KeyframeComposer").build_contact_sheet(
                             all_setups, dirs["setups"] / "setups_contact_sheet.jpg"
                         )
                         if cs_s:
                             report["contact_sheets"].append(str(cs_s))
 
                 # 1. Sinh song song Character Anchors (N tài khoản x 4 ảnh đồng thời)
-                missing_anchors = KeyframeComposer.plan_missing_character_anchors(bible, dirs["anchors"])
+                missing_anchors = _lazy("KeyframeComposer").plan_missing_character_anchors(bible, dirs["anchors"])
                 planned_items.extend(missing_anchors)
                 if missing_anchors:
                     anc_bs = self._compute_balanced_batch_size(len(missing_anchors), len(active_ids), KEYFRAME_BATCH_SIZE)
@@ -1008,7 +1041,7 @@ class ParallelPoolEngine:
                     for res in anchor_results:
                         for kf_id, kinfo in res.get("keyframes", {}).items():
                             src_p = Path(kinfo["path"])
-                            ok, errs, _ = KeyframeComposer.verify_keyframe_image(src_p)
+                            ok, errs, _ = _lazy("KeyframeComposer").verify_keyframe_image(src_p)
                             if ok:
                                 dest_p = dirs["anchors"] / f"{kf_id}.png"
                                 write_design_bytes(project_dir, dest_p, src_p.read_bytes())
@@ -1017,7 +1050,7 @@ class ParallelPoolEngine:
                                 report["rejected"].append({"id": kf_id, "errors": errs})
 
                 if include_turnarounds:
-                    turnarounds = KeyframeComposer.plan_missing_character_turnarounds(bible, dirs["anchors"])
+                    turnarounds = _lazy("KeyframeComposer").plan_missing_character_turnarounds(bible, dirs["anchors"])
                     batch_size = self._compute_balanced_batch_size(
                         len(turnarounds), len(active_ids), KEYFRAME_BATCH_SIZE
                     )
@@ -1030,12 +1063,12 @@ class ParallelPoolEngine:
                             dirs["anchors"] / "_batches" / batch_id,
                         ))
                     results = await self._run_kf_chunks_parallel(chunks, active_ids, standby_ids, client, simulate)
-                    KeyframeComposer.save_character_turnarounds(
+                    _lazy("KeyframeComposer").save_character_turnarounds(
                         bible_path, bible, dirs["anchors"], turnarounds, results, report
                     )
 
                 # 2. Sinh song song Scene Keyframes (N tài khoản x 4 ảnh đồng thời)
-                missing_kfs = KeyframeComposer.plan_missing_scene_keyframes(bible, manifest, project_dir)
+                missing_kfs = _lazy("KeyframeComposer").plan_missing_scene_keyframes(bible, manifest, project_dir)
                 planned_items.extend(missing_kfs)
                 kf_index_path = dirs["keyframes"] / "keyframes_index.json"
                 kf_index: Dict[str, str] = (
@@ -1058,12 +1091,12 @@ class ParallelPoolEngine:
                     for res in scene_results:
                         for kf_id, kinfo in res.get("keyframes", {}).items():
                             src_p = Path(kinfo["path"])
-                            ok, errs, kfm = KeyframeComposer.verify_keyframe_image(src_p)
+                            ok, errs, kfm = _lazy("KeyframeComposer").verify_keyframe_image(src_p)
                             if ok:
                                 dest_p = dirs["keyframes"] / f"{kf_id}.png"
                                 write_design_bytes(project_dir, dest_p, src_p.read_bytes())
                                 kf_index[kf_id] = str(dest_p)
-                                KeyframeComposer.stamp_shot_bindings(project_dir, manifest, kf_id, dest_p, kf_index)
+                                _lazy("KeyframeComposer").stamp_shot_bindings(project_dir, manifest, kf_id, dest_p, kf_index)
                                 report["keyframes_generated"].append(str(dest_p))
                                 for w in kfm.get("warnings", []):    # KF_EXPOSURE_LOW: a warning, the still is kept
                                     report.setdefault("warnings", []).append({**w, "id": kf_id})
@@ -1075,13 +1108,13 @@ class ParallelPoolEngine:
                 all_anchors = sorted(dirs["anchors"].glob("*.png"))
                 all_kfs = sorted(dirs["keyframes"].glob("*.png"))
                 if all_anchors:
-                    cs_a = KeyframeComposer.build_contact_sheet(
+                    cs_a = _lazy("KeyframeComposer").build_contact_sheet(
                         all_anchors, dirs["anchors"] / "anchors_contact_sheet.jpg"
                     )
                     if cs_a:
                         report["contact_sheets"].append(str(cs_a))
                 if all_kfs:
-                    cs_k = KeyframeComposer.build_contact_sheet(
+                    cs_k = _lazy("KeyframeComposer").build_contact_sheet(
                         all_kfs, dirs["keyframes"] / "keyframes_contact_sheet.jpg"
                     )
                     if cs_k:
@@ -1596,7 +1629,7 @@ class ParallelPoolEngine:
                                 qc_res = self.qc_evaluator(
                                     cpath,
                                     eval_shot,
-                                    min_duration_s=FilmQCEngine.min_duration_for_shot(eval_shot),
+                                    min_duration_s=_lazy("FilmQCEngine").min_duration_for_shot(eval_shot),
                                     strip_output_path=strip_path,
                                 )
                                 qc_res = {**qc_res, "take": take_idx + 1, "clip_path": str(cpath), "batch_id": bid}
@@ -1663,7 +1696,7 @@ class ParallelPoolEngine:
                     retry_ids = [sid for sid in remaining_ids if sid not in submitted_unconfirmed]
 
                     if auto_repair and round_defects and remaining_ids and round_num < max_rounds:
-                        rep_info = PromptRepairAgent.repair_manifest_shots(manifest, round_defects)
+                        rep_info = _lazy("PromptRepairAgent").repair_manifest_shots(manifest, round_defects)
                         _write_design_manifest(manifest_path, manifest)
                         shots_by_id = {s["shot_id"]: s for s in manifest.get("shots", [])}
                         repair_logs.append({"round": round_num, **rep_info})

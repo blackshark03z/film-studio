@@ -126,6 +126,7 @@ REQUEST_HELD_SETTLED_SIBLING = ("FAILED_TERMINAL", "RECEIPT_EXPLICIT_FAILURE")
 REQUEST_HELD_REGISTERED_SIBLING = ("REGISTERED", "RESULT_EXACT_EVIDENCE")
 NO_RESULT_RECORD_NAME = "no_result_check.json"
 NO_RESULT_MIN_AGE_S = 2 * 3600.0
+LATE_RESULT_OPEN_REASONS = ("LANE_CUSTODY_AMBIGUOUS", "LANE_RESULT_MISSING")
 # WP S: ``--reconcile-stale`` is the operator's audited close for a job whose lease has been stuck for days. It reuses the
 # no-result custody (FAILED_TERMINAL / NO_RESULT_ABANDONED, spent) behind its own, separate evidence gate.
 STALE_LIVE_CLOSE_ENABLED = False   # a live close releases a lease for good: on only after a review with no High finding
@@ -1595,16 +1596,32 @@ def _no_result_problem(job_dir: Path, request: dict[str, Any], lane: Any, lane_p
     check or an unfinished / unread / ambiguous scan proves nothing) and is not from the future; and that check ran at
     least ``NO_RESULT_MIN_AGE_S`` after the batch's last prompt_send. A result that turns up AFTER this close is never
     registered by it: it needs a new job. The caller re-runs this gate under the film locks (``_commit``)."""
-    if not isinstance(lane, dict):
-        return "the lane result is missing or unreadable" + (f" ({lane_problem[:120]})" if lane_problem else ""), {}
-    if lane.get("late_result"):
-        return "the lane result already carries a late_result: use --reconcile-late-result", {}
-    for child in lane.get("children") or []:
-        if isinstance(child, dict) and child.get("custody") in ("RESULT", "FAILED_TERMINAL"):
-            return f"the lane result holds a {child.get('custody')} for {child.get('slot_id')}", {}
     kind = str(request.get("kind") or "video")
     batch_id = str(request["batch_id"])
     zip_name = f"{batch_id}_kf_result.zip" if kind == "stills" else f"{batch_id}_result.zip"
+    lane_path = job_dir / "lane_result.json"
+    lane_present = lane_path.exists() or lane_path.is_symlink()
+    if isinstance(lane, dict):
+        if lane.get("late_result"):
+            return "the lane result already carries a late_result: use --reconcile-late-result", {}
+        for child in lane.get("children") or []:
+            if isinstance(child, dict) and child.get("custody") in ("RESULT", "FAILED_TERMINAL"):
+                return f"the lane result holds a {child.get('custody')} for {child.get('slot_id')}", {}
+        lane_account = lane.get("account_id")
+    else:
+        if lane_present or lane_problem != "LANE_RESULT_MISSING":
+            return "the lane result is missing or unreadable" + (f" ({lane_problem[:120]})" if lane_problem else ""), {}
+        try:
+            receipt = _read_json(batch_dir / _DISPATCH_RECEIPT_NAME)
+        except (OSError, ValueError):
+            return "no lane result and no readable dispatch receipt: the send itself is not shown", {}
+        if not isinstance(receipt, dict) or not isinstance(receipt.get("account_id"), str) or not receipt.get("account_id"):
+            return "the dispatch receipt has no account_id", {}
+        if receipt.get("expected_result_zip") not in (None, "", zip_name):
+            return "the dispatch receipt names another result zip", {}
+        if request.get("account_id") not in (None, receipt.get("account_id")):
+            return "the dispatch receipt is for another account than the batch request", {}
+        lane_account = receipt.get("account_id")
     try:
         zips = [p.name for p in batch_dir.rglob("*") if p.name.lower().endswith("result.zip")] if batch_dir.is_dir() else []
     except OSError as exc:
@@ -1619,7 +1636,7 @@ def _no_result_problem(job_dir: Path, request: dict[str, Any], lane: Any, lane_p
         return f"{NO_RESULT_RECORD_NAME} does not say NO_RESULT", {}
     if rec.get("batch_id") != batch_id or rec.get("result_zip") != zip_name:
         return f"{NO_RESULT_RECORD_NAME} is for another batch or result zip", {}
-    lane_account, rec_account = lane.get("account_id"), rec.get("account_id")
+    rec_account = rec.get("account_id")
     if not (isinstance(lane_account, str) and lane_account and isinstance(rec_account, str) and rec_account):
         return f"the account is missing from the lane result or from {NO_RESULT_RECORD_NAME}", {}
     if rec_account != lane_account:
@@ -2573,7 +2590,8 @@ def _decide_no_result(d: "Decision", slot: dict[str, Any], ctx: "Context", bro: 
            "broker child never passed the pre-Enter check" if bro.get("passed_check") is False else
            "the film ledger is unreadable or invalid" if ctx.ledger is None else
            f"lane custody is {custody}, not AMBIGUOUS" if custody != "AMBIGUOUS"
-           and not (ctx.reconcile_stale and ctx.lane is None and custody is None) else
+           and not ((ctx.reconcile_stale or (ctx.reconcile_no_result and ctx.lane_problem == "LANE_RESULT_MISSING"))
+                    and ctx.lane is None and custody is None) else
            "a clip, receipt or batch receipt exists for this child" if has_files else
            _delivered_why(ctx.evidence, bproblem) if _delivered_why(ctx.evidence, bproblem) else
            "no film-ledger attempt" if attempt is None else
@@ -3307,22 +3325,22 @@ def intake_job(ref: str, *, store: JobStore | None = None, broker_db: Path | str
     if reconcile_late_result:
         kids_now = store.children(job["job_key"])
         bad = [f"{k['slot_id']}:{k['state']}/{k['reason']}" for k in kids_now
-               if not (k["state"] == "AMBIGUOUS" and k["reason"] == "LANE_CUSTODY_AMBIGUOUS" and not k["take_id"])]
+               if not (k["state"] == "AMBIGUOUS" and k["reason"] in LATE_RESULT_OPEN_REASONS and not k["take_id"])]
         if job["state"] != "AMBIGUOUS" or bad or not kids_now:
             return {"ok": False, "code": "RECONCILE_NOT_APPLICABLE", "job_key": job["job_key"], "state": job["state"],
                     "changed": False,
                     "reason": "a late-result reconcile re-opens only an AMBIGUOUS job whose children are ALL held for "
-                              "LANE_CUSTODY_AMBIGUOUS" + (": " + ", ".join(bad)[:300] if bad else "")}
+                              + " / ".join(LATE_RESULT_OPEN_REASONS) + (": " + ", ".join(bad)[:300] if bad else "")}
         reopen = True
     if reconcile_no_result:   # D29c: the same job gate as the late reconcile; the evidence gate runs in phase A
         kids_now = store.children(job["job_key"])
         bad = [f"{k['slot_id']}:{k['state']}/{k['reason']}" for k in kids_now
-               if not (k["state"] == "AMBIGUOUS" and k["reason"] == "LANE_CUSTODY_AMBIGUOUS" and not k["take_id"])]
+               if not (k["state"] == "AMBIGUOUS" and k["reason"] in LATE_RESULT_OPEN_REASONS and not k["take_id"])]
         if job["state"] != "AMBIGUOUS" or bad or not kids_now:
             return {"ok": False, "code": "RECONCILE_NOT_APPLICABLE", "job_key": job["job_key"], "state": job["state"],
                     "changed": False,
                     "reason": "a no-result reconcile closes only an AMBIGUOUS job whose children are ALL held for "
-                              "LANE_CUSTODY_AMBIGUOUS" + (": " + ", ".join(bad)[:300] if bad else "")}
+                              + " / ".join(LATE_RESULT_OPEN_REASONS) + (": " + ", ".join(bad)[:300] if bad else "")}
         reopen = True
     superseding = False
     if reconcile_not_delivered:   # W1: a job already held; the evidence gate runs in phase A
@@ -3422,7 +3440,11 @@ def intake_job(ref: str, *, store: JobStore | None = None, broker_db: Path | str
         # nothing below (discover, staging) has run yet
         sidecars = [job_dir / "BATCHES_V2" / request["batch_id"] / "render_fingerprints.json",
                     job_dir / "render_fingerprints.json"]
-        sim = _simulation_evidence(lane, sidecars)
+        lane_for_sim = ({"simulate": False}
+                        if (reconcile_no_result and lane is None and lane_problem == "LANE_RESULT_MISSING"
+                            and not (job_dir / "lane_result.json").is_symlink())
+                        else lane)
+        sim = _simulation_evidence(lane_for_sim, sidecars)
         if sim and reconcile_prepared and lane is None:
             pre_ev = discover(job_dir, request)
             bro_pre = read_broker_children(broker_db, job["lease_key"], [s["child_key"] for s in request["slots"]])
@@ -3878,9 +3900,12 @@ def _recheck_no_result(job: dict[str, Any], request: dict[str, Any], ctx: Contex
         if not why and fresh_ev.get("record_sha256") != ctx.no_result_evidence.get("record_sha256"):
             why = f"{STALE_RECORD_NAME} changed during the intake"
     else:
-        why, fresh_ev = _no_result_problem(job_dir, request, lane, lane_problem, batch_dir, ctx.no_result_now)
-        if not why and fresh_ev.get("checked_epoch") != ctx.no_result_evidence.get("checked_epoch"):
-            why = f"{NO_RESULT_RECORD_NAME} changed during the intake"
+        if (ctx.lane is None) != (lane is None):
+            why = "lane_result.json changed during the intake"
+        else:
+            why, fresh_ev = _no_result_problem(job_dir, request, lane, lane_problem, batch_dir, ctx.no_result_now)
+            if not why and fresh_ev.get("checked_epoch") != ctx.no_result_evidence.get("checked_epoch"):
+                why = f"{NO_RESULT_RECORD_NAME} changed during the intake"
     if not why:
         fresh = discover(job_dir, request)
         if fresh.clips or fresh.slot_receipts:
@@ -3987,6 +4012,7 @@ def _write_decisions(store: JobStore, job: dict[str, Any], decisions: list[Decis
         at = _now()
         # D29d: ``--reconcile-request-held`` re-opens children held for ANY of REQUEST_HELD_REASONS (constants, no input)
         held_for = (REQUEST_HELD_REASONS if reopen_reason == "REQUEST_MODIFIED_OR_MISSING" else
+                    LATE_RESULT_OPEN_REASONS if reopen_reason == "LANE_CUSTODY_AMBIGUOUS" else
                     STALE_OPEN_REASONS if reopen_reason == STALE_REOPEN else
                     NOT_DELIVERED_OPEN_REASONS if reopen_reason == NOT_DELIVERED_REOPEN else
                     DECLARED_LOST_OPEN_REASONS if reopen_reason == DECLARED_LOST_REOPEN else

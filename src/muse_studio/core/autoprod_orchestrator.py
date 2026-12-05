@@ -10,6 +10,7 @@ Zero-Talk End-to-End Autoprod Orchestrator & Multi-Session Conflict Guards.
 
 import asyncio
 import ctypes
+import importlib
 import inspect
 import json
 import os
@@ -26,30 +27,60 @@ try:
     from .data_dir import require_test_owned
     from .design_check import render_fingerprint, resolve_paths
     from .film_ledger_lock import film_ledger_lock
-    from .film_qc_engine import FilmQCEngine
     from .headless_muse_client import BlockedException, HeadlessMuseClient
     from .lane_leases import LeaseRegistry
     from . import framing_gate, send_halt
-    from .keyframe_composer import KeyframeComposer
-    from .master_assembler import MasterAssembler
-    from .prompt_repair_agent import PromptRepairAgent
-    from .screenplay_compiler import ScreenplayCompiler
-    from .script_ingestor import DIRECTOR_PRESETS, ScriptIngestor
 except ImportError:
     from core.account_manager import AccountManager
     from core.batch_packager import BatchPackager, ShotItem, compute_sha256
     from core.data_dir import require_test_owned
     from core.design_check import render_fingerprint, resolve_paths
     from core.film_ledger_lock import film_ledger_lock
-    from core.film_qc_engine import FilmQCEngine
     from core.headless_muse_client import BlockedException, HeadlessMuseClient
     from core.lane_leases import LeaseRegistry
     from core import framing_gate, send_halt
-    from core.keyframe_composer import KeyframeComposer
-    from core.master_assembler import MasterAssembler
-    from core.prompt_repair_agent import PromptRepairAgent
-    from core.screenplay_compiler import ScreenplayCompiler
-    from core.script_ingestor import DIRECTOR_PRESETS, ScriptIngestor
+
+
+_LAZY_SIBLINGS: Dict[str, Tuple[str, str]] = {
+    "FilmQCEngine": ("film_qc_engine", "FilmQCEngine"),
+    "KeyframeComposer": ("keyframe_composer", "KeyframeComposer"),
+    "MasterAssembler": ("master_assembler", "MasterAssembler"),
+    "PromptRepairAgent": ("prompt_repair_agent", "PromptRepairAgent"),
+    "ScreenplayCompiler": ("screenplay_compiler", "ScreenplayCompiler"),
+    "DIRECTOR_PRESETS": ("script_ingestor", "DIRECTOR_PRESETS"),
+    "ScriptIngestor": ("script_ingestor", "ScriptIngestor"),
+}
+
+
+def _lazy(name: str) -> Any:
+    """Resolve a lazily imported heavy dependency, honoring module-level monkeypatches in ``globals()``."""
+    g = globals()
+    if name in g:
+        return g[name]
+    if name in _LAZY_SIBLINGS:
+        submod, attr = _LAZY_SIBLINGS[name]
+        pkg = __package__
+        if pkg:
+            try:
+                mod = importlib.import_module(f".{submod}", package=pkg)
+            except ImportError:
+                mod = importlib.import_module(f"core.{submod}")
+        else:
+            mod = importlib.import_module(f"core.{submod}")
+        val = getattr(mod, attr)
+        g[name] = val
+        return val
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def __getattr__(name: str) -> Any:
+    if name in _LAZY_SIBLINGS:
+        return _lazy(name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def _default_qc_evaluator(*args: Any, **kwargs: Any) -> Dict[str, Any]:
+    return _lazy("FilmQCEngine").evaluate_generated_clip(*args, **kwargs)
 
 
 class SessionConflictError(RuntimeError):
@@ -426,7 +457,7 @@ class AutoprodOrchestrator:
     ):
         self.account_manager = account_manager or AccountManager()
         self.client_factory = client_factory or HeadlessMuseClient
-        self.qc_evaluator = qc_evaluator or FilmQCEngine.evaluate_generated_clip
+        self.qc_evaluator = qc_evaluator or _default_qc_evaluator
         self.sync_ui = sync_ui
 
     @staticmethod
@@ -509,7 +540,8 @@ class AutoprodOrchestrator:
         input_path = Path(input_path).resolve()
         project_dir = Path(project_dir).resolve()
         excl = set(exclude_accounts or set())
-        preset_cfg = DIRECTOR_PRESETS.get(preset, DIRECTOR_PRESETS["drama_35mm"])
+        presets = _lazy("DIRECTOR_PRESETS")
+        preset_cfg = presets.get(preset, presets["drama_35mm"])
         resolved_audio_mode = audio_mode or preset_cfg["audio_mode"]
 
         with SessionLock(project_dir, session_tag=session_tag):
@@ -534,7 +566,7 @@ class AutoprodOrchestrator:
             bible_path = project_dir / "story_bible.json"
             beats_path = project_dir / "beats.json"
             if not (bible_path.exists() and beats_path.exists()):
-                ingest_res = ScriptIngestor.ingest_file(
+                ingest_res = _lazy("ScriptIngestor").ingest_file(
                     input_path=input_path,
                     project_dir=project_dir,
                     preset=preset,
@@ -572,7 +604,7 @@ class AutoprodOrchestrator:
             self._save_state(project_dir, state)
 
             # Trạm 2: Biên dịch sơ bộ để lập danh sách Keyframe cần sinh
-            ScreenplayCompiler.compile_project_dir(
+            _lazy("ScreenplayCompiler").compile_project_dir(
                 project_dir=project_dir,
                 audio_mode=resolved_audio_mode,
                 strict_bible=True,
@@ -608,7 +640,7 @@ class AutoprodOrchestrator:
 
             client = self.client_factory(self.account_manager)
             try:
-                kf_report = await KeyframeComposer.generate_and_verify_keyframes(
+                kf_report = await _lazy("KeyframeComposer").generate_and_verify_keyframes(
                     project_dir=project_dir,
                     account_ids=ready_accs,
                     client=client,
@@ -628,17 +660,18 @@ class AutoprodOrchestrator:
                 return state
 
             # Trạm 3: Biên dịch chính thức (gắn keyframes_index.json) + Tiền kiểm Preflight 0 lỗi HARD
-            manifest_path, _, manifest = ScreenplayCompiler.compile_project_dir(
+            compiler = _lazy("ScreenplayCompiler")
+            manifest_path, _, manifest = compiler.compile_project_dir(
                 project_dir=project_dir,
                 audio_mode=resolved_audio_mode,
                 strict_bible=True,
                 cinematic_cutaways=cinematic_cutaways,
             )
             bible = json.loads(bible_path.read_text(encoding="utf-8"))
-            bible_errs = ScreenplayCompiler.validate_story_bible(
+            bible_errs = compiler.validate_story_bible(
                 bible, anchors_dir=project_dir / "assets" / "anchors", strict_files=True
             )
-            ok_pre, pre_findings = FilmQCEngine.validate_manifest_preflight(manifest, bible=bible)
+            ok_pre, pre_findings = _lazy("FilmQCEngine").validate_manifest_preflight(manifest, bible=bible)
             if bible_errs or not ok_pre:
                 state["status"] = "BLOCKED_PREFLIGHT"
                 state["stage"] = "STAGE_3_PREFLIGHT"
@@ -815,7 +848,7 @@ class AutoprodOrchestrator:
                     break  # no further wave or round, no repair
                 # Closed-Loop Self-Heal: Tự chữa prompt cho các shot trượt QC trước khi bước sang vòng kế tiếp
                 if round_defects and round_num < max_rounds:
-                    rep_summary = PromptRepairAgent.repair_manifest_shots(manifest, round_defects)
+                    rep_summary = _lazy("PromptRepairAgent").repair_manifest_shots(manifest, round_defects)
                     _write_design_manifest(manifest_path, manifest)
                     shots_by_id = {s["shot_id"]: s for s in manifest["shots"]}
                     repair_logs.append({"round": round_num, **rep_summary})
@@ -844,7 +877,7 @@ class AutoprodOrchestrator:
             # Trạm 6 & 7: Hậu kỳ 1080p @ 24fps, Hòa âm 4 tầng & EBU R128 2-Pass
             clip_paths_by_shot = {sid: Path(p) for sid, p in passed_clips.items()}
             master_mp4 = project_dir / "MASTER_OUTPUT" / "final_master_1080p.mp4"
-            asm_res = MasterAssembler.assemble_project(
+            asm_res = _lazy("MasterAssembler").assemble_project(
                 shots_manifest=manifest,
                 clip_paths_by_shot=clip_paths_by_shot,
                 output_mp4=master_mp4,
