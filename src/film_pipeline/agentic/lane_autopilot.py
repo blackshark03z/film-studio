@@ -5045,7 +5045,11 @@ def reset_breaker(spec_path: Any, *, pid_alive: Optional[Callable[[int], bool]] 
     """``lane autopilot --reset-breaker`` (ship2-readiness W5, D20): close the stills and video breakers of a stopped
     run. The state before the edit is kept as autopilot_state.pre_reset_breaker_<ts>.json."""
     def edit(st: Dict[str, Any], raw: Mapping[str, Any], cfg: Mapping[str, Any], D: Path, wanted: List[str]) -> Any:
-        was = {"breaker": st.get("breaker"), "vbreaker": st.pop("vbreaker", None)}
+        was = {
+            "breaker": st.get("breaker"),
+            "vbreaker": st.pop("vbreaker", None),
+            "inactive_accounts": st.pop("inactive_accounts", None),
+        }
         st["breaker"] = _new_breaker()
         return was
 

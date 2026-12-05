@@ -1020,6 +1020,30 @@ def test_pre_enter_quota_banner_checked_after_upload_before_lease_guard() -> Non
     assert between.count("await self._check_page_errors(page, account_id)") >= 2
 
 
+def test_reset_breaker_clears_inactive_accounts_on_stopped_run(tmp_path: Path) -> None:
+    import sys
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    from film_pipeline.agentic import lane_autopilot as ap
+    from test_s1_autopilot import World
+
+    w = World(tmp_path, stills=(), video=("V1",), needs={})
+    w.go()
+    w.spec["run_id"] = "r1"
+    w.spec_path.write_text(json.dumps(w.spec), encoding="utf-8")
+    sp = w.film / "_autopilot" / "r1" / "autopilot_state.json"
+    st = json.loads(sp.read_text("utf-8"))
+    st["stop"] = "STOP_PAUSED"
+    st["inactive_accounts"] = ["acc_1"]
+    sp.write_text(json.dumps(st), encoding="utf-8")
+
+    out, rc = ap.reset_breaker(w.spec_path)
+    assert rc == 0 and out["ok"] is True, out
+    assert out["was"]["inactive_accounts"] == ["acc_1"]
+    after = json.loads(sp.read_text("utf-8"))
+    assert "inactive_accounts" not in after
+
+
+
 
 
 
