@@ -42,13 +42,13 @@
       "adapter": "flow_ui",
       "transport": "browser_cookie",
       "api_model": "Omni 1.2 Flash",
-      "duration_s": [3, 10],
+      "duration_s": [3, 15],
       "tiers": {"TEST": "720p", "FINAL": "720p"},
       "frame_roles": ["first_frame", "last_frame"],
       "max_refs": 0,
       "native_audio": "true",
       "request_fields": {"upscale": "1080p"},
-      "price": {"kind": "per_second", "unit": "credits", "rates": {"720p": 3}},
+      "price": {"kind": "tiered_per_second", "unit": "credits", "rate": 3, "threshold_s": 10, "rate_above": 6},
       "error_map": {
         "prefix": {
           "START_NOT_FOUND": "NOT_SUBMITTED", "END_NOT_FOUND": "NOT_SUBMITTED", "START_NOT_SET": "NOT_SUBMITTED",
@@ -60,7 +60,7 @@
       },
       "charged_on": ["PROVIDER_FAILED", "AMBIGUOUS", "PASSED"],
       "notes": [
-        "Google AI Ultra 2026-12-05 lineup: Omni 1.2 Flash 720p at 3 credits/s (3-10 s), free 1080p upscale download"
+        "Google AI Ultra 2026-12-05 lineup: Omni 1.2 Flash 720p (3-15 s) at 3 credits/s up to 10 s then 6 credits/s above 10 s (15 s = 60 credits), free 1080p/4K upscale download"
       ]
     },
     {

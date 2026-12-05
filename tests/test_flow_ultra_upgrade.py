@@ -46,11 +46,13 @@ def test_flow_registry_models_and_ultra_pricing():
     omni_720 = get_capability("flow", "omni-1.2-flash-720p")
     assert omni_720 is get_capability("flow", "Omni Flash 1.2 720p")
     assert omni_720.api_model == "Omni 1.2 Flash"
-    assert omni_720.duration_s == (3, 10)
+    assert omni_720.duration_s == (3, 15)
     assert omni_720.tiers == {"TEST": "720p", "FINAL": "720p"}
     assert omni_720.request_fields == {"upscale": "1080p"}
     assert omni_720.price_of(8, "TEST") == 24.0
     assert omni_720.price_of(10, "FINAL") == 30.0
+    assert omni_720.price_of(11, "FINAL") == 36.0
+    assert omni_720.price_of(15, "FINAL") == 60.0
     assert omni_720.normalize("FLOW_RATE_LIMITED") == "NOT_SUBMITTED"
     assert omni_720.charged("PASSED") is True
 
@@ -368,6 +370,7 @@ def test_staggered_mode_releases_lock_during_render_and_reacquires_for_bind(tmp_
     import film_pipeline.providers.flow_rate_guard as frg
 
     monkeypatch.setenv("AFP_FLOW_RATE_GUARD_V1", "1")
+    monkeypatch.setenv("AFP_FLOW_MAX_TABS", "3")
     events: list[str] = []
     lock_state = {"held": False}
 

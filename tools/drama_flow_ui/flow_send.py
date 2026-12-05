@@ -983,8 +983,9 @@ SETTINGS_CHIP_RE = re.compile(r"Video[\s\S]*(?:giây|\d+s\b)")   # vi "… 6 gi�
 SETTINGS_CHIP_ANY_RE = re.compile(r"(?:Video|Hình ảnh|Image|Nano Banana)[\s\S]*crop_\d+_\d+[\s\S]*x\d")
 SETTINGS_CHIP_ATTEMPTS = 3   # bounded retries for "settings chip not found" before the send is refused (0 credits)
 MODEL_BUTTON_RE = re.compile(r"Omni|Veo")
-DURATION_RE = re.compile(r"(?:Độ dài|Length)\s*(\d+)\s*(?:giây|Sec)")
-COST_RE = re.compile(r"(?:tốn|will use)\s*(\d+)\s*(?:tín dụng|credits?)")
+DURATION_RE = re.compile(r"(?:Độ dài|Length|Thời lượng|Duration)\s*(\d+)\s*(?:giây|Sec|s\b)", re.I)
+_EXPLICIT_COST_RE = re.compile(r"(?:tốn|will use)\s*(\d+)\s*(?:tín dụng|credits?)", re.I)
+COST_RE = re.compile(r"(?:(?:tốn|will use)\s*)?(\d+)\s*(?:tín dụng|credits?)\b", re.I)
 FREE_COST_RE = re.compile(
     r"(?im)(?:^|[·•|]\s*)(?:(?:(?:thao\s+tác|việc)\s+)?tạo(?:\s+video)?\s+(?:is\s+)?|(?:(?:video\s+)?generat(?:ing|ion)\s+is\s+)?)?(?:miễn\s+phí|free)(?:\s*\(\s*0\s*(?:tín\s+dụng|credits?)\s*\))?\s*[.!]?\s*$"
 )
@@ -1005,6 +1006,8 @@ FLOW_MODEL_ALIASES: dict[str, str] = {
     "veo 3.1 lite": "Veo 3.1 - Lite",
     "veo 3.1 - lite": "Veo 3.1 - Lite",
     "veo-3.1-lite": "Veo 3.1 - Lite",
+    "veo 3.1 lite [lower priority]": "Veo 3.1 - Lite [Lower Priority]",
+    "veo 3.1 - lite [lower priority]": "Veo 3.1 - Lite [Lower Priority]",
     "omni flash 1.2": "Omni 1.2 Flash",
     "omni 1.2 flash": "Omni 1.2 Flash",
     "omni-1.2-flash": "Omni 1.2 Flash",
@@ -1029,9 +1032,14 @@ def normalize_flow_model(model: str) -> tuple[str, str | None]:
 
 JS_OPTION_XY = r"""(name) => { const vis = e => { const r = e.getBoundingClientRect();
     return r.width > 0 && r.height > 0 && getComputedStyle(e).visibility !== 'hidden' };
-    const hits = [...document.querySelectorAll('body *')].filter(e => vis(e)
-        && !(e.innerText || '').includes('arrow_drop_down')
-        && (e.innerText || '').trim().startsWith(name));
+    const wantLow = String(name || '').toLowerCase().includes('[lower priority]');
+    const hits = [...document.querySelectorAll('body *')].filter(e => {
+        if (!vis(e)) return false;
+        const t = (e.innerText || '').trim();
+        if (t.includes('arrow_drop_down') || !t.startsWith(name)) return false;
+        if (!wantLow && t.toLowerCase().includes('[lower priority]')) return false;
+        return true;
+    });
     if (!hits.length) return null;
     hits.sort((a, b) => a.getBoundingClientRect().width * a.getBoundingClientRect().height
         - b.getBoundingClientRect().width * b.getBoundingClientRect().height);
@@ -1046,8 +1054,8 @@ def parse_duration_s(text: str) -> int | None:
 
 
 def parse_cost(text: str) -> int | None:
-    """Credits the settings panel says the send costs ("tốn 8 tín dụng", or 0 when free), or None."""
-    m = COST_RE.search(text or "")
+    """Credits the settings panel says the send costs ("tốn 8 tín dụng", "0 tín dụng", or 0 when free), or None."""
+    m = _EXPLICIT_COST_RE.search(text or "") or COST_RE.search(text or "")
     if m:
         return int(m.group(1))
     if FREE_COST_RE.search(text or ""):
@@ -1061,20 +1069,26 @@ def model_label(button_text: str) -> str:
 
 
 def model_matches(button_text: str, name: str) -> bool:
-    return model_label(button_text).startswith(name)
+    shown = model_label(button_text)
+    if not name or not shown.startswith(name):
+        return False
+    if "[lower priority]" not in name.lower() and "[lower priority]" in shown.lower():
+        return False
+    return True
 
 
 JS_SETTINGS_TEXT = r"""() => {
     const EXCL = 'textarea, .flow-grid-tile-container, [contenteditable="true"]';
     const CTRL = '[role=slider], input[type=range], button[role=radio]';
-    const POP = '[data-radix-popper-content-wrapper], [role=dialog], [role=menu]';
+    const POP = '[data-radix-popper-content-wrapper], .cdk-overlay-pane, [role=dialog], [role=menu]';
     const vis = e => {
         if (!e) return false;
         const r = e.getBoundingClientRect();
         return r.width > 0 && r.height > 0 && getComputedStyle(e).visibility !== 'hidden';
     };
     const isExcluded = e => !!(e.closest && e.closest(EXCL));
-    const okPopover = p => vis(p) && !isExcluded(p) && !p.querySelector(EXCL);
+    const isChangelog = p => !!((p.id || '').includes('changelog')) || !!(p.querySelector && p.querySelector('#changelog-dialog'));
+    const okPopover = p => vis(p) && !isExcluded(p) && !p.querySelector(EXCL) && !isChangelog(p);
     const pops = [...document.querySelectorAll(POP)].filter(okPopover);
     // Prefer the most recently mounted (last) popover containing duration slider, then radio group
     let panel = [...pops].reverse().find(p => p.querySelector('[role=slider], input[type=range]'))
@@ -1184,6 +1198,34 @@ async def _ensure_radio(page, label: str, what: str) -> str | None:
     return None
 
 
+async def _dismiss_changelog_dialog(page, init_job: Mapping[str, Any] | None = None) -> bool:
+    """Dismiss Flow's first-visit `#changelog-dialog` modal (reload once if Escape does not clear it)."""
+    if init_job and init_job.get("running"):
+        return False
+    loc_fn = getattr(page, "locator", None)
+    if not callable(loc_fn):
+        return False
+    dlg = loc_fn("#changelog-dialog")
+    count_fn = getattr(dlg, "count", None)
+    if not callable(count_fn):
+        return False
+    if await count_fn() <= 0:
+        return False
+    await page.keyboard.press("Escape")
+    await page.wait_for_timeout(400)
+    if await count_fn() > 0:
+        reload_fn = getattr(page, "reload", None)
+        if callable(reload_fn):
+            try:
+                await reload_fn(timeout=45000)
+            except TypeError:
+                await reload_fn()
+            await page.wait_for_timeout(2500)
+            await page.set_viewport_size({"width": 1280, "height": 720})
+        return True
+    return False
+
+
 async def _set_composer_settings(page, model: str, duration: int | None, rec: dict,
                                  expected_credits: float | None = None, mode: str | None = None,
                                  resolution: str | None = None, submode: str | None = None,
@@ -1193,6 +1235,8 @@ async def _set_composer_settings(page, model: str, duration: int | None, rec: di
     mode="Video" and resolution="360p" are forced before every video send: an image-mode still leaves the composer in
     image mode (film07 pilot SETTINGS_NOT_SET). submode="Khung hình" is forced for start-frame sends: after an image-mode
     detour the video composer comes back without the frame slots (film07 SC03_g01_t1 START_NOT_FOUND upload)."""
+    if priority and priority not in ("relaxed", "standard"):
+        return f"SETTINGS_NOT_SET unknown priority {priority!r}"
     if model:
         model, upgraded_from = normalize_flow_model(model)
         if upgraded_from:
@@ -1212,56 +1256,105 @@ async def _set_composer_settings(page, model: str, duration: int | None, rec: di
         if failed:
             return failed
         rec["submode_set"] = submode
-    if model:
+    prio_label = ("Ưu tiên thấp" if priority == "relaxed" else "Tiêu chuẩn") if priority else ""
+    has_prio_radio = bool(
+        prio_label and await page.locator("button[role=radio]").filter(has_text=_radio_re(prio_label)).count() > 0
+    )
+    target_model = model
+    if model == "Veo 3.1 - Lite" and priority == "relaxed" and not has_prio_radio:
+        target_model = "Veo 3.1 - Lite [Lower Priority]"
+    if target_model:
         dropdown = page.locator("button").filter(has_text="arrow_drop_down").filter(has_text=MODEL_BUTTON_RE).first
         if not await dropdown.count():
             return "SETTINGS_NOT_SET model dropdown not found"
-        if not model_matches(await dropdown.inner_text(), model):
+        if not model_matches(await dropdown.inner_text(), target_model):
             await dropdown.click()
             await page.wait_for_timeout(600)
-            xy = await page.evaluate(JS_OPTION_XY, model)
+            xy = await page.evaluate(JS_OPTION_XY, target_model)
             if xy is None:
-                return f"SETTINGS_NOT_SET model option {model!r} not found"
+                return f"SETTINGS_NOT_SET model option {target_model!r} not found"
             await page.mouse.click(*xy)
             await page.wait_for_timeout(800)
         shown = model_label(await dropdown.inner_text())
         rec["model_set"] = shown
-        if not shown.startswith(model):
-            return f"SETTINGS_NOT_SET model shows {shown!r}, wanted {model!r}"
+        if not model_matches(shown, target_model):
+            return f"SETTINGS_NOT_SET model shows {shown!r}, wanted {target_model!r}"
     if resolution:   # after the model: the resolution options depend on it
-        failed = await _ensure_radio(page, resolution, "resolution")
-        if failed:
-            return failed
-        rec["resolution_set"] = resolution
+        if resolution == "720p":
+            has_720 = await page.locator("button[role=radio]").filter(has_text=_radio_re("720p")).count()
+            has_360 = await page.locator("button[role=radio]").filter(has_text=_radio_re("360p")).count()
+            if not has_720 and not has_360:
+                rec["resolution_set"] = "720p"
+            else:
+                failed = await _ensure_radio(page, resolution, "resolution")
+                if failed:
+                    return failed
+                rec["resolution_set"] = resolution
+        else:
+            failed = await _ensure_radio(page, resolution, "resolution")
+            if failed:
+                return failed
+            rec["resolution_set"] = resolution
     if mode == "Video":   # a send is exactly ONE output: this account's composer defaults to x2 (double cost)
         failed = await _ensure_radio(page, OUTPUT_COUNT, "outputs")
         if failed:
             return failed
         rec["outputs_set"] = OUTPUT_COUNT
     if priority:
-        if priority not in ("relaxed", "standard"):
-            return f"SETTINGS_NOT_SET unknown priority {priority!r}"
-        prio_label = "Ưu tiên thấp" if priority == "relaxed" else "Tiêu chuẩn"
-        failed = await _ensure_radio(page, prio_label, "priority")
-        if failed:
-            return failed
+        prio_count = await page.locator("button[role=radio]").filter(has_text=_radio_re(prio_label)).count()
+        if prio_count > 0:
+            failed = await _ensure_radio(page, prio_label, "priority")
+            if failed:
+                return failed
+        else:
+            # Live Angular CDK UI encodes Lower Priority on the model dropdown ("Veo 3.1 - Lite [Lower Priority]")
+            shown_model = str(rec.get("model_set") or "")
+            if not shown_model:
+                dd = page.locator("button").filter(has_text="arrow_drop_down").filter(has_text=MODEL_BUTTON_RE).first
+                if await dd.count():
+                    shown_model = model_label(await dd.inner_text())
+            if priority == "relaxed":
+                if "[lower priority]" not in shown_model.lower():
+                    return f"SETTINGS_NOT_SET priority option {prio_label!r} not found"
+            elif "[lower priority]" in shown_model.lower() or not shown_model:
+                return f"SETTINGS_NOT_SET priority option {prio_label!r} not found"
         rec["priority_set"] = priority
+    used_duration_radio = False
+    checked_dur_radio = None
     if duration is not None:
         slider = page.locator("input[type=range], [role=slider]").first  # Flow renders a range input
-        if not await slider.count():
-            return "SETTINGS_NOT_SET duration slider not found"
-        min_s, max_s = await _read_slider_bounds(slider)
-        try:
-            presses = slider_presses(duration, min_s=min_s, max_s=max_s)
-        except ValueError as e:
-            return f"SETTINGS_NOT_SET {e}"
-        await slider.focus()
-        await page.keyboard.press("Home")
-        for _ in range(presses):
-            await page.keyboard.press("ArrowRight")
-        await page.wait_for_timeout(500)
+        if await slider.count() > 0:
+            min_s, max_s = await _read_slider_bounds(slider)
+            try:
+                presses = slider_presses(duration, min_s=min_s, max_s=max_s)
+            except ValueError as e:
+                return f"SETTINGS_NOT_SET {e}"
+            await slider.focus()
+            await page.keyboard.press("Home")
+            for _ in range(presses):
+                await page.keyboard.press("ArrowRight")
+            await page.wait_for_timeout(500)
+        else:
+            dur_re = re.compile(rf"^\s*{duration}\s*(?:giây|s|sec)\b", re.I)
+            dur_radio = page.locator("button[role=radio]").filter(has_text=dur_re).first
+            if not await dur_radio.count():
+                return f"SETTINGS_NOT_SET duration option {duration}s not found (no slider)"
+            if await dur_radio.get_attribute("aria-checked") != "true":
+                await dur_radio.click()
+                await page.wait_for_timeout(500)
+                dur_radio = page.locator("button[role=radio]").filter(has_text=dur_re).first
+                if not await dur_radio.count() or await dur_radio.get_attribute("aria-checked") != "true":
+                    return f"SETTINGS_NOT_SET duration did not switch to {duration}s"
+            used_duration_radio = True
+            checked_dur_radio = dur_radio
     body = await page.evaluate(JS_SETTINGS_TEXT)
     shown_s, cost = parse_duration_s(body), parse_cost(body)
+    if duration is not None and shown_s is None and used_duration_radio and checked_dur_radio is not None:
+        if await checked_dur_radio.get_attribute("aria-checked") == "true":
+            dur_txt = (await checked_dur_radio.inner_text()).strip()
+            dm = re.match(r"^\s*(\d+)\s*(?:giây|s|sec)\b", dur_txt, re.I)
+            if dm:
+                shown_s = int(dm.group(1))
     if duration is not None:
         rec["duration_set"] = shown_s
     if cost is not None:
@@ -1455,6 +1548,25 @@ async def _maybe_refresh_idle_tab(page, rec: dict, frg) -> None:
         pass
 
 
+HARD_MAX_FLOW_TABS = 3
+
+
+def _effective_max_flow_tabs(frg=None) -> int:
+    raw = os.environ.get("AFP_FLOW_MAX_TABS", "").strip()
+    if not raw:
+        return 1
+    try:
+        val = int(raw)
+    except ValueError:
+        return 1
+    guard_cap = getattr(frg, "DEFAULT_MAX_FLOW_TABS", HARD_MAX_FLOW_TABS) if frg is not None else HARD_MAX_FLOW_TABS
+    try:
+        cap = max(1, min(HARD_MAX_FLOW_TABS, int(guard_cap)))
+    except (TypeError, ValueError):
+        cap = HARD_MAX_FLOW_TABS
+    return max(1, min(val, cap))
+
+
 async def run(args, before_submit=None) -> dict:
     from patchright.async_api import async_playwright
 
@@ -1523,11 +1635,12 @@ async def run(args, before_submit=None) -> dict:
         if guard_on:
             page_urls = [p.url for p in ctx.pages]
             try:
+                max_tabs = _effective_max_flow_tabs(_frg) if staggered else 1
                 if staggered:
                     tab_check = getattr(_frg, "verify_flow_tab_budget", None)
                     if callable(tab_check):
                         try:
-                            tab_check(page_urls, max_tabs=3)
+                            tab_check(page_urls, max_tabs=max_tabs)
                         except TypeError:
                             tab_check(page_urls)
                     else:
@@ -1582,6 +1695,8 @@ async def run(args, before_submit=None) -> dict:
                 return rec
         # the click coordinates above are calibrated for 1280x720 CSS px; a GPM window of another size shifts them
         await page.set_viewport_size({"width": 1280, "height": 720})
+        if await _dismiss_changelog_dialog(page, init_job):
+            rec["changelog_dismissed"] = True
         await page.keyboard.press("Escape")
         await page.evaluate(JS_TOP)
         await page.wait_for_timeout(1500)
@@ -1904,7 +2019,7 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--expected-credits", type=float,
                     help="refuse before submit if the displayed credit quote differs from the reserved amount")
     ap.add_argument("--staggered", action="store_true",
-                    help="staggered multi-tab mode: release endpoint lock during render wait and allow up to 3 tabs")
+                    help="staggered mode: release endpoint lock during render wait (single tab enforced by default; override with AFP_FLOW_MAX_TABS)")
     ap.add_argument("--submit-only", action="store_true",
                     help="submit prompt and return SUBMITTED_DEFERRED immediately without waiting/reconciling")
     ap.add_argument("--skip-front-snapshot", action="store_true",

@@ -48,14 +48,14 @@ def test_route_ultra_job_lanes_x1_outputs_and_duration_bounds(tmp_path: Path):
         upscale_1080p=True,
     )
 
-    # relaxed_0cr rejects 3s / 9s / 10s
-    for invalid_rel_dur in (3, 9, 10):
+    # relaxed_0cr rejects non-{4, 6, 8}s (3, 5, 7, 9, 10, 15)
+    for invalid_rel_dur in (3, 5, 7, 9, 10, 15):
         with pytest.raises(ValueError, match="relaxed_0cr"):
             FSQ.route_ultra_job(
                 _make_item(tmp_path, f"bad_rel_{invalid_rel_dur}", duration_s=invalid_rel_dur, lane="relaxed_0cr")
             )
 
-    # paid_standard / auto for 4..8s -> Veo 3.1 - Lite standard, 5.0 credits
+    # paid_standard / auto for discrete {4, 6, 8}s -> Veo 3.1 - Lite standard, 5.0 credits
     r_paid = FSQ.route_ultra_job(_make_item(tmp_path, "p1", duration_s=6, lane="auto", upscale_1080p=False))
     assert r_paid == FSQ.UltraRouteDecision(
         lane="paid_standard",
@@ -68,8 +68,8 @@ def test_route_ultra_job_lanes_x1_outputs_and_duration_bounds(tmp_path: Path):
         upscale_1080p=False,
     )
 
-    # paid_omni directly + paid_standard / auto for 3, 9, 10s -> Omni 1.2 Flash (no priority radio), 3 * duration_s credits
-    for dur, expected_cr in ((3, 9.0), (9, 27.0), (10, 30.0)):
+    # paid_omni directly + paid_standard / auto for 3, 5, 7, 9..15s -> Omni 1.2 Flash tiered pricing
+    for dur, expected_cr in ((3, 9.0), (5, 15.0), (7, 21.0), (9, 27.0), (10, 30.0), (11, 36.0), (15, 60.0)):
         r_omni = FSQ.route_ultra_job(_make_item(tmp_path, f"o_{dur}", duration_s=dur, lane="paid_standard"))
         assert r_omni.lane == "paid_omni"
         assert r_omni.model == "Omni 1.2 Flash"
@@ -90,9 +90,9 @@ def test_route_ultra_job_lanes_x1_outputs_and_duration_bounds(tmp_path: Path):
     )
     assert "--priority" not in argv_omni
 
-    # Duration outside 3..10 rejected
-    for out_of_bounds in (2, 11, 15):
-        with pytest.raises(ValueError, match="3..10s"):
+    # Duration outside 3..15 rejected
+    for out_of_bounds in (2, 16):
+        with pytest.raises(ValueError, match="3..15s"):
             FSQ.route_ultra_job(_make_item(tmp_path, f"oob_{out_of_bounds}", duration_s=out_of_bounds, lane="auto"))
 
 

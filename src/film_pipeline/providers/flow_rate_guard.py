@@ -87,6 +87,8 @@ _DEPRECATED_OMNI_ALIASES = frozenset(
 _ACTIVE_MODEL_CANONICAL_ALIASES: Mapping[str, str] = {
     "veo 3.1 lite": "Veo 3.1 - Lite",
     "veo 3.1 - lite": "Veo 3.1 - Lite",
+    "veo 3.1 lite [lower priority]": "Veo 3.1 - Lite [Lower Priority]",
+    "veo 3.1 - lite [lower priority]": "Veo 3.1 - Lite [Lower Priority]",
     "omni flash 1.2": "Omni 1.2 Flash",
     "omni 1.2 flash": "Omni 1.2 Flash",
 }
@@ -581,6 +583,23 @@ def check_endpoint_cooldown(
     with _acquire_state_lock(endpoint, state_dir=state_dir):
         now = float(now_fn())
         _check_endpoint_cooldown_unlocked(_cooldown_path(endpoint, state_dir), endpoint, now)
+
+
+def clear_endpoint_cooldown(
+    endpoint: str,
+    *,
+    state_dir: Path | None = None,
+) -> bool:
+    """Remove `<slug>.cooldown.json` after cooldown completion or explicit reset; return True if removed."""
+    with _acquire_state_lock(endpoint, state_dir=state_dir):
+        cpath = _cooldown_path(endpoint, state_dir)
+        if not cpath.exists():
+            return False
+        try:
+            cpath.unlink()
+            return True
+        except OSError:
+            return False
 
 
 def _check_halt_or_raise() -> None:

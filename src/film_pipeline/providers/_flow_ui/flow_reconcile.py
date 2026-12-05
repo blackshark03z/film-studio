@@ -174,12 +174,67 @@ JS_CAPTURE_AND_OPEN = r"""() => {
 
 
 DOWNLOAD_TRIGGER_RE = re.compile(r"Tải xuống|Download|download", re.I)
+UPSCALE_4K_RE = re.compile(r"4K|2160p", re.I)
 UPSCALE_1080P_RE = re.compile(r"1080p|Đã nâng cấp.*1080|Upscaled.*1080", re.I)
+POSITIVE_CREDIT_COST_RE = re.compile(
+    r"(?:tốn|use|cost)\s*[1-9]\d*\s*(?:tín dụng|credits?)|\b[1-9]\d*\s*(?:tín dụng|credits?)",
+    re.I,
+)
+FREE_OR_READY_UPSCALE_RE = re.compile(
+    r"(?:\b0\s*(?:tín dụng|credits?)\b|miễn phí|\bfree\b|đã nâng cấp|upscaled)",
+    re.I,
+)
 MIN_UPSCALED_BYTES = 10_000
 
 
-async def try_download_upscaled_1080p(page, out: Path, timeout_ms: int = 180_000) -> bool:
-    """Attempt Flow's native 1080p upscaled download from the verified detail page; False on any miss/error."""
+async def _find_free_menu_option(
+    page,
+    pattern: re.Pattern[str],
+    *,
+    require_text_check: bool = False,
+    require_free_label: bool = False,
+    allow_positive_cost: bool = False,
+):
+    """Return the first visible menu item matching `pattern` matching cost policy, or None."""
+    locs = page.locator("button, [role=menuitem]").filter(has_text=pattern)
+    cnt = await locs.count()
+    if cnt <= 0:
+        return None
+    first_loc = locs.first
+    if not callable(getattr(first_loc, "inner_text", None)):
+        return None if (require_text_check or require_free_label) else first_loc
+    nth_fn = getattr(locs, "nth", None)
+    candidates = [nth_fn(i) for i in range(cnt)] if callable(nth_fn) else [first_loc]
+    for cand in candidates:
+        vis_fn = getattr(cand, "is_visible", None)
+        if callable(vis_fn):
+            try:
+                if not await vis_fn():
+                    continue
+            except Exception:  # noqa: BLE001
+                pass
+        try:
+            txt = (await cand.inner_text()) or ""
+        except Exception:  # noqa: BLE001
+            txt = ""
+        if not pattern.search(txt):
+            continue
+        if not allow_positive_cost and POSITIVE_CREDIT_COST_RE.search(txt):
+            continue
+        if require_free_label and not FREE_OR_READY_UPSCALE_RE.search(txt):
+            continue
+        return cand
+    return None
+
+
+async def try_download_upscaled_1080p(
+    page,
+    out: Path,
+    timeout_ms: int = 180_000,
+    *,
+    allow_paid_4k: bool = False,
+) -> bool:
+    """Attempt Flow's highest free upscaled download (`4K/2160p` fail-closed free -> `1080p`); False on miss/error."""
     if out.exists():
         return False
     tmp = out.with_suffix(".upscale1080p.tmp")
@@ -189,23 +244,55 @@ async def try_download_upscaled_1080p(page, out: Path, timeout_ms: int = 180_000
             return False
         await trigger.click()
         await page.wait_for_timeout(800)
-        opt = page.locator("button, [role=menuitem]").filter(has_text=UPSCALE_1080P_RE).first
-        if not await opt.count():
-            return False
+        tiers = (
+            (UPSCALE_4K_RE, True, not allow_paid_4k, allow_paid_4k),
+            (UPSCALE_1080P_RE, False, False, False),
+        )
+        menu_may_be_closed = False
         out.parent.mkdir(parents=True, exist_ok=True)
-        async with page.expect_download(timeout=timeout_ms) as dl_info:
-            await opt.click()
-        val = dl_info.value
-        download = await val if inspect.isawaitable(val) else val
-        await download.save_as(str(tmp))
-        if not tmp.is_file() or tmp.stat().st_size <= MIN_UPSCALED_BYTES:
-            tmp.unlink(missing_ok=True)
-            return False
-        tmp.replace(out)
-        return True
+        for pattern, req_txt, req_free, allow_pos in tiers:
+            opt = await _find_free_menu_option(
+                page,
+                pattern,
+                require_text_check=req_txt,
+                require_free_label=req_free,
+                allow_positive_cost=allow_pos,
+            )
+            if opt is None and menu_may_be_closed:
+                if await trigger.count():
+                    await trigger.click()
+                    await page.wait_for_timeout(500)
+                    menu_may_be_closed = False
+                    opt = await _find_free_menu_option(
+                        page,
+                        pattern,
+                        require_text_check=req_txt,
+                        require_free_label=req_free,
+                        allow_positive_cost=allow_pos,
+                    )
+            if opt is None:
+                continue
+            try:
+                menu_may_be_closed = True
+                async with page.expect_download(timeout=timeout_ms) as dl_info:
+                    await opt.click()
+                val = dl_info.value
+                download = await val if inspect.isawaitable(val) else val
+                await download.save_as(str(tmp))
+                if tmp.is_file() and tmp.stat().st_size > MIN_UPSCALED_BYTES:
+                    tmp.replace(out)
+                    return True
+                tmp.unlink(missing_ok=True)
+            except Exception:  # noqa: BLE001 - continue down cascade (`4K` -> `1080p` -> 720p stream)
+                tmp.unlink(missing_ok=True)
+                continue
+        return False
     except Exception:  # noqa: BLE001 - fall back cleanly to the captured 720p stream
         tmp.unlink(missing_ok=True)
         return False
+
+
+try_download_upscaled_best = try_download_upscaled_1080p
 
 
 async def download_nth(page, ctx, n: int, out: Path, *, media_id: str, prompt: str,

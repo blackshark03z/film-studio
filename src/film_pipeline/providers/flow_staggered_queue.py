@@ -32,6 +32,7 @@ from typing import Any, Callable, Mapping, Sequence
 from film_pipeline.production.halt import is_halted, read_halt, set_halt
 from film_pipeline.production.runtime import atomic_json
 from film_pipeline.providers.flow_rate_guard import (
+    DEFAULT_ENDPOINT_COOLDOWN_S,
     DEFAULT_MAX_INFLIGHT,
     DEFAULT_MIN_SUBMIT_SPACING_S,
     DEFAULT_RELOAD_EVERY_N_SENDS,
@@ -43,6 +44,7 @@ from film_pipeline.providers.flow_rate_guard import (
     acquire_endpoint_lock,
     acquire_endpoint_lock_async,
     active_inflight_count,
+    clear_endpoint_cooldown,
     commit_staggered_submit_spacing,
     enforce_staggered_submit_spacing_async,
     evict_uploaded_frame_token,
@@ -65,10 +67,24 @@ PLACEHOLDER_END_TOKEN = "tok" + ":<TAIL_OF_UPLOADED_END_FRAME>"
 WAVE_MIN_SETTLE_S = 45.0
 WAVE_POLL_INTERVAL_S = 15.0
 WAVE_TIMEOUT_S = 600.0
+VEO_LITE_DISCRETE_DURATIONS = frozenset({4, 6, 8})
 
 GLOBAL_HALT_MARKERS = (
     "ACCOUNT_WARNING",
     "CAPTCHA",
+)
+
+HARD_HALT_MARKERS = (
+    "ACCOUNT_WARNING",
+    "PRODUCTION_HALT",
+    "HALT_PENDING",
+    "CAPTCHA",
+    "MULTI_TAB_FORBIDDEN",
+)
+
+RATE_LIMIT_MARKERS = (
+    "FLOW_RATE_LIMITED",
+    "COOLDOWN",
 )
 
 HALT_RESULT_MARKERS = (
@@ -87,6 +103,13 @@ RETRYABLE_RESULT_MARKERS = (
 )
 
 RECONCILE_ONLY_RETRY_MARKERS = (
+    "DOWNLOAD_FAILED",
+    "NO_VIDEO_UNDER_TILE",
+)
+
+UNCERTAIN_POST_ENTER_MARKERS = (
+    "UNBOUND",
+    "AMBIGUOUS",
     "DOWNLOAD_FAILED",
     "NO_VIDEO_UNDER_TILE",
 )
@@ -189,25 +212,32 @@ class UltraRouteDecision:
     upscale_1080p: bool
 
 
-def route_ultra_job(item: FlowQueueItem) -> UltraRouteDecision:
+def _omni_credits(dur: int) -> float:
+    """Exact live-measured Omni 1.2 Flash 720p tiered pricing: 3 cr/s <=10s, 6 cr/s >10s (15s = 60 cr)."""
+    return float(3 * dur if dur <= 10 else 30 + 6 * (dur - 10))
+
+
+def route_ultra_job(item: FlowQueueItem, *, default_lane: str = "") -> UltraRouteDecision:
     """Deterministically map a `FlowQueueItem` onto an Ultra 25k Flow lane (`outputs='x1'` always)."""
     if isinstance(item.duration_s, bool):
         raise ValueError(f"Invalid duration_s={item.duration_s!r}")
     dur = int(item.duration_s)
-    if dur < 3 or dur > 10:
+    if dur < 3 or dur > 15:
         raise ValueError(
             f"Unsupported Flow Ultra duration_s={dur} for job '{item.job_id}': "
-            "must be within 3..10s (0-credit 1080p upscale & Omni 1.2 Flash 720p cap at 10s)"
+            "must be within 3..15s (Veo 3.1 - Lite discrete {4, 6, 8}s; Omni 1.2 Flash 720p 3..15s)"
         )
 
-    lane_key = str(item.lane or "auto").strip().lower()
+    raw_lane = str(item.lane or "auto").strip().lower()
+    override = str(default_lane or "").strip().lower()
+    lane_key = override if (raw_lane == "auto" and override) else raw_lane
     upscale = bool(item.upscale_1080p)
 
     if lane_key == "relaxed_0cr":
-        if dur < 4 or dur > 8:
+        if dur not in VEO_LITE_DISCRETE_DURATIONS:
             raise ValueError(
                 f"Unsupported duration_s={dur} for relaxed_0cr job '{item.job_id}': "
-                "'Veo 3.1 - Lite' Lower Priority supports 4..8s only"
+                "'Veo 3.1 - Lite' Lower Priority supports discrete {4, 6, 8}s only"
             )
         return UltraRouteDecision(
             lane="relaxed_0cr",
@@ -228,12 +258,35 @@ def route_ultra_job(item: FlowQueueItem) -> UltraRouteDecision:
             resolution="720p",
             duration_s=dur,
             outputs="x1",
-            expected_credits=float(3 * dur),
+            expected_credits=_omni_credits(dur),
+            upscale_1080p=upscale,
+        )
+
+    if lane_key == "hybrid_saver":
+        if dur in VEO_LITE_DISCRETE_DURATIONS:
+            return UltraRouteDecision(
+                lane="relaxed_0cr",
+                model="Veo 3.1 - Lite",
+                priority="relaxed",
+                resolution="720p",
+                duration_s=dur,
+                outputs="x1",
+                expected_credits=0.0,
+                upscale_1080p=upscale,
+            )
+        return UltraRouteDecision(
+            lane="paid_omni",
+            model="Omni 1.2 Flash",
+            priority="",
+            resolution="720p",
+            duration_s=dur,
+            outputs="x1",
+            expected_credits=_omni_credits(dur),
             upscale_1080p=upscale,
         )
 
     if lane_key in ("paid_standard", "auto"):
-        if 4 <= dur <= 8:
+        if dur in VEO_LITE_DISCRETE_DURATIONS:
             return UltraRouteDecision(
                 lane="paid_standard",
                 model="Veo 3.1 - Lite",
@@ -251,13 +304,13 @@ def route_ultra_job(item: FlowQueueItem) -> UltraRouteDecision:
             resolution="720p",
             duration_s=dur,
             outputs="x1",
-            expected_credits=float(3 * dur),
+            expected_credits=_omni_credits(dur),
             upscale_1080p=upscale,
         )
 
     raise ValueError(
         f"Unsupported lane={item.lane!r} for job '{item.job_id}'; "
-        "expected 'relaxed_0cr', 'paid_standard', 'paid_omni', or 'auto'"
+        "expected 'relaxed_0cr', 'paid_standard', 'paid_omni', 'hybrid_saver', or 'auto'"
     )
 
 
@@ -281,17 +334,70 @@ def _matches_any_marker(text: str, markers: Sequence[str]) -> bool:
 
 def _manifest_looks_submitted(manifest: Mapping[str, Any]) -> bool:
     phase = str(manifest.get("submission_phase") or "").upper()
-    if phase in ("SUBMITTED", "WAITING", "RENDERING", "RECONCILING", "DONE"):
-        return True
     res = str(manifest.get("result") or "").upper()
+    if res.startswith("PRE_SUBMIT_ERROR") or phase == "PREPARING":
+        return False
+    if phase in ("SUBMITTING", "SUBMITTED", "WAITING", "RENDERING", "RECONCILING", "DONE"):
+        return True
     err = str(manifest.get("error") or "").upper()
-    if not res or res in ("PREPARING", "PENDING"):
+    if not res or res == "PENDING":
         return False
     if _matches_any_marker(res, NON_SUBMITTED_RESULT_MARKERS) or _matches_any_marker(
         err, NON_SUBMITTED_RESULT_MARKERS
     ):
         return False
     return True
+
+
+def _is_confirmed_provider_failure(manifest: Mapping[str, Any]) -> bool:
+    """True ONLY when Flow failed generation or settled NOT_IN_GALLERY (`provider_no_clip`) is confirmed."""
+    if manifest.get("job_running"):
+        return False
+    if str(manifest.get("own_tile") or "").upper() == "OK":
+        return False
+    if bool(manifest.get("provider_no_clip")):
+        return True
+    res = str(manifest.get("result") or "").upper()
+    if res.startswith("FLOW_FAILED"):
+        return True
+    if res == "UNBOUND":
+        why = str(manifest.get("why") or "").upper()
+        return why == "NOT_IN_GALLERY" and bool(manifest.get("scan_verified")) and bool(manifest.get("settled"))
+    if not _manifest_looks_submitted(manifest) and _matches_any_marker(res, ("TIMEOUT", "SEND_FAILED")):
+        return True
+    return False
+
+
+def _is_uncertain_post_enter_result(res_code: str, manifest: Mapping[str, Any]) -> bool:
+    if _matches_any_marker(res_code, UNCERTAIN_POST_ENTER_MARKERS):
+        return True
+    if _manifest_looks_submitted(manifest) and _matches_any_marker(
+        res_code, ("TIMEOUT", "SUBMITTED_DEFERRED", "PENDING")
+    ):
+        return True
+    return False
+
+
+def _classify_stop(res_code: str, last_error: str) -> tuple[bool, bool, str]:
+    is_hard = (
+        _matches_any_marker(res_code, HARD_HALT_MARKERS)
+        or _matches_any_marker(last_error, HARD_HALT_MARKERS)
+        or is_halted()
+    )
+    is_rl = _matches_any_marker(res_code, RATE_LIMIT_MARKERS) or _matches_any_marker(
+        last_error, RATE_LIMIT_MARKERS
+    )
+    markers = HARD_HALT_MARKERS if is_hard else HALT_RESULT_MARKERS
+    reason = (
+        res_code
+        if _matches_any_marker(res_code, markers)
+        else (
+            last_error
+            if _matches_any_marker(last_error, markers)
+            else f"PRODUCTION_HALT: {(read_halt() or {}).get('reason', 'halted')}"
+        )
+    )
+    return (is_hard, is_rl, reason)
 
 
 def _normalize_attempt_manifest(raw: Any) -> dict[str, Any]:
@@ -352,10 +458,24 @@ class FlowStaggeredQueue:
         baseline_scan_fn: Callable[..., Any] | None = None,
         wait_wave_settle_fn: Callable[..., Any] | None = None,
         batch_reconcile_fn: Callable[..., Any] | None = None,
+        reconcile_check_fn: Callable[..., Any] | None = None,
+        default_lane: str = "",
+        auto_resume_on_rate_limit: bool = False,
+        max_cooldown_resumes: int = 3,
+        rate_limit_cooldown_s: float = DEFAULT_ENDPOINT_COOLDOWN_S,
         _render_observer: Callable[[int], None] | None = None,
     ) -> None:
         if reconcile_mode not in ("shared_wave", "per_job"):
             raise ValueError(f"Unsupported reconcile_mode={reconcile_mode!r}; expected 'shared_wave' or 'per_job'")
+        clean_default_lane = str(default_lane or "").strip().lower()
+        if clean_default_lane and clean_default_lane not in (
+            "auto",
+            "hybrid_saver",
+            "relaxed_0cr",
+            "paid_standard",
+            "paid_omni",
+        ):
+            raise ValueError(f"Unsupported default_lane={default_lane!r}")
         self.endpoint = str(endpoint or "http://127.0.0.1:9333").strip()
         self.relaxed_project_id = str(relaxed_project_id or "").strip()
         self.paid_project_ids = tuple(
@@ -371,6 +491,10 @@ class FlowStaggeredQueue:
         self.wave_min_settle_s = max(0.0, float(wave_min_settle_s))
         self.wave_poll_interval_s = max(0.1, float(wave_poll_interval_s))
         self.wave_timeout_s = max(1.0, float(wave_timeout_s))
+        self.default_lane = clean_default_lane
+        self.auto_resume_on_rate_limit = bool(auto_resume_on_rate_limit)
+        self.max_cooldown_resumes = max(0, int(max_cooldown_resumes))
+        self.rate_limit_cooldown_s = max(0.0, float(rate_limit_cooldown_s))
 
         self.submit_fn = submit_fn
         self.wait_and_bind_fn = wait_and_bind_fn
@@ -379,6 +503,7 @@ class FlowStaggeredQueue:
         self.baseline_scan_fn = baseline_scan_fn
         self.wait_wave_settle_fn = wait_wave_settle_fn
         self.batch_reconcile_fn = batch_reconcile_fn
+        self.reconcile_check_fn = reconcile_check_fn
         self._render_observer = _render_observer
 
         self.now_fn = now_fn
@@ -394,6 +519,40 @@ class FlowStaggeredQueue:
             self.async_sleep_fn = asyncio.sleep
 
         self._submit_gate = asyncio.Lock()
+
+    def _effective_item_lane(self, item: FlowQueueItem) -> str:
+        raw = str(item.lane or "auto").strip().lower()
+        return self.default_lane if (raw == "auto" and self.default_lane) else raw
+
+    def _hybrid_saver_paid_fallback(
+        self,
+        idx: int,
+        item: FlowQueueItem,
+        route: UltraRouteDecision,
+        res_code: str,
+        last_error: str,
+        fallback_used: set[int],
+    ) -> tuple[UltraRouteDecision, str] | None:
+        """If `hybrid_saver` routed to `relaxed_0cr` and failed `SETTINGS_NOT_SET`, fall back once to `paid_standard` when spend is approved."""
+        if idx in fallback_used:
+            return None
+        if self._effective_item_lane(item) != "hybrid_saver" or route.lane != "relaxed_0cr":
+            return None
+        if not self.owner_approved_spend:
+            return None
+        if "SETTINGS_NOT_SET" not in str(res_code).upper() and "SETTINGS_NOT_SET" not in str(last_error).upper():
+            return None
+        fb_route = UltraRouteDecision(
+            lane="paid_standard",
+            model="Veo 3.1 - Lite",
+            priority="standard",
+            resolution="720p",
+            duration_s=route.duration_s,
+            outputs="x1",
+            expected_credits=5.0,
+            upscale_1080p=route.upscale_1080p,
+        )
+        return (fb_route, self._select_project_id(fb_route, idx))
 
     def effective_reconcile_mode(self) -> str:
         """Resolve effective reconciliation mode, preserving per_job compatibility for legacy callbacks."""
@@ -514,7 +673,7 @@ class FlowStaggeredQueue:
         paid_ordinal = 0
         total_credits = 0.0
         for item in items:
-            route = route_ultra_job(item)
+            route = route_ultra_job(item, default_lane=self.default_lane)
             canonical_model, _ = resolve_active_flow_model(route.model, strict=True)
             if canonical_model != route.model:
                 route = UltraRouteDecision(
@@ -648,9 +807,15 @@ class FlowStaggeredQueue:
         manifest_path = item.out_mp4.with_suffix(".take.json")
         if not item.out_mp4.exists() and manifest_path.is_file():
             try:
-                manifest_path.unlink()
+                hist_idx = 1
+                while item.out_mp4.with_suffix(f".prev{hist_idx}.take.json").exists():
+                    hist_idx += 1
+                manifest_path.replace(item.out_mp4.with_suffix(f".prev{hist_idx}.take.json"))
             except OSError:
-                pass
+                try:
+                    manifest_path.unlink()
+                except OSError:
+                    pass
 
         child_env = os.environ.copy()
         child_env["AFP_FLOW_CDP"] = self.endpoint
@@ -972,6 +1137,9 @@ class FlowStaggeredQueue:
                 # Match longest prompts first so a shorter prompt that is a substring of another
                 # wave prompt does not collide as AMBIGUOUS once the longer clip is claimed.
                 prompt_entries.sort(key=lambda pair: -len(pair[1]))
+                exhausted_checked = False
+                exhausted_val = False
+                scan_verified_val: bool | None = None
                 for entry, prompt in prompt_entries:
                     item: FlowQueueItem = entry["item"]
                     route: UltraRouteDecision = entry["route"]
@@ -1026,14 +1194,176 @@ class FlowStaggeredQueue:
                             "scanned": len(details),
                         }
                     else:
+                        if scan_verified_val is None:
+                            if len(details) < scan and not exhausted_checked:
+                                exhausted_checked = True
+                                confirm_fn = getattr(fr, "confirm_exhausted", None)
+                                if callable(confirm_fn):
+                                    exhausted_val = bool(
+                                        await confirm_fn(page, details, scan, page.url)
+                                    )
+                            cns_fn = getattr(fr, "complete_negative_scan", None)
+                            scan_verified_val = (
+                                bool(cns_fn(details, page.url, exhausted=exhausted_val))
+                                if callable(cns_fn)
+                                else False
+                            )
+                        take_path = item.out_mp4.with_suffix(".take.json")
+                        settled_fn = getattr(fr, "settled", None)
+                        is_settled = (
+                            bool(settled_fn(take_path))
+                            if callable(settled_fn) and take_path.is_file()
+                            else False
+                        )
+                        provider_no_clip = bool(
+                            res.get("why") != "NO_PROMPT" and scan_verified_val and is_settled
+                        )
                         out_map[item.job_id] = {
-                            "result": "UNBOUND",
+                            "result": "FLOW_FAILED_NO_CLIP" if provider_no_clip else "UNBOUND",
                             "why": res.get("why", "NOT_IN_GALLERY"),
                             "scanned": len(details),
+                            "scan_verified": scan_verified_val,
+                            "settled": is_settled,
+                            **({"provider_no_clip": True} if provider_no_clip else {}),
                         }
                 return out_map
             finally:
                 await pw.stop()
+
+    async def _reconcile_entries_with_dl_retry(
+        self,
+        project_id: str,
+        entries: Sequence[Mapping[str, Any]],
+        before_ids: Sequence[str],
+        *,
+        uses_mock_wave: bool,
+        allow_default_mock_pass: bool = False,
+        dl_retry_sleep_s: float = 0.0,
+        missing_default_error: str = "MISSING_FROM_BATCH_RECONCILE",
+        prefer_reconcile_check: bool = False,
+    ) -> dict[str, dict[str, Any]]:
+        """Reconcile submitted/uncertain entries and retry download-only (`DOWNLOAD_FAILED`/`NO_VIDEO_UNDER_TILE`) once without regenerating."""
+        if not entries:
+            return {}
+        rec_fn = (
+            (self.reconcile_check_fn or self.batch_reconcile_fn)
+            if prefer_reconcile_check
+            else (self.batch_reconcile_fn or self.reconcile_check_fn)
+        )
+        scan_count = max(8, len(entries) + 4)
+
+        def _normalize_raw_map(raw_map: Any, target_entries: Sequence[Mapping[str, Any]]) -> dict[str, dict[str, Any]]:
+            if not isinstance(raw_map, Mapping):
+                return {}
+            if (
+                len(target_entries) == 1
+                and target_entries[0]["item"].job_id not in raw_map
+                and "result" in raw_map
+            ):
+                return {target_entries[0]["item"].job_id: dict(raw_map)}
+            return {str(k): dict(v) if isinstance(v, Mapping) else {"result": str(v)} for k, v in raw_map.items()}
+
+        try:
+            if rec_fn is not None:
+                raw_map = await _maybe_await(
+                    _call_with_optional_kwargs(
+                        rec_fn,
+                        self.endpoint,
+                        project_id,
+                        entries,
+                        scan=scan_count,
+                        before_ids=list(before_ids),
+                    )
+                )
+                reconcile_map = _normalize_raw_map(raw_map, entries)
+            elif not uses_mock_wave:
+                reconcile_map = await self._default_batch_reconcile_over_cdp(
+                    self.endpoint,
+                    project_id,
+                    entries,
+                    scan_count,
+                    before_ids,
+                )
+            elif allow_default_mock_pass:
+                reconcile_map = {
+                    e["item"].job_id: {**(e.get("submit_manifest") or {}), "result": "PASSED"}
+                    for e in entries
+                }
+            else:
+                reconcile_map = {
+                    e["item"].job_id: dict(e.get("submit_manifest") or {})
+                    for e in entries
+                }
+
+            dl_retry_entries = [
+                e
+                for e in entries
+                if _matches_any_marker(
+                    str((reconcile_map.get(e["item"].job_id) or {}).get("result") or ""),
+                    RECONCILE_ONLY_RETRY_MARKERS,
+                )
+            ]
+            if (
+                dl_retry_entries
+                and (rec_fn is not None or not uses_mock_wave)
+                and not is_halted()
+            ):
+                if dl_retry_sleep_s > 0.0:
+                    await self.async_sleep_fn(dl_retry_sleep_s)
+                if not is_halted():
+                    try:
+                        if rec_fn is not None:
+                            dl_raw_map = await _maybe_await(
+                                _call_with_optional_kwargs(
+                                    rec_fn,
+                                    self.endpoint,
+                                    project_id,
+                                    dl_retry_entries,
+                                    scan=scan_count,
+                                    before_ids=list(before_ids),
+                                )
+                            )
+                            reconcile_map.update(_normalize_raw_map(dl_raw_map, dl_retry_entries))
+                        else:
+                            dl_raw_map = await self._default_batch_reconcile_over_cdp(
+                                self.endpoint,
+                                project_id,
+                                dl_retry_entries,
+                                scan_count,
+                                before_ids,
+                            )
+                            if isinstance(dl_raw_map, Mapping):
+                                reconcile_map.update(dict(dl_raw_map))
+                    except Exception as dl_exc:  # noqa: BLE001
+                        dl_err = str(dl_exc) or type(dl_exc).__name__
+                        if _matches_any_marker(dl_err, HALT_RESULT_MARKERS):
+                            raise
+                        for dl_entry in dl_retry_entries:
+                            jid = dl_entry["item"].job_id
+                            reconcile_map[jid] = {
+                                **(reconcile_map.get(jid) or {}),
+                                "result": str((reconcile_map.get(jid) or {}).get("result") or "DOWNLOAD_FAILED"),
+                                "error": dl_err,
+                            }
+        except Exception as exc:  # noqa: BLE001
+            err_text = str(exc) or type(exc).__name__
+            reconcile_map = {
+                e["item"].job_id: {"result": err_text, "error": err_text}
+                for e in entries
+            }
+
+        merged_out: dict[str, dict[str, Any]] = {}
+        for entry in entries:
+            jid = entry["item"].job_id
+            submit_manifest = dict(entry.get("submit_manifest") or {})
+            rec_manifest = _normalize_attempt_manifest(
+                reconcile_map.get(
+                    jid,
+                    {"result": "UNBOUND", "error": missing_default_error},
+                )
+            )
+            merged_out[jid] = {**submit_manifest, **rec_manifest}
+        return merged_out
 
     def _route_batch(
         self, items: Sequence[FlowQueueItem]
@@ -1043,7 +1373,7 @@ class FlowStaggeredQueue:
         total_expected_credits = 0.0
 
         for idx, item in enumerate(items):
-            route = route_ultra_job(item)
+            route = route_ultra_job(item, default_lane=self.default_lane)
             canonical_model, _ = resolve_active_flow_model(route.model, strict=True)
             if canonical_model != route.model:
                 route = UltraRouteDecision(
@@ -1092,6 +1422,12 @@ class FlowStaggeredQueue:
         active_renders = 0
         max_concurrent_observed = 0
         reloads_triggered = 0
+        cooldown_resumes_used = 0
+        cooldown_epoch = 0
+        cooldown_lock = asyncio.Lock()
+        cooldown_resume_event = asyncio.Event()
+        cooldown_resume_event.set()
+        fallback_used: set[int] = set()
         pending_reload_projects: set[str] = set()
         uses_mock_runner = self.execute_attempt_fn is not None or self.submit_fn is not None
 
@@ -1100,6 +1436,82 @@ class FlowStaggeredQueue:
             if not halt_reason:
                 halt_reason = str(reason or "PRODUCTION_HALT").strip()
             _trigger_global_halt_if_warning(halt_reason)
+
+        async def _reconcile_single_entry(
+            item: FlowQueueItem,
+            route: UltraRouteDecision,
+            project_id: str,
+            submit_manifest: Mapping[str, Any],
+        ) -> dict[str, Any]:
+            if (
+                self.reconcile_check_fn is None
+                and self.batch_reconcile_fn is None
+                and uses_mock_runner
+            ):
+                return dict(submit_manifest)
+            before_ids = list(submit_manifest.get("before_ids") or ())
+            rec_map = await self._reconcile_entries_with_dl_retry(
+                project_id,
+                [{"item": item, "route": route, "submit_manifest": dict(submit_manifest)}],
+                before_ids,
+                uses_mock_wave=False,
+                dl_retry_sleep_s=min(self.retry_backoff_s, 15.0),
+                missing_default_error="MISSING_FROM_PER_JOB_RECONCILE",
+                prefer_reconcile_check=True,
+            )
+            return rec_map.get(item.job_id, dict(submit_manifest))
+
+        async def handle_rate_limit_cooldown(
+            item: FlowQueueItem,
+            route: UltraRouteDecision,
+            project_id: str,
+            my_epoch: int,
+            reason: str,
+            last_manifest: Mapping[str, Any],
+            attempt_history: list[dict[str, Any]],
+        ) -> tuple[str, dict[str, Any] | None]:
+            nonlocal cooldown_resumes_used, cooldown_epoch
+            async with cooldown_lock:
+                if halt_reason or is_halted():
+                    if not halt_reason and is_halted():
+                        trigger_queue_halt(f"PRODUCTION_HALT: {(read_halt() or {}).get('reason', 'halted')}")
+                    return ("HALTED", None)
+                if cooldown_epoch == my_epoch:
+                    if cooldown_resumes_used >= self.max_cooldown_resumes:
+                        trigger_queue_halt(
+                            f"FLOW_RATE_LIMITED_MAX_RESUMES ({cooldown_resumes_used}/{self.max_cooldown_resumes}): {reason}"
+                        )
+                        return ("HALTED", None)
+                    cooldown_resume_event.clear()
+                    try:
+                        if self.rate_limit_cooldown_s > 0.0:
+                            await self.async_sleep_fn(self.rate_limit_cooldown_s)
+                        if is_halted():
+                            trigger_queue_halt(f"PRODUCTION_HALT: {(read_halt() or {}).get('reason', 'halted')}")
+                            return ("HALTED", None)
+                        clear_endpoint_cooldown(self.endpoint, state_dir=self.state_dir)
+                        cooldown_resumes_used += 1
+                        cooldown_epoch += 1
+                    finally:
+                        cooldown_resume_event.set()
+
+            if _manifest_looks_submitted(last_manifest):
+                rec_doc = await _reconcile_single_entry(item, route, project_id, last_manifest)
+                if attempt_history:
+                    attempt_history[-1]["result"] = str(rec_doc.get("result") or "")
+                    attempt_history[-1]["manifest"] = dict(rec_doc)
+                rec_res = str(rec_doc.get("result") or "")
+                rec_err = str(rec_doc.get("error") or rec_res)
+                if rec_res == "PASSED":
+                    return ("PASSED", rec_doc)
+                is_hard, _, hard_reason = _classify_stop(rec_res, rec_err)
+                if is_hard:
+                    trigger_queue_halt(hard_reason)
+                    return ("HALTED", rec_doc)
+                if _is_confirmed_provider_failure(rec_doc):
+                    return ("RETRY_SEND", rec_doc)
+                return ("FAIL_UNSETTLED", rec_doc)
+            return ("RETRY_UNSENT", None)
 
         async def maybe_execute_tab_reload(project_id: str) -> None:
             nonlocal reloads_triggered
@@ -1134,6 +1546,40 @@ class FlowStaggeredQueue:
                 pending_reload_projects.discard(proj_key)
                 reloads_triggered += 1
 
+        async def _finish_passed(
+            idx: int,
+            item: FlowQueueItem,
+            route: UltraRouteDecision,
+            project_id: str,
+            attempts: int,
+            manifest: dict[str, Any],
+            attempt_history: list[dict[str, Any]],
+        ) -> None:
+            refresh_info = record_completed_send_for_refresh(
+                self.endpoint,
+                project_id,
+                reload_every_n=self.reload_every_n_sends,
+                state_dir=self.state_dir,
+                now_fn=self.now_fn,
+            )
+            if int(refresh_info.get("sends_since_reload", 0)) >= self.reload_every_n_sends:
+                pending_reload_projects.add(project_id or "default")
+            if refresh_info.get("needs_reload") or (project_id or "default") in pending_reload_projects:
+                await maybe_execute_tab_reload(project_id)
+
+            results[idx] = {
+                "job_id": item.job_id,
+                "status": "PASSED",
+                "result": "PASSED",
+                "attempts": attempts,
+                "project_id": project_id,
+                "route": asdict(route),
+                "out_mp4": str(item.out_mp4),
+                "manifest": manifest,
+                "attempt_history": list(attempt_history),
+                "error": "",
+            }
+
         async def run_one_item(
             idx: int,
             item: FlowQueueItem,
@@ -1147,8 +1593,11 @@ class FlowStaggeredQueue:
             last_error = ""
             force_upload = False
             cache_fallback_used = False
+            attempt_history: list[dict[str, Any]] = []
 
             while attempts < item.max_attempts:
+                await cooldown_resume_event.wait()
+                my_epoch = cooldown_epoch
                 if halt_reason or is_halted():
                     if not halt_reason and is_halted():
                         trigger_queue_halt(
@@ -1163,6 +1612,7 @@ class FlowStaggeredQueue:
                         "route": asdict(route),
                         "out_mp4": str(item.out_mp4),
                         "manifest": last_manifest,
+                        "attempt_history": list(attempt_history),
                         "error": halt_reason,
                     }
                     return
@@ -1184,6 +1634,7 @@ class FlowStaggeredQueue:
                             "route": asdict(route),
                             "out_mp4": str(item.out_mp4),
                             "manifest": last_manifest,
+                            "attempt_history": list(attempt_history),
                             "error": halt_reason,
                         }
                         return
@@ -1219,6 +1670,7 @@ class FlowStaggeredQueue:
                                 "route": asdict(route),
                                 "out_mp4": str(item.out_mp4),
                                 "manifest": last_manifest,
+                                "attempt_history": list(attempt_history),
                                 "error": halt_reason,
                             }
                             return
@@ -1288,6 +1740,17 @@ class FlowStaggeredQueue:
                                 now_fn=self.now_fn,
                             )
 
+                attempt_history.append(
+                    {
+                        "attempt": attempts,
+                        "route": asdict(route),
+                        "project_id": project_id,
+                        "result": res_code,
+                        "submission_phase": str(last_manifest.get("submission_phase") or ""),
+                        "manifest": dict(last_manifest),
+                    }
+                )
+
                 if (
                     not cache_fallback_used
                     and (used_cached_start or used_cached_end)
@@ -1302,45 +1765,13 @@ class FlowStaggeredQueue:
 
                 # Evaluate outcome outside `inflight_sem` so slot/semaphore are already freed
                 if res_code == "PASSED" and not halt_reason:
-                    refresh_info = record_completed_send_for_refresh(
-                        self.endpoint,
-                        project_id,
-                        reload_every_n=self.reload_every_n_sends,
-                        state_dir=self.state_dir,
-                        now_fn=self.now_fn,
-                    )
-                    if int(refresh_info.get("sends_since_reload", 0)) >= self.reload_every_n_sends:
-                        pending_reload_projects.add(project_id or "default")
-                    if refresh_info.get("needs_reload") or (project_id or "default") in pending_reload_projects:
-                        await maybe_execute_tab_reload(project_id)
-
-                    results[idx] = {
-                        "job_id": item.job_id,
-                        "status": "PASSED",
-                        "result": "PASSED",
-                        "attempts": attempts,
-                        "project_id": project_id,
-                        "route": asdict(route),
-                        "out_mp4": str(item.out_mp4),
-                        "manifest": last_manifest,
-                        "error": "",
-                    }
+                    await _finish_passed(idx, item, route, project_id, attempts, last_manifest, attempt_history)
                     return
 
-                # Check if a global halt or rate-limit circuit breaker fired
-                if _matches_any_marker(res_code, HALT_RESULT_MARKERS) or _matches_any_marker(
-                    last_error, HALT_RESULT_MARKERS
-                ) or is_halted():
-                    reason = (
-                        res_code
-                        if _matches_any_marker(res_code, HALT_RESULT_MARKERS)
-                        else (
-                            last_error
-                            if _matches_any_marker(last_error, HALT_RESULT_MARKERS)
-                            else f"PRODUCTION_HALT: {(read_halt() or {}).get('reason', 'halted')}"
-                        )
-                    )
-                    trigger_queue_halt(reason)
+                # Hard halt / warning / CAPTCHA always halts immediately (never auto-resume)
+                is_hard_halt, is_rate_limit, stop_reason = _classify_stop(res_code, last_error)
+                if is_hard_halt or (is_rate_limit and not self.auto_resume_on_rate_limit):
+                    trigger_queue_halt(stop_reason)
                     results[idx] = {
                         "job_id": item.job_id,
                         "status": "FAILED",
@@ -1350,16 +1781,131 @@ class FlowStaggeredQueue:
                         "route": asdict(route),
                         "out_mp4": str(item.out_mp4),
                         "manifest": last_manifest,
-                        "error": reason,
+                        "attempt_history": list(attempt_history),
+                        "error": stop_reason,
                     }
                     return
+
+                if is_rate_limit and self.auto_resume_on_rate_limit:
+                    rl_reason = res_code if _matches_any_marker(res_code, RATE_LIMIT_MARKERS) else last_error
+                    outcome, rec_doc = await handle_rate_limit_cooldown(
+                        item, route, project_id, my_epoch, rl_reason, last_manifest, attempt_history
+                    )
+                    if outcome == "PASSED" and rec_doc is not None:
+                        await _finish_passed(idx, item, route, project_id, attempts, rec_doc, attempt_history)
+                        return
+                    if outcome == "RETRY_UNSENT":
+                        attempts = max(0, attempts - 1)
+                        continue
+                    if outcome == "RETRY_SEND" and rec_doc is not None:
+                        last_manifest = rec_doc
+                        res_code = str(rec_doc.get("result") or "")
+                        last_error = str(rec_doc.get("error") or res_code)
+                        if attempts < item.max_attempts:
+                            if self.retry_backoff_s > 0.0 and not halt_reason:
+                                await self.async_sleep_fn(self.retry_backoff_s)
+                            continue
+                        results[idx] = {
+                            "job_id": item.job_id,
+                            "status": "FAILED",
+                            "result": res_code or "FAILED",
+                            "attempts": attempts,
+                            "project_id": project_id,
+                            "route": asdict(route),
+                            "out_mp4": str(item.out_mp4),
+                            "manifest": last_manifest,
+                            "attempt_history": list(attempt_history),
+                            "error": last_error,
+                        }
+                        return
+                    if rec_doc is not None:
+                        last_manifest = rec_doc
+                        res_code = str(rec_doc.get("result") or "")
+                        last_error = str(rec_doc.get("error") or res_code)
+                    results[idx] = {
+                        "job_id": item.job_id,
+                        "status": "FAILED",
+                        "result": res_code or "HALTED",
+                        "attempts": attempts,
+                        "project_id": project_id,
+                        "route": asdict(route),
+                        "out_mp4": str(item.out_mp4),
+                        "manifest": last_manifest,
+                        "attempt_history": list(attempt_history),
+                        "error": halt_reason or last_error or rl_reason,
+                    }
+                    return
+
+                fb = self._hybrid_saver_paid_fallback(idx, item, route, res_code, last_error, fallback_used)
+                if fb is not None:
+                    fallback_used.add(idx)
+                    route, project_id = fb
+                    attempts = max(0, attempts - 1)
+                    continue
+
+                # Reconcile uncertain post-Enter outcomes (UNBOUND / AMBIGUOUS / DOWNLOAD_FAILED / NO_VIDEO_UNDER_TILE)
+                # BEFORE deciding whether retry is allowed; never double-send while unsettled!
+                if _is_uncertain_post_enter_result(res_code, last_manifest) and not _is_confirmed_provider_failure(
+                    last_manifest
+                ):
+                    rec_doc = await _reconcile_single_entry(item, route, project_id, last_manifest)
+                    last_manifest = rec_doc
+                    res_code = str(rec_doc.get("result") or "")
+                    last_error = str(rec_doc.get("error") or res_code)
+                    if attempt_history:
+                        attempt_history[-1]["result"] = res_code
+                        attempt_history[-1]["manifest"] = dict(last_manifest)
+                    if res_code == "PASSED" and not halt_reason:
+                        await _finish_passed(idx, item, route, project_id, attempts, last_manifest, attempt_history)
+                        return
+                    is_hard_rec, is_rl_rec, stop_rec = _classify_stop(res_code, last_error)
+                    if is_hard_rec or (is_rl_rec and not self.auto_resume_on_rate_limit):
+                        trigger_queue_halt(stop_rec)
+                        results[idx] = {
+                            "job_id": item.job_id,
+                            "status": "FAILED",
+                            "result": res_code or "HALTED",
+                            "attempts": attempts,
+                            "project_id": project_id,
+                            "route": asdict(route),
+                            "out_mp4": str(item.out_mp4),
+                            "manifest": last_manifest,
+                            "attempt_history": list(attempt_history),
+                            "error": stop_rec,
+                        }
+                        return
+                    if is_rl_rec and self.auto_resume_on_rate_limit:
+                        outcome, rl_rec = await handle_rate_limit_cooldown(
+                            item, route, project_id, my_epoch, stop_rec, last_manifest, attempt_history
+                        )
+                        if outcome == "PASSED" and rl_rec is not None:
+                            await _finish_passed(idx, item, route, project_id, attempts, rl_rec, attempt_history)
+                            return
+                        if rl_rec is not None:
+                            last_manifest = rl_rec
+                            res_code = str(rl_rec.get("result") or "")
+                            last_error = str(rl_rec.get("error") or res_code)
+                        if outcome != "RETRY_SEND":
+                            results[idx] = {
+                                "job_id": item.job_id,
+                                "status": "FAILED",
+                                "result": res_code or "HALTED",
+                                "attempts": attempts,
+                                "project_id": project_id,
+                                "route": asdict(route),
+                                "out_mp4": str(item.out_mp4),
+                                "manifest": last_manifest,
+                                "attempt_history": list(attempt_history),
+                                "error": halt_reason or last_error or stop_rec,
+                            }
+                            return
 
                 # If pending reload was waiting for active renders on `project_id` to drain, check now
                 if (project_id or "default") in pending_reload_projects:
                     await maybe_execute_tab_reload(project_id)
 
-                # Retry only transient failures (`FLOW_FAILED`, `TIMEOUT`, etc.) with deterministic backoff
-                is_retryable = _matches_any_marker(res_code, RETRYABLE_RESULT_MARKERS)
+                # Retry ONLY when provider failure or settled NOT_IN_GALLERY (`provider_no_clip`) is confirmed
+                is_retryable = _is_confirmed_provider_failure(last_manifest)
                 if not is_retryable or attempts >= item.max_attempts:
                     results[idx] = {
                         "job_id": item.job_id,
@@ -1370,6 +1916,7 @@ class FlowStaggeredQueue:
                         "route": asdict(route),
                         "out_mp4": str(item.out_mp4),
                         "manifest": last_manifest,
+                        "attempt_history": list(attempt_history),
                         "error": last_error,
                     }
                     return
@@ -1387,6 +1934,7 @@ class FlowStaggeredQueue:
                 "route": asdict(route),
                 "out_mp4": str(item.out_mp4),
                 "manifest": last_manifest,
+                "attempt_history": list(attempt_history),
                 "error": last_error,
             }
 
@@ -1406,6 +1954,11 @@ class FlowStaggeredQueue:
         passed_count = sum(1 for r in final_results if r["status"] == "PASSED")
         failed_count = sum(1 for r in final_results if r["status"] == "FAILED")
         aborted_count = sum(1 for r in final_results if r["status"] == "ABORTED")
+        effective_credits = (
+            sum(float((r.get("route") or {}).get("expected_credits", 0.0)) for r in final_results)
+            if fallback_used
+            else total_expected_credits
+        )
 
         if halt_reason:
             overall_status = "HALTED"
@@ -1423,9 +1976,10 @@ class FlowStaggeredQueue:
             "passed": passed_count,
             "failed": failed_count,
             "aborted": aborted_count,
-            "total_expected_credits": round(total_expected_credits, 2),
+            "total_expected_credits": round(effective_credits, 2),
             "max_concurrent_observed": max_concurrent_observed,
             "reloads_triggered": reloads_triggered,
+            "cooldown_resumes": cooldown_resumes_used,
             "results": final_results,
         }
 
@@ -1437,11 +1991,14 @@ class FlowStaggeredQueue:
         results: list[dict[str, Any] | None] = [None] * len(routed_batch)
         attempts_by_idx: dict[int, int] = {idx: 0 for idx, *_ in routed_batch}
         last_manifest_by_idx: dict[int, dict[str, Any]] = {idx: {} for idx, *_ in routed_batch}
+        attempt_history_by_idx: dict[int, list[dict[str, Any]]] = {idx: [] for idx, *_ in routed_batch}
         halt_reason: str = ""
         active_renders = 0
         max_concurrent_observed = 0
         reloads_triggered = 0
         waves_executed = 0
+        cooldown_resumes_used = 0
+        fallback_used: set[int] = set()
         pending_reload_projects: set[str] = set()
         uses_mock_wave = self.submit_fn is not None or self.batch_reconcile_fn is not None
 
@@ -1450,6 +2007,83 @@ class FlowStaggeredQueue:
             if not halt_reason:
                 halt_reason = str(reason or "PRODUCTION_HALT").strip()
             _trigger_global_halt_if_warning(halt_reason)
+
+        async def _reconcile_entries_after_cooldown(
+            entries_by_project: Mapping[str, list[dict[str, Any]]],
+            before_ids_by_project: Mapping[str, list[str]],
+        ) -> list[tuple[int, FlowQueueItem, UltraRouteDecision, str]]:
+            resumed: list[tuple[int, FlowQueueItem, UltraRouteDecision, str]] = []
+            for proj_id, entries in entries_by_project.items():
+                if not entries:
+                    continue
+                before_ids = list(before_ids_by_project.get(proj_id, []))
+                merged_map = await self._reconcile_entries_with_dl_retry(
+                    proj_id,
+                    entries,
+                    before_ids,
+                    uses_mock_wave=uses_mock_wave,
+                    allow_default_mock_pass=True,
+                    dl_retry_sleep_s=min(self.wave_poll_interval_s, 15.0),
+                    missing_default_error="MISSING_FROM_COOLDOWN_RECONCILE",
+                    prefer_reconcile_check=True,
+                )
+                for entry in entries:
+                    idx = entry["idx"]
+                    item = entry["item"]
+                    route = entry["route"]
+                    merged = merged_map[item.job_id]
+                    last_manifest_by_idx[idx] = merged
+                    res_code = str(merged.get("result") or "")
+                    last_error = str(merged.get("error") or res_code)
+                    if attempt_history_by_idx[idx]:
+                        attempt_history_by_idx[idx][-1]["result"] = res_code
+                        attempt_history_by_idx[idx][-1]["manifest"] = dict(merged)
+                    if res_code == "PASSED":
+                        results[idx] = {
+                            "job_id": item.job_id,
+                            "status": "PASSED",
+                            "result": "PASSED",
+                            "attempts": attempts_by_idx[idx],
+                            "project_id": proj_id,
+                            "route": asdict(route),
+                            "out_mp4": str(item.out_mp4),
+                            "manifest": merged,
+                            "attempt_history": list(attempt_history_by_idx[idx]),
+                            "error": "",
+                        }
+                        continue
+                    is_hard, _, reason = _classify_stop(res_code, last_error)
+                    if is_hard:
+                        trigger_queue_halt(reason)
+                        results[idx] = {
+                            "job_id": item.job_id,
+                            "status": "FAILED",
+                            "result": res_code or "HALTED",
+                            "attempts": attempts_by_idx[idx],
+                            "project_id": proj_id,
+                            "route": asdict(route),
+                            "out_mp4": str(item.out_mp4),
+                            "manifest": merged,
+                            "attempt_history": list(attempt_history_by_idx[idx]),
+                            "error": reason,
+                        }
+                        continue
+                    if _is_confirmed_provider_failure(merged) and attempts_by_idx[idx] < item.max_attempts:
+                        resumed.append((idx, item, route, proj_id))
+                    else:
+                        results[idx] = {
+                            "job_id": item.job_id,
+                            "status": "FAILED",
+                            "result": res_code or "FAILED",
+                            "attempts": attempts_by_idx[idx],
+                            "project_id": proj_id,
+                            "route": asdict(route),
+                            "out_mp4": str(item.out_mp4),
+                            "manifest": merged,
+                            "attempt_history": list(attempt_history_by_idx[idx]),
+                            "error": last_error,
+                        }
+            return resumed
 
         async def maybe_execute_tab_reload(project_id: str) -> None:
             nonlocal reloads_triggered
@@ -1497,6 +2131,7 @@ class FlowStaggeredQueue:
                 "route": asdict(route),
                 "out_mp4": str(item.out_mp4),
                 "manifest": last_manifest_by_idx[idx],
+                "attempt_history": list(attempt_history_by_idx[idx]),
                 "error": halt_reason,
             }
 
@@ -1523,6 +2158,7 @@ class FlowStaggeredQueue:
             before_ids_by_project: dict[str, list[str]] = {}
             before_ids_file_by_project: dict[str, Path | None] = {}
             failed_baseline_projects: dict[str, str] = {}
+            baseline_rate_limited_reason = ""
             for project_id in wave_projects:
                 if halt_reason or is_halted():
                     if not halt_reason and is_halted():
@@ -1554,8 +2190,19 @@ class FlowStaggeredQueue:
                         )
                 except Exception as exc:  # noqa: BLE001
                     err_text = str(exc) or type(exc).__name__
-                    if _matches_any_marker(err_text, HALT_RESULT_MARKERS) or is_halted():
-                        trigger_queue_halt(err_text)
+                    is_hard, is_rl, reason = _classify_stop(err_text, err_text)
+                    if is_hard:
+                        trigger_queue_halt(reason)
+                        break
+                    if is_rl:
+                        if self.auto_resume_on_rate_limit and cooldown_resumes_used < self.max_cooldown_resumes:
+                            baseline_rate_limited_reason = reason
+                            break
+                        trigger_queue_halt(
+                            f"FLOW_RATE_LIMITED_MAX_RESUMES ({cooldown_resumes_used}/{self.max_cooldown_resumes}): {reason}"
+                            if self.auto_resume_on_rate_limit
+                            else reason
+                        )
                         break
                     failed_baseline_projects[project_id] = err_text
                     continue
@@ -1569,6 +2216,17 @@ class FlowStaggeredQueue:
                 atomic_json(bpath, {"before_ids": before_ids_by_project[project_id]})
                 before_ids_file_by_project[project_id] = bpath
 
+            if baseline_rate_limited_reason and not halt_reason:
+                if self.rate_limit_cooldown_s > 0.0:
+                    await self.async_sleep_fn(self.rate_limit_cooldown_s)
+                if is_halted():
+                    trigger_queue_halt(f"PRODUCTION_HALT: {(read_halt() or {}).get('reason', 'halted')}")
+                else:
+                    clear_endpoint_cooldown(self.endpoint, state_dir=self.state_dir)
+                    cooldown_resumes_used += 1
+                    pending_queue = wave + pending_queue
+                    continue
+
             if halt_reason:
                 for entry_tuple in wave + pending_queue:
                     _mark_aborted(entry_tuple)
@@ -1578,6 +2236,9 @@ class FlowStaggeredQueue:
             submitted_by_project: dict[str, list[dict[str, Any]]] = {}
             held_slots: dict[int, tuple[str, str]] = {}
             retry_wave_items: list[tuple[int, FlowQueueItem, UltraRouteDecision, str]] = []
+            wave_rate_limit_reason = ""
+            wave_requeue_front: list[tuple[int, FlowQueueItem, UltraRouteDecision, str]] = []
+            ambiguous_rl_by_project: dict[str, list[dict[str, Any]]] = {}
 
             try:
                 for wave_pos, (idx, item, route, project_id) in enumerate(wave):
@@ -1601,6 +2262,7 @@ class FlowStaggeredQueue:
                             "route": asdict(route),
                             "out_mp4": str(item.out_mp4),
                             "manifest": {"result": "PRE_SUBMIT_ERROR", "error": err_msg},
+                            "attempt_history": list(attempt_history_by_idx[idx]),
                             "error": err_msg,
                         }
                         continue
@@ -1698,6 +2360,18 @@ class FlowStaggeredQueue:
                         finally:
                             release_submit_gate()
 
+                        if res_code != "ABORTED_BY_HALT":
+                            attempt_history_by_idx[idx].append(
+                                {
+                                    "attempt": attempt_no,
+                                    "route": asdict(route),
+                                    "project_id": project_id,
+                                    "result": res_code,
+                                    "submission_phase": str(manifest.get("submission_phase") or ""),
+                                    "manifest": dict(manifest),
+                                }
+                            )
+
                         if res_code == "ABORTED_BY_HALT":
                             if counted_render:
                                 active_renders = max(0, active_renders - 1)
@@ -1729,9 +2403,8 @@ class FlowStaggeredQueue:
                             continue
 
                         # Global halt / rate limit check
-                        if _matches_any_marker(res_code, HALT_RESULT_MARKERS) or _matches_any_marker(
-                            last_error, HALT_RESULT_MARKERS
-                        ) or is_halted():
+                        is_hard, is_rl, stop_reason = _classify_stop(res_code, last_error)
+                        if is_hard or (is_rl and not self.auto_resume_on_rate_limit):
                             if counted_render:
                                 active_renders = max(0, active_renders - 1)
                                 self._notify_render_delta(-1)
@@ -1739,16 +2412,7 @@ class FlowStaggeredQueue:
                                 release_inflight_slot(
                                     self.endpoint, slot_id, state_dir=self.state_dir, now_fn=self.now_fn
                                 )
-                            reason = (
-                                res_code
-                                if _matches_any_marker(res_code, HALT_RESULT_MARKERS)
-                                else (
-                                    last_error
-                                    if _matches_any_marker(last_error, HALT_RESULT_MARKERS)
-                                    else f"PRODUCTION_HALT: {(read_halt() or {}).get('reason', 'halted')}"
-                                )
-                            )
-                            trigger_queue_halt(reason)
+                            trigger_queue_halt(stop_reason)
                             results[idx] = {
                                 "job_id": item.job_id,
                                 "status": "FAILED",
@@ -1758,16 +2422,61 @@ class FlowStaggeredQueue:
                                 "route": asdict(route),
                                 "out_mp4": str(item.out_mp4),
                                 "manifest": manifest,
-                                "error": reason,
+                                "attempt_history": list(attempt_history_by_idx[idx]),
+                                "error": stop_reason,
                             }
                             break
 
-                        # Successful deferred submit -> keep slot reserved until shared reconcile!
+                        if is_rl and self.auto_resume_on_rate_limit:
+                            if counted_render:
+                                active_renders = max(0, active_renders - 1)
+                                self._notify_render_delta(-1)
+                            if slot_reserved:
+                                release_inflight_slot(
+                                    self.endpoint, slot_id, state_dir=self.state_dir, now_fn=self.now_fn
+                                )
+                            if cooldown_resumes_used >= self.max_cooldown_resumes:
+                                exhaust_reason = (
+                                    f"FLOW_RATE_LIMITED_MAX_RESUMES ({cooldown_resumes_used}/{self.max_cooldown_resumes}): {stop_reason}"
+                                )
+                                trigger_queue_halt(exhaust_reason)
+                                results[idx] = {
+                                    "job_id": item.job_id,
+                                    "status": "FAILED",
+                                    "result": res_code or "HALTED",
+                                    "attempts": attempts_by_idx[idx],
+                                    "project_id": project_id,
+                                    "route": asdict(route),
+                                    "out_mp4": str(item.out_mp4),
+                                    "manifest": manifest,
+                                    "attempt_history": list(attempt_history_by_idx[idx]),
+                                    "error": exhaust_reason,
+                                }
+                                break
+                            wave_rate_limit_reason = stop_reason
+                            if not _manifest_looks_submitted(manifest):
+                                attempts_by_idx[idx] = max(0, attempts_by_idx[idx] - 1)
+                                wave_requeue_front.append((idx, item, route, project_id))
+                            else:
+                                ambiguous_rl_by_project.setdefault(project_id, []).append(
+                                    {
+                                        "idx": idx,
+                                        "item": item,
+                                        "route": route,
+                                        "project_id": project_id,
+                                        "submit_manifest": manifest,
+                                        "was_rate_limit_ambiguous": True,
+                                    }
+                                )
+                            wave_requeue_front.extend(wave[wave_pos + 1 :])
+                            break
+
+                        # Successful deferred or uncertain post-Enter submit -> keep slot reserved until shared reconcile!
                         phase = str(manifest.get("submission_phase") or "").upper()
                         if res_code in ("SUBMITTED_DEFERRED", "PENDING") or (
-                            phase == "SUBMITTED"
+                            phase in ("SUBMITTING", "SUBMITTED")
                             and res_code != "PASSED"
-                            and not _matches_any_marker(res_code, RETRYABLE_RESULT_MARKERS)
+                            and not _is_confirmed_provider_failure(manifest)
                         ):
                             if slot_reserved:
                                 held_slots[idx] = (slot_id, project_id)
@@ -1814,12 +2523,19 @@ class FlowStaggeredQueue:
                                 "route": asdict(route),
                                 "out_mp4": str(item.out_mp4),
                                 "manifest": manifest,
+                                "attempt_history": list(attempt_history_by_idx[idx]),
                                 "error": "",
                             }
                             break
 
-                        if (
-                            _matches_any_marker(res_code, RETRYABLE_RESULT_MARKERS)
+                        fb = self._hybrid_saver_paid_fallback(idx, item, route, res_code, last_error, fallback_used)
+                        if fb is not None:
+                            fallback_used.add(idx)
+                            fb_route, fb_proj = fb
+                            attempts_by_idx[idx] = max(0, attempts_by_idx[idx] - 1)
+                            retry_wave_items.append((idx, item, fb_route, fb_proj))
+                        elif (
+                            _is_confirmed_provider_failure(manifest)
                             and attempts_by_idx[idx] < item.max_attempts
                         ):
                             retry_wave_items.append((idx, item, route, project_id))
@@ -1833,14 +2549,48 @@ class FlowStaggeredQueue:
                                 "route": asdict(route),
                                 "out_mp4": str(item.out_mp4),
                                 "manifest": manifest,
+                                "attempt_history": list(attempt_history_by_idx[idx]),
                                 "error": last_error,
                             }
                         break
 
+                    if wave_rate_limit_reason:
+                        break
+
                 wave_submit_end_t = float(self.now_fn())
 
+                if wave_rate_limit_reason and not halt_reason:
+                    if self.rate_limit_cooldown_s > 0.0:
+                        await self.async_sleep_fn(self.rate_limit_cooldown_s)
+                    if is_halted():
+                        trigger_queue_halt(f"PRODUCTION_HALT: {(read_halt() or {}).get('reason', 'halted')}")
+                        for rem in wave_requeue_front + pending_queue:
+                            _mark_aborted(rem)
+                    else:
+                        clear_endpoint_cooldown(self.endpoint, state_dir=self.state_dir)
+                        merged_rec: dict[str, list[dict[str, Any]]] = {
+                            p: list(lst) for p, lst in submitted_by_project.items()
+                        }
+                        for p, lst in ambiguous_rl_by_project.items():
+                            merged_rec.setdefault(p, []).extend(lst)
+                        resumed_from_rec = await _reconcile_entries_after_cooldown(merged_rec, before_ids_by_project)
+                        for idx_s, (sid, _) in list(held_slots.items()):
+                            held_slots.pop(idx_s, None)
+                            active_renders = max(0, active_renders - 1)
+                            self._notify_render_delta(-1)
+                            release_inflight_slot(
+                                self.endpoint, sid, state_dir=self.state_dir, now_fn=self.now_fn
+                            )
+                        if halt_reason:
+                            for rem in resumed_from_rec + wave_requeue_front + pending_queue:
+                                _mark_aborted(rem)
+                        else:
+                            cooldown_resumes_used += 1
+                            pending_queue = retry_wave_items + resumed_from_rec + wave_requeue_front + pending_queue
+                            continue
+
                 # 3. Passive Render Settlement + ONE Shared Single-Scan Reconcile per project_id
-                for project_id, entries in submitted_by_project.items():
+                for project_id, entries in submitted_by_project.items() if not wave_rate_limit_reason else ():
                     if halt_reason or is_halted():
                         if not halt_reason and is_halted():
                             trigger_queue_halt(
@@ -1858,6 +2608,7 @@ class FlowStaggeredQueue:
                             _mark_aborted((idx, entry["item"], entry["route"], project_id))
                         continue
 
+                    wait_exc_err = ""
                     try:
                         if self.wait_wave_settle_fn is not None:
                             await _maybe_await(
@@ -1874,89 +2625,31 @@ class FlowStaggeredQueue:
                             await self._default_wait_wave_settle_over_cdp(
                                 self.endpoint, project_id, wave_submit_end_t
                             )
+                    except Exception as exc:  # noqa: BLE001
+                        wait_exc_err = str(exc) or type(exc).__name__
 
-                        scan_count = max(8, len(entries) + 4)
-                        before_ids = before_ids_by_project.get(project_id, [])
-                        if self.batch_reconcile_fn is not None:
-                            raw_map = await _maybe_await(
-                                _call_with_optional_kwargs(
-                                    self.batch_reconcile_fn,
-                                    self.endpoint,
-                                    project_id,
-                                    entries,
-                                    scan=scan_count,
-                                    before_ids=before_ids,
-                                )
-                            )
-                        elif not uses_mock_wave:
-                            raw_map = await self._default_batch_reconcile_over_cdp(
-                                self.endpoint,
-                                project_id,
-                                entries,
-                                scan_count,
-                                before_ids,
-                            )
-                        else:
-                            raw_map = {
-                                e["item"].job_id: {**e["submit_manifest"], "result": "PASSED"}
+                    try:
+                        if wait_exc_err:
+                            merged_map = {
+                                e["item"].job_id: {
+                                    **dict(e.get("submit_manifest") or {}),
+                                    "result": wait_exc_err,
+                                    "error": wait_exc_err,
+                                }
                                 for e in entries
                             }
-                        reconcile_map = dict(raw_map or {})
-                        dl_retry_entries = [
-                            e
-                            for e in entries
-                            if _matches_any_marker(
-                                str((reconcile_map.get(e["item"].job_id) or {}).get("result") or ""),
-                                RECONCILE_ONLY_RETRY_MARKERS,
+                        else:
+                            before_ids = before_ids_by_project.get(project_id, [])
+                            merged_map = await self._reconcile_entries_with_dl_retry(
+                                project_id,
+                                entries,
+                                before_ids,
+                                uses_mock_wave=uses_mock_wave,
+                                allow_default_mock_pass=True,
+                                dl_retry_sleep_s=min(self.wave_poll_interval_s, 15.0),
+                                missing_default_error="MISSING_FROM_BATCH_RECONCILE",
+                                prefer_reconcile_check=False,
                             )
-                        ]
-                        if (
-                            dl_retry_entries
-                            and (self.batch_reconcile_fn is not None or not uses_mock_wave)
-                            and not halt_reason
-                            and not is_halted()
-                        ):
-                            retry_wait = min(self.wave_poll_interval_s, 15.0)
-                            if retry_wait > 0.0:
-                                await self.async_sleep_fn(retry_wait)
-                            if not halt_reason and not is_halted():
-                                try:
-                                    if self.batch_reconcile_fn is not None:
-                                        dl_raw_map = await _maybe_await(
-                                            _call_with_optional_kwargs(
-                                                self.batch_reconcile_fn,
-                                                self.endpoint,
-                                                project_id,
-                                                dl_retry_entries,
-                                                scan=scan_count,
-                                                before_ids=before_ids,
-                                            )
-                                        )
-                                    else:
-                                        dl_raw_map = await self._default_batch_reconcile_over_cdp(
-                                            self.endpoint,
-                                            project_id,
-                                            dl_retry_entries,
-                                            scan_count,
-                                            before_ids,
-                                        )
-                                    if isinstance(dl_raw_map, Mapping):
-                                        reconcile_map.update(dict(dl_raw_map))
-                                except Exception as dl_exc:  # noqa: BLE001
-                                    dl_err = str(dl_exc) or type(dl_exc).__name__
-                                    if _matches_any_marker(dl_err, HALT_RESULT_MARKERS):
-                                        raise
-                                    for dl_entry in dl_retry_entries:
-                                        reconcile_map[dl_entry["item"].job_id] = {
-                                            "result": str((reconcile_map.get(dl_entry["item"].job_id) or {}).get("result") or "DOWNLOAD_FAILED"),
-                                            "error": dl_err,
-                                        }
-                    except Exception as exc:  # noqa: BLE001
-                        err_text = str(exc) or type(exc).__name__
-                        reconcile_map = {
-                            e["item"].job_id: {"result": err_text, "error": err_text}
-                            for e in entries
-                        }
                     finally:
                         for entry in entries:
                             idx = entry["idx"]
@@ -1968,21 +2661,18 @@ class FlowStaggeredQueue:
                                     self.endpoint, sid, state_dir=self.state_dir, now_fn=self.now_fn
                                 )
 
+                    reconcile_rl_entries: list[dict[str, Any]] = []
                     for entry in entries:
                         idx = entry["idx"]
                         item = entry["item"]
                         route = entry["route"]
-                        submit_manifest = entry["submit_manifest"]
-                        rec_manifest = _normalize_attempt_manifest(
-                            reconcile_map.get(
-                                item.job_id,
-                                {"result": "UNBOUND", "error": "MISSING_FROM_BATCH_RECONCILE"},
-                            )
-                        )
-                        merged = {**submit_manifest, **rec_manifest}
+                        merged = merged_map[item.job_id]
                         last_manifest_by_idx[idx] = merged
                         res_code = str(merged.get("result") or "")
                         last_error = str(merged.get("error") or res_code)
+                        if attempt_history_by_idx[idx]:
+                            attempt_history_by_idx[idx][-1]["result"] = res_code
+                            attempt_history_by_idx[idx][-1]["manifest"] = dict(merged)
 
                         if res_code == "PASSED" and not halt_reason:
                             refresh_info = record_completed_send_for_refresh(
@@ -2003,49 +2693,87 @@ class FlowStaggeredQueue:
                                 "route": asdict(route),
                                 "out_mp4": str(item.out_mp4),
                                 "manifest": merged,
+                                "attempt_history": list(attempt_history_by_idx[idx]),
                                 "error": "",
                             }
-                        elif _matches_any_marker(res_code, HALT_RESULT_MARKERS) or _matches_any_marker(
-                            last_error, HALT_RESULT_MARKERS
-                        ) or is_halted():
-                            reason = (
-                                res_code
-                                if _matches_any_marker(res_code, HALT_RESULT_MARKERS)
-                                else (
-                                    last_error
-                                    if _matches_any_marker(last_error, HALT_RESULT_MARKERS)
-                                    else f"PRODUCTION_HALT: {(read_halt() or {}).get('reason', 'halted')}"
-                                )
-                            )
-                            trigger_queue_halt(reason)
-                            results[idx] = {
-                                "job_id": item.job_id,
-                                "status": "FAILED",
-                                "result": res_code or "HALTED",
-                                "attempts": attempts_by_idx[idx],
-                                "project_id": project_id,
-                                "route": asdict(route),
-                                "out_mp4": str(item.out_mp4),
-                                "manifest": merged,
-                                "error": reason,
-                            }
-                        elif (
-                            _matches_any_marker(res_code, RETRYABLE_RESULT_MARKERS)
-                            and attempts_by_idx[idx] < item.max_attempts
-                        ):
-                            retry_wave_items.append((idx, item, route, project_id))
                         else:
-                            results[idx] = {
-                                "job_id": item.job_id,
-                                "status": "FAILED",
-                                "result": res_code or "FAILED",
-                                "attempts": attempts_by_idx[idx],
-                                "project_id": project_id,
-                                "route": asdict(route),
-                                "out_mp4": str(item.out_mp4),
-                                "manifest": merged,
-                                "error": last_error,
-                            }
+                            is_hard, is_rl, stop_reason = _classify_stop(res_code, last_error)
+                            if is_hard or (is_rl and not self.auto_resume_on_rate_limit):
+                                trigger_queue_halt(stop_reason)
+                                results[idx] = {
+                                    "job_id": item.job_id,
+                                    "status": "FAILED",
+                                    "result": res_code or "HALTED",
+                                    "attempts": attempts_by_idx[idx],
+                                    "project_id": project_id,
+                                    "route": asdict(route),
+                                    "out_mp4": str(item.out_mp4),
+                                    "manifest": merged,
+                                    "attempt_history": list(attempt_history_by_idx[idx]),
+                                    "error": stop_reason,
+                                }
+                            elif is_rl and self.auto_resume_on_rate_limit:
+                                if cooldown_resumes_used >= self.max_cooldown_resumes:
+                                    exhaust_reason = (
+                                        f"FLOW_RATE_LIMITED_MAX_RESUMES ({cooldown_resumes_used}/{self.max_cooldown_resumes}): {stop_reason}"
+                                    )
+                                    trigger_queue_halt(exhaust_reason)
+                                    results[idx] = {
+                                        "job_id": item.job_id,
+                                        "status": "FAILED",
+                                        "result": res_code or "HALTED",
+                                        "attempts": attempts_by_idx[idx],
+                                        "project_id": project_id,
+                                        "route": asdict(route),
+                                        "out_mp4": str(item.out_mp4),
+                                        "manifest": merged,
+                                        "attempt_history": list(attempt_history_by_idx[idx]),
+                                        "error": exhaust_reason,
+                                    }
+                                else:
+                                    reconcile_rl_entries.append({**entry, "submit_manifest": merged})
+                            else:
+                                fb = self._hybrid_saver_paid_fallback(
+                                    idx, item, route, res_code, last_error, fallback_used
+                                )
+                                if fb is not None:
+                                    fallback_used.add(idx)
+                                    fb_route, fb_proj = fb
+                                    attempts_by_idx[idx] = max(0, attempts_by_idx[idx] - 1)
+                                    retry_wave_items.append((idx, item, fb_route, fb_proj))
+                                elif (
+                                    _is_confirmed_provider_failure(merged)
+                                    and attempts_by_idx[idx] < item.max_attempts
+                                ):
+                                    retry_wave_items.append((idx, item, route, project_id))
+                                else:
+                                    results[idx] = {
+                                        "job_id": item.job_id,
+                                        "status": "FAILED",
+                                        "result": res_code or "FAILED",
+                                        "attempts": attempts_by_idx[idx],
+                                        "project_id": project_id,
+                                        "route": asdict(route),
+                                        "out_mp4": str(item.out_mp4),
+                                        "manifest": merged,
+                                        "attempt_history": list(attempt_history_by_idx[idx]),
+                                        "error": last_error,
+                                    }
+
+                    if reconcile_rl_entries and not halt_reason:
+                        if self.rate_limit_cooldown_s > 0.0:
+                            await self.async_sleep_fn(self.rate_limit_cooldown_s)
+                        if is_halted():
+                            trigger_queue_halt(f"PRODUCTION_HALT: {(read_halt() or {}).get('reason', 'halted')}")
+                            for e_rl in reconcile_rl_entries:
+                                _mark_aborted((e_rl["idx"], e_rl["item"], e_rl["route"], project_id))
+                        else:
+                            clear_endpoint_cooldown(self.endpoint, state_dir=self.state_dir)
+                            resumed_rl = await _reconcile_entries_after_cooldown(
+                                {project_id: reconcile_rl_entries}, before_ids_by_project
+                            )
+                            cooldown_resumes_used += 1
+                            retry_wave_items.extend(resumed_rl)
 
                     if (project_id or "default") in pending_reload_projects and not halt_reason:
                         await maybe_execute_tab_reload(project_id)
@@ -2071,6 +2799,11 @@ class FlowStaggeredQueue:
         passed_count = sum(1 for r in final_results if r["status"] == "PASSED")
         failed_count = sum(1 for r in final_results if r["status"] == "FAILED")
         aborted_count = sum(1 for r in final_results if r["status"] == "ABORTED")
+        effective_credits = (
+            sum(float((r.get("route") or {}).get("expected_credits", 0.0)) for r in final_results)
+            if fallback_used
+            else total_expected_credits
+        )
 
         if halt_reason:
             overall_status = "HALTED"
@@ -2089,9 +2822,10 @@ class FlowStaggeredQueue:
             "passed": passed_count,
             "failed": failed_count,
             "aborted": aborted_count,
-            "total_expected_credits": round(total_expected_credits, 2),
+            "total_expected_credits": round(effective_credits, 2),
             "max_concurrent_observed": max_concurrent_observed,
             "reloads_triggered": reloads_triggered,
+            "cooldown_resumes": cooldown_resumes_used,
             "results": final_results,
         }
 
@@ -2123,6 +2857,11 @@ class FlowMultiAccountPool:
         baseline_scan_fn: Callable[..., Any] | None = None,
         wait_wave_settle_fn: Callable[..., Any] | None = None,
         batch_reconcile_fn: Callable[..., Any] | None = None,
+        reconcile_check_fn: Callable[..., Any] | None = None,
+        default_lane: str = "",
+        auto_resume_on_rate_limit: bool = False,
+        max_cooldown_resumes: int = 3,
+        rate_limit_cooldown_s: float = DEFAULT_ENDPOINT_COOLDOWN_S,
         now_fn: Any = time.time,
         sleep_fn: Any = time.sleep,
         async_sleep_fn: Any = None,
@@ -2159,6 +2898,11 @@ class FlowMultiAccountPool:
         self.baseline_scan_fn = baseline_scan_fn
         self.wait_wave_settle_fn = wait_wave_settle_fn
         self.batch_reconcile_fn = batch_reconcile_fn
+        self.reconcile_check_fn = reconcile_check_fn
+        self.default_lane = str(default_lane or "").strip().lower()
+        self.auto_resume_on_rate_limit = bool(auto_resume_on_rate_limit)
+        self.max_cooldown_resumes = max(0, int(max_cooldown_resumes))
+        self.rate_limit_cooldown_s = max(0.0, float(rate_limit_cooldown_s))
         self.now_fn = now_fn
         self.sleep_fn = sleep_fn
         self.async_sleep_fn = async_sleep_fn
@@ -2174,7 +2918,7 @@ class FlowMultiAccountPool:
         total_credits = 0.0
 
         for idx, item in enumerate(items):
-            route = route_ultra_job(item)
+            route = route_ultra_job(item, default_lane=self.default_lane)
             canonical_model, _ = resolve_active_flow_model(route.model, strict=True)
             if canonical_model != route.model:
                 route = UltraRouteDecision(
@@ -2238,6 +2982,11 @@ class FlowMultiAccountPool:
             baseline_scan_fn=self.baseline_scan_fn,
             wait_wave_settle_fn=self.wait_wave_settle_fn,
             batch_reconcile_fn=self.batch_reconcile_fn,
+            reconcile_check_fn=self.reconcile_check_fn,
+            default_lane=self.default_lane,
+            auto_resume_on_rate_limit=self.auto_resume_on_rate_limit,
+            max_cooldown_resumes=self.max_cooldown_resumes,
+            rate_limit_cooldown_s=self.rate_limit_cooldown_s,
             _render_observer=render_observer,
         )
 
@@ -2419,6 +3168,19 @@ def build_cli_parser() -> argparse.ArgumentParser:
     ap.add_argument("--retry-backoff-s", type=float, default=None)
     ap.add_argument("--endpoint", default="", help="Override Flow CDP endpoint (default: http://127.0.0.1:9333)")
     ap.add_argument(
+        "--lane",
+        default="",
+        choices=("", "auto", "hybrid_saver", "relaxed_0cr", "paid_standard", "paid_omni"),
+        help="Default lane override for items whose lane is 'auto'",
+    )
+    ap.add_argument(
+        "--auto-resume-on-rate-limit",
+        action="store_true",
+        help="Wait out 900s endpoint cooldown on FLOW_RATE_LIMITED, reconcile, and resume remaining items",
+    )
+    ap.add_argument("--max-cooldown-resumes", type=int, default=3)
+    ap.add_argument("--rate-limit-cooldown-s", type=float, default=DEFAULT_ENDPOINT_COOLDOWN_S)
+    ap.add_argument(
         "--reconcile-mode",
         choices=("", "shared_wave", "per_job"),
         default="",
@@ -2438,6 +3200,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         else float(meta.get("retry_backoff_s", 15.0))
     )
     reconcile_mode = str(args.reconcile_mode or meta.get("reconcile_mode") or "shared_wave")
+    default_lane = str(args.lane or meta.get("lane") or "")
+    auto_resume = bool(args.auto_resume_on_rate_limit or meta.get("auto_resume_on_rate_limit", False))
     raw_accounts = meta.get("accounts")
 
     if isinstance(raw_accounts, list) and raw_accounts and not args.endpoint:
@@ -2458,6 +3222,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             retry_backoff_s=retry_backoff_s,
             owner_approved_spend=bool(args.owner_approved_spend),
             reconcile_mode=reconcile_mode,
+            default_lane=default_lane,
+            auto_resume_on_rate_limit=auto_resume,
+            max_cooldown_resumes=int(args.max_cooldown_resumes),
+            rate_limit_cooldown_s=float(args.rate_limit_cooldown_s),
         )
     else:
         endpoint = str(args.endpoint or meta.get("endpoint") or "http://127.0.0.1:9333")
@@ -2473,6 +3241,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             retry_backoff_s=retry_backoff_s,
             owner_approved_spend=bool(args.owner_approved_spend),
             reconcile_mode=reconcile_mode,
+            default_lane=default_lane,
+            auto_resume_on_rate_limit=auto_resume,
+            max_cooldown_resumes=int(args.max_cooldown_resumes),
+            rate_limit_cooldown_s=float(args.rate_limit_cooldown_s),
         )
 
     if args.dry_run:

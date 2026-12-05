@@ -284,7 +284,9 @@ class FilmQCEngine:
         if "16:9" not in p_lower and "aspect ratio" not in p_lower:
             errors.append("MISSING_ASPECT_RATIO: Prompt thiếu khai báo tỉ lệ 16:9 bắt buộc.")
 
-        if shot.get("allow_camera_motion") is not True:
+        icm_pre = shot.get("intentional_camera_motion")
+        allow_cam_pre = (shot.get("allow_camera_motion") is True) or (isinstance(icm_pre, dict) and icm_pre.get("native_3d") is True)
+        if not allow_cam_pre:
             if "locked-off" not in p_lower and "static" not in p_lower and "tripod" not in p_lower:
                 errors.append("UNLOCKED_CAMERA: Thiếu quy tắc khóa máy tĩnh 'locked-off static tripod'.")
 
@@ -330,8 +332,16 @@ class FilmQCEngine:
                 )
 
         # Kiểm tra mâu thuẫn thoại vs im lặng
-        has_dialogue = bool((shot.get("dialogue") or "").strip())
-        if has_dialogue and any(c in p_lower for c in ("lips stay closed", "nobody speaks", "lips remain completely closed")):
+        is_offscreen_vo_pre = (
+            str(shot.get("audio_mode") or "").strip().upper() == "NATIVE_OFFSCREEN_VO"
+            or bool(shot.get("offscreen_narrator"))
+        )
+        has_dialogue = bool((shot.get("dialogue") or "").strip()) or (
+            is_offscreen_vo_pre and bool((shot.get("voiceover_text") or "").strip())
+        )
+        if has_dialogue and (not is_offscreen_vo_pre) and any(
+            c in p_lower for c in ("lips stay closed", "nobody speaks", "lips remain completely closed")
+        ):
             errors.append("DIALOGUE_SILENT_CONTRADICTION: Shot có lời thoại nhưng prompt lại khóa ngậm miệng.")
         if not has_dialogue and "says in english" in p_lower:
             errors.append("INVENTED_SPEECH: Shot không có thoại nhưng prompt lại ra lệnh nói.")
@@ -670,6 +680,7 @@ class FilmQCEngine:
         cap = cv2.VideoCapture(str(clip_path))
         fps = cap.get(cv2.CAP_PROP_FPS) or 24.0
         step = max(1, int(round(fps / 4.0)))
+        sample_dt = step / float(fps)
         hs: List[List[np.ndarray]] = []
         ts: List[float] = []
         idx = 0
@@ -691,6 +702,7 @@ class FilmQCEngine:
                 ts.append(round(idx / fps, 2))
             idx += 1
         cap.release()
+        clip_dur_s = round(idx / float(fps), 3) if idx > 0 else 0.0
 
         if len(hs) < 2:
             return {
@@ -748,13 +760,13 @@ class FilmQCEngine:
                     if _gcorr(k, ref_b) >= 0.65:
                         a = min(ref_b, k + 1)
                         break
-            seg_dur = ts[b] - ts[a]
+            seg_dur = min(clip_dur_s, (ts[b] - ts[a]) + sample_dt) if clip_dur_s > 0 else (ts[b] - ts[a]) + sample_dt
             if seg_dur > best_dur:
                 best_a, best_b, best_dur = a, b, seg_dur
 
         if best_dur < 0:
             best_a, best_b = 0, len(hs) - 1
-            best_dur = ts[best_b] - ts[best_a]
+            best_dur = min(clip_dur_s, (ts[best_b] - ts[best_a]) + sample_dt) if clip_dur_s > 0 else (ts[best_b] - ts[best_a]) + sample_dt
 
         req_seg_s = max(min_duration_s, 4.5 if ts[-1] >= 7.5 else min_duration_s)
         end_corr = _gcorr(best_a, max(best_a, best_b - 1))
@@ -2464,14 +2476,25 @@ class FilmQCEngine:
         if not decode_ok:
             defects.append(f"DEFECT_CORRUPT_STREAM: {decode_msg}")
 
-        expected_dialogue = (shot_spec.get("dialogue") or shot_spec.get("dialogue_text") or "").strip()
+        is_offscreen_vo = (
+            str(shot_spec.get("audio_mode") or "").strip().upper() == "NATIVE_OFFSCREEN_VO"
+            or bool(shot_spec.get("offscreen_narrator"))
+        )
+        vo_expected = str(shot_spec.get("voiceover_text") or "").strip()
+        expected_dialogue = (
+            shot_spec.get("dialogue")
+            or shot_spec.get("dialogue_text")
+            or (vo_expected if is_offscreen_vo else "")
+            or ""
+        ).strip()
         has_dialogue = cls.is_spoken_line(expected_dialogue)
+        is_on_camera_lips = has_dialogue and not is_offscreen_vo
         staging_kind = (shot_spec.get("staging") or {}).get("kind")
 
         # Gate 2 & Gate 3 (Luma / Freeze / Flicker)
         motion_res: Dict[str, Any] = {}
         try:
-            motion_res = cls.analyze_temporal_motion_and_freeze(clip_path, sample_fps=4, has_dialogue=has_dialogue)
+            motion_res = cls.analyze_temporal_motion_and_freeze(clip_path, sample_fps=4, has_dialogue=is_on_camera_lips)
             metrics["motion"] = motion_res
             if motion_res.get("is_frozen") and (staging_kind != "state_insert" or motion_res.get("error")):
                 defects.append("DEFECT_FROZEN_VIDEO: Video bị đơ thành ảnh tĩnh (năng lượng chuyển động < 0.4).")
@@ -2510,7 +2533,13 @@ class FilmQCEngine:
         try:
             flow_res = cls.analyze_optical_flow(clip_path)
             metrics["optical_flow"] = flow_res
-            if flow_res.get("camera_drift_px", 0.0) > 28.0 and (shot_spec.get("allow_camera_motion") is not True):
+            icm_qc = shot_spec.get("intentional_camera_motion")
+            native_3d_cam = isinstance(icm_qc, dict) and icm_qc.get("native_3d") is True
+            if (
+                flow_res.get("camera_drift_px", 0.0) > 28.0
+                and (shot_spec.get("allow_camera_motion") is not True)
+                and (not native_3d_cam)
+            ):
                 defects.append(
                     f"DEFECT_CAMERA_DRIFT: Camera tự lia/trôi nền quá ngưỡng khóa máy ({flow_res['camera_drift_px']}px > 28px)."
                 )
@@ -2557,7 +2586,8 @@ class FilmQCEngine:
         speech_end_s = None
         repeat_cap_out_s: Optional[float] = None
         if has_dialogue:
-            spoken = expected_spoken_text(shot_spec, expected_dialogue)   # WP R2: the clean line when preprod wrote one, else `dialogue`
+            asr_target = vo_expected if (is_offscreen_vo and vo_expected) else expected_dialogue
+            spoken = expected_spoken_text(shot_spec, asr_target)   # WP R2: the clean line when preprod wrote one, else `dialogue`
             has_asr_wr = g7 or (isinstance(world_rules, dict) and world_rules.get("asr_currency_norm_v1") is True)
             asr_res = (cls.verify_native_dialogue(clip_path, spoken, world_rules=world_rules) if has_asr_wr
                        else cls.verify_native_dialogue(clip_path, spoken))
@@ -2623,25 +2653,26 @@ class FilmQCEngine:
                     defects.append(
                         f"DEFECT_SILENT_DIALOGUE_TRACK: Clip có lời thoại nhưng luồng âm thanh câm (rms_dbfs={rms_val:.2f} < -55.0 dBFS)."
                     )
-                mouth_e = audio_res.get("mouth_motion_energy")
-                if mouth_e is not None and float(mouth_e) < 0.15:
-                    warnings.append("VENTRILOQUIST_LIPSYNC_WARNING: Có tiếng thoại nhưng vùng mặt/khẩu hình gần như bất động")
-                    if shot_spec.get("enforce_lipsync_qc") is True:
-                        defects.append(
-                            f"DEFECT_LIPSYNC_FROZEN_MOUTH: Khẩu hình bất động trong cửa sổ thoại (mouth_motion_energy={float(mouth_e):.3f} < 0.15)."
-                        )
+                if is_on_camera_lips:
+                    mouth_e = audio_res.get("mouth_motion_energy")
+                    if mouth_e is not None and float(mouth_e) < 0.15:
+                        warnings.append("VENTRILOQUIST_LIPSYNC_WARNING: Có tiếng thoại nhưng vùng mặt/khẩu hình gần như bất động")
+                        if shot_spec.get("enforce_lipsync_qc") is True:
+                            defects.append(
+                                f"DEFECT_LIPSYNC_FROZEN_MOUTH: Khẩu hình bất động trong cửa sổ thoại (mouth_motion_energy={float(mouth_e):.3f} < 0.15)."
+                            )
         except Exception as ale:
             metrics["audio_lipsync_error"] = str(ale)
 
-        # Gate 5D: per-speaker lip check (studio_face.speaker_lip). The whole-frame VENTRILOQUIST energy above cannot
-        # tell WHICH mouth moves; this names each face against its anchor and compares the speaker's mouth activity with
-        # the other faces over the ASR speech span. WARNING by default (calibrated on AP1: speakers and silent faces
-        # overlap); a defect only with ``enforce_speaker_lip_qc: true`` on the shot. NOT_RUN results are recorded.
-        if has_dialogue and not isinstance(face_gate_ctx, dict):
+        # Gate 5D: per-speaker lip check (studio_face.speaker_lip). Skipped for NATIVE_OFFSCREEN_VO where no visible
+        # character mouth speaks on camera.
+        if is_offscreen_vo and has_dialogue:
+            metrics["speaker_lip"] = {"status": "SKIPPED_BY_DESIGN", "reason": "NATIVE_OFFSCREEN_VO"}
+        elif is_on_camera_lips and not isinstance(face_gate_ctx, dict):
             metrics["speaker_lip"] = {"status": "NOT_RUN", "reason": "NO_FACE_GATE_CONTEXT"}
             if shot_spec.get("enforce_speaker_lip_qc") is True:
                 warnings.append("SPEAKER_LIP_NOT_RUN: enforce_speaker_lip_qc is set but the shot has no face_gate context")
-        elif has_dialogue:
+        elif is_on_camera_lips:
             try:
                 from studio_face import speaker_lip as _sl
                 sl_chars = shot_spec.get("characters")

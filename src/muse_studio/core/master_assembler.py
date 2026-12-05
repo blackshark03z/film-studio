@@ -1039,13 +1039,15 @@ class MasterAssembler:
         speed_prefix = f"setpts=PTS/{sf:.4f}," if (1.02 <= sf <= 4.0) else ""
 
         if stabilize:
+            icm = shot.get("intentional_camera_motion")
+            native_3d_cam = isinstance(icm, dict) and icm.get("native_3d") is True
             deshake_prefix = (
                 "deshake=x=-1:y=-1:w=-1:h=-1:rx=16:ry=16:edge=mirror,"
-                if bool(shot.get("deshake_raw"))
+                if bool(shot.get("deshake_raw")) and not native_3d_cam
                 else ""
             )
             prefix = f"{speed_prefix}{deshake_prefix}"
-            if clip_dur < 1.8 or bool(shot.get("allow_camera_motion")):
+            if clip_dur < 1.8 or bool(shot.get("allow_camera_motion")) or native_3d_cam:
                 return (
                     f"{prefix}scale=1920:1080:flags=lanczos:force_original_aspect_ratio=increase,"
                     f"crop=1920:1080,{di_tail_vf}"
@@ -1451,16 +1453,21 @@ class MasterAssembler:
             chains.append(f"[{a_cur}][a{k}]acrossfade=d={d:.3f}:c1=tri:c2=tri[ax{k}]")
             v_cur, a_cur = f"vx{k}", f"ax{k}"
             length += float(run[k]["dur"]) - d
-        cmd += [
+        cmd_base = cmd + [
             "-filter_complex", ";".join(chains),
             "-map", f"[{v_cur}]", "-map", f"[{a_cur}]",
-            "-c:v", "libx264", "-profile:v", "high", "-preset", "medium", "-crf", "18",
-            "-threads", "2",
+        ]
+        v_tail = [
             "-pix_fmt", "yuv420p", "-r", "24", "-video_track_timescale", "12288",
             "-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-ac", "2",
             str(out_path),
         ]
-        subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
+        cmd_nv = cmd_base + ["-c:v", "h264_nvenc", "-profile:v", "high", "-preset", "p4", "-cq", "18", "-b:v", "0"] + v_tail
+        cmd_x264 = cmd_base + ["-c:v", "libx264", "-profile:v", "high", "-preset", "medium", "-crf", "18", "-threads", "2"] + v_tail
+        from muse_studio.core import cinematic_camera_v2 as _cam_v2_dissolve
+        _cam_v2_dissolve.run_ffmpeg_nvenc_or_x264(
+            cmd_nv, cmd_x264, out_path=out_path, min_bytes=1, capture_output=False,
+        )
         got = cls._probe_duration(out_path)
         if abs(got - length) > 0.35:
             raise RuntimeError(
@@ -2247,8 +2254,15 @@ class MasterAssembler:
                             if cand_post.exists() and cand_post.stat().st_size > 200:
                                 post_lap_wav = cand_post
 
-                # line_split_v1: a listener shot draws one character and carries another's voice (its own id, "" if unknown)
-                voice_cid = s["voice_character_id"] if "voice_character_id" in s else primary_cid
+                # line_split_v1 / offscreen_narrator: keep NARRATOR offscreen voice timbre isolated from on-camera cast
+                is_offscreen_vo = (
+                    str(s.get("audio_mode") or "").upper() == "NATIVE_OFFSCREEN_VO"
+                    or bool(s.get("offscreen_narrator"))
+                )
+                if is_offscreen_vo:
+                    voice_cid = str(s.get("voice_character_id") or s.get("speaker_id") or "NARRATOR")
+                else:
+                    voice_cid = s["voice_character_id"] if "voice_character_id" in s else primary_cid
                 if (prewarm_open_shots is not None and enable_voice_timbre_lock and voice_cid
                         and (char_map.get(voice_cid) or {}).get("voice_converter_cmd")):
                     # a configured voice converter may call a provider: a prewarm never runs it
@@ -2453,9 +2467,11 @@ class MasterAssembler:
                 r_read = max(0.5, float(job["raw_in_dur"]))
                 sf_v = float(job["shot_sf"])
                 q_ent = (qc_reports or {}).get(s_id, {})
+                icm_sh = sh.get("intentional_camera_motion")
+                native_3d_sh = isinstance(icm_sh, dict) and icm_sh.get("native_3d") is True
                 do_stab = _cam_v2_mod.should_stabilize_raw(q_ent, sh)
                 move_name = _cam_v2_mod.canonical_move(sh.get("post_camera_motion"))
-                do_subpx = (not bool(sh.get("allow_camera_motion"))) and (move_name != "static")
+                do_subpx = (not bool(sh.get("allow_camera_motion"))) and (not native_3d_sh) and (move_name != "static")
                 if not do_stab and not do_subpx:
                     return None
 
@@ -2531,14 +2547,21 @@ class MasterAssembler:
                     if final_out is None and cur_src != rc_path:
                         if sf_v >= 1.02:
                             sp_tmp = cam_v2_dir / f"spd_{s_id}.tmp.{os.getpid()}.mp4"
-                            r_sp = subprocess.run(
+                            sp_vf = f"setpts=PTS/{sf_v:.4f},fps=24"
+                            r_sp = _cam_v2_mod.run_ffmpeg_nvenc_or_x264(
                                 [
                                     "ffmpeg", "-y", "-v", "error", "-i", str(cur_src),
-                                    "-vf", f"setpts=PTS/{sf_v:.4f},fps=24", "-an",
+                                    "-vf", sp_vf, "-an",
+                                    "-c:v", "h264_nvenc", "-preset", "p4", "-cq", "15", "-b:v", "0", "-pix_fmt", "yuv420p",
+                                    str(sp_tmp),
+                                ],
+                                [
+                                    "ffmpeg", "-y", "-v", "error", "-i", str(cur_src),
+                                    "-vf", sp_vf, "-an",
                                     "-c:v", "libx264", "-crf", "14", "-preset", "veryfast", "-pix_fmt", "yuv420p",
                                     str(sp_tmp),
                                 ],
-                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                out_path=sp_tmp, min_bytes=1, check=False, capture_output=False,
                             )
                             if r_sp.returncode == 0 and sp_tmp.is_file():
                                 sp_final = cam_v2_dir / f"spd_{s_id}.mp4"
@@ -2838,15 +2861,22 @@ class MasterAssembler:
             # Subtitles: spoken dialogue only. Narration becomes cues only on request, and that includes HYBRID_VO's
             # voice-over line (the compiler fills voiceover_text from the beat's narration).
             sub_text = s.get("dialogue")
+            if not sub_text and str(s.get("audio_mode") or "").upper() == "NATIVE_OFFSCREEN_VO":
+                sub_text = s.get("voiceover_text") or s.get("narration")
             if not sub_text and include_narration_in_srt:
                 sub_text = s.get("narration")
-                if not sub_text and s.get("audio_mode") == "HYBRID_VO":
+                if not sub_text and str(s.get("audio_mode") or "").upper() in ("HYBRID_VO", "NATIVE_OFFSCREEN_VO"):
                     sub_text = s.get("voiceover_text")
             qc_words_all = (qc_m.get("dialogue_qc") or {}).get("words") or []
             if sub_text:
+                is_off_vo_srt = (
+                    str(s.get("audio_mode") or "").upper() == "NATIVE_OFFSCREEN_VO"
+                    or bool(s.get("offscreen_narrator"))
+                    or str(s.get("speaker") or "") == "OFFSCREEN_NARRATOR"
+                )
                 srt_shot_specs.append({
                     "shot_id": sid,
-                    "speaker": s.get("speaker"),
+                    "speaker": None if is_off_vo_srt else s.get("speaker"),
                     "text": sub_text,
                     "timeline_start_s": seg_start,
                     "seg_dur_s": actual_seg_dur,

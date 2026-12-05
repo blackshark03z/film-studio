@@ -259,6 +259,19 @@ def resolve(bible: Mapping[str, Any], beats: Sequence[Mapping[str, Any]], graph:
     last_exit: Dict[str, tuple] = {}   # id -> (side, place) of the last exit, film-wide
     casts: List[List[str]] = []   # who each beat brings on: its own cast, enters, and at a scene opening the authored cast
     opened: set = set()   # gap_g2_v1: strands of the current scene already opened (a return restores state, see below)
+    def _scene_event_cids(b_item: Mapping[str, Any], kind: str) -> List[str]:
+        evs = b_item.get("scene_events")
+        if not isinstance(evs, Sequence) or isinstance(evs, (str, bytes)):
+            return []
+        want = kind.lower()
+        return [
+            str(ev["character_id"])
+            for ev in evs
+            if isinstance(ev, Mapping)
+            and str(ev.get("type") or ev.get("event") or "").strip().lower() == want
+            and ev.get("character_id")
+        ]
+
     for i, (b, key) in enumerate(zip(beats, keys)):
         bk = b.get("blocking") if isinstance(b.get("blocking"), Mapping) else {}
         opens = i == 0 or key != keys[i - 1]
@@ -269,7 +282,9 @@ def resolve(bible: Mapping[str, Any], beats: Sequence[Mapping[str, Any]], graph:
             opened.add(key)
         sb = _authored_scene(key) if opens else None
         opening = (sb.get("present") or []) if isinstance(sb, Mapping) else []
-        casts.append([str(c) for c in [*opening, *(b.get("characters_present") or []), *(bk.get("enters") or [])]])
+        sc_cast = b.get("scene_cast") if isinstance(b.get("scene_cast"), Sequence) and not isinstance(b.get("scene_cast"), (str, bytes)) else []
+        ev_in = _scene_event_cids(b, "enter")
+        casts.append([str(c) for c in [*opening, *sc_cast, *(b.get("characters_present") or []), *(bk.get("enters") or []), *ev_in]])
     saved: Dict[str, tuple] = {}   # gap_g2_v1: per-strand state of the scene being intercut (cleared on a new scene)
     for i, (b, key) in enumerate(zip(beats, keys)):
         if key != scene:
@@ -298,7 +313,7 @@ def resolve(bible: Mapping[str, Any], beats: Sequence[Mapping[str, Any]], graph:
                 present.remove(cid)
         leaving = []
         bk = b.get("blocking") if isinstance(b.get("blocking"), Mapping) else {}
-        explicit = {str(c) for c in bk.get("enters") or []}
+        explicit = {str(c) for c in [*(bk.get("enters") or []), *_scene_event_cids(b, "enter")]}
         enter_side: Dict[str, str] = {}
         for cid in casts[i]:
             if not cid:
@@ -346,7 +361,7 @@ def resolve(bible: Mapping[str, Any], beats: Sequence[Mapping[str, Any]], graph:
         for cid, nm in moves.items():
             marks[cid] = nm
             derived[cid] = False
-        leaving = [str(c) for c in bk.get("exits") or []]
+        leaving = [str(c) for c in [*(bk.get("exits") or []), *_scene_event_cids(b, "exit")]]
         exit_side: Dict[str, str] = {}
         for cid in leaving:
             if cid in present:
@@ -463,8 +478,19 @@ def shot_blocking(state: Mapping[str, Any], beat: Mapping[str, Any], *, framing:
     present = [c for c in state.get("present", [])]
     marks = dict(state.get("marks", {}))
     chars_present = [str(c) for c in chars_present or []]
-    if empty or (not chars_present and not primary_cid):
-        in_frame: List[str] = []
+    bk_in = beat.get("blocking") if isinstance(beat.get("blocking"), Mapping) else {}
+    has_explicit_in_frame = (
+        "in_frame" in bk_in
+        and isinstance(bk_in.get("in_frame"), Sequence)
+        and not isinstance(bk_in.get("in_frame"), (str, bytes))
+    )
+    if has_explicit_in_frame:
+        in_frame: List[str] = [str(c) for c in bk_in["in_frame"] if str(c)]
+        for c in in_frame:
+            if c not in present:
+                present.append(c)
+    elif empty or (not chars_present and not primary_cid):
+        in_frame = []
     elif t == "wide":
         # the beat's own cast first (so the first two are the legacy pair the axis / pair gates judge), then the rest
         # of the scene by depth
@@ -589,6 +615,16 @@ def shot_blocking(state: Mapping[str, Any], beat: Mapping[str, Any], *, framing:
     if intended_in_frame is not None:
         out["cast_cap"] = cast_cap
         out["cast_dropped"] = [c for c in intended_in_frame if c not in in_frame]
+    anchor_txt = str(bk_in.get("spatial_anchor") or "").strip() if has_explicit_in_frame or isinstance(bk_in.get("spatial_anchor"), str) else ""
+    if anchor_txt:
+        out["spatial_anchor"] = anchor_txt
+        out["cast_clause"] = f"{cast_clause} {anchor_txt}".strip() if cast_clause else anchor_txt
+    if isinstance(bk_in.get("z_depth"), Mapping):
+        out["z_depth"] = {str(k): str(v) for k, v in bk_in["z_depth"].items()}
+    if isinstance(bk_in.get("screen_positions"), Mapping):
+        out["screen_positions"] = {str(k): str(v) for k, v in bk_in["screen_positions"].items()}
+    if has_explicit_in_frame or isinstance(beat.get("scene_cast"), Sequence):
+        out["scene_cast"] = list(present)
     return out
 
 

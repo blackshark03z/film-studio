@@ -858,9 +858,16 @@ def build_context(shot: dict[str, Any], chars: list[dict[str, Any]], anchors_dir
     sha256 is in ``signed_stills`` (signed approval records) and it is outside this shot's lineage (same base shot id,
     e.g. S510 / S510b, or a chain parent / child) and not a chained frame. OFF: the block is unchanged."""
     by_id = {str(c.get("id")): c for c in chars if isinstance(c, dict) and c.get("id")}
+    blk_shot = shot.get("blocking")
+    if isinstance(blk_shot, dict) and isinstance(blk_shot.get("in_frame"), list):
+        visible_cids = [str(x) for x in blk_shot["in_frame"] if str(x)]
+        lead_shot = {**shot, "characters_present": visible_cids}
+    else:
+        visible_cids = list(shot.get("characters_present") or [])
+        lead_shot = shot
     anchors: dict[str, list[list[str]]] = {}
     if anchors_dir is not None:
-        for cid in shot.get("characters_present") or []:
+        for cid in visible_cids:
             c = by_id.get(cid)
             if not c or not is_cast(c) or cid in anchors:
                 continue
@@ -876,7 +883,7 @@ def build_context(shot: dict[str, Any], chars: list[dict[str, Any]], anchors_dir
     ff = shot.get("first_frame_path")
     ffp = Path(ff) if isinstance(ff, str) and ff else None
     kf = [str(ffp), _sha(ffp)] if ffp is not None and ffp.is_file() else None
-    lead = shot_lead(shot, chars, lead, lead_counts) if lead else None
+    lead = shot_lead(lead_shot, chars, lead, lead_counts) if (lead and visible_cids) else None
     ctx: dict[str, Any] = {"anchors": anchors, "keyframe": kf, "lead": lead,
            "gate": GATE_VERSION + (REF_PACK_GATE_SUFFIX if ref_pack_v2 else "")}
     if gap_g4_v1 is True:
@@ -895,7 +902,19 @@ def build_context(shot: dict[str, Any], chars: list[dict[str, Any]], anchors_dir
                     if path.is_file() and path not in files:
                         files.append(path)
                 ctx["profile_anchors"][cid] = [[str(f), _sha(f)] for f in files]
+    _faceless_crafts = (
+        "architectural_establishing",
+        "pillow_atmospheric_cutaway",
+        "overhead_90_tabletop",
+        "macro_prop_insert",
+    )
+    craft_tag = str(shot.get("shot_craft") or "").strip().lower()
+    is_faceless_craft = craft_tag in _faceless_crafts and shot.get("lead_face_required") is False
     exempt = {c: why for c, why in unverified_by_design(shot, chars).items() if c in anchors}
+    if is_faceless_craft:
+        for cid in list(anchors) + [str(x) for x in visible_cids if str(x) in by_id]:
+            exempt.setdefault(cid, f"faceless_craft:{craft_tag}")
+        ctx["faceless_unverified_reason"] = f"faceless_craft:{craft_tag}"
     if exempt:
         ctx["unverified_by_design"] = exempt
     if shot.get("lead_face_required") is False and lead:
@@ -1191,6 +1210,8 @@ def _run_gate(clip: Path, ctx: dict[str, Any] | None, *, needed_s: float | None 
         return {"status": NOT_RUN, "reason": str(ctx["not_run"])[:200], "params": PARAMS}
     anchors = ctx.get("anchors") or {}
     if not anchors and refs is None:
+        if ctx.get("faceless_unverified_reason"):
+            return {"status": UNVERIFIED_BY_DESIGN, "reason": str(ctx["faceless_unverified_reason"]), "params": PARAMS}
         return {"status": NOT_APPLICABLE, "reason": "NO_ANCHORED_CHARACTER", "params": PARAMS}
     if frames_fn is None and faces_fn is None:
         try:
@@ -1234,6 +1255,9 @@ def _run_gate(clip: Path, ctx: dict[str, Any] | None, *, needed_s: float | None 
                      advisory=ctx.get("advisory"),   # T2: lead_face_required false (see build_context)
                      unverified=ctx.get("unverified_by_design"), gap_g4_v1=g4, profiles=profiles,
                      identity_v1=idv1, quality=quality, yaw_free=ctx.get("yaw_free") if idv1 else None)
+    if ctx.get("faceless_unverified_reason") and res.get("status") not in (REJECT, UNVERIFIED_BY_DESIGN):
+        res["status"] = UNVERIFIED_BY_DESIGN
+        res["reason"] = str(ctx["faceless_unverified_reason"])
     if idv1:
         res["identity_refs"] = ref_log
     return res

@@ -125,6 +125,7 @@ def import_fs_handoff_project(
     project_dir: Path,
     *,
     require_ready: bool = True,
+    flow_native_all: bool = True,
     extra_world_rules: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Import a verified `fs_handoff/1` payload into a FilmStudio project directory."""
@@ -140,6 +141,10 @@ def import_fs_handoff_project(
     world_rules: Dict[str, Any] = {
         "camera_stabilize_v1": True,
         "cinematic_camera_v2": True,
+        "flow_native_all_v1": bool(flow_native_all),
+        "flow_duration_plan_v1": True,
+        "blocking_v1": True,
+        "causal_state_v1": True,
         "name_tag_text_only_v1": True,
         "dialogue_speech_only_v1": True,
         "quoted_speech_dialogue_v1": True,
@@ -156,6 +161,9 @@ def import_fs_handoff_project(
     }
     if extra_world_rules:
         world_rules.update(extra_world_rules)
+    if flow_native_all is False:
+        world_rules["flow_native_all_v1"] = False
+    native_vo_on = bool(world_rules.get("flow_native_all_v1"))
 
     characters: List[Dict[str, Any]] = []
     for c in payload.get("cast") or []:
@@ -255,18 +263,42 @@ def import_fs_handoff_project(
 
         b_utts = [utts_by_id[uid] for uid in (b.get("utterance_ids") or []) if uid in utts_by_id]
         native_dlg = [u for u in b_utts if u.get("track_owner") == "video_native" and u.get("role") == "dialogue"]
-        tts_utts = [u for u in b_utts if u.get("track_owner") == "voice_studio_tts"]
+        tts_utts = [
+            u for u in b_utts
+            if u.get("track_owner") == "voice_studio_tts"
+            or (u not in native_dlg and (str(u.get("speaker_id") or "") == "NARRATOR" or u.get("role") == "narration"))
+        ]
 
         dlg_text = " ".join(str(u["text"]).strip() for u in native_dlg if str(u["text"]).strip())
         vo_text = " ".join(str(u["text"]).strip() for u in tts_utts if str(u["text"]).strip())
         vo_utt_ids = [str(u["utt_id"]) for u in tts_utts]
 
+        offscreen_narrator = False
         if vo_text and not dlg_text:
-            audio_mode = "HYBRID_VO"
+            if native_vo_on:
+                audio_mode = "NATIVE_OFFSCREEN_VO"
+                offscreen_narrator = True
+                beat_dialogue = vo_text
+                beat_speaker_id: Optional[str] = "NARRATOR"
+                beat_speaker = "OFFSCREEN_NARRATOR"
+            else:
+                audio_mode = "HYBRID_VO"
+                beat_dialogue = ""
+                beat_speaker_id = None
+                beat_speaker = ""
+            utt_src = tts_utts
         elif dlg_text:
             audio_mode = "NATIVE_DIALOGUE"
+            beat_dialogue = dlg_text
+            beat_speaker_id = b.get("speaker_id")
+            beat_speaker = str(b.get("speaker_name") or "")
+            utt_src = native_dlg
         else:
             audio_mode = "SILENT_ACTION"
+            beat_dialogue = ""
+            beat_speaker_id = None
+            beat_speaker = ""
+            utt_src = []
 
         # Assign consistent left/right marks per scene so 180-degree axis and text-only name tags stay locked
         axis = scene_axis.setdefault(sc_id, {})
@@ -282,7 +314,7 @@ def import_fs_handoff_project(
             if (
                 str(next_b.get("chapter_id")) != str(b.get("chapter_id"))
                 or next_b.get("story_day") != b.get("story_day")
-                or audio_mode == "HYBRID_VO"
+                or audio_mode in ("HYBRID_VO", "NATIVE_OFFSCREEN_VO")
             ):
                 transition_out = "dissolve"
 
@@ -301,24 +333,25 @@ def import_fs_handoff_project(
             "time_of_day": str(b.get("time_of_day") or "DAY"),
             "location": str(b["location_id"]),
             "characters_present": present,
-            "speaker_id": b.get("speaker_id") if dlg_text else None,
-            "speaker": b.get("speaker_name") if dlg_text else "",
+            "speaker_id": beat_speaker_id,
+            "speaker": beat_speaker,
             "addressee": b.get("addressee") if dlg_text else None,
             "listener_anchor": str(b.get("listener_anchor") or ""),
-            "dialogue": dlg_text,
+            "dialogue": beat_dialogue,
             "dialogue_utterances": [
                 {
                     "utt_id": u["utt_id"],
-                    "speaker_id": u["speaker_id"],
-                    "speaker_name": u["speaker_name"],
+                    "speaker_id": u.get("speaker_id"),
+                    "speaker_name": u.get("speaker_name"),
                     "text": u["text"],
                     "emotion": u.get("emotion", "neutral"),
                     "pause_after_ms": u.get("pause_after_ms", 0),
                 }
-                for u in native_dlg
+                for u in utt_src
             ],
             "voiceover_text": vo_text,
             "voiceover_utt_ids": vo_utt_ids,
+            "offscreen_narrator": offscreen_narrator,
             "audio_mode": audio_mode,
             "action_summary": act_text,
             "pre_action": str(b.get("pre_action") or ""),
@@ -336,6 +369,14 @@ def import_fs_handoff_project(
             "blocking": {"marks": marks},
             "transition_out": transition_out,
         }
+        if b.get("scene_cast") is not None:
+            beat_entry["scene_cast"] = list(b.get("scene_cast") or [])
+        if b.get("scene_events") is not None:
+            beat_entry["scene_events"] = list(b.get("scene_events") or [])
+        if b.get("dramatic_intensity") is not None:
+            beat_entry["dramatic_intensity"] = b.get("dramatic_intensity")
+        if b.get("estimated_screen_s") is not None:
+            beat_entry["estimated_screen_s"] = float(b["estimated_screen_s"])
         if scene_card:
             beat_entry["scene_card_overlay"] = scene_card
         if speed_factor is not None:
@@ -354,8 +395,32 @@ def import_fs_handoff_project(
                 }
             )
 
+    use_flow_dur = bool(world_rules.get("flow_duration_plan_v1"))
     if world_rules.get("cinematic_camera_v2") is True:
-        _cam_v2.plan_cinematic_coverage(fs_beats)
+        _cam_v2.plan_cinematic_coverage(fs_beats, apply_duration_plan=use_flow_dur)
+    elif use_flow_dur:
+        _cam_v2.assign_flow_duration_and_model(fs_beats)
+
+    for be in fs_beats:
+        dur_f = float(be.get("duration_s") or 10.0)
+        trim_f = float(be.get("target_trim_duration_s") or dur_f)
+        max_trim_allowed = dur_f - 0.5 if dur_f <= 10.0 else dur_f
+        if trim_f > max_trim_allowed or use_flow_dur:
+            mode_be = str(be.get("audio_mode") or "").upper()
+            icm_be = be.get("intentional_camera_motion")
+            is_native_reveal = (
+                (isinstance(icm_be, dict) and icm_be.get("native_3d") is True)
+                or str(be.get("continuity_role") or "") in ("arrival_bridge", "scene_establish", "scene_exit_beat", "reveal_action")
+                or str(be.get("shot_craft") or "") in ("architectural_establishing", "env_pan_to_subject_reveal", "prop_tilt_up_to_face_reveal")
+            )
+            if mode_be == "SILENT_ACTION" or (
+                is_native_reveal and mode_be not in ("NATIVE_DIALOGUE", "NATIVE_OFFSCREEN_VO", "HYBRID_VO")
+            ):
+                est_s = float(be.get("estimated_screen_s") or (dur_f - 0.5))
+                cand_trim = min(dur_f - 0.5, max(est_s, dur_f - 1.0))
+            else:
+                cand_trim = float(be.get("needed_duration_s") or trim_f)
+            be["target_trim_duration_s"] = round(min(max_trim_allowed, max(2.5, cand_trim)), 2)
 
     compiled = ScreenplayCompiler.compile_shots(story_bible, fs_beats, strict_bible=False)
     beat_by_id = {b["beat_id"]: b for b in fs_beats}
@@ -363,25 +428,43 @@ def import_fs_handoff_project(
         src_b = beat_by_id.get(str(shot.get("beat_id") or ""))
         if not src_b:
             continue
-        shot["blocking"] = src_b["blocking"]
+        if isinstance(shot.get("blocking"), dict) and isinstance(src_b.get("blocking"), dict):
+            merged_blk = dict(src_b["blocking"])
+            merged_blk.update(shot["blocking"])
+            shot["blocking"] = merged_blk
+        elif src_b.get("blocking") is not None:
+            shot["blocking"] = src_b["blocking"]
         shot["transition_out"] = src_b["transition_out"]
-        if src_b.get("camera_angle"):
-            shot["camera_angle"] = src_b["camera_angle"]
-        if src_b.get("post_camera_motion"):
-            shot["post_camera_motion"] = src_b["post_camera_motion"]
+        for k_copy in (
+            "camera_angle",
+            "post_camera_motion",
+            "foreground_element",
+            "scene_card_overlay",
+            "shot_craft",
+            "continuity_role",
+            "camera_setup_cache_key",
+            "camera_angle_provenance",
+            "intentional_camera_motion",
+            "flow_model_hint",
+            "lens_mm",
+            "scene_cast",
+        ):
+            if src_b.get(k_copy) is not None and not shot.get(k_copy):
+                shot[k_copy] = src_b[k_copy]
         if src_b.get("allow_post_zoom") is True:
             shot["allow_post_zoom"] = True
-        if src_b.get("foreground_element"):
-            shot["foreground_element"] = src_b["foreground_element"]
-        if src_b.get("scene_card_overlay"):
-            shot["scene_card_overlay"] = src_b["scene_card_overlay"]
-        if src_b.get("speed_factor") is not None:
+        if "director_angle_locked" in src_b and "director_angle_locked" not in shot:
+            shot["director_angle_locked"] = bool(src_b["director_angle_locked"])
+        if "lead_face_required" in src_b and "lead_face_required" not in shot:
+            shot["lead_face_required"] = src_b["lead_face_required"]
+        if src_b.get("speed_factor") is not None and "speed_factor" not in shot:
             shot["speed_factor"] = src_b["speed_factor"]
         if src_b.get("voiceover_text"):
-            shot["audio_mode"] = "HYBRID_VO"
+            shot["audio_mode"] = src_b.get("audio_mode") or "HYBRID_VO"
             shot["voiceover_text"] = src_b["voiceover_text"]
             shot["voiceover_utt_ids"] = src_b["voiceover_utt_ids"]
-        if src_b.get("dialogue_utterances"):
+            shot["offscreen_narrator"] = bool(src_b.get("offscreen_narrator", False))
+        if src_b.get("dialogue_utterances") and not shot.get("dialogue_utterances"):
             shot["dialogue_utterances"] = src_b["dialogue_utterances"]
 
     ratings = _preprod.rate_manifest(compiled, story_bible)
@@ -437,3 +520,6 @@ def import_fs_handoff_project(
         "shot_count": len(compiled.get("shots") or []),
         "narration_count": len(narration_items),
     }
+
+
+import_cs_handoff = import_fs_handoff_project

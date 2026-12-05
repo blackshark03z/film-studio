@@ -206,17 +206,23 @@ class DeliveryPackager:
                 f"scale=1920:1080:flags=lanczos,fps=24,format=yuv420p,"
                 f"fade=t=in:st=0:d=0.40,fade=t=out:st={fade_out_st:.3f}:d=0.45"
             )
-            cmd = [
+            cmd_prefix = [
                 "ffmpeg", "-y",
                 "-loop", "1", "-t", f"{dur:.3f}", "-i", str(slate_png),
                 "-f", "lavfi", "-t", f"{dur:.3f}", "-i", "anullsrc=channel_layout=stereo:sample_rate=48000",
                 "-vf", vf,
-                "-c:v", "libx264", "-profile:v", "high", "-preset", "fast", "-crf", "18",
+            ]
+            cmd_tail = [
                 "-pix_fmt", "yuv420p", "-r", "24", "-video_track_timescale", "12288",
                 "-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-ac", "2",
                 "-shortest", str(output_mp4),
             ]
-            subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
+            from muse_studio.core import cinematic_camera_v2 as _cam_v2_deliv
+            _cam_v2_deliv.run_ffmpeg_nvenc_or_x264(
+                cmd_prefix + ["-c:v", "h264_nvenc", "-profile:v", "high", "-preset", "p4", "-cq", "18", "-b:v", "0"] + cmd_tail,
+                cmd_prefix + ["-c:v", "libx264", "-profile:v", "high", "-preset", "fast", "-crf", "18"] + cmd_tail,
+                out_path=output_mp4, min_bytes=1, capture_output=False,
+            )
 
         return output_mp4
 
@@ -1313,19 +1319,21 @@ class DeliveryPackager:
                 a_fo_v_st = max(a_fi, seg_len - a_fo_v)
 
                 tr_seg = tmp / f"tr_{idx:02d}.mp4"
-                subprocess.run(
-                    [
-                        "ffmpeg", "-y", "-ss", f"{src_ss:.3f}", "-t", f"{seg_len:.3f}", "-i", str(src_path),
-                        "-vf", f"scale=1920:1080:flags=lanczos,fps=24,format=yuv420p,fade=t=in:st=0:d={v_fi:.3f},fade=t=out:st={v_fo_st:.3f}:d={v_fo:.3f}",
-                        "-af", f"aformat=sample_rates=48000:channel_layouts=stereo,afade=t=in:st=0:d={a_fi:.3f},afade=t=out:st={a_fo_st:.3f}:d={a_fo:.3f}",
-                        "-c:v", "libx264", "-profile:v", "high", "-preset", "fast", "-crf", "19",
-                        "-pix_fmt", "yuv420p", "-r", "24", "-video_track_timescale", "12288",
-                        "-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-ac", "2",
-                        str(tr_seg),
-                    ],
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                    check=True,
+                tr_prefix = [
+                    "ffmpeg", "-y", "-ss", f"{src_ss:.3f}", "-t", f"{seg_len:.3f}", "-i", str(src_path),
+                    "-vf", f"scale=1920:1080:flags=lanczos,fps=24,format=yuv420p,fade=t=in:st=0:d={v_fi:.3f},fade=t=out:st={v_fo_st:.3f}:d={v_fo:.3f}",
+                    "-af", f"aformat=sample_rates=48000:channel_layouts=stereo,afade=t=in:st=0:d={a_fi:.3f},afade=t=out:st={a_fo_st:.3f}:d={a_fo:.3f}",
+                ]
+                tr_tail = [
+                    "-pix_fmt", "yuv420p", "-r", "24", "-video_track_timescale", "12288",
+                    "-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-ac", "2",
+                    str(tr_seg),
+                ]
+                from muse_studio.core import cinematic_camera_v2 as _cam_v2_kit
+                _cam_v2_kit.run_ffmpeg_nvenc_or_x264(
+                    tr_prefix + ["-c:v", "h264_nvenc", "-profile:v", "high", "-preset", "p4", "-cq", "19", "-b:v", "0"] + tr_tail,
+                    tr_prefix + ["-c:v", "libx264", "-profile:v", "high", "-preset", "fast", "-crf", "19"] + tr_tail,
+                    out_path=tr_seg, min_bytes=1, capture_output=False,
                 )
                 tr_parts.append(tr_seg)
 
@@ -1357,19 +1365,20 @@ class DeliveryPackager:
                 crop_x -= crop_x % 2
 
                 v_seg = tmp / f"vert_{idx:02d}.mp4"
-                subprocess.run(
-                    [
-                        "ffmpeg", "-y", "-ss", f"{src_ss:.3f}", "-t", f"{seg_len:.3f}", "-i", str(src_path),
-                        "-vf", f"scale={scaled_w}:1920:flags=lanczos,crop=1080:1920:{crop_x}:0,fps=24,format=yuv420p",
-                        "-af", f"aformat=sample_rates=48000:channel_layouts=stereo,afade=t=in:st=0:d={a_fi:.3f},afade=t=out:st={a_fo_v_st:.3f}:d={a_fo_v:.3f}",
-                        "-c:v", "libx264", "-profile:v", "high", "-preset", "fast", "-crf", "19",
-                        "-pix_fmt", "yuv420p", "-r", "24", "-video_track_timescale", "12288",
-                        "-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-ac", "2",
-                        str(v_seg),
-                    ],
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                    check=True,
+                v_prefix = [
+                    "ffmpeg", "-y", "-ss", f"{src_ss:.3f}", "-t", f"{seg_len:.3f}", "-i", str(src_path),
+                    "-vf", f"scale={scaled_w}:1920:flags=lanczos,crop=1080:1920:{crop_x}:0,fps=24,format=yuv420p",
+                    "-af", f"aformat=sample_rates=48000:channel_layouts=stereo,afade=t=in:st=0:d={a_fi:.3f},afade=t=out:st={a_fo_v_st:.3f}:d={a_fo_v:.3f}",
+                ]
+                v_tail = [
+                    "-pix_fmt", "yuv420p", "-r", "24", "-video_track_timescale", "12288",
+                    "-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-ac", "2",
+                    str(v_seg),
+                ]
+                _cam_v2_kit.run_ffmpeg_nvenc_or_x264(
+                    v_prefix + ["-c:v", "h264_nvenc", "-profile:v", "high", "-preset", "p4", "-cq", "19", "-b:v", "0"] + v_tail,
+                    v_prefix + ["-c:v", "libx264", "-profile:v", "high", "-preset", "fast", "-crf", "19"] + v_tail,
+                    out_path=v_seg, min_bytes=1, capture_output=False,
                 )
                 v_parts.append(v_seg)
 

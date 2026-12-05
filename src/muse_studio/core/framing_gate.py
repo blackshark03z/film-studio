@@ -79,7 +79,7 @@ C_GENERATED = "COMPILER_STAGING"      # a staging insert / cutaway the planner o
 
 # the camera phrases a restage writes; FACE_READABLE marks an item this gate already restaged (idempotent re-runs)
 FACE_READABLE = "face is readable"
-_FRONT_34 = "front three-quarter at eye level, camera in front of {name} so the " + FACE_READABLE
+_FRONT_34 = "cinematic three-quarter angle across the sightline of {name} so the " + FACE_READABLE
 _LOW_34 = "low front three-quarter, camera below {name}'s eye line so the lowered " + FACE_READABLE
 _RESTAGED_RE = re.compile(re.escape(FACE_READABLE), re.I)
 
@@ -277,6 +277,8 @@ def assess(item: Mapping[str, Any], lead: Optional[str], chars: Sequence[Mapping
         return out
 
     # 2. framings the take face gate cannot verify
+    if item.get("director_angle_locked") is True:
+        return out
     name = _display_name(lead, chars)
     risk: List[Tuple[str, str, Dict[str, Any]]] = []
     if wide:
@@ -559,6 +561,14 @@ def apply(beats: Sequence[Mapping[str, Any]], bible: Mapping[str, Any], *,
             if machine_marked(b):
                 b.pop("lead_face_required", None)      # the face is now needed and framed
             b.update(a["patch"])
+            if "camera_angle" in a["patch"]:
+                prov = list(b.get("camera_angle_provenance") or []) if isinstance(b.get("camera_angle_provenance"), list) else []
+                prov.append({
+                    "pass": "framing_gate",
+                    "angle": str(a["patch"]["camera_angle"]),
+                    "reason": "; ".join(a["reasons"])[:160],
+                })
+                b["camera_angle_provenance"] = prov
             b["framing_gate"] = {"action": "RESTAGED", "classes": a["classes"], "face_needed": a["face_needed"],
                                  "from": frm, "to": dict(a["patch"]), "version": VERSION}
             report["restaged"].append({"id": bid, "classes": a["classes"], "from": frm, "to": a["patch"]})

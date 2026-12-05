@@ -311,30 +311,47 @@ class ScreenplayCompiler:
             return True
         return bool(((old or {}).get("world_rules") or {}).get(cls.DIRECTOR_PASS_KEY)) if isinstance(old, dict) else False
 
+    @staticmethod
+    def _is_valid_shot_duration(dur: Any, *, allow_flow_durations: bool = False) -> bool:
+        if isinstance(dur, bool) or not isinstance(dur, (int, float)):
+            return False
+        dur_f = float(dur)
+        if dur_f in ScreenplayCompiler.SHOT_DURATIONS_S:
+            return True
+        return bool(allow_flow_durations and dur_f.is_integer() and 3 <= int(dur_f) <= 15)
+
     @classmethod
-    def beat_duration_issues(cls, beat: Dict[str, Any]) -> List[str]:
+    def beat_duration_issues(cls, beat: Dict[str, Any], *, allow_flow_durations: Optional[bool] = None) -> List[str]:
         """Bounds of the beat-level `duration_s` / `target_trim_duration_s` (empty list = fine or absent)."""
+        use_flow = bool(allow_flow_durations) if allow_flow_durations is not None else bool(beat.get("flow_model_hint"))
         issues: List[str] = []
         dur = beat.get("duration_s")
         trim = beat.get("target_trim_duration_s")
         dur_f: Optional[float] = None
         if dur is not None:
-            if isinstance(dur, bool) or not isinstance(dur, (int, float)) or float(dur) not in cls.SHOT_DURATIONS_S:
-                issues.append(f"duration_s {dur!r} must be 5 or 10")
+            if not cls._is_valid_shot_duration(dur, allow_flow_durations=use_flow):
+                issues.append(
+                    f"duration_s {dur!r} must be an integer in 3..15"
+                    if use_flow
+                    else f"duration_s {dur!r} must be 5 or 10"
+                )
             else:
                 dur_f = float(dur)
         if trim is not None:
+            max_trim = max(cls.BEAT_TRIM_MAX_S, dur_f) if (use_flow and dur_f is not None and dur_f > 10.0) else cls.BEAT_TRIM_MAX_S
             if isinstance(trim, bool) or not isinstance(trim, (int, float)) or not (
-                cls.BEAT_TRIM_MIN_S <= float(trim) <= cls.BEAT_TRIM_MAX_S
+                cls.BEAT_TRIM_MIN_S <= float(trim) <= max_trim
             ):
                 issues.append(
                     f"target_trim_duration_s {trim!r} must be a number in "
-                    f"[{cls.BEAT_TRIM_MIN_S:g}, {cls.BEAT_TRIM_MAX_S:g}]"
+                    f"[{cls.BEAT_TRIM_MIN_S:g}, {max_trim:g}]"
                 )
-            elif dur_f is not None and float(trim) > dur_f - cls.BEAT_TRIM_TAIL_S:
+            elif dur_f is not None and (not use_flow or dur_f <= 10.0) and float(trim) > dur_f - cls.BEAT_TRIM_TAIL_S:
                 issues.append(
                     f"target_trim_duration_s {trim!r} must be <= duration_s - {cls.BEAT_TRIM_TAIL_S:g} ({dur_f:g})"
                 )
+            elif use_flow and dur_f is not None and float(trim) > dur_f:
+                issues.append(f"target_trim_duration_s {trim!r} must be <= duration_s ({dur_f:g})")
         return issues
 
     @classmethod
@@ -345,23 +362,23 @@ class ScreenplayCompiler:
         return duration, trim
 
     @classmethod
-    def _legacy_silent_clip_plan(cls, beat: Dict[str, Any], long_shots: bool, short_only: bool
-                                 ) -> Tuple[float, float, bool]:
+    def _legacy_silent_clip_plan(cls, beat: Dict[str, Any], long_shots: bool, short_only: bool,
+                                 flow_duration_plan: bool = False) -> Tuple[float, float, bool]:
         """Legacy plan (project without `muse_request_10s`): the requested clip is the used length, 5 s or 10 s.
 
         Duration: valid beat `duration_s` > `long_shots` default (10 s) > 5 s; `short_only` is always 5 s.
         Trim: valid beat override (legacy 0 < trim <= 5 for a 5 s clip; for a 10 s clip 2.5-9.5 and <= duration - 0.5,
         and, when 10 s only came from the `long_shots` default, >= 6.5), else 3.5 for a 5 s clip and 8.0 for a 10 s clip."""
         dur_raw = beat.get("duration_s")
-        explicit_dur = (
-            float(dur_raw) if isinstance(dur_raw, (int, float)) and not isinstance(dur_raw, bool)
-            and float(dur_raw) in cls.SHOT_DURATIONS_S else None
-        )
+        flow_mode = flow_duration_plan or bool(beat.get("flow_model_hint"))
+        explicit_dur = float(dur_raw) if cls._is_valid_shot_duration(dur_raw, allow_flow_durations=flow_mode) else None
         try:
             trim_raw = float(beat["target_trim_duration_s"]) if beat.get("target_trim_duration_s") is not None else None
         except (TypeError, ValueError):
             trim_raw = None
-        if short_only:
+        if flow_mode and explicit_dur is not None:
+            duration = explicit_dur
+        elif short_only:
             duration = 5.0
         elif explicit_dur is not None:
             duration = explicit_dur
@@ -371,11 +388,12 @@ class ScreenplayCompiler:
             duration = 5.0
         if duration <= 5.0:
             limit = duration - cls.BEAT_TRIM_TAIL_S if explicit_dur is not None else duration
-            trim = trim_raw if trim_raw is not None and 0.0 < trim_raw <= limit else cls.SHORT_SILENT_TRIM_S
+            trim = trim_raw if trim_raw is not None and 0.0 < trim_raw <= limit else min(cls.SHORT_SILENT_TRIM_S, duration)
         else:
             lo = cls.BEAT_TRIM_MIN_S if explicit_dur is not None else cls.LONG_TRIM_OVERRIDE_MIN_S
-            ok = trim_raw is not None and lo <= trim_raw <= min(cls.BEAT_TRIM_MAX_S, duration - cls.BEAT_TRIM_TAIL_S)
-            trim = trim_raw if ok else cls.LONG_SILENT_TRIM_S
+            hi_bound = max(cls.BEAT_TRIM_MAX_S, duration) if duration > 10.0 else min(cls.BEAT_TRIM_MAX_S, duration - cls.BEAT_TRIM_TAIL_S)
+            ok = trim_raw is not None and lo <= trim_raw <= hi_bound
+            trim = trim_raw if ok else min(cls.LONG_SILENT_TRIM_S, max(cls.BEAT_TRIM_MIN_S, duration - cls.BEAT_TRIM_TAIL_S))
         return duration, trim, duration <= 5.0
 
     # ------------------------------------------------------------------ gap_g3_v1 (F03 chapter charge)
@@ -458,7 +476,7 @@ class ScreenplayCompiler:
 
     @classmethod
     def _silent_clip_plan(cls, beat: Dict[str, Any], long_shots: bool, short_only: bool,
-                          request_10s: bool = False) -> Tuple[float, float, bool]:
+                          request_10s: bool = False, flow_duration_plan: bool = False) -> Tuple[float, float, bool]:
         """(clip duration, trim, short_use) of a silent/action beat.
 
         Without `request_10s` this is the legacy plan (`_legacy_silent_clip_plan`). With it:
@@ -468,8 +486,9 @@ class ScreenplayCompiler:
         Long use (`duration_s: 10` or the `long_shots` default): a beat trim of 2.5-9.5 and <= duration - 0.5 (and, when
         it only comes from the `long_shots` default, >= 6.5 because chunkers emitted a 2-5 s trim on every silent beat),
         else 8.0."""
-        if not request_10s:
-            return cls._legacy_silent_clip_plan(beat, long_shots, short_only)
+        flow_mode = flow_duration_plan or bool(beat.get("flow_model_hint"))
+        if not request_10s or flow_mode:
+            return cls._legacy_silent_clip_plan(beat, long_shots, short_only, flow_duration_plan=flow_mode)
         dur_raw = beat.get("duration_s")
         explicit_dur = (
             float(dur_raw) if isinstance(dur_raw, (int, float)) and not isinstance(dur_raw, bool)
@@ -1332,29 +1351,57 @@ class ScreenplayCompiler:
             set_facts_str = ("Set layout lock: " + "; ".join(set_facts) + ".") if set_facts else ""
 
             chars_present = extras_last(b.get("characters_present"), char_map)
+            blk_in_b = b.get("blocking") if isinstance(b.get("blocking"), dict) else {}
+            has_explicit_blk_in_frame = (
+                "in_frame" in blk_in_b and isinstance(blk_in_b.get("in_frame"), list)
+            )
+            visible_chars = (
+                extras_last(blk_in_b["in_frame"], char_map)
+                if has_explicit_blk_in_frame
+                else list(chars_present)
+            )
+            frame_chars = visible_chars if has_explicit_blk_in_frame else chars_present
+            beat_audio_mode = str(b.get("audio_mode") or "").strip().upper()
+            is_offscreen_vo = (beat_audio_mode == "NATIVE_OFFSCREEN_VO") or bool(b.get("offscreen_narrator"))
+            is_hybrid_vo_beat = (beat_audio_mode == "HYBRID_VO")
+            cinematic_cam_on = bool((bible.get("world_rules") or {}).get("cinematic_camera_v2"))
+            flow_dur_on = bool((bible.get("world_rules") or {}).get("flow_duration_plan_v1"))
             speaker = b.get("speaker")
+            on_cam_speaker = None if is_offscreen_vo else speaker
             stage = b.get("staging_plan") or {}
             state_insert = stage.get("kind") == "state_insert"
             source_action = stage.get("kind") == "source_action"
             listener_reaction = stage.get("kind") == "reaction"
             primary_char = char_map[stage["character_id"]] if stage.get("character_id") else cls._match_character(
-                speaker, chars_present, char_map
+                on_cam_speaker, frame_chars, char_map
             )
-            if blk_states is not None and not stage and not speaker and not b.get("dialogue") and len(chars_present) >= 2:
+            if blk_states is not None and not stage and not on_cam_speaker and not b.get("dialogue") and len(frame_chars) >= 2:
                 # H26 (blocking_v1): a silent unstaged beat follows the actor its action names, not the first listed
-                subject_cid = cls.action_subject(b.get("action_summary") or "", chars_present, char_map)
+                subject_cid = cls.action_subject(b.get("action_summary") or "", frame_chars, char_map)
                 if subject_cid:
                     primary_char = char_map[subject_cid]
             listen_cast = cls.listener_shot_cast(b, char_map)   # line_split_v1: the shot draws the listener
             if listen_cast:
                 primary_char = listen_cast[0]
-            primary_cid = primary_char.get("id") or (chars_present[0] if chars_present else "CHAR_DEFAULT")
-            # A beat with nobody present is an empty setting: no cast, no character reference.
-            empty_scene = not chars_present and not speaker and not stage.get("character_id") and not state_insert
+            primary_cid = primary_char.get("id") or (frame_chars[0] if frame_chars else "CHAR_DEFAULT")
+            blk_explicit_empty = has_explicit_blk_in_frame and len(visible_chars) == 0 and not stage.get("character_id")
+            # A beat with nobody present (or empty blocking.in_frame) is an empty setting: no cast, no character reference.
+            empty_scene = blk_explicit_empty or (
+                not frame_chars and not on_cam_speaker and not stage.get("character_id") and not state_insert
+            )
             if state_insert or empty_scene:
                 primary_char, primary_cid = {}, None
             char_desc = primary_char.get("look_verbatim", "a realistic adult character")
-            face_free_insert = cls._is_face_free_insert_v2(b) if g3_on else cls._is_face_free_insert(b)
+            faceless_craft = str(b.get("shot_craft") or "").strip().lower() in (
+                "architectural_establishing",
+                "pillow_atmospheric_cutaway",
+                "overhead_90_tabletop",
+                "macro_prop_insert",
+            )
+            face_free_insert = (
+                (cls._is_face_free_insert_v2(b) if g3_on else cls._is_face_free_insert(b))
+                or (faceless_craft and b.get("lead_face_required") is False)
+            )
             if face_free_insert:
                 char_desc = cls.strip_face_traits(char_desc)
             no_face = g3_on and face_free_insert   # gap_g3_v1: nothing in this prompt asks for a face, lips or eyes
@@ -1385,9 +1432,9 @@ class ScreenplayCompiler:
             framing = b.get("framing") or "Medium Shot"
             if g3_on and not b.get("framing"):   # gap_g3_v1 (F03): an unframed beat takes its chapter's charge
                 framing = cls.charge_default_framing(g3_charge, chapter_id) or framing
-            is_multi = cls._is_multi_person_shot(framing, chars_present)
+            is_multi = cls._is_multi_person_shot(framing, frame_chars)
             dialogue = b.get("dialogue")
-            if speech_only_on and isinstance(dialogue, str):   # dialogue_speech_only_v1 (ship1 D63)
+            if speech_only_on and isinstance(dialogue, str) and not is_offscreen_vo:   # dialogue_speech_only_v1 (ship1 D63)
                 dialogue = cls.speech_only(dialogue) or None
                 if dialogue:
                     dialogue, _rep = cls.collapse_repeated_words(dialogue)
@@ -1475,6 +1522,18 @@ class ScreenplayCompiler:
             elif face_free_insert:
                 dof_clause = dof_clause.replace("isolating facial emotion", "isolating the detail in focus")
             camera_angle = (b.get("camera_angle") or "").strip() or None
+            extra_angle_prov = None
+            if not camera_angle and cinematic_cam_on:
+                camera_angle = (
+                    "angled three-quarter medium perspective"
+                    if (idx % 2 == 1)
+                    else "subtle low-angle three-quarter perspective"
+                )
+                extra_angle_prov = {
+                    "pass": "screenplay_compiler",
+                    "angle": camera_angle,
+                    "reason": "motivated_fallback_no_eye_level",
+                }
             lighting_mood = (b.get("lighting_mood") or loc_info.get("lighting_mood") or "").strip() or None
             if lg_graph is not None and not (b.get("lighting_mood") or "").strip():
                 lighting_mood = _lgraph.lighting_for(bible, b, lg_graph) or lighting_mood  # location_graph_v1
@@ -1497,9 +1556,14 @@ class ScreenplayCompiler:
                     f"TREATMENT_CAMERA_LOCKED ({beat_id}): beat camera_motion '{raw_cam_motion}' overridden to static "
                     f"by treatment rule '{locked_rule}'")
                 raw_cam_motion = "static"
+            icm_b = b.get("intentional_camera_motion")
+            native_3d_cam = isinstance(icm_b, dict) and icm_b.get("native_3d") is True
+            if native_3d_cam and raw_cam_motion.lower() in ("", "static", "locked", "locked-off", "none"):
+                raw_cam_motion = str(icm_b.get("kind") or "smooth native 3D camera motion").replace("_", " ")
             is_static_motion = raw_cam_motion.lower() in ("", "static", "locked", "locked-off", "none")
-            force_native_cam = bool(b.get("force_native_camera_motion"))
-            allow_camera_motion = (not is_static_motion) and ((not bool(dialogue)) or force_native_cam)
+            force_native_cam = bool(b.get("force_native_camera_motion")) or native_3d_cam
+            spoken_check = bool(dialogue or (is_offscreen_vo and (b.get("voiceover_text") or narration)))
+            allow_camera_motion = (not is_static_motion) and ((not spoken_check) or force_native_cam)
 
             is_flashback = bool(b.get("is_flashback")) or ("flashback" in (b.get("chapter_title") or "").lower())
             color_mood = b.get("color_mood") or (
@@ -1575,19 +1639,32 @@ class ScreenplayCompiler:
 
             dialogue_timing = None
             gaze: Dict[str, str] = {}   # addressee_v1: gaze texts of a dialogue shot
-            if dialogue:
+            vo_text_b = str(b.get("voiceover_text") or (narration if is_offscreen_vo else "") or "").strip()
+            spoken_line_text = dialogue or (vo_text_b if is_offscreen_vo else None)
+            if spoken_line_text:
                 shot_duration_s = 10.0
+                _dur_raw = b.get("duration_s")
+                allow_dlg_flow = flow_dur_on or is_offscreen_vo or bool(b.get("flow_model_hint"))
+                if allow_dlg_flow and cls._is_valid_shot_duration(_dur_raw, allow_flow_durations=True):
+                    shot_duration_s = float(_dur_raw)
                 target_trim_s = None
+                if b.get("target_trim_duration_s") is not None and (flow_dur_on or is_offscreen_vo or bool(b.get("flow_model_hint"))):
+                    try:
+                        _tr_v = float(b["target_trim_duration_s"])
+                        if _tr_v > 0:
+                            target_trim_s = min(shot_duration_s, _tr_v)
+                    except (TypeError, ValueError):
+                        pass
                 speech_start = cls.SPEECH_START_S
                 if pre_s:
                     # business before the line: the speech window moves right by the business length and the clip left
                     # for the line shrinks by it (capacity = clip - pre - start - tail)
-                    dialogue_timing = cls.estimate_dialogue_timing(dialogue, shot_duration_s - pre_s)
+                    dialogue_timing = cls.estimate_dialogue_timing(spoken_line_text, max(2.0, shot_duration_s - pre_s))
                     speech_start = round(cls.SPEECH_START_S + pre_s, 2)
                     dialogue_timing["speech_window_s"] = [speech_start, round(dialogue_timing["speech_window_s"][1] + pre_s, 1)]
                     dialogue_timing["pre_action_s"] = pre_s
                 else:
-                    dialogue_timing = cls.estimate_dialogue_timing(dialogue, shot_duration_s)
+                    dialogue_timing = cls.estimate_dialogue_timing(spoken_line_text, shot_duration_s)
                 speech_end = dialogue_timing["speech_window_s"][1]
                 if grammar_on and dialogue_timing["status"] == "FITS" and b.get("target_trim_duration_s") is None:
                     # shot_grammar_v1 (WP-I): the used window follows the line, not a fixed 10 s: speech end + the tail,
@@ -1595,17 +1672,26 @@ class ScreenplayCompiler:
                     want = math.ceil((speech_end + cls.SPEECH_TAIL_S) * 2) / 2
                     if want <= cls.DIALOGUE_FIT_MAX_S:
                         target_trim_s = max(cls.DIALOGUE_FIT_MIN_S, want)
-                if pre_s:
+                if is_offscreen_vo:
                     pre_window = (
-                        f"[0-{speech_start:g}s] Before the line, no words yet: {pre_text} Mouth closed, natural breath, "
-                        f"clear view of lips by the end of this window, {locked_gaze}. "
+                        f"Before narration begins: {pre_text} Any characters visible in frame keep mouths completely closed. "
+                        if pre_s
+                        else "Calm atmospheric breath in frame; all mouths remain completely closed. "
                     )
+                    shot_audio_mode = "NATIVE_OFFSCREEN_VO"
+                    voiceover_text = vo_text_b or spoken_line_text
                 else:
-                    pre_window = (
-                        f"[0-0.5s] Subtle pre-speech listening reaction and natural breath, clear view of lips, {locked_gaze}. "
-                    )
-                shot_audio_mode = "NATIVE_DIALOGUE"
-                voiceover_text = None
+                    if pre_s:
+                        pre_window = (
+                            f"[0-{speech_start:g}s] Before the line, no words yet: {pre_text} Mouth closed, natural breath, "
+                            f"clear view of lips by the end of this window, {locked_gaze}. "
+                        )
+                    else:
+                        pre_window = (
+                            f"[0-0.5s] Subtle pre-speech listening reaction and natural breath, clear view of lips, {locked_gaze}. "
+                        )
+                    shot_audio_mode = "NATIVE_DIALOGUE"
+                    voiceover_text = None
                 cast_clause = (
                     "Both characters stay in their locked screen sides facing each other across the space."
                     if is_multi
@@ -1618,7 +1704,7 @@ class ScreenplayCompiler:
                 if blk:  # blocking_v1: the solo lock only for one person in frame; the others listen, mouth closed
                     cast_clause = cls._inframe_cast_clause(cast_clause, blk, primary_cid, char_map, spoken=True,
                                                        action_text=f"{action_safe} {opening_state}")
-                if addressee_on and not no_face:
+                if addressee_on and not no_face and not is_offscreen_vo:
                     gaze = cls.addressee_plan(
                         bible, b, voice_char.get("id") if listen_cast else primary_cid, char_map,
                         blk=blk or ({"in_frame": [primary_cid]} if listen_cast else None),
@@ -1630,8 +1716,10 @@ class ScreenplayCompiler:
                         cast_clause = f"{cast_clause} {gaze['reverse']}".strip()
                 gaze_lead = f"{gaze['line']} " if gaze.get("line") else ""
                 # Ghép mô tả đa nhân vật nếu là Two-Shot/OTS
-                if is_multi:
-                    other_cids = [c for c in chars_present if c != primary_cid]
+                if empty_scene:
+                    subject_block = f"Subject: The setting itself ({loc_name}), empty of people. {prop_notes}"
+                elif is_multi:
+                    other_cids = [c for c in frame_chars if c != primary_cid]
                     other_info = char_map.get(other_cids[0], {}) if other_cids else {}
                     other_desc = other_info.get("look_verbatim", "")
                     # The other character keeps its own chapter wardrobe too (barefoot, towel...).
@@ -1641,8 +1729,9 @@ class ScreenplayCompiler:
                     other_traits = _persona.traits_text(other_info) if traits_on else ""
                     if other_desc and other_traits:   # persona_v1: the other face in frame carries its traits too
                         other_desc = f"{other_desc.rstrip('.')}. {other_traits}"
+                    subj_prefix = "Subject in frame" if is_offscreen_vo else "Primary speaker"
                     subject_block = (
-                        f"Primary speaker: {char_desc} ({locked_gaze}).{persona_cue} "
+                        f"{subj_prefix}: {char_desc} ({locked_gaze}).{persona_cue} "
                         + (f"Other character present across the axis: {other_desc}." if other_desc else "")
                     )
                 else:
@@ -1657,11 +1746,26 @@ class ScreenplayCompiler:
                         "the camera does not move, pan, tilt or zoom, and framing stays identical from first frame to last."
                     )
                 )
+                dur_dlg_int = int(round(shot_duration_s))
+                if dur_dlg_int != 10:
+                    _sec_u = "second" + "s"
+                    dlg_cam_clause = dlg_cam_clause.replace("10 " + _sec_u, f"{dur_dlg_int} {_sec_u}")
                 subtext_clause = f"; emotional subtext: {subtext_note}" if subtext_note else ""
-                speech_lead = f"Speaking directly in English ({voice_prof}{subtext_clause}), the character says verbatim:"
-                tail_text = "Mouth closes cleanly and lingering gaze holds quiet emotional weight."
+                if is_offscreen_vo:
+                    gaze_lead = ""
+                    speech_lead = "Off-screen voiceover by a calm, weathered 55-year-old American male narrator in a steady warm baritone voice says:"
+                    tail_text = "Visual action settles quietly with no spoken on-camera dialogue."
+                    if empty_scene:
+                        cast_clause = "Keep all people, figures, and silhouettes out of frame."
+                        hand_clause = ""
+                else:
+                    speech_lead = f"Speaking directly in English ({voice_prof}{subtext_clause}), the character says verbatim:"
+                    tail_text = "Mouth closes cleanly and lingering gaze holds quiet emotional weight."
                 # blocking_v1 (WP-O): the speaker is not in the picture, so nothing asks for their lips or body
-                speaker_off = bool(listen_cast or (blk and primary_cid and primary_cid not in (blk.get("in_frame") or [])))
+                speaker_off = bool(
+                    (not is_offscreen_vo)
+                    and (listen_cast or (blk and primary_cid and primary_cid not in (blk.get("in_frame") or [])))
+                )
                 if speaker_off:
                     pname = str((char_map.get(primary_cid) or {}).get("name") or "").strip() or str(primary_cid)
                     heard_by = pname
@@ -1683,12 +1787,17 @@ class ScreenplayCompiler:
                     if listen_cast:
                         subject_block = f"Subject: {char_desc_punct}{persona_cue} {subject_block}"
                         off_line += f" {heard_by} listens with lips resting closed."
+                elif is_offscreen_vo:
+                    off_line = ". Any characters visible in frame keep their mouths completely closed with zero lip movement."
                 else:
                     off_line = ""
-                gaze_tag = f", {locked_gaze}"
-                acting_line = ("Natural eye blinks, authentic brow micro-expressions, and grounded upper-body presence "
-                               "without exaggerated head bobbing. ")
-                if no_face:   # gap_g3_v1: the line is heard over the detail; nobody is asked to show lips or eyes
+                gaze_tag = "" if empty_scene else f", {locked_gaze}"
+                acting_line = (
+                    ""
+                    if (empty_scene or is_offscreen_vo)
+                    else "Natural eye blinks, authentic brow micro-expressions, and grounded upper-body presence without exaggerated head bobbing. "
+                )
+                if no_face and not is_offscreen_vo:   # gap_g3_v1: the line is heard over the detail; nobody is asked to show lips or eyes
                     speaker_off = True
                     pname = str(voice_char.get("name") or "").strip() or str(speaker or "the speaker")
                     gaze_tag = acting_line = off_line = ""
@@ -1721,7 +1830,7 @@ class ScreenplayCompiler:
                     f"Setting ({loc_name}): {loc_desc}. {set_facts_str} "
                     f"{subject_block} {prop_notes} "
                     f"{pre_window}"
-                    f"[{speech_start:g}-{speech_end:g}s] {gaze_lead}{speech_lead} \"{dialogue}\"{off_line} "
+                    f"[{speech_start:g}-{speech_end:g}s] {gaze_lead}{speech_lead} \"{spoken_line_text}\"{off_line} "
                     f"{action_safe} {acting_line}{hand_clause} "
                     f"[{speech_end:g}-{shot_duration_s:g}s] {tail_text} "
                     f"No further words from anyone after the line. "
@@ -1736,7 +1845,7 @@ class ScreenplayCompiler:
                         "Scene": f"Setting ({loc_name}): {loc_desc}. {set_facts_str} Visual style: {visual_style}.",
                         "Timeline": (
                             f"{pre_window}"
-                            f"[{speech_start:g}-{speech_end:g}s] {gaze_lead}{speech_lead} \"{dialogue}\"{off_line} "
+                            f"[{speech_start:g}-{speech_end:g}s] {gaze_lead}{speech_lead} \"{spoken_line_text}\"{off_line} "
                             f"{action_safe} {acting_line}{hand_clause} "
                             f"[{speech_end:g}-{shot_duration_s:g}s] {tail_text} "
                             f"No further words from anyone after the line."
@@ -1751,11 +1860,23 @@ class ScreenplayCompiler:
                     }
             else:
                 # Beat không có thoại trực tiếp (chỉ có narration hoặc hành động chuyển cảnh)
-                if audio_mode == "hybrid_narrated" and narration:
+                if (is_hybrid_vo_beat or audio_mode == "hybrid_narrated") and (narration or b.get("voiceover_text")):
                     shot_duration_s = 10.0
-                    target_trim_s = 7.5
+                    _dur_hvo = b.get("duration_s")
+                    if cls._is_valid_shot_duration(
+                        _dur_hvo, allow_flow_durations=(flow_dur_on or bool(b.get("flow_model_hint")))
+                    ) and (flow_dur_on or bool(b.get("flow_model_hint")) or int(float(_dur_hvo)) != 10):
+                        shot_duration_s = float(_dur_hvo)
+                    target_trim_s = min(7.5, shot_duration_s - 0.5)
+                    if b.get("target_trim_duration_s") is not None and (flow_dur_on or bool(b.get("flow_model_hint"))):
+                        try:
+                            _tr_h = float(b["target_trim_duration_s"])
+                            if _tr_h > 0:
+                                target_trim_s = min(shot_duration_s, _tr_h)
+                        except (TypeError, ValueError):
+                            pass
                     shot_audio_mode = "HYBRID_VO"
-                    voiceover_text = narration
+                    voiceover_text = str(b.get("voiceover_text") or narration or "").strip()
                 else:
                     # native_drama: every shot requests a 10 s clip (silent_clip_plan); short uses keep a 3.5 s trim
                     # (2.5-4.5), `long_shots` silent beats an 8 s trim. Staged cutaways, inserts, reactions, close-ups and
@@ -1763,6 +1884,7 @@ class ScreenplayCompiler:
                     shot_duration_s, target_trim_s, short_use = cls._silent_clip_plan(
                         b, long_shots,
                         request_10s=request_10s,
+                        flow_duration_plan=flow_dur_on,
                         short_only=bool(
                             cutaway_type or state_insert or source_action or listener_reaction
                             or kf_staging.is_insert_item(b)
@@ -1886,7 +2008,7 @@ class ScreenplayCompiler:
                     )
                     other_line = ""
                     if (persona_on or sd_on) and is_multi and not face_free_insert:   # persona_v1: 2nd face traits
-                        oid = next((c for c in chars_present if c != primary_cid
+                        oid = next((c for c in frame_chars if c != primary_cid
                                     and (not blk or c in (blk.get("in_frame") or []))), None)
                         if sd_on:   # shot_design_v1: the second face gets its appearance line, never traits
                             o_info = char_map.get(oid) or {}
@@ -1945,7 +2067,7 @@ class ScreenplayCompiler:
 
             # Xác định keyframe key chống va chạm đa nhân vật / phục trang theo hồi / góc đặt máy / flashback
             framing_slug = re.sub(r"[^a-z0-9]+", "_", framing.lower()).strip("_")
-            other_cids_for_kf = [c for c in chars_present if c != primary_cid]
+            other_cids_for_kf = [c for c in frame_chars if c != primary_cid]
             cast_slug = f"{primary_cid}_{other_cids_for_kf[0]}" if (is_multi and other_cids_for_kf) else (primary_cid or "prop_only")
             ctx_parts: List[str] = []
             if wardrobe:
@@ -2079,7 +2201,7 @@ class ScreenplayCompiler:
                 post_cam_motion = "static"
 
             cam_base = f"Controlled {raw_cam_motion}" if allow_camera_motion else "Locked-off static tripod"
-            angle_label = camera_angle or "eye-level"
+            angle_label = camera_angle or ("angled three-quarter perspective" if cinematic_cam_on else "eye-level")
             lens_label = f", {lens_clean or resolved_lens_mm}mm"
             camera_desc = f"{cam_base}, {angle_label}{lens_label}, 16:9"
 
@@ -2132,6 +2254,37 @@ class ScreenplayCompiler:
                 "source_reference": b.get("source_reference"),
                 "compiled_prompt": prompt,
             })
+            if b.get("voiceover_utt_ids"):
+                shots[-1]["voiceover_utt_ids"] = list(b["voiceover_utt_ids"])
+            if b.get("offscreen_narrator") is True or is_offscreen_vo:
+                shots[-1]["offscreen_narrator"] = True
+            if b.get("dialogue_utterances"):
+                shots[-1]["dialogue_utterances"] = list(b["dialogue_utterances"])
+            if b.get("camera_setup_cache_key"):
+                shots[-1]["camera_setup_cache_key"] = str(b["camera_setup_cache_key"])
+            if b.get("intentional_camera_motion") is not None:
+                shots[-1]["intentional_camera_motion"] = dict(b["intentional_camera_motion"]) if isinstance(b["intentional_camera_motion"], dict) else b["intentional_camera_motion"]
+            if "director_angle_locked" in b:
+                shots[-1]["director_angle_locked"] = bool(b["director_angle_locked"])
+            if "lead_face_required" in b:
+                shots[-1]["lead_face_required"] = b["lead_face_required"]
+            if b.get("flow_model_hint"):
+                shots[-1]["flow_model_hint"] = str(b["flow_model_hint"])
+            if b.get("continuity_role"):
+                shots[-1]["continuity_role"] = str(b["continuity_role"])
+            if b.get("shot_craft"):
+                shots[-1]["shot_craft"] = str(b["shot_craft"])
+            if force_native_cam or "force_native_camera_motion" in b:
+                shots[-1]["force_native_camera_motion"] = bool(force_native_cam)
+            if isinstance(b.get("scene_cast"), list):
+                shots[-1]["scene_cast"] = list(b["scene_cast"])
+            if isinstance(b.get("scene_events"), list):
+                shots[-1]["scene_events"] = list(b["scene_events"])
+            if b.get("camera_angle_provenance") or extra_angle_prov:
+                prov = list(b.get("camera_angle_provenance") or []) if isinstance(b.get("camera_angle_provenance"), list) else []
+                if extra_angle_prov:
+                    prov.append(extra_angle_prov)
+                shots[-1]["camera_angle_provenance"] = prov
             if sixpart:
                 shots[-1]["prompt_style"] = prompt_style
             if cutaway_type:
@@ -2199,11 +2352,19 @@ class ScreenplayCompiler:
                 shots[-1]["blocking"] = blk
                 if insert_at_rest:
                     shots[-1]["prop_at_rest"] = True   # WP-O: the still and the video both keep every hand out
-                if blk["tier"] == "wide" and len(blk["in_frame"]) > len(chars_present):
+                if has_explicit_blk_in_frame:
+                    shots[-1]["characters_present"] = list(visible_chars)
+                elif blk["tier"] == "wide" and len(blk["in_frame"]) > len(chars_present):
                     # canonical render cast: the KF identity gate allows exactly characters_present
                     shots[-1]["characters_present"] = list(blk["in_frame"])
                 elif blk.get("cast_dropped"):   # WP-O: the cap dropped people, the render cast is who stays in frame
                     shots[-1]["characters_present"] = list(blk["in_frame"])
+            elif cinematic_cam_on and isinstance(b.get("blocking"), dict):
+                shots[-1]["blocking"] = dict(b["blocking"])
+                if has_explicit_blk_in_frame:
+                    shots[-1]["characters_present"] = list(visible_chars)
+            elif has_explicit_blk_in_frame:
+                shots[-1]["characters_present"] = list(visible_chars)
             if carry_on:  # WP-MF item 2 (model_first_preprod_v1): must_show roles, exits, prop holder, listener anchor
                 shots[-1].update(_carry.shot_fields(bible, b, str(beat_id or ""), shot_id, cs))
             if sdh_on:  # sdh_v1: carry beat phone route without requiring model_first_preprod_v1
@@ -2253,7 +2414,9 @@ class ScreenplayCompiler:
         coverage_warnings.extend(
             f"BEAT_DURATION_INVALID ({b.get('beat_id') or b.get('shot_id') or i}): {issue}; default used"
             for i, b in enumerate(authored_beats, start=1) if isinstance(b, dict) and (long_shots or "duration_s" in b)
-            for issue in cls.beat_duration_issues(b)
+            for issue in cls.beat_duration_issues(
+                b, allow_flow_durations=bool((bible.get("world_rules") or {}).get("flow_duration_plan_v1")) or bool(b.get("flow_model_hint"))
+            )
         )
         coverage_warnings.extend(
             f"PRE_ACTION_IGNORED ({b.get('beat_id') or b.get('shot_id') or i}): pre_action / pre_action_s need a dialogue "
