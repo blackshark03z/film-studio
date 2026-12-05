@@ -251,6 +251,10 @@ async def _fill_frame_slot(page, which: str, tok: str, still: Path | None, rec: 
         if newest_k is not None:
             xy = await _picker_newest(page, Path(still), over, newest_k)
             rec[f"{which}_found_by"] = "upload_newest"
+            if xy is None and still and Path(still).is_file():
+                xy = await _picker_find_image(page, Path(still), over)
+                if xy is not None:
+                    rec[f"{which}_found_by"] = "upload_pixels"
         else:
             xy = await _picker_find(page, tok[4:], over)
             rec[f"{which}_found_by"] = "token_tail"
