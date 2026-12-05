@@ -374,7 +374,7 @@ class BatchPackager:
                 f"1. Unzip the attached {zip_path.name} into workspace/{batch_id}/\n"
                 f"2. For each shot entry in manifest.json, call media.generate_video ONCE passing prompt.txt verbatim and assets/00.png as the first image input (plus any references listed in request.json). Treat this batch_id and each request_id as a fresh independent run even if the same shot_id appeared in an earlier batch.\n"
                 f"3. {save_step}\n"
-                f"4. Before zipping, run ffprobe and SHA-256 on every generated MP4 on the VM to confirm non-zero video stream, duration, width, height, fps.\n"
+                f"4. Before zipping, run ffprobe and SHA-256 on every generated MP4 on the VM to confirm non-zero video stream, duration, width, height, fps (any valid duration >= 4.0s, e.g. 10.0s against a 6-9s prompt spec, is status='ok' — never fail a clip for generating 10.0s).\n"
                 f"5. Write batch_receipt.json containing 'batch_id', 'shots' (for valid clips with shot_id, slot_id, request_id, output_file, bytes, sha256, duration_s, width, height, fps, snapshot_id, status='ok') and 'failed_shots' (for any shot that failed to generate).\n"
                 f"6. Package all generated MP4 clips, *_receipt.json, and batch_receipt.json into {result_zip_name} and return it as a downloadable attachment.\n"
             )
@@ -390,7 +390,7 @@ class BatchPackager:
             f"{name_clause} "
             f"Do not plan, rewrite dialogue, generate extra images/videos, retry, schedule, or publish. "
             f"Use existing account entitlement only; stop at payment, upgrade, or quota warnings. "
-            f"Run ffprobe + SHA-256 verification on the VM and record both 'shots' and any 'failed_shots' into batch_receipt.json. "
+            f"Run ffprobe + SHA-256 verification on the VM (any valid stream duration >= 4.0s, e.g. 10.0s against a 6-9s prompt, is status='ok' — never mark it failed) and record both 'shots' and any 'failed_shots' into batch_receipt.json. "
             f"After all {len(shots)} attempts finish, return exactly {result_zip_name} containing all MP4 files, per-shot receipts, and batch_receipt.json. "
             f"Stop after this batch."
         )
