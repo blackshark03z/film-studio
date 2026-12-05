@@ -342,23 +342,30 @@ async def _picker_find(page, tok: str, over: tuple[int, int],
     return None
 
 
-JS_PICKER_THUMBS = r"""async () => { const out = [];
-    const opt = (typeof AbortSignal !== 'undefined' && AbortSignal.timeout) ? { signal: AbortSignal.timeout(2500) } : {};
-    for (const i of document.images) { const r = i.getBoundingClientRect(), s = i.currentSrc || i.src || '';
-        if (/gstatic\.com\/gb\/|lh3\.google(?:usercontent)?\.com\/(?:u\/|a\/)/i.test(s)) continue;
-        if (r.x > innerWidth - 140 && r.y < 80) continue;
-        if (!(r.width > 0 && r.width < 80 && r.y > 0 && r.bottom < innerHeight)) continue;
+JS_PICKER_THUMBS = r"""async () => {
+    const opt = (typeof AbortSignal !== 'undefined' && AbortSignal.timeout) ? { signal: AbortSignal.timeout(4000) } : {};
+    const cands = [...document.images].filter(i => {
+        const r = i.getBoundingClientRect(), s = i.currentSrc || i.src || '';
+        if (/gstatic\.com\/gb\/|lh3\.google(?:usercontent)?\.com\/(?:u\/|a\/)/i.test(s)) return false;
+        if (r.x > innerWidth - 140 && r.y < 80) return false;
+        if (!(r.width > 0 && r.width < 80 && r.y > 0 && r.bottom < innerHeight)) return false;
         if (typeof i.closest === 'function') {
-            if (i.closest('flow-grid-tile-container, flow-video-tile, flow-pending-tile')) continue;
+            if (i.closest('flow-grid-tile-container, flow-video-tile, flow-pending-tile')) return false;
             const b = i.closest('button');
-            if (b && /\b(?:Bắt đầu|Kết thúc|Start|End)\b/.test(b.innerText || '')) continue;
+            if (b && /\b(?:Bắt đầu|Kết thúc|Start|End)\b/.test(b.innerText || '')) return false;
             const row = i.closest('[role="option"], [role="menuitem"], mat-option, li, .picker-item') || b;
-            if (row && (/\b(?:videocam|play_circle|play_arrow)\b|\b\d+\s*(?:giây|sec|s)\b/i.test(row.innerText || '') || row.querySelector('video'))) continue;
+            if (row && (/\b(?:videocam|play_circle|play_arrow)\b|\b\d+\s*(?:giây|sec|s)\b/i.test(row.innerText || '') || row.querySelector('video'))) return false;
         }
-        try { const b = await (await fetch(s, opt)).arrayBuffer();
-            out.push([r.x + r.width / 2, r.y + r.height / 2, Array.from(new Uint8Array(b))]);
-        } catch (_) {} }
-    return out }"""
+        return true;
+    });
+    const rows = await Promise.all(cands.map(async i => {
+        const r = i.getBoundingClientRect(), s = i.currentSrc || i.src || '';
+        try {
+            const b = await (await fetch(s, opt)).arrayBuffer();
+            return [r.x + r.width / 2, r.y + r.height / 2, Array.from(new Uint8Array(b))];
+        } catch (_) { return null; }
+    }));
+    return rows.filter(Boolean); }"""
 
 
 async def _picker_find_image(page, still: Path, over: tuple[int, int],
@@ -1470,7 +1477,28 @@ async def _upload_in_picker(page, f: Path) -> bool:
     async with page.expect_file_chooser(timeout=15000) as fc:
         await btn.last.click()
     await (await fc.value).set_files([str(f)])
-    await page.wait_for_timeout(15000)
+    await page.wait_for_timeout(4000)
+    eval_fn = getattr(page, "evaluate", None)
+    if callable(eval_fn):
+        fname = Path(f).name
+        for _ in range(9):
+            try:
+                ready = await eval_fn(
+                    r"""(name) => [...document.querySelectorAll('button')].some(b => {
+                        if (!(b.innerText || '').includes(name)) return false;
+                        const img = b.querySelector('img');
+                        return !!(img && img.complete && img.naturalWidth > 0 && (img.currentSrc || img.src || '').startsWith('http'));
+                    })""",
+                    fname,
+                )
+                if ready:
+                    await page.wait_for_timeout(500)
+                    return True
+            except Exception:  # noqa: BLE001
+                break
+            await page.wait_for_timeout(2000)
+    else:
+        await page.wait_for_timeout(11000)
     return True
 
 
@@ -1480,8 +1508,29 @@ async def _upload(page, f) -> None:
         await page.mouse.click(*await _plus_xy(page))
         await page.wait_for_timeout(1200)
         await page.get_by_text(re.compile(r"Tải nội dung|Upload media")).last.click()
-    await (await fc.value).set_files([f])
-    await page.wait_for_timeout(15000)
+    await (await fc.value).set_files([str(f)])
+    await page.wait_for_timeout(5000)
+    eval_fn = getattr(page, "evaluate", None)
+    if callable(eval_fn):
+        fname = Path(f).name
+        for _ in range(8):
+            try:
+                ready = await eval_fn(
+                    r"""(name) => [...document.querySelectorAll('button, flow-grid-tile-container')].some(b => {
+                        if (!(b.innerText || '').includes(name)) return false;
+                        const img = b.querySelector('img');
+                        return !!(img && img.complete && img.naturalWidth > 0 && (img.currentSrc || img.src || '').startsWith('http'));
+                    })""",
+                    fname,
+                )
+                if ready:
+                    await page.wait_for_timeout(500)
+                    break
+            except Exception:  # noqa: BLE001
+                break
+            await page.wait_for_timeout(2000)
+    else:
+        await page.wait_for_timeout(10000)
     await page.keyboard.press("Escape")
 
 
