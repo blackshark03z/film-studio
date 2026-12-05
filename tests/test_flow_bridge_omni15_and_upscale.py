@@ -1175,7 +1175,9 @@ def test_picker_thumbs_abort_timeout_and_zero_credit_flow_keyframe_minter(tmp_pa
     from PIL import Image
     from film_pipeline.providers.flow_rate_guard import lookup_uploaded_frame_token
 
-    assert "AbortSignal.timeout(4000)" in fs.JS_PICKER_THUMBS
+    assert "AbortSignal.timeout(2500)" in fs.JS_PICKER_THUMBS
+    assert "videocam|play_circle|play_arrow" in fs.JS_PICKER_THUMBS
+    assert "Bắt đầu|Kết thúc|Start|End" in fs.JS_PICKER_THUMBS
     ns = fs.parse_args(["p.txt", "out.png", "--image", "--force-image-mode", "--expected-credits", "0"])
     assert ns.image is True and ns.force_image_mode is True and ns.expected_credits == 0.0
 

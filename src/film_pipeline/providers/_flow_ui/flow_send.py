@@ -91,6 +91,11 @@ JS_TILE_RECT = r"""(tok) => { const i = [...document.images].find(
 # the overlay, only the small picker thumbnail is clickable
 JS_PICKER_AT = r"""(t) => { const i = [...document.images].find(
     i => { const r = i.getBoundingClientRect();
+        if (typeof i.closest === 'function') {
+            if (i.closest('flow-grid-tile-container, flow-video-tile, flow-pending-tile')) return false;
+            const b = i.closest('button');
+            if (b && /\b(?:Bắt đầu|Kết thúc|Start|End)\b/.test(b.innerText || '')) return false;
+        }
         return (i.currentSrc || i.src).includes(t) && r.width > 0
             && r.width < 80 && r.y > 0 && r.bottom < innerHeight });
     if (!i) return null; const r = i.getBoundingClientRect();
@@ -119,11 +124,18 @@ JS_FRAME_SLOT = r"""(arg) => { const labels = Array.isArray(arg) ? arg : [arg]; 
     if (!b) return null; const r = b.getBoundingClientRect();
     return [r.x + r.width / 2, r.y + r.height / 2] }"""
 
-# centres of the picker thumbnails in view: the picker's item column (exclude top-right Google account avatars)
+# centres of the picker thumbnails in view: the picker's item column (exclude top-right Google account avatars, composer slots & videos)
 JS_PICKER_CENTRES = r"""() => [...document.images].filter(i => {
     const r = i.getBoundingClientRect(), s = i.currentSrc || i.src || '';
     if (/gstatic\.com\/gb\/|lh3\.google(?:usercontent)?\.com\/(?:u\/|a\/)/i.test(s)) return false;
     if (r.x > innerWidth - 140 && r.y < 80) return false;
+    if (typeof i.closest === 'function') {
+        if (i.closest('flow-grid-tile-container, flow-video-tile, flow-pending-tile')) return false;
+        const b = i.closest('button');
+        if (b && /\b(?:Bắt đầu|Kết thúc|Start|End)\b/.test(b.innerText || '')) return false;
+        const row = i.closest('[role="option"], [role="menuitem"], mat-option, li, .picker-item') || b;
+        if (row && (/\b(?:videocam|play_circle|play_arrow)\b|\b\d+\s*(?:giây|sec|s)\b/i.test(row.innerText || '') || row.querySelector('video'))) return false;
+    }
     return r.width > 0 && r.width < 80 && r.y > 0 && r.bottom < innerHeight;
 }).map(i => { const r = i.getBoundingClientRect(); return [r.x + r.width / 2, r.y + r.height / 2]; })"""
 JS_PICKER_TOKEN_AT = r"""(arg) => { const [x, y] = arg; let best = null, bestD = 40;
@@ -331,11 +343,18 @@ async def _picker_find(page, tok: str, over: tuple[int, int],
 
 
 JS_PICKER_THUMBS = r"""async () => { const out = [];
-    const opt = (typeof AbortSignal !== 'undefined' && AbortSignal.timeout) ? { signal: AbortSignal.timeout(4000) } : {};
+    const opt = (typeof AbortSignal !== 'undefined' && AbortSignal.timeout) ? { signal: AbortSignal.timeout(2500) } : {};
     for (const i of document.images) { const r = i.getBoundingClientRect(), s = i.currentSrc || i.src || '';
         if (/gstatic\.com\/gb\/|lh3\.google(?:usercontent)?\.com\/(?:u\/|a\/)/i.test(s)) continue;
         if (r.x > innerWidth - 140 && r.y < 80) continue;
         if (!(r.width > 0 && r.width < 80 && r.y > 0 && r.bottom < innerHeight)) continue;
+        if (typeof i.closest === 'function') {
+            if (i.closest('flow-grid-tile-container, flow-video-tile, flow-pending-tile')) continue;
+            const b = i.closest('button');
+            if (b && /\b(?:Bắt đầu|Kết thúc|Start|End)\b/.test(b.innerText || '')) continue;
+            const row = i.closest('[role="option"], [role="menuitem"], mat-option, li, .picker-item') || b;
+            if (row && (/\b(?:videocam|play_circle|play_arrow)\b|\b\d+\s*(?:giây|sec|s)\b/i.test(row.innerText || '') || row.querySelector('video'))) continue;
+        }
         try { const b = await (await fetch(s, opt)).arrayBuffer();
             out.push([r.x + r.width / 2, r.y + r.height / 2, Array.from(new Uint8Array(b))]);
         } catch (_) {} }
@@ -343,7 +362,7 @@ JS_PICKER_THUMBS = r"""async () => { const out = [];
 
 
 async def _picker_find_image(page, still: Path, over: tuple[int, int],
-                             scrolls: int = 16):
+                             scrolls: int = 24):
     """Find the picker item that IS the approved still, by its pixels.
 
     A thumbnail token tail changes between page loads (P3-05 attempt 4: the
@@ -357,6 +376,8 @@ async def _picker_find_image(page, still: Path, over: tuple[int, int],
         await page.wait_for_timeout(300)
         scored = []
         for x, y, data in await page.evaluate(JS_PICKER_THUMBS):
+            if abs(x - over[0]) > LIST_COLUMN_TOL:
+                continue
             try:
                 scored.append((slot_diff(bytes(data), still), x, y, bytes(data)))
             except Exception:  # noqa: BLE001 - undecodable thumbnail

@@ -624,11 +624,93 @@ async def mint_missing_keyframes_via_flow_async(
         effective_send_fn = send_fn
         parse_fn = _fs.parse_args
 
+    minted_plates: list[str] = []
+    minted_anchors: list[str] = []
     minted: list[str] = []
     reused: list[str] = []
     already_present: list[str] = []
     failed: list[dict[str, Any]] = []
     halted_reason = ""
+
+    # Pass 1.5: Auto-mint any missing PLATES/<loc_id>.png and ANCHORS/<char_id>.png via 0-credit Flow Image mode
+    if isinstance(story_bible, Mapping):
+        _, subs = _build_char_visual_map(story_bible)
+        plates_dir = project_dir / "PLATES"
+        anchors_dir = project_dir / "ANCHORS"
+        plates_dir.mkdir(parents=True, exist_ok=True)
+        anchors_dir.mkdir(parents=True, exist_ok=True)
+        design_jobs: list[tuple[str, str, Path, str]] = []
+        for loc in story_bible.get("locations") or []:
+            if not isinstance(loc, Mapping) or not loc.get("id"):
+                continue
+            lid = str(loc["id"]).strip()
+            has_loc = any((project_dir / fld / f"{lid}{ext}").is_file() for fld in ("PLATES", "plates", "assets/setups") for ext in (".png", ".jpg", ".jpeg", ".webp"))
+            if not has_loc:
+                look = _sanitize_outside_quotes(str(loc.get("look_verbatim") or loc.get("name") or lid).strip(), subs)
+                p_txt = (
+                    f"Wide 16:9 horizontal photorealistic 35mm cinema architectural location plate (ARRI Alexa Mini LF): "
+                    f"{look} Completely empty room/environment with zero human figures, zero faces, and zero readable text or watermarks."
+                )
+                design_jobs.append(("plate", lid, plates_dir / f"{lid}.png", p_txt))
+        for ch in story_bible.get("characters") or []:
+            if not isinstance(ch, Mapping) or not ch.get("id"):
+                continue
+            cid = str(ch["id"]).strip()
+            dummy_shot = {"location": "", "characters_present": [cid], "primary_character_id": cid}
+            found_refs, _, _ = resolve_keyframe_references(dummy_shot, story_bible, project_dir, max_refs=3)
+            if not found_refs:
+                look = _sanitize_outside_quotes(str(ch.get("look_verbatim") or ch.get("role") or cid).strip(), subs)
+                p_txt = (
+                    f"Wide 16:9 horizontal photorealistic 35mm cinema medium-close three-quarter character reference portrait "
+                    f"(fictional original character, natural film grain): {look} Neutral calm expression with mouth naturally closed, "
+                    f"softly lit neutral architectural background, zero readable text or watermarks."
+                )
+                slug = cid.lower().removeprefix("char_")
+                design_jobs.append(("anchor", cid, anchors_dir / f"char_{slug}_anchor.png", p_txt))
+
+        for d_kind, d_id, d_target, d_prompt in design_jobs:
+            if is_halted():
+                halted_reason = f"PRODUCTION_HALT: {(read_halt() or {}).get('reason', 'halted')}"
+                break
+            d_pfile = kf_prompts_dir / f"DESIGN_{d_id}.txt"
+            d_pfile.write_text(d_prompt, encoding="utf-8")
+            await wait_staggered_submit_spacing_async(
+                cdp,
+                min_spacing_s=max(5.0, float(min_submit_spacing_s)),
+                max_inline_wait_s=max(20.0, float(min_submit_spacing_s) + 10.0),
+                state_dir=state_dir,
+            )
+            d_ns = parse_fn([str(d_pfile), str(d_target), "--image", "--force-image-mode", "--expected-credits", "0", "--timeout", "180"])
+            old_env = {k: os.environ.get(k) for k in ("AFP_FLOW_CDP", "AFP_FLOW_PROJECT", "AFP_FLOW_QUEUE_MANAGED")}
+            os.environ["AFP_FLOW_CDP"] = cdp
+            os.environ["AFP_FLOW_PROJECT"] = project_id
+            os.environ["AFP_FLOW_QUEUE_MANAGED"] = "1"
+            try:
+                d_raw = effective_send_fn(d_ns)
+                d_rec = await d_raw if asyncio.iscoroutine(d_raw) else dict(d_raw)
+            finally:
+                for k, v in old_env.items():
+                    if v is None:
+                        os.environ.pop(k, None)
+                    else:
+                        os.environ[k] = v
+            commit_staggered_submit_spacing(cdp, state_dir=state_dir)
+            d_res = str(d_rec.get("result") or "")
+            d_err = str(d_rec.get("error") or d_res)
+            is_h, is_r, stop_r = _classify_stop(d_res, d_err)
+            if is_h or is_r:
+                halted_reason = stop_r
+                break
+            if d_res == "PASSED" and _verify_minted_png(d_target)[0]:
+                d_sha = hashlib.sha256(d_target.read_bytes()).hexdigest()
+                uploaded_ref_shas.add(d_sha)
+                _atomic_write_json(uploaded_cache_path, {"uploaded_shas": sorted(uploaded_ref_shas)})
+                if d_kind == "plate":
+                    minted_plates.append(d_id)
+                else:
+                    minted_anchors.append(d_id)
+            else:
+                failed.append({"shot_id": f"DESIGN_{d_id}", "result": d_res or "DESIGN_MINT_FAILED"})
 
     for shot in raw_shots:
         if not isinstance(shot, Mapping):
@@ -763,6 +845,8 @@ async def mint_missing_keyframes_via_flow_async(
         "status": "HALTED" if halted_reason else ("COMPLETED" if not failed else "PARTIAL_FAILURE"),
         "halt_reason": halted_reason,
         "already_present": len(already_present),
+        "minted_plates": minted_plates,
+        "minted_anchors": minted_anchors,
         "minted": len(minted),
         "reused_cache": len(reused),
         "failed": failed,
