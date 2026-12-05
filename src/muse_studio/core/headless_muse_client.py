@@ -2258,7 +2258,9 @@ class HeadlessMuseClient:
                     await page.goto(self.muse_url, timeout=45000, wait_until="domcontentloaded")
                     await self._wait_chat_ready(page, account_id, initial_wait_s=2.0, allow_onboarding_pending=True)
             # 2) The Activity panel: open the tasks that fit this batch, best first.
-            items = await self.list_activity_items(page, account_id)
+            # Mature production accounts hold >60 historical tasks across days, so --stale-check (thread_check=True,
+            # which requires list_end=True) scrolls up to 80 viewports while regular discovery keeps max_rounds=12.
+            items = await self.list_activity_items(page, account_id, max_rounds=80 if thread_check else 12)
             out["activity_items"] = len(items)
             out["scan"] = activity_scan_summary(items, getattr(self, "last_activity_stats", None), now_local, batch_id)
             out["page_utc_offset_min"] = await self._page_utc_offset(page)
