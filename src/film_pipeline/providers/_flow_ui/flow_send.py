@@ -119,10 +119,13 @@ JS_FRAME_SLOT = r"""(arg) => { const labels = Array.isArray(arg) ? arg : [arg]; 
     if (!b) return null; const r = b.getBoundingClientRect();
     return [r.x + r.width / 2, r.y + r.height / 2] }"""
 
-# centres of the picker thumbnails in view: the picker's item column
-JS_PICKER_CENTRES = r"""() => [...document.images].map(i => i.getBoundingClientRect())
-    .filter(r => r.width > 0 && r.width < 80 && r.y > 0 && r.bottom < innerHeight)
-    .map(r => [r.x + r.width / 2, r.y + r.height / 2])"""
+# centres of the picker thumbnails in view: the picker's item column (exclude top-right Google account avatars)
+JS_PICKER_CENTRES = r"""() => [...document.images].filter(i => {
+    const r = i.getBoundingClientRect(), s = i.currentSrc || i.src || '';
+    if (/gstatic\.com\/gb\/|lh3\.google(?:usercontent)?\.com\/(?:u\/|a\/)/i.test(s)) return false;
+    if (r.x > innerWidth - 140 && r.y < 80) return false;
+    return r.width > 0 && r.width < 80 && r.y > 0 && r.bottom < innerHeight;
+}).map(i => { const r = i.getBoundingClientRect(); return [r.x + r.width / 2, r.y + r.height / 2]; })"""
 JS_PICKER_TOKEN_AT = r"""(arg) => { const [x, y] = arg; let best = null, bestD = 40;
     for (const i of document.images) { const r = i.getBoundingClientRect();
         if (!(r.width > 0 && r.width < 80)) continue;
@@ -324,9 +327,11 @@ async def _picker_find(page, tok: str, over: tuple[int, int],
 
 
 JS_PICKER_THUMBS = r"""async () => { const out = [];
-    for (const i of document.images) { const r = i.getBoundingClientRect();
+    for (const i of document.images) { const r = i.getBoundingClientRect(), s = i.currentSrc || i.src || '';
+        if (/gstatic\.com\/gb\/|lh3\.google(?:usercontent)?\.com\/(?:u\/|a\/)/i.test(s)) continue;
+        if (r.x > innerWidth - 140 && r.y < 80) continue;
         if (!(r.width > 0 && r.width < 80 && r.y > 0 && r.bottom < innerHeight)) continue;
-        try { const b = await (await fetch(i.currentSrc || i.src)).arrayBuffer();
+        try { const b = await (await fetch(s)).arrayBuffer();
             out.push([r.x + r.width / 2, r.y + r.height / 2, Array.from(new Uint8Array(b))]);
         } catch (_) {} }
     return out }"""
