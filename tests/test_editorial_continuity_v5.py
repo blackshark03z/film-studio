@@ -1060,6 +1060,80 @@ def test_prompt_repair_agent_preserves_editorial_v5_off_lip_coverage() -> None:
         assert "mouth stays naturally closed" in cp
 
 
+def test_d52_slot_handoff_hashes_and_relay_message_request_id(tmp_path: Path) -> None:
+    import hashlib
+    import zipfile
+    from PIL import Image
+    from muse_studio.core.batch_packager import BatchPackager, ShotItem
+    from muse_studio.core import lane_producer as lp
+
+    img = tmp_path / "f0.png"
+    Image.new("RGB", (1280, 720), (40, 50, 60)).save(img)
+    shots = [
+        ShotItem(
+            shot_id="SHOT_035_CH02",
+            slot_id="SHOT_035_CH02",
+            request_id="req-035",
+            prompt="Locked-off static tripod shot. Framed in 16:9.",
+            first_frame_path=img,
+        )
+    ]
+    zpath, msg = BatchPackager.create_batch_handoff("5ad0cc6f52ac", shots, tmp_path / "b")
+    assert "batch_id, slot_id, shot_id, request_id" in msg
+
+    bdir = tmp_path / "b"
+    ex = bdir / "verified_clips"
+    ex.mkdir(parents=True)
+    clip_bytes = b"mp4-video-bytes-" * 64
+    clip_sha = hashlib.sha256(clip_bytes).hexdigest()
+    (ex / "SHOT_035_CH02.mp4").write_bytes(clip_bytes)
+
+    with zipfile.ZipFile(zpath) as zf:
+        req_doc = json.loads(zf.read("shots/SHOT_035_CH02_SHOT_035_CH02/request.json").decode("utf-8"))
+
+    slot_rec = {
+        "batch_id": "5ad0cc6f52ac",
+        "shot_id": "SHOT_035_CH02",
+        "output_file": "SHOT_035_CH02.mp4",
+        "snapshot_id": "snap-035:abc",
+        "prompt_sha256": req_doc["prompt_sha256"],
+        "first_frame_sha256": req_doc["first_frame"]["sha256"],
+        "sha256": clip_sha,
+        "status": "ok",
+    }
+    (ex / "SHOT_035_CH02_receipt.json").write_text(json.dumps(slot_rec), encoding="utf-8")
+    (ex / "batch_receipt.json").write_text(
+        json.dumps(
+            {
+                "batch_id": "5ad0cc6f52ac",
+                "shots": [
+                    {
+                        "shot_id": "SHOT_035_CH02",
+                        "output_file": "SHOT_035_CH02.mp4",
+                        "sha256": clip_sha,
+                        "status": "ok",
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    slots = [{"slot_id": "SHOT_035_CH02", "shot_id": "SHOT_035_CH02", "child_key": "SHOT_035_CH02_v1_t1", "request_id": "req-035"}]
+    kids, problems = lp.classify_children(slots, bdir, "5ad0cc6f52ac", kind="video", content_identity=False)
+    assert not problems
+    assert kids[0]["custody"] == "RESULT"
+    assert kids[0]["evidence"]["identity_from"] == "slot_handoff_hashes"
+
+    # Negative check: wrong prompt_sha256 stays AMBIGUOUS REQUEST_ID_MISMATCH
+    slot_rec["prompt_sha256"] = "0" * 64
+    (ex / "SHOT_035_CH02_receipt.json").write_text(json.dumps(slot_rec), encoding="utf-8")
+    kids_bad, _ = lp.classify_children(slots, bdir, "5ad0cc6f52ac", kind="video", content_identity=False)
+    assert kids_bad[0]["custody"] == "AMBIGUOUS"
+    assert kids_bad[0]["reason"] == "REQUEST_ID_MISMATCH"
+
+
+
 
 
 

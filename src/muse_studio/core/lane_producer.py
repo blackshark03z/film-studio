@@ -697,6 +697,7 @@ def downscale_keyframes(batch_dir: Path) -> Dict[str, Any]:
 
 
 IDENTITY_FROM_CONTENT = "content_hashes"
+IDENTITY_FROM_SLOT_HANDOFF = "slot_handoff_hashes"
 _CONTENT_OK_STATUSES = ("ok", "success", "succeeded")
 
 
@@ -777,6 +778,56 @@ def _content_hash_identity(slot: Mapping[str, Any], batch_dir: Path, batch_id: s
     return {**own, "request_id": slot["request_id"], "slot_id": sid, "sha256": have}
 
 
+def _slot_handoff_hash_identity(slot: Mapping[str, Any], batch_dir: Path, batch_id: str, extract_dir: Path,
+                                slot_items: List[Dict[str, Any]], batch_items: List[Dict[str, Any]],
+                                fail_items: List[Dict[str, Any]], paths: List[Path]) -> Optional[Dict[str, Any]]:
+    """D52 (batch 5ad0cc6f52ac): the Muse VM agent omitted ``request_id`` in ``<slot_id>_receipt.json`` and
+    ``batch_receipt.json`` while writing ``snapshot_id``, ``prompt_sha256``, ``first_frame_sha256``, and ``sha256``
+    directly into ``<slot_id>_receipt.json`` and matching ``sha256`` in ``batch_receipt.json``. Proven fail-closed only
+    when neither receipt claims another ``request_id``, ``own`` carries a non-empty ``snapshot_id`` and top-level
+    ``sha256`` equal to the clip's and batch row's, and ``(prompt_sha256, first_frame_sha256)`` matches the dispatched
+    ``handoff.zip`` entry for ``slot['request_id']``."""
+    sid = slot["slot_id"]
+    if len(slot_items) != 1 or len(batch_items) != 1 or len(paths) != 1 or fail_items:
+        return None
+    own, row, clip = slot_items[0], batch_items[0], paths[0]
+    if clip.name != f"{sid}.mp4":
+        return None
+    snap = own.get("snapshot_id")
+    if not (isinstance(snap, str) and snap.strip()) or not isinstance(own.get("sha256"), str):
+        return None
+    if own.get("batch_id") != batch_id or row.get("batch_id") not in (None, batch_id):
+        return None
+    for rec in (own, row):
+        if (rec.get("request_id") is not None
+                or rec.get("shot_id") != slot["shot_id"] or rec.get("slot_id") not in (None, sid)
+                or str(rec.get("status") or "").lower() not in _CONTENT_OK_STATUSES
+                or (rec.get("output_file") is not None and Path(str(rec["output_file"])).name != clip.name)):
+            return None
+    docs = [d for d in (_load_json(p) for p in extract_dir.rglob("*receipt*.json"))
+            if isinstance(d, dict) and any(isinstance(d.get(g), list) for g in _BATCH_OK_GROUPS["video"])]
+    if len(docs) != 1 or docs[0].get("batch_id") != batch_id:
+        return None
+    handoff = Path(batch_dir) / f"{batch_id}_handoff.zip"
+    try:
+        if handoff.is_symlink():
+            return None
+        data = handoff.read_bytes()
+        have = sha256_file(clip)
+    except OSError:
+        return None
+    expected = _handoff_expected(data, slot)
+    if expected is None or (own.get("prompt_sha256"), own.get("first_frame_sha256")) != expected:
+        return None
+    if row.get("prompt_sha256") not in (None, expected[0]) or row.get("first_frame_sha256") not in (None, expected[1]):
+        return None
+    verified = own.get("verification")
+    claimed = [own.get("sha256"), verified.get("sha256") if isinstance(verified, dict) else None]
+    if row.get("sha256") != have or own.get("sha256") != have or any(c not in (None, have) for c in claimed):
+        return None
+    return {**own, "request_id": slot["request_id"], "slot_id": sid, "sha256": have}
+
+
 def classify_children(slots: List[Mapping[str, Any]], batch_dir: Path, batch_id: str,
                       shots_by_id: Optional[Mapping[str, Any]] = None,
                       kind: str = "video", content_identity: bool = False
@@ -849,6 +900,12 @@ def classify_children(slots: List[Mapping[str, Any]], batch_dir: Path, batch_id:
             if proven is not None:
                 item, slot_items, batch_items = proven, [proven], [proven]
                 ev["identity_from"] = IDENTITY_FROM_CONTENT
+        if item is not None and item.get("request_id") is None and kind == "video":
+            proven_sh = _slot_handoff_hash_identity(slot, batch_dir, batch_id, extract_dir, slot_items, batch_items,
+                                                    fail_items, paths)
+            if proven_sh is not None:
+                item, slot_items, batch_items = proven_sh, [proven_sh], [proven_sh]
+                ev["identity_from"] = IDENTITY_FROM_SLOT_HANDOFF
         if item is not None and slot_items and batch_items:
             a, b = slot_items[0], batch_items[0]
             if ((a.get("request_id"), a.get("sha256")) != (b.get("request_id"), b.get("sha256"))

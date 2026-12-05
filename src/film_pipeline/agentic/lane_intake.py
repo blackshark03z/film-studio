@@ -798,6 +798,7 @@ def _receipt_problem(rec: dict[str, Any], slot: dict[str, Any], request: dict[st
 
 
 IDENTITY_FROM_CONTENT = "content_hashes"
+IDENTITY_FROM_SLOT_HANDOFF = "slot_handoff_hashes"
 
 
 def _handoff_expected(data: bytes, slot: dict[str, Any]) -> tuple[str, str] | None:
@@ -877,6 +878,59 @@ def _content_identity(ctx: "Context", slot: dict[str, Any], rec: dict[str, Any],
     verified = rec.get("verification")
     claimed = [rec.get("sha256"), verified.get("sha256") if isinstance(verified, dict) else None]
     if not have or row.get("sha256") != have or any(c not in (None, have) for c in claimed):
+        return None
+    filled = {"request_id": slot["request_id"], "slot_id": sid, "sha256": have}
+    return {**rec, **filled}, [{**row, **filled, "__group": "shots", "__batch_id": batch_id}]
+
+
+def _slot_handoff_identity(ctx: "Context", slot: dict[str, Any], rec: dict[str, Any],
+                           batch_entries: list[dict[str, Any]], clips: list[Path]
+                           ) -> tuple[dict[str, Any], list[dict[str, Any]]] | None:
+    """D52 (batch 5ad0cc6f52ac): the Muse VM agent omitted ``request_id`` in ``<slot_id>_receipt.json`` and
+    ``batch_receipt.json`` while writing ``snapshot_id``, ``prompt_sha256``, ``first_frame_sha256``, and ``sha256``
+    into ``<slot_id>_receipt.json`` and matching ``sha256`` in ``batch_receipt.json``."""
+    request, ev, sid = ctx.request, ctx.evidence, slot["slot_id"]
+    batch_id = request["batch_id"]
+    snap = rec.get("snapshot_id")
+    if (rec.get("request_id") is not None or not (isinstance(snap, str) and snap.strip())
+            or not isinstance(rec.get("sha256"), str)
+            or (request.get("kind") or "video") != "video" or sid in ev.mapped
+            or len(clips) != 1 or clips[0].name != f"{sid}.mp4" or len(ev.batch_receipts) != 1
+            or len(batch_entries) > 1 or any(e["__group"] in _FAILED_GROUPS for e in batch_entries)):
+        return None
+    job_dir = Path(ctx.job["job_dir_path"])
+    doc, _ = _parse_receipt(ctx.stage_afp / ev.batch_receipts[0].relative_to(job_dir))
+    if doc is None or doc.get("batch_id") != batch_id or not isinstance(doc.get("shots"), list):
+        return None
+    rows = [r for r in doc["shots"] if isinstance(r, dict) and (r.get("slot_id") == sid or (
+        r.get("slot_id") is None and Path(str(r.get("output_file") or "")).stem == sid))]
+    if len(rows) != 1:
+        return None
+    row = rows[0]
+    if rec.get("batch_id") != batch_id or row.get("batch_id") not in (None, batch_id):
+        return None
+    for item in (rec, row):
+        if (item.get("request_id") is not None
+                or item.get("shot_id") != slot["shot_id"] or item.get("slot_id") not in (None, sid)
+                or item.get("status") is None or _status_class(item) != "ok"
+                or (_claimed_name(item) and _claimed_name(item) != clips[0].name)):
+            return None
+    handoff = ev.batch_dir / f"{batch_id}_handoff.zip"
+    try:
+        if handoff.is_symlink():
+            return None
+        data = handoff.read_bytes()
+    except OSError:
+        return None
+    expected = _handoff_expected(data, slot)
+    if expected is None or (rec.get("prompt_sha256"), rec.get("first_frame_sha256")) != expected:
+        return None
+    if row.get("prompt_sha256") not in (None, expected[0]) or row.get("first_frame_sha256") not in (None, expected[1]):
+        return None
+    have = ctx.stage_shas.get(clips[0].relative_to(job_dir).as_posix())
+    verified = rec.get("verification")
+    claimed = [rec.get("sha256"), verified.get("sha256") if isinstance(verified, dict) else None]
+    if not have or row.get("sha256") != have or rec.get("sha256") != have or any(c not in (None, have) for c in claimed):
         return None
     filled = {"request_id": slot["request_id"], "slot_id": sid, "sha256": have}
     return {**rec, **filled}, [{**row, **filled, "__group": "shots", "__batch_id": batch_id}]
@@ -2972,6 +3026,11 @@ def decide_child(slot: dict[str, Any], ctx: Context) -> Decision:
     if proven is not None:
         rec, batch_entries = proven
         d.evidence["identity_from"] = IDENTITY_FROM_CONTENT
+    elif rec.get("request_id") is None:
+        proven_sh = _slot_handoff_identity(ctx, slot, rec, batch_entries, clips)
+        if proven_sh is not None:
+            rec, batch_entries = proven_sh
+            d.evidence["identity_from"] = IDENTITY_FROM_SLOT_HANDOFF
     problem = _receipt_problem(rec, slot, request, batch_entries)
     if problem:
         return ambiguous(problem)

@@ -361,7 +361,8 @@ class BatchPackager:
                              f"be made; D29d: a receipt without slot_id is not attributable). "
                              f"Each entry's expected_output in manifest.json is its video name.")
                 name_clause = (f"name the output videos EXACTLY {clip_names} and the per-shot receipts EXACTLY "
-                               f"{receipt_names}, with no other file names.")
+                               f"{receipt_names} (each with batch_id, slot_id, shot_id, request_id copied verbatim "
+                               f"from manifest.json, output_file, bytes, sha256 and status='ok'), with no other file names.")
             else:
                 save_step = (f"Save each video cleanly as <slot_id>.mp4 (e.g. shot_01.mp4 .. shot_{len(shots):02d}.mp4) "
                              f"and write <slot_id>_receipt.json.")
