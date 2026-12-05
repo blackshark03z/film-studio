@@ -658,3 +658,59 @@ def test_upload_mode_succeeds_after_clearing_old_frame_even_if_picker_closed_on_
     assert rec["start_found_by"] == "upload_newest"
 
 
+def test_ui_hygiene_native_viewport_spa_back_and_zero_wheel_at_top():
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    # 1. GPMLogin native desktop viewport (>=1000x560) must NOT receive Emulation.setDeviceMetricsOverride
+    vp_mock = AsyncMock()
+    gpm_page = SimpleNamespace(
+        evaluate=AsyncMock(return_value=[1397, 655]),
+        set_viewport_size=vp_mock,
+    )
+    asyncio.run(fs._maybe_preserve_native_viewport(gpm_page))
+    assert vp_mock.await_count == 0
+
+    # 2. SPA Back button / go_back() returns from /edit/<id> without full hard page.goto reload
+    home = "https://flow.google.com/project/fac252d3-1694-4815-ba4d-fb8511200a3b"
+    spa_state = {"url": home + "/edit/12345678-abcd"}
+
+    class _BackBtn:
+        async def count(self):
+            return 1
+
+        async def click(self, **_kw):
+            spa_state["url"] = home
+
+    class _SpaPage:
+        @property
+        def url(self):
+            return spa_state["url"]
+
+        def locator(self, _sel):
+            return SimpleNamespace(first=_BackBtn())
+
+        async def go_back(self, **_kw):
+            spa_state["url"] = home
+
+        async def wait_for_timeout(self, _ms):
+            return None
+
+        async def goto(self, *_a, **_kw):
+            raise AssertionError("hard page.goto must not be called when SPA Back succeeds")
+
+    asyncio.run(fs.return_to_gallery_home(_SpaPage(), home))
+    assert spa_state["url"] == home
+
+    # 3. _picker_to_top skips 12 synthetic mouse.wheel bursts when scrollTop == 0
+    wheel_mock = AsyncMock()
+    top_page = SimpleNamespace(
+        evaluate=AsyncMock(return_value=False),
+        mouse=SimpleNamespace(move=AsyncMock(), wheel=wheel_mock),
+        wait_for_timeout=AsyncMock(),
+    )
+    asyncio.run(fs._picker_to_top(top_page, fs.START_LIST_XY))
+    assert wheel_mock.await_count == 0
+
+
+

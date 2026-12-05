@@ -1020,7 +1020,7 @@ class FlowStaggeredQueue:
                         endpoint, reason=fs.RATE_LIMITED, state_dir=self.state_dir, now_fn=self.now_fn
                     )
                     raise RuntimeError(f"FLOW_RATE_LIMITED: {fs.RATE_LIMITED}")
-                await page.set_viewport_size({"width": 1280, "height": 720})
+                await fs._maybe_preserve_native_viewport(page)
                 await page.keyboard.press("Escape")
                 snap = await fs.front_snapshot(page, page.url, scan=scan)
                 return list((snap or {}).get("before_ids") or [])
@@ -1129,7 +1129,7 @@ class FlowStaggeredQueue:
                         endpoint, reason=fs.RATE_LIMITED, state_dir=self.state_dir, now_fn=self.now_fn
                     )
                     raise RuntimeError(f"FLOW_RATE_LIMITED: {fs.RATE_LIMITED}")
-                await page.set_viewport_size({"width": 1280, "height": 720})
+                await fs._maybe_preserve_native_viewport(page)
                 await page.keyboard.press("Escape")
                 details = await fr.scan_gallery(page, scan)
                 wave_stems_by_dir: dict[Path, set[str]] = {}
@@ -2412,6 +2412,8 @@ class FlowStaggeredQueue:
                             cache_fallback_used = True
                             force_upload = True
                             attempts_by_idx[idx] -= 1
+                            if not uses_mock_wave and not halt_reason and self.min_submit_spacing_s > 0.0:
+                                await self.async_sleep_fn(self.min_submit_spacing_s)
                             continue
 
                         # Global halt / rate limit check
@@ -2564,6 +2566,8 @@ class FlowStaggeredQueue:
                                 "attempt_history": list(attempt_history_by_idx[idx]),
                                 "error": last_error,
                             }
+                        if not uses_mock_wave and not halt_reason and self.min_submit_spacing_s > 0.0:
+                            await self.async_sleep_fn(self.min_submit_spacing_s)
                         break
 
                     if wave_rate_limit_reason:

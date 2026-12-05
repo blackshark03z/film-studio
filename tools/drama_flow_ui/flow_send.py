@@ -353,7 +353,18 @@ async def _fill_frame_slot(page, which: str, tok: str, still: Path | None, rec: 
 async def _picker_to_top(page, over: tuple[int, int], wheels: int = 12):
     """The picker reopens at its last scroll position (film04 SC01_g1 t7: it
     opened mid-list, the search only wheeled down and never saw the newest
-    still at the top). Both searches start from the top."""
+    still at the top). Skip synthetic wheel events when already at scrollTop 0."""
+    eval_fn = getattr(page, "evaluate", None)
+    if callable(eval_fn):
+        try:
+            scrolled = await eval_fn(
+                r"""() => [...document.querySelectorAll('.cdk-overlay-pane *, [role=listbox], [role=dialog] *')]
+                    .some(e => e.scrollTop > 0)"""
+            )
+            if scrolled is False:
+                return
+        except Exception:  # noqa: BLE001
+            pass
     await page.mouse.move(*over)
     for _ in range(wheels):
         await page.mouse.wheel(0, -1000)
@@ -768,6 +779,50 @@ async def flow_failed(page, failed_before: int, wait_s: float) -> bool:
         await page.wait_for_timeout(3000)
 
 
+async def _maybe_preserve_native_viewport(page) -> None:
+    """Preserve GPMLogin's native desktop viewport (>=1000x560) without injecting CDP Emulation overrides."""
+    if os.environ.get("AFP_FORCE_VIEWPORT_1280", "").strip().lower() in ("1", "true", "yes"):
+        await page.set_viewport_size({"width": 1280, "height": 720})
+        return
+    eval_fn = getattr(page, "evaluate", None)
+    if callable(eval_fn):
+        try:
+            vp = await eval_fn("() => [window.innerWidth || 0, window.innerHeight || 0]")
+            if isinstance(vp, list) and len(vp) == 2 and int(vp[0]) >= 1000 and int(vp[1]) >= 560:
+                return
+        except Exception:  # noqa: BLE001
+            pass
+    set_vp = getattr(page, "set_viewport_size", None)
+    if callable(set_vp):
+        await set_vp({"width": 1280, "height": 720})
+
+
+async def return_to_gallery_home(page, home: str, settle_ms: int = 1200) -> None:
+    """Return from `/edit/<id>` to the project gallery via SPA Back navigation first, falling back to `page.goto`."""
+    go_back_fn = getattr(page, "go_back", None)
+    if callable(go_back_fn):
+        try:
+            loc_fn = getattr(page, "locator", None)
+            clicked_back = False
+            if callable(loc_fn):
+                back_btn = loc_fn(
+                    "button[aria-label*='Quay lại'], button[aria-label*='Back'], button[aria-label*='Trở lại']"
+                ).first
+                if callable(getattr(back_btn, "count", None)) and await back_btn.count():
+                    await back_btn.click(timeout=5000)
+                    clicked_back = True
+            if not clicked_back:
+                await go_back_fn(timeout=15000)
+            await page.wait_for_timeout(settle_ms)
+            cur_url = str(getattr(page, "url", "") or "")
+            if "/edit/" not in cur_url and flow_project_id(cur_url) == flow_project_id(home):
+                return
+        except Exception:  # noqa: BLE001 - fall back cleanly to direct navigation
+            pass
+    await page.goto(home, timeout=45000)
+    await page.wait_for_timeout(max(1000, settle_ms))
+
+
 async def read_nth_detail(page, n: int, home: str) -> dict | None:
     """Open the n-th video tile (gallery at scroll 0), read its detail page
     (URL has the media id, body has the prompt), come back to the gallery."""
@@ -785,8 +840,7 @@ async def read_nth_detail(page, n: int, home: str) -> dict | None:
     except Exception:  # noqa: BLE001 - optional prompt expander on Angular CDK detail view
         pass
     out = {"url": page.url, "text": await page.evaluate("document.body.innerText")}
-    await page.goto(home, timeout=45000)
-    await page.wait_for_timeout(4000)
+    await return_to_gallery_home(page, home, settle_ms=1400)
     await page.evaluate(JS_TOP)
     return out
 
@@ -1921,8 +1975,8 @@ async def run(args, before_submit=None) -> dict:
             except RuntimeError as exc:
                 rec["result"] = f"PRE_SUBMIT_ERROR {exc}"
                 return rec
-        # the click coordinates above are calibrated for 1280x720 CSS px; a GPM window of another size shifts them
-        await page.set_viewport_size({"width": 1280, "height": 720})
+        # Preserve GPMLogin native desktop viewport (>=1000x560) instead of injecting Emulation overrides on every send
+        await _maybe_preserve_native_viewport(page)
         if await _dismiss_changelog_dialog(page, init_job):
             rec["changelog_dismissed"] = True
         await page.keyboard.press("Escape")

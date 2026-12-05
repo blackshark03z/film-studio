@@ -332,8 +332,7 @@ async def download_nth(page, ctx, n: int, out: Path, *, media_id: str, prompt: s
     except Exception as exc:
         return f"DOWNLOAD_FAILED {type(exc).__name__}"  # signed URLs never enter the receipt/error text
     finally:
-        await page.goto(home, timeout=45000)
-        await page.wait_for_timeout(1000)
+        await fs.return_to_gallery_home(page, home, settle_ms=1000)
     if resp.status != 200 or not ctype.startswith("video/") or not data:
         return f"DOWNLOAD_FAILED {resp.status} {ctype}"
     out.parent.mkdir(parents=True, exist_ok=True)
@@ -390,7 +389,7 @@ async def run(args) -> dict[str, dict]:
             else:
                 home = page.url
                 project = fs.flow_project_id(home)
-                await page.set_viewport_size({"width": 1280, "height": 720})
+                await fs._maybe_preserve_native_viewport(page)
                 await page.keyboard.press("Escape")
                 details = await scan_gallery(page, args.scan)   # once, shared by every receipt
                 exhausted = await confirm_exhausted(page, details, args.scan, home)
