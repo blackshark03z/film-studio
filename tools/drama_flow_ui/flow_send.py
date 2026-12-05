@@ -331,11 +331,12 @@ async def _picker_find(page, tok: str, over: tuple[int, int],
 
 
 JS_PICKER_THUMBS = r"""async () => { const out = [];
+    const opt = (typeof AbortSignal !== 'undefined' && AbortSignal.timeout) ? { signal: AbortSignal.timeout(4000) } : {};
     for (const i of document.images) { const r = i.getBoundingClientRect(), s = i.currentSrc || i.src || '';
         if (/gstatic\.com\/gb\/|lh3\.google(?:usercontent)?\.com\/(?:u\/|a\/)/i.test(s)) continue;
         if (r.x > innerWidth - 140 && r.y < 80) continue;
         if (!(r.width > 0 && r.width < 80 && r.y > 0 && r.bottom < innerHeight)) continue;
-        try { const b = await (await fetch(s)).arrayBuffer();
+        try { const b = await (await fetch(s, opt)).arrayBuffer();
             out.push([r.x + r.width / 2, r.y + r.height / 2, Array.from(new Uint8Array(b))]);
         } catch (_) {} }
     return out }"""
@@ -1321,6 +1322,17 @@ async def _set_composer_settings(page, model: str, duration: int | None, rec: di
         if failed:
             return failed
         rec["outputs_set"] = OUTPUT_COUNT
+    elif mode == "Hình ảnh":
+        if await page.locator("button[role=radio]").filter(has_text=_radio_re("16:9")).count() > 0:
+            failed = await _ensure_radio(page, "16:9", "aspect")
+            if failed:
+                return failed
+            rec["aspect_set"] = "16:9"
+        if await page.locator("button[role=radio]").filter(has_text=_radio_re(OUTPUT_COUNT)).count() > 0:
+            failed = await _ensure_radio(page, OUTPUT_COUNT, "outputs")
+            if failed:
+                return failed
+            rec["outputs_set"] = OUTPUT_COUNT
     if priority:
         prio_count = await page.locator("button[role=radio]").filter(has_text=_radio_re(prio_label)).count()
         if prio_count > 0:
@@ -1385,7 +1397,10 @@ async def _set_composer_settings(page, model: str, duration: int | None, rec: di
     if mode or resolution or duration is not None:
         chip = await _find_settings_chip(page) or chip
         chip_text = await chip.inner_text()
-        if mode and mode not in chip_text:
+        if mode == "Hình ảnh":
+            if not re.search(r"Nano Banana|Imagen|Hình ảnh|Image", chip_text, re.I):
+                return f"SETTINGS_NOT_SET chip does not show {mode}"
+        elif mode and mode not in chip_text:
             return f"SETTINGS_NOT_SET chip does not show {mode}"
         if resolution and resolution not in chip_text:
             return f"SETTINGS_NOT_SET chip does not show {resolution}"
@@ -1607,6 +1622,7 @@ async def run(args, before_submit=None) -> dict:
     raw_model = getattr(args, "model", "") or ""
     effective_model, upgraded_from = normalize_flow_model(raw_model)
     image = bool(getattr(args, "image", False))
+    force_image_mode = bool(getattr(args, "force_image_mode", False))
     duration = getattr(args, "duration", None)
     resolution = getattr(args, "resolution", "360p")
     expected_credits = getattr(args, "expected_credits", None)
@@ -1761,6 +1777,11 @@ async def run(args, before_submit=None) -> dict:
             page.on("response", on_response)
 
         try:   # nothing is submitted before the prompt Enter: any failure here costs no credits
+            if image and force_image_mode:
+                failed = await _set_composer_settings(page, effective_model, None, rec, mode="Hình ảnh")
+                if failed:
+                    rec["result"] = failed
+                    return rec
             for f in args.upload:
                 await _upload(page, f)
             # frame stills are uploaded inside their slot picker (_fill_frame_slot), each then the newest picker item
@@ -1781,7 +1802,7 @@ async def run(args, before_submit=None) -> dict:
                     rec["result"] = failed
                     return rec
             for which, tok, still in (("start", args.start, start_file), ("end", args.end, end_file)):
-                if tok or (upload_frames and still):   # "Khung hình" mode: image into the start / end frame slot (start first)
+                if (not image) and (tok or (upload_frames and still)):   # "Khung hình" mode: image into the start / end frame slot (start first)
                     failed = await _fill_frame_slot(page, which, tok, Path(still) if still else None, rec,
                                                     newest_k=1 if (upload_frames and not tok) else None)
                     if failed:
@@ -1982,9 +2003,16 @@ async def run(args, before_submit=None) -> dict:
                    const r = await fetch(i.currentSrc || i.src);
                    return Array.from(new Uint8Array(await r.arrayBuffer())) }""",
                 token))
+            if out.suffix.lower() == ".png" and len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+                import io
+                from PIL import Image
+                with Image.open(io.BytesIO(data)) as im:
+                    buf = io.BytesIO()
+                    im.convert("RGB").save(buf, format="PNG")
+                    data = buf.getvalue()
             out.parent.mkdir(parents=True, exist_ok=True)
             out.write_bytes(data)
-            rec.update(result="PASSED", file=out.name, sha256=_sha(data),
+            rec.update(result="PASSED", submission_phase="DONE", file=out.name, sha256=_sha(data),
                        bytes=len(data))
             return rec
         xy = await page.evaluate(JS_TILE_RECT, token)
@@ -2007,6 +2035,18 @@ async def run(args, before_submit=None) -> dict:
         return rec
     finally:
         rec["finished"] = time.strftime("%Y-%m-%dT%H:%M:%S")
+        if rec.get("submission_phase") == "PREPARING" and rec.get("result") not in ("PREPARING", None, ""):
+            rec["submission_phase"] = "PRE_SUBMIT_ERROR"
+            try:
+                out.parent.mkdir(parents=True, exist_ok=True)
+                checkpoint(out, rec)
+            except Exception:  # noqa: BLE001
+                pass
+        elif image and rec.get("result") == "PASSED":
+            try:
+                checkpoint(out, rec)
+            except Exception:  # noqa: BLE001
+                pass
         await pw.stop()   # disconnect only; browser and tab stay open
         _release_slot_once()
         lock.release()
@@ -2054,13 +2094,15 @@ def build_parser() -> argparse.ArgumentParser:
                     help="prefer Flow's native 1080p upscaled download on the detail page, falling back to 720p stream")
     ap.add_argument("--image", action="store_true",
                     help="composer is in image mode; save the output image")
+    ap.add_argument("--force-image-mode", action="store_true",
+                    help="switch composer to Image 16:9 x1 mode before minting a 0-credit still")
     return ap
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap = build_parser()
     args = ap.parse_args(argv)
-    if not args.start and not args.upload_frames:
+    if not args.image and not args.start and not args.upload_frames:
         ap.error("--start tok:TAIL is required unless --upload-frames is given")
     if args.upload_frames and not args.start_file:
         ap.error("--upload-frames needs --start-file")

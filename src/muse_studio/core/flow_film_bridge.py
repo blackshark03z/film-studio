@@ -13,6 +13,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 from dataclasses import asdict
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -23,10 +24,14 @@ import tempfile
 import time
 from typing import Any, Callable, Mapping, Sequence
 
+from film_pipeline.production.halt import is_halted, read_halt
 from film_pipeline.providers.capability import get_capability
 from film_pipeline.providers.flow_rate_guard import (
     DEFAULT_ENDPOINT_COOLDOWN_S,
     DEFAULT_MAX_INFLIGHT,
+    commit_staggered_submit_spacing,
+    record_uploaded_frame_token,
+    wait_staggered_submit_spacing_async,
 )
 from film_pipeline.providers.flow_staggered_queue import (
     HARD_HALT_MARKERS,
@@ -386,6 +391,386 @@ def resolve_shot_end_frame(shot: Mapping[str, Any], project_dir: Path) -> Path |
         if hit is not None:
             return hit
     return None
+
+
+def resolve_keyframe_references(
+    shot: Mapping[str, Any],
+    story_bible: Mapping[str, Any] | None,
+    project_dir: Path,
+    *,
+    max_refs: int = 3,
+) -> tuple[list[Path], bool, list[str]]:
+    """Resolve up to `max_refs` (`<= 3`) reference images `[location_plate, char1_anchor, char2_anchor]`."""
+    project_dir = Path(project_dir)
+    refs: list[Path] = []
+    has_plate = False
+    loc_id = str(shot.get("location") or "").strip()
+    if loc_id:
+        for folder in ("PLATES", "plates", "assets/setups"):
+            for ext in (".png", ".jpg", ".jpeg", ".webp"):
+                cand = project_dir / folder / f"{loc_id}{ext}"
+                if cand.is_file():
+                    refs.append(cand)
+                    has_plate = True
+                    break
+            if has_plate:
+                break
+        if not has_plate and isinstance(story_bible, Mapping):
+            for loc in story_bible.get("locations") or []:
+                if isinstance(loc, Mapping) and str(loc.get("id") or "").strip() == loc_id:
+                    cand = _resolve_candidate_path(loc.get("plate_image") or loc.get("anchor_image"), project_dir)
+                    if cand is not None:
+                        refs.append(cand)
+                        has_plate = True
+                    break
+
+    blk = shot.get("blocking") if isinstance(shot.get("blocking"), Mapping) else {}
+    raw_present = list(blk.get("in_frame") or []) if "in_frame" in blk else list(shot.get("characters_present") or [])
+    primary = str(shot.get("primary_character_id") or "").strip()
+    ordered_chars: list[str] = []
+    if primary and primary in raw_present:
+        ordered_chars.append(primary)
+    for cid in raw_present:
+        cs = str(cid or "").strip()
+        if cs and cs not in ordered_chars:
+            ordered_chars.append(cs)
+
+    char_by_id: dict[str, Mapping[str, Any]] = {}
+    if isinstance(story_bible, Mapping):
+        for ch in story_bible.get("characters") or []:
+            if isinstance(ch, Mapping) and ch.get("id"):
+                char_by_id[str(ch["id"]).strip()] = ch
+
+    kept_chars: list[str] = []
+    for cid in ordered_chars:
+        if len(refs) >= max_refs:
+            break
+        ch = char_by_id.get(cid, {})
+        cand: Path | None = None
+        raw_anc = str(ch.get("anchor_image") or "").strip()
+        if raw_anc:
+            cand = _resolve_candidate_path(raw_anc, project_dir)
+            if cand is None:
+                cand = _resolve_candidate_path(Path("ANCHORS") / Path(raw_anc).name, project_dir)
+        if cand is None:
+            slug = cid.lower().removeprefix("char_")
+            for pat in (f"char_{slug}_anchor", cid.lower(), cid):
+                for folder in ("ANCHORS", "anchors", "assets/anchors"):
+                    for ext in (".png", ".jpg", ".jpeg", ".webp"):
+                        p = project_dir / folder / f"{pat}{ext}"
+                        if p.is_file():
+                            cand = p
+                            break
+                    if cand is not None:
+                        break
+                if cand is not None:
+                    break
+        if cand is not None and cand not in refs:
+            refs.append(cand)
+            kept_chars.append(cid)
+    return refs[:max_refs], has_plate, kept_chars
+
+
+def build_flow_keyframe_prompt(
+    shot: Mapping[str, Any],
+    *,
+    story_bible: Mapping[str, Any] | None = None,
+    has_plate: bool = False,
+    kept_char_ids: Sequence[str] = (),
+) -> str:
+    """Build a celebrity-safe 16:9 Directing v3 cinema keyframe prompt for Flow 0-credit Image mode."""
+    id_to_vis, subs = _build_char_visual_map(story_bible)
+    framing = str(shot.get("framing") or "Medium Wide Shot").strip()
+    angle = _sanitize_outside_quotes(str(shot.get("camera_angle") or shot.get("camera") or "").strip(), subs)
+    ch_id = str(shot.get("chapter_id") or "").strip()
+    loc_id = str(shot.get("location") or "").strip()
+
+    loc_desc = ""
+    if isinstance(story_bible, Mapping):
+        for loc in story_bible.get("locations") or []:
+            if isinstance(loc, Mapping) and str(loc.get("id") or "").strip() == loc_id:
+                raw_loc = str(loc.get("look_verbatim") or loc.get("name") or "").strip()
+                loc_desc = _sanitize_outside_quotes(raw_loc.split(";")[0].strip().rstrip("."), subs)
+                break
+
+    char_by_id: dict[str, Mapping[str, Any]] = {}
+    if isinstance(story_bible, Mapping):
+        for ch in story_bible.get("characters") or []:
+            if isinstance(ch, Mapping) and ch.get("id"):
+                char_by_id[str(ch["id"]).strip()] = ch
+
+    ref_clauses: list[str] = []
+    img_idx = 1
+    if has_plate:
+        ref_clauses.append(f"matching the exact architectural room/environment layout of Image {img_idx}")
+        img_idx += 1
+    for cid in kept_char_ids:
+        ch = char_by_id.get(cid, {})
+        vis = id_to_vis.get(cid, "the character")
+        wb_map = ch.get("wardrobe_by_chapter") if isinstance(ch.get("wardrobe_by_chapter"), Mapping) else {}
+        wb = _sanitize_outside_quotes(str(wb_map.get(ch_id) or shot.get("wardrobe_resolved") or "").strip().rstrip("."), subs)
+        wb_clause = f" wearing {wb[0].lower() + wb[1:]}" if wb else ""
+        ref_clauses.append(f"preserving the exact facial features and hair of Image {img_idx} ({vis}{wb_clause})")
+        img_idx += 1
+
+    blk = shot.get("blocking") if isinstance(shot.get("blocking"), Mapping) else {}
+    in_frame = list(blk.get("in_frame") or []) if "in_frame" in blk else list(shot.get("characters_present") or [])
+    spatial_anchor = _sanitize_outside_quotes(str(blk.get("spatial_anchor") or "").strip(), subs)
+    fg = _sanitize_outside_quotes(str(shot.get("foreground_element") or "").strip(), subs)
+    action_raw = str(shot.get("action_summary") or shot.get("action") or "").strip()
+    # Strip any quoted text stamps from prop descriptions so image model never renders gibberish text
+    action_no_quotes = re.sub(r"'[^']*'|\"[^\"]*\"", "plain unlettered", action_raw)
+    action_clean = _sanitize_outside_quotes(action_no_quotes, subs)
+    if not in_frame and re.search(r"\bthe \d+-year-old\b", action_clean):
+        action_clean = re.split(r"\s+(?:and|while|as)\s+the \d+-year-old\b", action_clean, maxsplit=1)[0].strip()
+
+    pieces = [
+        f"Wide 16:9 horizontal photorealistic 35mm cinema film still (ARRI Alexa Mini LF, natural film grain): {framing}, {angle}."
+    ]
+    if ref_clauses:
+        pieces.append("Reference continuity: " + "; ".join(ref_clauses) + ".")
+    if loc_desc:
+        pieces.append(f"Setting: {loc_desc}.")
+    if fg:
+        pieces.append(f"Foreground depth: {fg}.")
+    if action_clean:
+        pieces.append(action_clean if action_clean.endswith(".") else f"{action_clean}.")
+    if spatial_anchor:
+        pieces.append(spatial_anchor)
+    if not in_frame:
+        pieces.append("Empty architectural/prop composition with zero human figures or faces in frame.")
+    else:
+        pieces.append("Every visible person has their mouth naturally closed (calm/tense expression, never open mid-speech).")
+    pieces.append(
+        "Zero readable text, letters, numbers, stamps, subtitles, logos, or watermarks anywhere in the image."
+    )
+    return " ".join(p for p in pieces if p).strip()
+
+
+def _verify_minted_png(path: Path) -> tuple[bool, str]:
+    if not path.is_file() or path.stat().st_size < 4096:
+        return False, "missing_or_too_small"
+    try:
+        from PIL import Image
+        with Image.open(path) as im:
+            im.load()
+            w, h = im.size
+        if w <= 0 or h <= 0 or w <= h:
+            return False, f"non_landscape_{w}x{h}"
+        return True, f"{w}x{h}"
+    except Exception as exc:  # noqa: BLE001
+        return False, f"decode_error:{type(exc).__name__}"
+
+
+async def mint_missing_keyframes_via_flow_async(
+    project_dir: Path,
+    *,
+    cdp: str = "http://127.0.0.1:9333",
+    project_id: str = "",
+    scene: Sequence[str] | str | None = None,
+    shot_ids: Sequence[str] | str | None = None,
+    min_submit_spacing_s: float = 6.0,
+    state_dir: Path | None = None,
+    send_fn: Callable[[Any], Any] | None = None,
+) -> dict[str, Any]:
+    """Mint missing `KEYFRAMES/<shot_id>.png` stills at 0.0 credits via Google Flow Image mode (`--image --force-image-mode`)."""
+    project_dir = Path(project_dir)
+    manifest_path = project_dir / "shots_manifest.json"
+    manifest_doc = json.loads(manifest_path.read_text(encoding="utf-8"))
+    raw_shots = manifest_doc.get("shots") if isinstance(manifest_doc, Mapping) else manifest_doc
+    if not isinstance(raw_shots, list):
+        raise ValueError(f"Invalid shots list in {manifest_path}")
+    story_bible = _read_json_optional(project_dir / "story_bible.json")
+    beat_scene_map = _load_beat_scene_map(project_dir)
+    scene_filter = _parse_filter_tokens(scene)
+    shot_filter = _parse_filter_tokens(shot_ids)
+
+    kf_dir = project_dir / "KEYFRAMES"
+    kf_dir.mkdir(parents=True, exist_ok=True)
+    kf_prompts_dir = project_dir / "FLOW_JOBS" / "kf_prompts"
+    kf_prompts_dir.mkdir(parents=True, exist_ok=True)
+
+    proj_slug = re.sub(r"[^A-Za-z0-9_-]+", "_", project_id or "default")
+    uploaded_cache_path = project_dir / "FLOW_JOBS" / f"uploaded_refs_{proj_slug}.json"
+    uploaded_ref_shas: set[str] = set()
+    if uploaded_cache_path.is_file():
+        try:
+            cached_doc = json.loads(uploaded_cache_path.read_text(encoding="utf-8"))
+            uploaded_ref_shas = set(cached_doc.get("uploaded_shas") or [])
+        except (OSError, ValueError):
+            uploaded_ref_shas = set()
+
+    # Pass 1: index all existing keyframes by camera_setup_cache_key across the project
+    staged_by_cache_key: dict[str, Path] = {}
+    for shot in raw_shots:
+        if not isinstance(shot, Mapping):
+            continue
+        ck = str(shot.get("camera_setup_cache_key") or "").strip()
+        existing = resolve_shot_keyframe(shot, project_dir)
+        if ck and existing is not None and existing.is_file():
+            staged_by_cache_key.setdefault(ck, existing)
+
+    if send_fn is None:
+        from film_pipeline.providers._flow_ui import flow_send as _fs
+
+        async def _default_send(ns: Any) -> dict[str, Any]:
+            return await _fs.run(ns)
+
+        effective_send_fn = _default_send
+        parse_fn = _fs.parse_args
+    else:
+        from film_pipeline.providers._flow_ui import flow_send as _fs
+
+        effective_send_fn = send_fn
+        parse_fn = _fs.parse_args
+
+    minted: list[str] = []
+    reused: list[str] = []
+    already_present: list[str] = []
+    failed: list[dict[str, Any]] = []
+    halted_reason = ""
+
+    for shot in raw_shots:
+        if not isinstance(shot, Mapping):
+            continue
+        sid = str(shot.get("shot_id") or shot.get("id") or "").strip()
+        if not sid:
+            continue
+        sc = _shot_scene_id(shot, beat_scene_map)
+        if scene_filter and sc not in scene_filter:
+            continue
+        if shot_filter and sid not in shot_filter:
+            continue
+
+        existing = resolve_shot_keyframe(shot, project_dir)
+        if existing is not None and existing.is_file():
+            already_present.append(sid)
+            continue
+
+        ck = str(shot.get("camera_setup_cache_key") or "").strip()
+        target_png = kf_dir / f"{sid}.png"
+        if ck and ck in staged_by_cache_key and staged_by_cache_key[ck].is_file():
+            _atomic_copy_file(staged_by_cache_key[ck], target_png)
+            reused.append(sid)
+            continue
+
+        if is_halted():
+            halted_reason = f"PRODUCTION_HALT: {(read_halt() or {}).get('reason', 'halted')}"
+            break
+
+        refs, has_plate, kept_chars = resolve_keyframe_references(shot, story_bible, project_dir, max_refs=3)
+        prompt_text = build_flow_keyframe_prompt(
+            shot, story_bible=story_bible, has_plate=has_plate, kept_char_ids=kept_chars
+        )
+        prompt_file = kf_prompts_dir / f"{sid}.txt"
+        prompt_file.write_text(prompt_text, encoding="utf-8")
+
+        ref_shas = [(r, hashlib.sha256(r.read_bytes()).hexdigest()) for r in refs]
+        success = False
+        last_res = ""
+        for att in range(1, 3):
+            if is_halted():
+                halted_reason = f"PRODUCTION_HALT: {(read_halt() or {}).get('reason', 'halted')}"
+                break
+            await wait_staggered_submit_spacing_async(
+                cdp,
+                min_spacing_s=max(5.0, float(min_submit_spacing_s)),
+                max_inline_wait_s=max(20.0, float(min_submit_spacing_s) + 10.0),
+                state_dir=state_dir,
+            )
+            to_upload = [str(r) for r, sha in ref_shas if sha not in uploaded_ref_shas]
+            to_attach = [f"file:{r}" for r, _ in ref_shas]
+            argv = [
+                str(prompt_file),
+                str(target_png),
+                "--image",
+                "--force-image-mode",
+                "--expected-credits",
+                "0",
+                "--timeout",
+                "180",
+            ]
+            if to_upload:
+                argv.extend(["--upload", *to_upload])
+            if to_attach:
+                argv.extend(["--attach", *to_attach])
+
+            parsed_ns = parse_fn(argv)
+            old_env = {k: os.environ.get(k) for k in ("AFP_FLOW_CDP", "AFP_FLOW_PROJECT", "AFP_FLOW_QUEUE_MANAGED")}
+            os.environ["AFP_FLOW_CDP"] = cdp
+            os.environ["AFP_FLOW_PROJECT"] = project_id
+            os.environ["AFP_FLOW_QUEUE_MANAGED"] = "1"
+            try:
+                rec_raw = effective_send_fn(parsed_ns)
+                rec = await rec_raw if asyncio.iscoroutine(rec_raw) else dict(rec_raw)
+            finally:
+                for k, v in old_env.items():
+                    if v is None:
+                        os.environ.pop(k, None)
+                    else:
+                        os.environ[k] = v
+
+            commit_staggered_submit_spacing(cdp, state_dir=state_dir)
+            last_res = str(rec.get("result") or "")
+            last_err = str(rec.get("error") or last_res)
+            if rec.get("frames_uploaded") or to_upload and not last_res.startswith("PRE_SUBMIT_ERROR"):
+                for _, sha in ref_shas:
+                    uploaded_ref_shas.add(sha)
+                _atomic_write_json(uploaded_cache_path, {"uploaded_shas": sorted(uploaded_ref_shas)})
+
+            is_hard, is_rl, stop_reason = _classify_stop(last_res, last_err)
+            if is_hard or is_rl:
+                halted_reason = stop_reason
+                break
+
+            if last_res == "PASSED":
+                ok_img, why_img = _verify_minted_png(target_png)
+                if ok_img:
+                    minted.append(sid)
+                    if ck:
+                        staged_by_cache_key[ck] = target_png
+                    tok_tail = str(rec.get("token_tail") or "").strip()
+                    if tok_tail and project_id:
+                        try:
+                            record_uploaded_frame_token(
+                                cdp,
+                                project_id,
+                                target_png,
+                                f"tok:{tok_tail.removeprefix('tok:')}",
+                                state_dir=state_dir,
+                            )
+                        except Exception:  # noqa: BLE001
+                            pass
+                    success = True
+                    break
+                last_res = f"INVALID_IMAGE:{why_img}"
+                target_png.unlink(missing_ok=True)
+            elif att == 1 and "ATTACH_NOT_FOUND" in last_res:
+                # Reference dropped or fresh project: re-upload refs on retry
+                for _, sha in ref_shas:
+                    uploaded_ref_shas.discard(sha)
+
+        if halted_reason:
+            failed.append({"shot_id": sid, "result": last_res or halted_reason})
+            break
+        if not success:
+            failed.append({"shot_id": sid, "result": last_res})
+
+    summary = {
+        "schema": "flow_keyframe_mint_report/v1",
+        "project_dir": str(project_dir),
+        "flow_project_id": project_id,
+        "status": "HALTED" if halted_reason else ("COMPLETED" if not failed else "PARTIAL_FAILURE"),
+        "halt_reason": halted_reason,
+        "already_present": len(already_present),
+        "minted": len(minted),
+        "reused_cache": len(reused),
+        "failed": failed,
+        "minted_ids": minted,
+        "reused_ids": reused,
+    }
+    _atomic_write_json(project_dir / "FLOW_JOBS" / "flow_keyframe_mint_report.json", summary)
+    return summary
 
 
 def _parse_filter_tokens(values: Sequence[str] | str | None) -> set[str]:
@@ -943,13 +1328,30 @@ async def run_flow_bridge_async(
     max_cooldown_resumes: int = 3,
     rate_limit_cooldown_s: float = DEFAULT_ENDPOINT_COOLDOWN_S,
     state_dir: Path | None = None,
+    mint_missing_keyframes: bool = False,
+    keyframes_only: bool = False,
+    kf_send_fn: Callable[[Any], Any] | None = None,
     queue_factory: Callable[..., FlowStaggeredQueue] | None = None,
     qc_fn: Callable[[Path, dict[str, Any]], dict[str, Any]] | None = None,
     probe_fn: Callable[[Path], dict[str, Any]] | None = None,
     queue_kwargs: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Prepare Muse shots, reconcile unsettled receipts FIRST, run `FlowStaggeredQueue`, promote clips to `CLIPS/`, run inline QC, and update `shots_manifest.json`."""
+    """Prepare Muse shots, optionally mint missing 0-credit keyframes via Flow Image mode, reconcile unsettled receipts FIRST, run `FlowStaggeredQueue`, promote clips to `CLIPS/`, run inline QC, and update `shots_manifest.json`."""
     project_dir = Path(project_dir)
+    keyframe_mint_report: dict[str, Any] | None = None
+    if (mint_missing_keyframes or keyframes_only) and not dry_run:
+        keyframe_mint_report = await mint_missing_keyframes_via_flow_async(
+            project_dir,
+            cdp=cdp,
+            project_id=project_id,
+            scene=scene,
+            shot_ids=shot_ids,
+            min_submit_spacing_s=max(5.0, min(float(min_submit_spacing_s), 8.0)),
+            state_dir=state_dir,
+            send_fn=kf_send_fn,
+        )
+        if keyframes_only or keyframe_mint_report.get("status") != "COMPLETED":
+            return keyframe_mint_report
     prepared = prepare_bridge_jobs(
         project_dir,
         scene=scene,
@@ -1396,6 +1798,10 @@ def build_cli_parser() -> argparse.ArgumentParser:
     ap.add_argument("--inline-qc", dest="inline_qc", action="store_true", default=True)
     ap.add_argument("--no-inline-qc", dest="inline_qc", action="store_false")
     ap.add_argument("--dry-run", action="store_true")
+    ap.add_argument("--mint-missing-keyframes", action="store_true",
+                    help="Mint any missing KEYFRAMES/<shot_id>.png via 0-credit Flow Image 16:9 mode before video generation")
+    ap.add_argument("--keyframes-only", action="store_true",
+                    help="Mint missing KEYFRAMES/<shot_id>.png via 0-credit Flow Image mode and exit")
     ap.add_argument("--state-dir", type=Path, default=None)
     return ap
 
@@ -1421,6 +1827,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         max_cooldown_resumes=int(args.max_cooldown_resumes),
         rate_limit_cooldown_s=float(args.rate_limit_cooldown_s),
         state_dir=args.state_dir,
+        mint_missing_keyframes=bool(args.mint_missing_keyframes),
+        keyframes_only=bool(args.keyframes_only),
     )
     print(json.dumps(report, ensure_ascii=False, indent=2))
     if args.dry_run:

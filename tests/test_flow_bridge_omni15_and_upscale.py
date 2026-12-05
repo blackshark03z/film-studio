@@ -1169,3 +1169,127 @@ def test_bridge_restart_custody_attempt_isolation_force_promotion_and_cumulative
     assert updated_m["S01_rec"]["flow_credits_spent"] == 15.0
     assert updated_m["S01_force"]["flow_credits_spent"] == 60.0
     assert updated_m["S01_dlfail"]["flow_credits_spent"] == 27.0
+
+
+def test_picker_thumbs_abort_timeout_and_zero_credit_flow_keyframe_minter(tmp_path: Path):
+    from PIL import Image
+    from film_pipeline.providers.flow_rate_guard import lookup_uploaded_frame_token
+
+    assert "AbortSignal.timeout(4000)" in fs.JS_PICKER_THUMBS
+    ns = fs.parse_args(["p.txt", "out.png", "--image", "--force-image-mode", "--expected-credits", "0"])
+    assert ns.image is True and ns.force_image_mode is True and ns.expected_credits == 0.0
+
+    proj = tmp_path / "mint_proj"
+    (proj / "PLATES").mkdir(parents=True)
+    (proj / "ANCHORS").mkdir(parents=True)
+    Image.new("RGB", (640, 360), (40, 60, 80)).save(proj / "PLATES" / "LOC_TOWNSHIP_HALL.png", format="PNG")
+    Image.new("RGB", (640, 360), (90, 70, 60)).save(proj / "ANCHORS" / "char_franklyn_anchor.png", format="PNG")
+    Image.new("RGB", (640, 360), (60, 80, 90)).save(proj / "ANCHORS" / "char_eliot_anchor.png", format="PNG")
+
+    bible = {
+        "characters": [
+            {
+                "id": "CHAR_FRANKLYN",
+                "name": "Franklyn Olson",
+                "age": 62,
+                "gender": "male",
+                "look_verbatim": "62-year-old man with silver-gray hair wearing navy wool sweater.",
+                "wardrobe_by_chapter": {"CH05": "Pressed dark navy dress uniform shirt with black tie."},
+                "anchor_image": "ANCHORS/char_franklyn_anchor.png",
+            },
+            {
+                "id": "CHAR_ELIOT",
+                "name": "Eliot Sundstrom",
+                "age": 31,
+                "gender": "male",
+                "look_verbatim": "31-year-old man with sandy-brown hair wearing EMT fleece.",
+                "wardrobe_by_chapter": {"CH05": "Pressed dark navy dress uniform shirt without tie."},
+                "anchor_image": "ANCHORS/char_eliot_anchor.png",
+            },
+        ],
+        "locations": [
+            {"id": "LOC_TOWNSHIP_HALL", "look_verbatim": "Warm knotty-pine town hall meeting room; frosted windows."}
+        ],
+    }
+    (proj / "story_bible.json").write_text(json.dumps(bible), encoding="utf-8")
+    manifest = {
+        "shots": [
+            {
+                "shot_id": "SHOT_111_CH05",
+                "chapter_id": "CH05",
+                "location": "LOC_TOWNSHIP_HALL",
+                "characters_present": ["CHAR_FRANKLYN", "CHAR_ELIOT"],
+                "primary_character_id": "CHAR_FRANKLYN",
+                "framing": "Medium Wide Two-Shot",
+                "camera_angle": "deep-focus 28mm angled two-shot",
+                "action_summary": "Franklyn Olson sits beside Eliot Sundstrom holding 'FIRE CHIEF NOMINATION' folder.",
+                "camera_setup_cache_key": "CH05|HALL|TWO_SHOT",
+                "duration_s": 8,
+            },
+            {
+                "shot_id": "SHOT_112_CH05",
+                "chapter_id": "CH05",
+                "location": "LOC_TOWNSHIP_HALL",
+                "characters_present": ["CHAR_FRANKLYN", "CHAR_ELIOT"],
+                "primary_character_id": "CHAR_ELIOT",
+                "framing": "Medium Wide Two-Shot",
+                "camera_angle": "deep-focus 28mm angled two-shot",
+                "action_summary": "Eliot turns slightly.",
+                "camera_setup_cache_key": "CH05|HALL|TWO_SHOT",
+                "duration_s": 6,
+            },
+            {
+                "shot_id": "SHOT_117_CH05",
+                "chapter_id": "CH05",
+                "location": "LOC_TOWNSHIP_HALL",
+                "characters_present": [],
+                "framing": "Static Prop Insert",
+                "camera_angle": "45-degree macro prop close-up",
+                "action_summary": "Closed leather case on pine table.",
+                "camera_setup_cache_key": "",
+                "duration_s": 6,
+            },
+        ]
+    }
+    (proj / "shots_manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+
+    seen_calls = []
+
+    async def fake_kf_send(parsed_ns):
+        seen_calls.append((list(parsed_ns.upload), list(parsed_ns.attach), parsed_ns.force_image_mode))
+        out_p = Path(parsed_ns.out)
+        out_p.parent.mkdir(parents=True, exist_ok=True)
+        Image.new("RGB", (1376, 768), (100, 120, 140)).save(out_p, format="PNG")
+        return {"result": "PASSED", "token_tail": f"tail_{out_p.stem[-4:]}"}
+
+    state_dir = tmp_path / "guard_kf"
+    rep = FFB.run_flow_bridge(
+        proj,
+        cdp="http://127.0.0.1:9488",
+        project_id="proj-kf-1",
+        keyframes_only=True,
+        min_submit_spacing_s=5.0,
+        state_dir=state_dir,
+        kf_send_fn=fake_kf_send,
+    )
+    assert rep["status"] == "COMPLETED"
+    assert rep["minted"] == 2  # SHOT_111_CH05 + SHOT_117_CH05
+    assert rep["reused_cache"] == 1  # SHOT_112_CH05 reused from SHOT_111_CH05!
+    assert len(seen_calls) == 2
+    # First call uploaded plate + 2 anchors; second call (same plate) uploaded 0 files!
+    assert len(seen_calls[0][0]) == 3 and len(seen_calls[0][1]) == 3 and seen_calls[0][2] is True
+    assert len(seen_calls[1][0]) == 0 and len(seen_calls[1][1]) == 1
+
+    # Prompt sanitized proper names, stripped quoted text stamp, and injected CH05 dress uniform!
+    p111 = (proj / "FLOW_JOBS" / "kf_prompts" / "SHOT_111_CH05.txt").read_text(encoding="utf-8")
+    assert "Franklyn" not in p111 and "Eliot" not in p111 and "NOMINATION" not in p111
+    assert "dress uniform" in p111.lower()
+    assert "mouth naturally closed" in p111.lower()
+
+    # Minted PNGs exist and their tok:TAIL is pre-cached for zero-upload video start frames!
+    for sid in ("SHOT_111_CH05", "SHOT_112_CH05", "SHOT_117_CH05"):
+        assert (proj / "KEYFRAMES" / f"{sid}.png").is_file()
+    tok = lookup_uploaded_frame_token(
+        "http://127.0.0.1:9488", "proj-kf-1", proj / "KEYFRAMES" / "SHOT_111_CH05.png", state_dir=state_dir
+    )
+    assert tok == "tok:tail_CH05"
