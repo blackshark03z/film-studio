@@ -117,9 +117,11 @@ async def find_batch_session(page: Any, *, batch_id: str, handoff_zip: str, subm
 # fs.raw returns a Blob, which cannot cross page.evaluate: it is parked on `window` under a per-call random key, read in
 # base64 slices and dropped. Only this one method, only a `workspace/<file name>` or `workspace/your_files/<file name>` path;
 # never a URL, never a signed link.
-RAW_PATH_RE = re.compile(r"^workspace/(?:your_files/)?[A-Za-z0-9_\-][A-Za-z0-9_.\-]{0,199}$")
+RAW_PATH_RE = re.compile(
+    r"^workspace/(?:your_files/|goals/[A-Za-z0-9_\-]{1,120}/files/)?[A-Za-z0-9_\-][A-Za-z0-9_.\-]{0,199}$"
+)
 METAAIVM_RAW_URL_RE = re.compile(
-    r"^https://[a-z0-9\-]+\.metaaivm\.com/media/raw/workspace/(?:your_files/)?[A-Za-z0-9_\-][A-Za-z0-9_.\-]{0,199}$"
+    r"^https://[a-z0-9\-]+\.metaaivm\.com/media/raw/workspace/(?:your_files/|goals/[A-Za-z0-9_\-]{1,120}/files/)?[A-Za-z0-9_\-][A-Za-z0-9_.\-]{0,199}$"
 )
 RAW_CHUNK = 512 * 1024
 RAW_MAX_BYTES = 1024 * 1024 * 1024
@@ -190,9 +192,8 @@ async def read_sandbox_file(page: Any, path: str, *, expected_size: int, timeout
 def result_file_entry(history: Any, zip_name: str) -> Optional[Dict[str, Any]]:
     """The ONE assistant file event of ``history`` that is exactly ``zip_name`` in the session workspace (label, path
     built by us, not missing, an integer size > 0), or None when there is none or more than one."""
-    if not (isinstance(zip_name, str) and RAW_PATH_RE.match("workspace/" + zip_name) and ".." not in zip_name):
+    if not (isinstance(zip_name, str) and re.fullmatch(r"[A-Za-z0-9_\-][A-Za-z0-9_.\-]{0,199}", zip_name) and ".." not in zip_name):
         return None
-    want_paths = {"sandbox://workspace/" + zip_name, "sandbox://workspace/your_files/" + zip_name}
     hits: List[Dict[str, Any]] = []
     events = history.get("chat_events") if isinstance(history, dict) else None
     for ev in events if isinstance(events, list) else []:
@@ -208,10 +209,17 @@ def result_file_entry(history: Any, zip_name: str) -> Optional[Dict[str, Any]]:
     f = hits[0]
     n = f.get("byte_len")
     fpath = f.get("path")
-    if fpath not in want_paths or f.get("missing") not in (None, False) or not (
-            isinstance(n, int) and not isinstance(n, bool) and n > 0):
+    rel_path = fpath[len("sandbox://"):] if isinstance(fpath, str) and fpath.startswith("sandbox://") else ""
+    if (
+        not rel_path
+        or ".." in rel_path
+        or not RAW_PATH_RE.match(rel_path)
+        or not rel_path.endswith("/" + zip_name)
+        or f.get("missing") not in (None, False)
+        or not (isinstance(n, int) and not isinstance(n, bool) and n > 0)
+    ):
         return None
-    return {"path": fpath[len("sandbox://"):], "byte_len": n}
+    return {"path": rel_path, "byte_len": n}
 
 
 def result_file_variant_url(history: Any, zip_name: str) -> str:

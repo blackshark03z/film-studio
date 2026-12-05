@@ -679,6 +679,34 @@ def test_expired_metaaivm_sandbox_and_download_start_timeout(tmp_path: Path, mon
         muse_rpc.result_file_variant_url(hist, "d5fa9291eef7_kf_result.zip")
         == "https://a3d2b424-fade-4c37-b05e-42e98188dc91.metaaivm.com/media/raw/workspace/d5fa9291eef7_kf_result.zip"
     )
+    hist_goals = {
+        "chat_events": [
+            {
+                "role": "assistant",
+                "payload": {
+                    "data": {
+                        "file": {
+                            "byte_len": 18791924,
+                            "label": "a6b4322665de_result.zip",
+                            "missing": False,
+                            "path": "sandbox://workspace/goals/video-batch-render-a6b4322665de-2/files/a6b4322665de_result.zip",
+                            "variants": {
+                                "original": "https://661c0568-26f2-4548-a45f-9eb214883be1.metaaivm.com/media/raw/workspace/goals/video-batch-render-a6b4322665de-2/files/a6b4322665de_result.zip"
+                            },
+                        }
+                    }
+                },
+            }
+        ]
+    }
+    assert muse_rpc.result_file_entry(hist_goals, "a6b4322665de_result.zip") == {
+        "path": "workspace/goals/video-batch-render-a6b4322665de-2/files/a6b4322665de_result.zip",
+        "byte_len": 18791924,
+    }
+    assert (
+        muse_rpc.result_file_variant_url(hist_goals, "a6b4322665de_result.zip")
+        == "https://661c0568-26f2-4548-a45f-9eb214883be1.metaaivm.com/media/raw/workspace/goals/video-batch-render-a6b4322665de-2/files/a6b4322665de_result.zip"
+    )
 
     batch_dir = tmp_path / "d5fa9291eef7"
     batch_dir.mkdir(parents=True, exist_ok=True)
