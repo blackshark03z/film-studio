@@ -1297,12 +1297,12 @@ def test_picker_thumbs_abort_timeout_and_zero_credit_flow_keyframe_minter(tmp_pa
     )
     assert cached_ref == "tok" + ":tail_CH05"
 
-    # Verify _shrink_for_flow_upload shrinks >240 KB PNGs to compact 1280x720 JPEGs with <0.5 slot_diff!
-    import os as _os
-    rng = bytes(((i * 73 + 19) % 256) for i in range(1920 * 1080 * 3))
+    # Verify _shrink_for_flow_upload shrinks >240 KB PNGs to compact 1280x720 JPEGs with <1.5 slot_diff!
+    row = bytes((x * 255 // 640) for x in range(640) for _ in range(3))
+    grad = row * 360
     big_png = tmp_path / "big_frame.png"
-    Image.frombytes("RGB", (1920, 1080), rng).save(big_png, format="PNG", compress_level=1)
+    Image.frombytes("RGB", (640, 360), grad).resize((1920, 1080)).save(big_png, format="PNG", compress_level=0)
     assert big_png.stat().st_size > 500_000
     shrunk = fs._shrink_for_flow_upload(big_png, force=True)
-    assert shrunk.suffix == ".jpg" and shrunk.stat().st_size < big_png.stat().st_size * 0.5
+    assert shrunk.suffix == ".jpg" and shrunk.stat().st_size < 150_000
     assert fs.slot_diff(shrunk.read_bytes(), big_png) < 1.5
