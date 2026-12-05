@@ -306,7 +306,8 @@ def build_flow_cinema_prompt(
         spoken_text = vo_text or dlg_text
         audio_clause = (
             f'Off-screen voiceover by a calm, weathered 55-year-old American male narrator in a steady warm baritone voice says: '
-            f'"{spoken_text}". Any visible characters in frame keep their mouths completely closed with zero lip movement.'
+            f'"{spoken_text}". Any visible characters in frame keep their mouths completely closed with zero lip movement. '
+            f"Strictly no subtitles, no closed captions, and no burned-in text on screen."
         )
     elif audio_mode == "NATIVE_DIALOGUE" and dlg_text:
         spk_vis = id_to_vis.get(spk_id, "the speaker")
@@ -314,7 +315,8 @@ def build_flow_cinema_prompt(
         toward = f" toward {addr_vis}" if addr_vis and addr_id != spk_id else ""
         audio_clause = (
             f'{spk_vis.capitalize()} speaks clearly in natural American English{toward}: "{dlg_text}". '
-            f"Only the speaker moves their lips; any listener keeps their mouth closed."
+            f"Only the speaker moves their lips; any listener keeps their mouth closed. "
+            f"Strictly no subtitles, no closed captions, and no burned-in text on screen."
         )
     else:
         if not in_frame:
@@ -1200,12 +1202,12 @@ def prepare_bridge_jobs(
 
         clip_mp4 = clips_dir / f"{sid}.mp4"
         unsettled = _find_latest_unsettled_receipt(project_dir, sid)
+        status_now = str(shot.get("status") or "").strip().upper()
         unpromoted_passed = (
             _find_latest_unpromoted_passed_attempt(project_dir, sid)
-            if (unsettled is None and not force)
+            if (unsettled is None and not force and status_now != "QC_REJECTED")
             else None
         )
-        status_now = str(shot.get("status") or "").strip().upper()
         if (
             unsettled is None
             and not force
@@ -1320,6 +1322,23 @@ def prepare_bridge_jobs(
         if not legacy_prompt_file.is_file() or legacy_prompt_file != prompt_file:
             legacy_prompt_file.write_text(prompt_text, encoding="utf-8")
 
+        effective_item_lane = lane_key
+        if lane_key == "hybrid_saver":
+            is_closeup = "close-up" in str(shot.get("framing") or "").lower()
+            had_prior_reject = status_now in ("QC_REJECTED", "FAILED")
+            if not had_prior_reject and discovered:
+                for _, tp, _ in discovered:
+                    if tp.is_file():
+                        try:
+                            td = json.loads(tp.read_text(encoding="utf-8"))
+                            if str(td.get("result") or "").upper().startswith("FLOW_FAILED"):
+                                had_prior_reject = True
+                                break
+                        except (OSError, ValueError):
+                            pass
+            if is_closeup or had_prior_reject:
+                effective_item_lane = "paid_omni"
+
         item = FlowQueueItem(
             job_id=sid,
             prompt_file=prompt_file,
@@ -1327,7 +1346,7 @@ def prepare_bridge_jobs(
             start_file=keyframe,
             end_file=end_frame,
             duration_s=snapped_dur,
-            lane=lane_key,
+            lane=effective_item_lane,
             upscale_1080p=True,
         )
         items.append(item)

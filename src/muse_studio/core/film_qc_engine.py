@@ -1283,6 +1283,28 @@ class FilmQCEngine:
         s = re.sub(r"\b(\d{1,6})\b", lambda m: cls._int_to_words(int(m.group(1))), s)
         return " ".join(s.split())
 
+    @staticmethod
+    def _align_compound_words(ref: str, hyp: str) -> Tuple[str, str]:
+        """Align purely orthographic 2-word vs 1-word English compounds ('bay board' <-> 'bayboard', 'fire house' <-> 'firehouse')."""
+        rw = ref.split()
+        hw = hyp.split()
+        if not rw or not hw:
+            return ref, hyp
+        r_pairs = {rw[i] + rw[i + 1]: f"{rw[i]} {rw[i + 1]}" for i in range(len(rw) - 1)}
+        if r_pairs:
+            hw = " ".join(r_pairs.get(w, w) for w in hw).split()
+        h_set = set(hw)
+        out_r: List[str] = []
+        i = 0
+        while i < len(rw):
+            if i + 1 < len(rw) and (rw[i] + rw[i + 1]) in h_set and rw[i] not in h_set:
+                out_r.append(rw[i] + rw[i + 1])
+                i += 2
+            else:
+                out_r.append(rw[i])
+                i += 1
+        return " ".join(out_r), " ".join(hw)
+
     @classmethod
     def _to_digit_stream(cls, text: str) -> str:
         """Chuyển các chữ số & số đọc từng chữ số (seven-eight-one-niner-four / 781-904) về chuỗi từng chữ số."""
@@ -1898,6 +1920,7 @@ class FilmQCEngine:
             hyp_for_asr = cls._expand_currency_shorthand(full_transcript) if curr_on else full_transcript
             ref = cls._normalize_asr_text(exp_for_asr)
             hyp = cls._normalize_asr_text(hyp_for_asr)
+            ref, hyp = cls._align_compound_words(ref, hyp)
             if not ref:
                 wer = 0.0
             elif not hyp:
