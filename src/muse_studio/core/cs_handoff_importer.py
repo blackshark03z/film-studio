@@ -46,6 +46,104 @@ _PROCESS_KEYWORDS_RE = re.compile(
     re.IGNORECASE,
 )
 
+_FIGURATIVE_RED_SUBS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (
+        re.compile(r"\bOne single drop of thawed snow falls off ([^,]+?) into the concrete drain\b", re.IGNORECASE),
+        r"Melted frost glistens quietly along \1 above the damp concrete drain",
+    ),
+    (
+        re.compile(
+            r"\b(?:drops|drop)\s+(his|her|their|[A-Z][A-Za-z]+['’]s)\s+(gaze|eyes|chin|head|shoulders)\b",
+            re.IGNORECASE,
+        ),
+        r"lowers \1 \2",
+    ),
+    (
+        re.compile(
+            r"\b(?:drops|drop)\s+(his|her|their|[A-Z][A-Za-z]+['’]s)\s+(voice|tone)\b",
+            re.IGNORECASE,
+        ),
+        r"lowers \1 \2",
+    ),
+    (
+        re.compile(
+            r"\bdropping\s+(his|her|their)\s+(voice|tone|gaze|eyes|chin|head|shoulders)\b",
+            re.IGNORECASE,
+        ),
+        r"lowering \1 \2",
+    ),
+    (
+        re.compile(r"\b(shoulders|eyes|gaze|chin|head)\s+dropping\b", re.IGNORECASE),
+        r"\1 settling lower",
+    ),
+    (
+        re.compile(r"\b(shoulders)\s+drop\b", re.IGNORECASE),
+        r"\1 settle lower",
+    ),
+    (
+        re.compile(r"\b(eyes|gaze)\s+drop\b", re.IGNORECASE),
+        r"\1 shift downward",
+    ),
+    (
+        re.compile(r"\b(voice|tone)\s+dropping\b", re.IGNORECASE),
+        r"\1 growing quieter",
+    ),
+    (
+        re.compile(r"\b(voice|tone)\s+drops\b", re.IGNORECASE),
+        r"\1 grows quieter",
+    ),
+    (
+        re.compile(r"\bdrops\s+heavily\s+onto\b", re.IGNORECASE),
+        r"sinks heavily onto",
+    ),
+    (
+        re.compile(r"\breleases\s+the\s+([^.;,]*?\bgate\b)", re.IGNORECASE),
+        r"opens the \1",
+    ),
+    (
+        re.compile(r"\b(sunlight|light|glare)\s+pours\b", re.IGNORECASE),
+        r"\1 streams steadily",
+    ),
+    (
+        re.compile(r"\b(mist|fog|air)\s+pours\b", re.IGNORECASE),
+        r"\1 drifts steadily",
+    ),
+    (
+        re.compile(r"\brain\s+pours\b", re.IGNORECASE),
+        r"rain falls steadily",
+    ),
+    (
+        re.compile(r"\bhalf-open\b", re.IGNORECASE),
+        r"partly open",
+    ),
+    (
+        re.compile(r"\bdial needle settles\b", re.IGNORECASE),
+        r"brass gauge glows",
+    ),
+    (
+        re.compile(r"\bdial needle\b", re.IGNORECASE),
+        r"brass gauge",
+    ),
+    (
+        re.compile(
+            r"\badjusts the squelch dial steadily without rushing and keys the coiled microphone handset\b",
+            re.IGNORECASE,
+        ),
+        r"stands poised at the utility desk speaking clearly toward the live microphone",
+    ),
+    (
+        re.compile(r"\btears the paper cleanly in half\b", re.IGNORECASE),
+        r"folds the notice firmly closed",
+    ),
+)
+
+
+def _restage_figurative_red_action(text: str) -> str:
+    out = text
+    for pat, repl in _FIGURATIVE_RED_SUBS:
+        out = pat.sub(repl, out)
+    return out
+
 
 def _canonical_sha256(obj: Any) -> str:
     raw = json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
@@ -302,7 +400,18 @@ def import_fs_handoff_project(
 
         # Assign consistent left/right marks per scene so 180-degree axis and text-only name tags stay locked
         axis = scene_axis.setdefault(sc_id, {})
+        cast_id_set = {str(c["id"]) for c in characters}
         present = [str(cid) for cid in (b.get("characters_present") or [])]
+        if beat_speaker_id and beat_speaker_id in cast_id_set and beat_speaker_id not in present:
+            present.insert(0, str(beat_speaker_id))
+        act_raw_check = str(b.get("action_summary") or "")
+        for c_entry in characters:
+            cid_chk = str(c_entry["id"])
+            if cid_chk in present:
+                continue
+            first_nm = str(c_entry.get("name") or "").split()[0].strip()
+            if len(first_nm) >= 3 and re.search(rf"\b{re.escape(first_nm)}\b", act_raw_check):
+                present.append(cid_chk)
         for cid in present:
             if cid not in axis:
                 axis[cid] = "left" if (len(axis) % 2 == 0) else "right"
@@ -318,7 +427,8 @@ def import_fs_handoff_project(
             ):
                 transition_out = "dissolve"
 
-        act_text = str(b.get("action_summary") or "").strip()
+        act_text = _restage_figurative_red_action(str(b.get("action_summary") or "").strip())
+        pre_act_text = _restage_figurative_red_action(str(b.get("pre_action") or "").strip())
         speed_factor: Optional[float] = None
         if audio_mode in ("SILENT_ACTION", "HYBRID_VO") and _PROCESS_KEYWORDS_RE.search(act_text):
             speed_factor = 1.35
@@ -354,7 +464,7 @@ def import_fs_handoff_project(
             "offscreen_narrator": offscreen_narrator,
             "audio_mode": audio_mode,
             "action_summary": act_text,
-            "pre_action": str(b.get("pre_action") or ""),
+            "pre_action": pre_act_text,
             "pre_action_s": float(b.get("pre_action_s") or 0.0),
             "duration_s": int(b.get("duration_s") or 10),
             "target_trim_duration_s": float(b["target_trim_duration_s"])
@@ -400,6 +510,24 @@ def import_fs_handoff_project(
         _cam_v2.plan_cinematic_coverage(fs_beats, apply_duration_plan=use_flow_dur)
     elif use_flow_dur:
         _cam_v2.assign_flow_duration_and_model(fs_beats)
+
+    # Humanize any internal CHAR_XXX IDs placed into camera_angle / foreground_element / spatial_anchor by camera_v2
+    char_first_by_id = {
+        str(c["id"]): (str(c.get("name") or c["id"]).split()[0].strip() or str(c["id"]))
+        for c in characters
+    }
+    if char_first_by_id:
+        cid_pat = re.compile(r"\b(" + "|".join(re.escape(k) for k in sorted(char_first_by_id, key=len, reverse=True)) + r")\b")
+        for be_h in fs_beats:
+            for fld_h in ("camera_angle", "foreground_element"):
+                val_h = be_h.get(fld_h)
+                if isinstance(val_h, str) and "CHAR_" in val_h:
+                    be_h[fld_h] = cid_pat.sub(lambda m: char_first_by_id.get(m.group(1), m.group(1)), val_h)
+            blk_h = be_h.get("blocking")
+            if isinstance(blk_h, dict) and isinstance(blk_h.get("spatial_anchor"), str) and "CHAR_" in blk_h["spatial_anchor"]:
+                blk_h["spatial_anchor"] = cid_pat.sub(
+                    lambda m: char_first_by_id.get(m.group(1), m.group(1)), blk_h["spatial_anchor"]
+                )
 
     for be in fs_beats:
         dur_f = float(be.get("duration_s") or 10.0)

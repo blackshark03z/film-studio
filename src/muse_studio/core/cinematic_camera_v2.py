@@ -1128,6 +1128,8 @@ def plan_cinematic_coverage(beats: List[Dict[str, Any]], *, apply_duration_plan:
                 in_frame = authored_in_frame
                 if not in_frame and shot_craft in FACELESS_CRAFTS:
                     lead_face_required = False
+            elif primary_cid and in_frame and primary_cid not in in_frame and shot_craft not in FACELESS_CRAFTS:
+                in_frame = [primary_cid, *[c for c in in_frame if c != primary_cid][: max(0, len(in_frame) - 1)]]
 
             # Enforce 30-degree rule: adjacent beats NEVER get identical camera_angle string
             if angle == prev_angle:
