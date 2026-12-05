@@ -48,9 +48,10 @@ UNEXPECTED_MIN = 0.55    # an extra named as an unplanned character fails only t
 LEAD_ID_MIN = 0.50       # the lead's best face must reach this cosine to its references (off-identity keyframes: 0.28-0.35)
 
 PASS, FAIL, NOT_RUN = "PASS", "FAIL", "NOT_RUN"
-KF_CHECK_VERSION = "2026-11-26.4"   # in ``params``: bump on any judging change (2: by-design exemption, extras, per-shot lead;
+KF_CHECK_VERSION = "2026-12-06.5"   # in ``params``: bump on any judging change (2: by-design exemption, extras, per-shot lead;
                                     # 3: identity PASS only when every expected face is named, missing speaker = NOT_RUN;
-                                    # 4: axis_plan honours shot.blocking.marks before default axis_gaze)
+                                    # 4: axis_plan honours shot.blocking.marks before default axis_gaze;
+                                    # 5: Editorial v5 OTS shoulder anchor, offscreen_speaker & distant_wide rules)
 _SIDE_RE = re.compile(r"screen[^a-z]{0,3}(left|right)", re.I)
 
 KfChecker = Callable[[Path, "list[dict[str, Any]]"], "dict[str, Any]"]
@@ -126,8 +127,17 @@ def judge_kf(shot: dict[str, Any], chars: list[dict[str, Any]], faces: list[dict
     FAIL. Duplicates among extras (neither listed nor named in ``opening_state``) are noted, they do not fail."""
     by_id = {str(c.get("id")): c for c in chars}
     human_ids = {cid for cid, c in by_id.items() if is_cast(c)}
-    expected = [c for c in shot.get("characters_present") or [] if c in by_id and c in human_ids]
-    expected += [c for c in shot.get("characters_present") or [] if c not in by_id and isinstance(c, str)]
+    lip_vis = str(shot.get("lip_visibility") or "").strip().lower()
+    in_frame_list = (shot.get("blocking") or {}).get("in_frame") if isinstance(shot.get("blocking"), dict) else None
+    offscreen_spk = shot.get("speaker_in_frame") is False or lip_vis == "offscreen_speaker"
+    raw_present = [c for c in shot.get("characters_present") or [] if isinstance(c, str)]
+    if offscreen_spk and isinstance(in_frame_list, list) and in_frame_list:
+        in_set = {str(x) for x in in_frame_list if isinstance(x, str)}
+        raw_present = [c for c in raw_present if c in in_set] or raw_present
+    expected = [c for c in raw_present if c in by_id and c in human_ids]
+    expected += [c for c in raw_present if c not in by_id and isinstance(c, str)]
+    ots_cid = str(shot.get("ots_shoulder_cid") or "").strip()
+    focal_expected = [c for c in expected if c != ots_cid] if (ots_cid and ots_cid in expected) else []
     people = _people(faces)
     named = [_identify(f.get("cos") or {}, human_ids) for f in people]
     ids = [k for k, _ in named]
@@ -158,7 +168,8 @@ def judge_kf(shot: dict[str, Any], chars: list[dict[str, Any]], faces: list[dict
     # IDENTITY_PARTIAL (NOT_RUN for the item, ``confirmed`` / ``missing`` listed), not a PASS for the whole cast.
     wrong = sorted({k for k, top in named if k and k not in allowed and top >= UNEXPECTED_MIN})
     seen_expected = [c for c in expected if c in known]
-    missing = [c for c in expected if c not in known and c not in exempt]
+    ots_focal_confirmed = bool(focal_expected) and all(c in known for c in focal_expected)
+    missing = [c for c in expected if c not in known and c not in exempt and not (ots_focal_confirmed and c == ots_cid)]
     if wrong:
         items["identity"] = {"status": FAIL, "reasons": ["IDENTITY_UNEXPECTED:" + ",".join(wrong)]}
     elif seen_expected and not missing:
@@ -176,26 +187,40 @@ def judge_kf(shot: dict[str, Any], chars: list[dict[str, Any]], faces: list[dict
     # the face may be there in profile below ID_MIN, so it is never a FAIL.
     if shot.get("dialogue"):
         speaker, how = shot_speaker(shot, chars)
+        listener_cid = str(shot.get("on_camera_listener") or "").strip()
         if speaker is None:
             items["speaker"] = {"status": NOT_RUN, "reasons": [how]}
+        elif lip_vis == "back_of_speaker" and ots_cid and speaker == ots_cid:
+            if listener_cid and listener_cid in known:
+                items["speaker"] = {"status": PASS, "reasons": [], "speaker": speaker, "listener_verified": listener_cid}
+            else:
+                items["speaker"] = {"status": NOT_RUN, "reasons": [f"LISTENER_NOT_SEEN:{listener_cid or 'UNKNOWN'}"],
+                                    "speaker": speaker, "blocking": True}
         elif speaker in exempt:
             items["speaker"] = {"status": UNVERIFIED_BY_DESIGN, "reasons": [], "speaker": speaker,
                                 "reason": exempt[speaker]}
         elif speaker in known:
             items["speaker"] = {"status": PASS, "reasons": [], "speaker": speaker}
+        elif lip_vis == "distant_wide":
+            items["speaker"] = {"status": NOT_RUN, "reasons": [f"SPEAKER_DISTANT_WIDE:{speaker}"], "speaker": speaker}
         else:
             items["speaker"] = {"status": NOT_RUN, "reasons": [f"SPEAKER_NOT_SEEN:{speaker}"], "speaker": speaker,
                                 "blocking": True}
     for c in expected:
         if c in exempt and c not in known:
-            notes.append(f"UNVERIFIED_BY_DESIGN:{c}")
+            if ots_focal_confirmed and c == ots_cid:
+                notes.append(f"OTS_SHOULDER_ANCHOR:{c}")
+            else:
+                notes.append(f"UNVERIFIED_BY_DESIGN:{c}")
 
-    # LEAD (the shot's own lead)
-    lead = shot_lead(shot, chars, lead, lead_counts) if lead else None
-    if lead and lead in expected and lead in exempt:
+    # LEAD (the shot's own lead; on explicit OTS shots, verify the focal face rather than the blurred back-of-shoulder)
+    lead_shot = {**shot, "characters_present": focal_expected} if focal_expected else shot
+    lead_pool = focal_expected if focal_expected else expected
+    lead = shot_lead(lead_shot, chars, lead, lead_counts) if lead else None
+    if lead and lead in lead_pool and lead in exempt:
         items["lead"] = {"status": UNVERIFIED_BY_DESIGN, "reasons": [], "lead": lead, "reason": exempt[lead]}
-    elif lead and lead in expected:
-        others = {c for c in expected if c != lead} | (edge - {lead})  # an edge neighbour's face is never the lead
+    elif lead and lead in lead_pool:
+        others = {c for c in lead_pool if c != lead} | (edge - {lead})  # an edge neighbour's face is never the lead
         cands = [f for f, (k, _) in zip(people, named) if k not in others and lead in (f.get("cos") or {})]
         if not cands:
             items["lead"] = {"status": NOT_RUN, "reasons": ["LEAD_NOT_VISIBLE" if people else "NO_FACES"], "lead": lead}
@@ -205,7 +230,10 @@ def judge_kf(shot: dict[str, Any], chars: list[dict[str, Any]], faces: list[dict
             items["lead"] = {"status": FAIL if bad else PASS, "lead": lead, "cos": round(best, 3),
                              "reasons": [f"LEAD_IDENTITY_LOW:{lead}"] if bad else []}
 
-    others_exempt = {c: why for c, why in exempt.items() if c in expected and c != lead}
+    others_exempt = {
+        c: why for c, why in exempt.items()
+        if c in expected and c != lead and not (ots_focal_confirmed and c == ots_cid)
+    }
     if others_exempt:
         items["design_exempt"] = {"status": UNVERIFIED_BY_DESIGN, "reasons": [], "characters": others_exempt}
 

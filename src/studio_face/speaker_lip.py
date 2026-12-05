@@ -109,6 +109,8 @@ def shot_speaker(shot: dict[str, Any], chars: list[dict[str, Any]]) -> tuple[str
         return None, "NO_SPEAKER"
     if is_extra(humans[cid]):
         return None, "SPEAKER_EXTRA"
+    if shot.get("speaker_in_frame") is False or str(shot.get("lip_visibility") or "").lower() == "offscreen_speaker":
+        return None, "SPEAKER_OFFSCREEN"
     if cid not in present:
         return None, "SPEAKER_OFFSCREEN"
     return cid, how

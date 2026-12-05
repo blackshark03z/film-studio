@@ -811,3 +811,203 @@ def test_expired_metaaivm_sandbox_and_download_start_timeout(tmp_path: Path, mon
     assert open_calls["n"] == 2
 
 
+def test_stills_receipt_stripped_kf_shot_id_accepted_and_video_rejected(tmp_path: Path) -> None:
+    import hashlib
+    from muse_studio.core import lane_producer as lp
+    from film_pipeline.agentic import lane_intake as li
+
+    job_dir = tmp_path / "film" / "jobs" / "42d896c20fab"
+    batch_dir = job_dir / "BATCHES_V2" / "42d896c20fab"
+    kf_dir = batch_dir / "keyframes"
+    kf_dir.mkdir(parents=True)
+
+    png_bytes = b"\x89PNG\r\n\x1a\ntest_kf_bytes"
+    png_sha = hashlib.sha256(png_bytes).hexdigest()
+    (kf_dir / "KF_SHOT_006_CH01.png").write_bytes(png_bytes)
+    (batch_dir / "42d896c20fab_kf_result.zip").write_bytes(b"PK\x03\x04dummyzip")
+    (batch_dir / "integrity_failed.json").write_text(json.dumps({"clips": []}), encoding="utf-8")
+
+    slot = {
+        "slot_id": "KF_SHOT_006_CH01",
+        "child_key": "KF_SHOT_006_CH01_v1_t6",
+        "shot_id": "KF_SHOT_006_CH01",
+        "shot_version": 1,
+        "take_index": 6,
+        "input_digest": "d" * 64,
+        "request_id": "5c1733fc-7707-5795-806e-7d5393f1b9e3",
+    }
+    req = {
+        "contract": lp.CONTRACT,
+        "kind": "stills",
+        "film_id": "at_twenty_below_a_night_cook",
+        "wave_id": "ap7_stills_46",
+        "batch_id": "42d896c20fab",
+        "account_id": "acc_test",
+        "quality": "max",
+        "slots": [slot],
+    }
+    (job_dir / lp.REQUEST_NAME).write_text(json.dumps(req), encoding="utf-8")
+
+    # Muse VM agent wrote shot_id without "KF_" prefix while slot_id & request_id match strictly
+    slot_rec = {
+        "batch_id": "42d896c20fab",
+        "slot_id": "KF_SHOT_006_CH01",
+        "shot_id": "SHOT_006_CH01",
+        "request_id": slot["request_id"],
+        "output_file": "KF_SHOT_006_CH01.png",
+        "sha256": png_sha,
+        "status": "ok",
+    }
+    (kf_dir / "KF_SHOT_006_CH01_receipt.json").write_text(json.dumps(slot_rec), encoding="utf-8")
+    (kf_dir / "kf_receipt.json").write_text(
+        json.dumps(
+            {
+                "batch_id": "42d896c20fab",
+                "keyframes": [
+                    {
+                        "slot_id": "KF_SHOT_006_CH01",
+                        "kf_id": "KF_SHOT_006_CH01",
+                        "request_id": slot["request_id"],
+                        "output_file": "KF_SHOT_006_CH01.png",
+                        "sha256": png_sha,
+                        "status": "ok",
+                    }
+                ],
+                "failed_keyframes": [],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    # 1) Producer classify_children & intake _receipt_problem accept stripped "KF_" shot_id on stills
+    kids, problems = lp.classify_children([slot], batch_dir, "42d896c20fab", kind="stills")
+    assert problems == []
+    assert kids[0]["custody"] == lp.CUSTODY_RESULT
+    assert li._receipt_problem(slot_rec, slot, req) == ""
+
+    # 2) Reclassify flips an old SHOT_ID_MISMATCH result cleanly to COMPLETED / RESULT and cites result_zip
+    old_res = lp.build_result(
+        req=req,
+        status="INCOMPLETE",
+        reason="SLOTS_NOT_ALL_RESULT",
+        children=[
+            {
+                "slot_id": slot["slot_id"],
+                "child_key": slot["child_key"],
+                "request_id": slot["request_id"],
+                "custody": "AMBIGUOUS",
+                "reason": "SHOT_ID_MISMATCH",
+                "evidence": {},
+            }
+        ],
+        ident={"tag": "studio-rt-test", "commit": "a" * 40, "manifest_sha256": "b" * 64},
+        incarnation_id="inc-42",
+        simulate=False,
+    )
+    lp.write_json_durable(job_dir / lp.LANE_RESULT_NAME, old_res)
+    lp.write_json_durable(job_dir / lp.LEDGER_NAME, {"entries": [{"slot_id": slot["slot_id"], "status": "UNCONFIRMED"}]})
+    reclass = lp.reclassify_job(job_dir, now=1_800_000_000)
+    assert reclass["changed"] is True
+    assert reclass["after"] == {"KF_SHOT_006_CH01": ["RESULT", "RESULT_RECEIVED"]}
+    new_res = json.loads((job_dir / lp.LANE_RESULT_NAME).read_text(encoding="utf-8"))
+    assert new_res["status"] == "COMPLETED"
+    assert new_res["reclassified"]["result_zip"] == "42d896c20fab_kf_result.zip"
+
+    # 3) Foreign shot stem on stills OR any mismatched shot_id on video MUST still fail closed!
+    bad_stills_rec = {**slot_rec, "shot_id": "SHOT_999_CH01"}
+    assert li._receipt_problem(bad_stills_rec, slot, req) == "RECEIPT_IDENTITY_MISMATCH:shot_id"
+    (kf_dir / "KF_SHOT_006_CH01_receipt.json").write_text(json.dumps(bad_stills_rec), encoding="utf-8")
+    bad_kids, _ = lp.classify_children([slot], batch_dir, "42d896c20fab", kind="stills")
+    assert bad_kids[0]["custody"] == lp.CUSTODY_AMBIGUOUS
+    assert bad_kids[0]["reason"] == "SHOT_ID_MISMATCH"
+
+    video_req = {**req, "kind": "video"}
+    assert li._receipt_problem(slot_rec, slot, video_req) == "RECEIPT_IDENTITY_MISMATCH:shot_id"
+
+
+def test_kf_check_editorial_v5_ots_offscreen_and_distant_wide() -> None:
+    from film_pipeline.agentic import kf_check as KC
+
+    bible = _sample_bible()
+    chars = bible["characters"]
+
+    def _mk_face(cx: float, cid: str | None = None, top: float = 0.75) -> dict:
+        cos = {"CHAR_MARCUS": 0.18, "CHAR_ELENA": 0.18}
+        if cid:
+            cos[cid] = top
+        return {"cx": cx, "hr": 0.30, "score": 0.92, "cos": cos}
+
+    # 1) OTS Listener Reaction (Marcus is ots_shoulder_cid back-of-shoulder speaker, Elena is focal reacting face)
+    ots_listener_shot = {
+        "shot_id": "SHOT_002_CH01",
+        "is_multi_person": True,
+        "characters_present": ["CHAR_ELENA", "CHAR_MARCUS"],
+        "speaker_id": "CHAR_MARCUS",
+        "speaker": "Marcus Holt",
+        "on_camera_listener": "CHAR_ELENA",
+        "ots_shoulder_cid": "CHAR_MARCUS",
+        "lip_visibility": "back_of_speaker",
+        "speaker_in_frame": True,
+        "dialogue": "You knew that seam failed acid etch.",
+        "audio_mode": "NATIVE_DIALOGUE",
+        "opening_state": "Marcus is seen from behind in soft focus while Elena faces forward listening intently.",
+        "blocking": {"marks": {"CHAR_MARCUS": {"side": "left"}, "CHAR_ELENA": {"side": "right"}}},
+    }
+    r_ots_ok = KC.judge_kf(ots_listener_shot, chars, [_mk_face(0.70, "CHAR_ELENA", top=0.78)], lead="CHAR_MARCUS")
+    assert r_ots_ok["verdict"] == "PASS"
+    assert r_ots_ok["items"]["speaker"]["status"] == "PASS"
+    assert r_ots_ok["items"]["lead"]["lead"] == "CHAR_ELENA" and r_ots_ok["items"]["lead"]["status"] == "PASS"
+    assert "OTS_SHOULDER_ANCHOR:CHAR_MARCUS" in r_ots_ok["notes"]
+
+    # When the focal listener's face is NOT confirmed, judge_kf MUST NOT pass blindly!
+    r_ots_unconfirmed = KC.judge_kf(ots_listener_shot, chars, [_mk_face(0.70, None)], lead="CHAR_MARCUS")
+    assert r_ots_unconfirmed["verdict"] != "PASS"
+
+    # 2) Off-screen Speaker Reaction (Marcus speaks O.S., only Elena in frame)
+    offscreen_shot = {
+        "shot_id": "SHOT_003_CH01",
+        "is_multi_person": False,
+        "characters_present": ["CHAR_MARCUS", "CHAR_ELENA"],
+        "speaker_id": "CHAR_MARCUS",
+        "speaker": "Marcus Holt",
+        "on_camera_listener": "CHAR_ELENA",
+        "lip_visibility": "offscreen_speaker",
+        "speaker_in_frame": False,
+        "dialogue": "Say it out loud for the record.",
+        "audio_mode": "NATIVE_DIALOGUE",
+        "opening_state": "Elena holds steady eye contact listening intently with mouth closed.",
+        "blocking": {"in_frame": ["CHAR_ELENA"]},
+    }
+    r_off_ok = KC.judge_kf(offscreen_shot, chars, [_mk_face(0.65, "CHAR_ELENA", top=0.76)], lead="CHAR_MARCUS")
+    assert r_off_ok["verdict"] == "PASS"
+    assert r_off_ok["items"]["speaker"]["reasons"] == ["SPEAKER_OFFSCREEN"]
+    # If off-screen speaker accidentally appears in frame, IDENTITY_UNEXPECTED fails closed!
+    r_off_leak = KC.judge_kf(
+        offscreen_shot,
+        chars,
+        [_mk_face(0.30, "CHAR_MARCUS", top=0.75), _mk_face(0.70, "CHAR_ELENA", top=0.76)],
+        lead="CHAR_MARCUS",
+    )
+    assert r_off_leak["verdict"] == "FAIL"
+    assert "IDENTITY_UNEXPECTED:CHAR_MARCUS" in r_off_leak["reasons"]
+
+    # 3) Elevated Dialogue Geography (distant_wide) does not block on SPEAKER_NOT_SEEN when wide faces are small
+    distant_shot = {
+        "shot_id": "SHOT_004_CH01",
+        "is_multi_person": True,
+        "characters_present": ["CHAR_MARCUS", "CHAR_ELENA"],
+        "speaker_id": "CHAR_ELENA",
+        "speaker": "Elena Vance",
+        "lip_visibility": "distant_wide",
+        "speaker_in_frame": True,
+        "dialogue": "Close the bay doors first.",
+        "audio_mode": "NATIVE_DIALOGUE",
+        "blocking": {"marks": {"CHAR_MARCUS": {"side": "left"}, "CHAR_ELENA": {"side": "right"}}},
+    }
+    r_wide = KC.judge_kf(distant_shot, chars, [_mk_face(0.30, "CHAR_MARCUS", top=0.68), _mk_face(0.72, None)], lead="CHAR_MARCUS")
+    assert r_wide["verdict"] == "PASS"
+    assert r_wide["items"]["speaker"]["reasons"] == ["SPEAKER_DISTANT_WIDE:CHAR_ELENA"]
+
+
+
+

@@ -488,6 +488,18 @@ def _claimed_name(rec: dict[str, Any]) -> str:
     return Path(of).name if isinstance(of, str) and of else ""
 
 
+def _slot_accepts_shot_id(slot: dict[str, Any], rec_shot_id: Any, kind: str = "video") -> bool:
+    """True when ``rec_shot_id`` matches ``slot['shot_id']`` (or is None), or — in a ``stills`` batch whose
+    ``slot['shot_id']`` is ``KF_<stem>`` — matches the underlying shot stem ``<stem>`` (Muse VM agents frequently write
+    ``shot_id: "SHOT_006_CH01"`` alongside ``slot_id: "KF_SHOT_006_CH01"``)."""
+    want = slot.get("shot_id")
+    if rec_shot_id in (None, want):
+        return True
+    if kind == "stills" and isinstance(want, str) and want.startswith("KF_") and len(want) > 3:
+        return rec_shot_id == want[3:]
+    return False
+
+
 def _map_foreign_clips(ev: Evidence, request: dict[str, Any], foreign: list[tuple[str, Path]]) -> set[Path]:
     """Re-derive, from the files alone, which clips the VM named by index (``shot_01.mp4``) belong to which slot. This is
     the same rule the producer applied (``lane_producer.map_foreign_clips``) and it never trusts the lane_result: a clip
@@ -502,6 +514,7 @@ def _map_foreign_clips(ev: Evidence, request: dict[str, Any], foreign: list[tupl
         return set()
     by_slot = {s["slot_id"]: s for s in request["slots"]}
     batch_id = request["batch_id"]
+    kind = str(request.get("kind") or "video")
     parsed: list[tuple[Path, dict[str, Any]]] = []
     for path in rec_files + [q for qs in ev.slot_receipts.values() for q in qs]:
         rec, _problem = _parse_receipt(path)
@@ -534,7 +547,7 @@ def _map_foreign_clips(ev: Evidence, request: dict[str, Any], foreign: list[tupl
         sid = rec.get("slot_id")
         slot = by_slot.get(sid) if isinstance(sid, str) else None
         if slot is None or rec.get("batch_id") != batch_id or rec.get("request_id") != slot["request_id"] \
-                or rec.get("shot_id") not in (None, slot["shot_id"]):
+                or not _slot_accepts_shot_id(slot, rec.get("shot_id"), kind):
             continue
         want = rec.get("sha256")
         if not isinstance(want, str) or not _SHA.match(want):
@@ -545,7 +558,7 @@ def _map_foreign_clips(ev: Evidence, request: dict[str, Any], foreign: list[tupl
         except OSError:
             continue
         if any(i.get("slot_id") not in (None, sid) or i.get("request_id") not in (None, slot["request_id"])
-               or i.get("shot_id") not in (None, slot["shot_id"])
+               or not _slot_accepts_shot_id(slot, i.get("shot_id"), kind)
                or i.get("sha256") not in (None, want)
                for i in batch_items if _claimed_name(i).lower() == clip_low):
             continue
@@ -760,6 +773,7 @@ def _parse_receipt(path: Path) -> tuple[dict[str, Any] | None, str]:
 
 def _receipt_problem(rec: dict[str, Any], slot: dict[str, Any], request: dict[str, Any],
                      batch_entries: list[dict[str, Any]] | None = None) -> str:
+    kind = str(request.get("kind") or "video")
     for key, want in (("batch_id", request["batch_id"]), ("slot_id", slot["slot_id"]),
                       ("request_id", slot["request_id"])):
         if rec.get(key) != want:
@@ -775,10 +789,10 @@ def _receipt_problem(rec: dict[str, Any], slot: dict[str, Any], request: dict[st
             # and it NAMES this slot's shot_id. A different slot_id value, or a missing / different shot_id, still
             # mismatches.
             if key == "slot_id" and rec.get(key) is None and rec.get("shot_id") is not None \
-                    and rec["shot_id"] == slot["shot_id"]:
+                    and _slot_accepts_shot_id(slot, rec["shot_id"], kind):
                 continue
             return f"RECEIPT_IDENTITY_MISMATCH:{key}"
-    if "shot_id" in rec and rec["shot_id"] != slot["shot_id"]:
+    if "shot_id" in rec and not _slot_accepts_shot_id(slot, rec["shot_id"], kind):
         return "RECEIPT_IDENTITY_MISMATCH:shot_id"
     return ""
 
@@ -1777,6 +1791,11 @@ def _missing_input_proof(request: dict[str, Any], ev: "Evidence",
     by_name: dict[str, dict[str, Any]] = {}
     for s in slots:
         by_name[s["slot_id"]] = by_name[s["shot_id"]] = s
+    if str(request.get("kind") or "video") == "stills":
+        for s in slots:
+            sh = s.get("shot_id")
+            if isinstance(sh, str) and sh.startswith("KF_") and len(sh) > 3 and sh[3:] not in by_name:
+                by_name[sh[3:]] = s
     if ev.clips:
         return {}, "a clip is on disk"
     if ev.unknown or ev.problems or ev.failed_names or ev.failed_problem:
@@ -2637,7 +2656,7 @@ def _late_batch_failed_entry(
     fe = batch_entries[0]
     if (fe.get("__group") not in _FAILED_GROUPS or _status_class(fe) != "failed"
             or fe.get("slot_id") != sid or fe.get("request_id") != slot["request_id"]
-            or fe.get("shot_id") not in (None, slot["shot_id"])
+            or not _slot_accepts_shot_id(slot, fe.get("shot_id"), str(ctx.request.get("kind") or "video"))
             or fe.get("__batch_id") != batch_id or fe.get("batch_id") not in (None, batch_id)
             or _render_claim(fe) != ""
             or not str(fe.get("reason") or fe.get("error") or "").strip()):
@@ -2975,7 +2994,7 @@ def decide_child(slot: dict[str, Any], ctx: Context) -> Decision:
         rejected = staged
     for entry in batch_entries:   # the batch receipt may say more; it may never say something else
         if entry.get("slot_id") not in (None, sid) or entry.get("request_id") not in (None, slot["request_id"]) \
-                or entry.get("shot_id") not in (None, slot["shot_id"]) \
+                or not _slot_accepts_shot_id(slot, entry.get("shot_id"), str(request.get("kind") or "video")) \
                 or (cls == "ok" and entry.get("sha256") not in (None, sha)) \
                 or (sid in ev.mapped and _claimed_name(entry) not in ("", ev.mapped[sid])) \
                 or (_claimed_name(rec) and _claimed_name(entry) not in ("", _claimed_name(rec))) \

@@ -484,7 +484,19 @@ def own_result_zip_name(batch_id: str, kind: str) -> str:
     return f"{batch_id}_kf_result.zip" if kind == "stills" else f"{batch_id}_result.zip"
 
 
-def _batch_item_key(item: Mapping[str, Any], slots: Optional[List[Mapping[str, Any]]]) -> str:
+def _slot_accepts_shot_id(slot: Mapping[str, Any], rec_shot_id: Any, kind: str = "video") -> bool:
+    """True when ``rec_shot_id`` matches ``slot['shot_id']`` (or is None), or — in a ``stills`` batch whose
+    ``slot['shot_id']`` is ``KF_<stem>`` — matches the underlying shot stem ``<stem>`` (Muse VM agents frequently write
+    ``shot_id: "SHOT_006_CH01"`` alongside ``slot_id: "KF_SHOT_006_CH01"``)."""
+    want = slot.get("shot_id")
+    if rec_shot_id in (None, want):
+        return True
+    if kind == "stills" and isinstance(want, str) and want.startswith("KF_") and len(want) > 3:
+        return rec_shot_id == want[3:]
+    return False
+
+
+def _batch_item_key(item: Mapping[str, Any], slots: Optional[List[Mapping[str, Any]]], kind: str = "video") -> str:
     """The slot key of one batch-receipt item. Legacy items name ``slot_id`` or ``output_file``. The drifted Muse schema
     (``{file, shot_id, request_id, status, sha256}``, gpt1min 2026-11-25) names only ``file``: its stem is the key, and
     the caller still checks request_id / shot_id / sha256 against the slot. An item with no name at all gets a slot only
@@ -497,7 +509,7 @@ def _batch_item_key(item: Mapping[str, Any], slots: Optional[List[Mapping[str, A
     rid = item.get("request_id")
     if not rid or not slots:
         return ""
-    hits = [s for s in slots if s.get("request_id") == rid and item.get("shot_id") in (None, s.get("shot_id"))]
+    hits = [s for s in slots if s.get("request_id") == rid and _slot_accepts_shot_id(s, item.get("shot_id"), kind)]
     return str(hits[0]["slot_id"]) if len(hits) == 1 else ""
 
 
@@ -523,7 +535,7 @@ def _receipt_items(extract_dir: Path, batch_id: str, kind: str = "video",
             for item in [i for g in _BATCH_OK_GROUPS[kind] for i in _as_list(data.get(g))]:
                 if isinstance(item, dict):
                     item = {"batch_id": data.get("batch_id"), **item}
-                    key = _batch_item_key(item, slots)
+                    key = _batch_item_key(item, slots, kind)
                     by_slot.setdefault(key, []).append(("batch", item))
             for item in [i for g in _BATCH_FAILED_GROUPS[kind] for i in _as_list(data.get(g))]:
                 if isinstance(item, dict):
@@ -537,7 +549,7 @@ def _receipt_items(extract_dir: Path, batch_id: str, kind: str = "video",
 
 def map_foreign_clips(slots: List[Mapping[str, Any]], clips: Mapping[str, List[Path]],
                       receipts: Mapping[str, List[Tuple[str, Dict[str, Any]]]], batch_id: str,
-                      skip_stems: Iterable[str] = ()) -> Dict[str, Path]:
+                      skip_stems: Iterable[str] = (), kind: str = "video") -> Dict[str, Path]:
     """``{slot_id: clip path}`` for clips whose file stem is NOT a slot id (a VM agent that named its outputs by index).
     A clip maps to slot X ONLY when every one of these holds; anything else is left unmapped (and so stays unknown):
       - the clip is the only file of that name and exactly one per-slot receipt file names it (``output_file``);
@@ -568,7 +580,7 @@ def map_foreign_clips(slots: List[Mapping[str, Any]], clips: Mapping[str, List[P
         slot = by_slot.get(sid) if isinstance(sid, str) else None
         if slot is None or rec.get("batch_id") != batch_id or rec.get("request_id") != slot["request_id"]:
             continue
-        if rec.get("shot_id") not in (None, slot["shot_id"]):
+        if not _slot_accepts_shot_id(slot, rec.get("shot_id"), kind):
             continue
         if any((i.get("slot_id"), i.get("request_id"), str(i.get("sha256") or "").lower())
                != (sid, rec.get("request_id"), str(rec.get("sha256") or "").lower())
@@ -795,7 +807,7 @@ def classify_children(slots: List[Mapping[str, Any]], batch_dir: Path, batch_id:
     if foreign:
         problems.append("batch receipt(s) of another batch: " + ", ".join(foreign[:5]))
         return uniform_children(slots, CUSTODY_AMBIGUOUS, "RECEIPT_CONFLICT"), problems
-    mapped = map_foreign_clips(slots, clips, receipts, batch_id, excluded_stems | quarantined)
+    mapped = map_foreign_clips(slots, clips, receipts, batch_id, excluded_stems | quarantined, kind=kind)
     mapped_stems = {p.stem for p in mapped.values()}
     unknown = sorted((set(clips) | set(receipts)) - slot_ids - excluded_stems - quarantined - mapped_stems)
     if unknown:
@@ -822,7 +834,8 @@ def classify_children(slots: List[Mapping[str, Any]], batch_dir: Path, batch_id:
         batch_items = [i for k, i in items if k == "batch"]
         fail_items = [i for k, i in failures
                       if i.get("slot_id") == sid or (i.get("request_id") == slot["request_id"])
-                      or (i.get("shot_id") == slot["shot_id"] and not i.get("request_id") and not i.get("slot_id"))]
+                      or (i.get("shot_id") is not None and _slot_accepts_shot_id(slot, i.get("shot_id"), kind)
+                          and not i.get("request_id") and not i.get("slot_id"))]
         if len(paths) > 1:
             out.append(_child(slot, CUSTODY_AMBIGUOUS, "DUPLICATE_CLIP", {"count": len(paths)}))
             continue
@@ -839,7 +852,7 @@ def classify_children(slots: List[Mapping[str, Any]], batch_dir: Path, batch_id:
         if item is not None and slot_items and batch_items:
             a, b = slot_items[0], batch_items[0]
             if ((a.get("request_id"), a.get("sha256")) != (b.get("request_id"), b.get("sha256"))
-                    or b.get("batch_id") != batch_id or b.get("shot_id") not in (None, slot["shot_id"])):   # a batch receipt of another batch contradicts the slot
+                    or b.get("batch_id") != batch_id or not _slot_accepts_shot_id(slot, b.get("shot_id"), kind)):   # a batch receipt of another batch contradicts the slot
                 out.append(_child(slot, CUSTODY_AMBIGUOUS, "RECEIPT_CONFLICT"))
                 continue
         if item is None and not paths:
@@ -879,7 +892,7 @@ def classify_children(slots: List[Mapping[str, Any]], batch_dir: Path, batch_id:
                 out.append(_child(slot, CUSTODY_AMBIGUOUS, "BATCH_ID_MISMATCH"))
                 continue
             ev["batch_id_from"] = source
-        if item.get("shot_id") not in (None, slot["shot_id"]):
+        if not _slot_accepts_shot_id(slot, item.get("shot_id"), kind):
             out.append(_child(slot, CUSTODY_AMBIGUOUS, "SHOT_ID_MISMATCH"))
             continue
         if item.get("slot_id") not in (None, sid):
