@@ -118,6 +118,9 @@ async def find_batch_session(page: Any, *, batch_id: str, handoff_zip: str, subm
 # base64 slices and dropped. Only this one method, only a `workspace/<file name>` or `workspace/your_files/<file name>` path;
 # never a URL, never a signed link.
 RAW_PATH_RE = re.compile(r"^workspace/(?:your_files/)?[A-Za-z0-9_\-][A-Za-z0-9_.\-]{0,199}$")
+METAAIVM_RAW_URL_RE = re.compile(
+    r"^https://[a-z0-9\-]+\.metaaivm\.com/media/raw/workspace/(?:your_files/)?[A-Za-z0-9_\-][A-Za-z0-9_.\-]{0,199}$"
+)
 RAW_CHUNK = 512 * 1024
 RAW_MAX_BYTES = 1024 * 1024 * 1024
 
@@ -209,3 +212,26 @@ def result_file_entry(history: Any, zip_name: str) -> Optional[Dict[str, Any]]:
             isinstance(n, int) and not isinstance(n, bool) and n > 0):
         return None
     return {"path": fpath[len("sandbox://"):], "byte_len": n}
+
+
+def result_file_variant_url(history: Any, zip_name: str) -> str:
+    """Return the exact ``https://<vm>.metaaivm.com/media/raw/workspace/.../<zip_name>`` URL from ``chat.history``
+    for read-only sandbox HTTP liveness probing (404/410/502/503/504 expiry checks), or ``""`` if not uniquely proven."""
+    if result_file_entry(history, zip_name) is None:
+        return ""
+    events = history.get("chat_events") if isinstance(history, dict) else None
+    hits: List[Dict[str, Any]] = []
+    for ev in events if isinstance(events, list) else []:
+        if not isinstance(ev, dict) or ev.get("role") != "assistant" or not isinstance(ev.get("payload"), dict):
+            continue
+        data = ev["payload"].get("data")
+        f = data.get("file") if isinstance(data, dict) else None
+        if isinstance(f, dict) and f.get("label") == zip_name:
+            hits.append(f)
+    if len(hits) != 1:
+        return ""
+    variants = hits[0].get("variants")
+    orig = variants.get("original") if isinstance(variants, dict) else None
+    if isinstance(orig, str) and METAAIVM_RAW_URL_RE.match(orig) and orig.endswith("/" + zip_name):
+        return orig
+    return ""

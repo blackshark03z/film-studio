@@ -637,3 +637,86 @@ def test_stills_account_not_active_retires_and_refunds_without_false_flag(tmp_pa
     assert lr.LaneRunner._account_refusal(runner_obj, dummy_wave, intake_doc, str(job_dir)) is True
     assert ap.LANE_REFUSED == "ACCOUNT_NOT_ACTIVE"
 
+
+def test_expired_metaaivm_sandbox_and_download_start_timeout(tmp_path: Path, monkeypatch) -> None:
+    import asyncio
+    from types import SimpleNamespace
+    from muse_studio.core import headless_muse_client as hmc, muse_rpc
+
+    assert hmc.download_start_timeout_ms({}) == 30000
+    assert hmc.download_start_timeout_ms({"AFP_DOWNLOAD_TIMEOUT_MS": "15000"}) == 15000
+    assert hmc.download_start_timeout_ms({"AFP_DOWNLOAD_START_TIMEOUT_MS": "20000"}) == 20000
+
+    hist = {
+        "chat_events": [
+            {
+                "role": "user",
+                "payload": {"metadata": {"attachments": [{"filename": "d5fa9291eef7_kf_handoff.zip"}]}},
+            },
+            {
+                "role": "assistant",
+                "payload": {
+                    "data": {
+                        "file": {
+                            "byte_len": 11442802,
+                            "label": "d5fa9291eef7_kf_result.zip",
+                            "missing": False,
+                            "path": "sandbox://workspace/d5fa9291eef7_kf_result.zip",
+                            "variants": {
+                                "original": "https://a3d2b424-fade-4c37-b05e-42e98188dc91.metaaivm.com/media/raw/workspace/d5fa9291eef7_kf_result.zip"
+                            },
+                        }
+                    }
+                },
+            },
+        ]
+    }
+    assert muse_rpc.result_file_entry(hist, "d5fa9291eef7_kf_result.zip") == {
+        "path": "workspace/d5fa9291eef7_kf_result.zip",
+        "byte_len": 11442802,
+    }
+    assert (
+        muse_rpc.result_file_variant_url(hist, "d5fa9291eef7_kf_result.zip")
+        == "https://a3d2b424-fade-4c37-b05e-42e98188dc91.metaaivm.com/media/raw/workspace/d5fa9291eef7_kf_result.zip"
+    )
+
+    batch_dir = tmp_path / "d5fa9291eef7"
+    batch_dir.mkdir(parents=True, exist_ok=True)
+    hmc.write_dispatch_receipt(
+        batch_dir,
+        {
+            "account_id": "acc_test",
+            "handoff_zip": "d5fa9291eef7_kf_handoff.zip",
+            "expected_result_zip": "d5fa9291eef7_kf_result.zip",
+            "muse_session_id": "2941ebf5-b528-478b-bd18-a2b334e306da",
+            "submitted_epoch": 1700000000.0,
+        },
+    )
+
+    async def _fake_rpc_read(page, method, params, timeout_ms=10000):
+        assert method == "chat.history"
+        return hist
+
+    monkeypatch.setattr(muse_rpc, "rpc_read", _fake_rpc_read)
+
+    class _FakeReq:
+        async def get(self, url, timeout=15000, max_redirects=0):
+            return SimpleNamespace(status=502)
+
+    class _FakePage:
+        context = SimpleNamespace(request=_FakeReq())
+
+    client = object.__new__(hmc.HeadlessMuseClient)
+
+    async def _noop_check_errors(page, account_id):
+        return None
+
+    client._check_page_errors = _noop_check_errors  # type: ignore[method-assign]
+    reason = asyncio.run(
+        client._probe_expired_sandbox_zip(
+            _FakePage(), batch_dir / "d5fa9291eef7_kf_result.zip", "d5fa9291eef7_kf_result.zip", "acc_test"
+        )
+    )
+    assert reason == "sandbox_vm_expired_http_502"
+
+

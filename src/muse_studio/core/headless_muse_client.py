@@ -149,6 +149,8 @@ DOWNLOAD_BUTTON_POLL_S = 0.5
 DOWNLOAD_BUTTON_WAIT_S_ENV = "AFP_DOWNLOAD_BUTTON_WAIT_S"
 DOWNLOAD_TIMEOUT_MS = 600000
 DOWNLOAD_TIMEOUT_MS_ENV = "AFP_DOWNLOAD_TIMEOUT_MS"
+DOWNLOAD_START_TIMEOUT_MS = 30000
+DOWNLOAD_START_TIMEOUT_MS_ENV = "AFP_DOWNLOAD_START_TIMEOUT_MS"
 _READONLY_IGNORE_QUOTA = contextvars.ContextVar("_readonly_ignore_quota", default=False)
 
 
@@ -172,6 +174,21 @@ def download_timeout_ms(env: Optional[Dict[str, str]] = None) -> int:
     except ValueError:
         return DOWNLOAD_TIMEOUT_MS
     return max(10000, v)
+
+
+def download_start_timeout_ms(env: Optional[Dict[str, str]] = None) -> int:
+    """Cap in milliseconds for the Download click to emit Playwright's `download` start event before falling back to
+    `fs.raw` RPC (default 30000 ms, floor 5000 ms, capped at `download_timeout_ms`)."""
+    env = os.environ if env is None else env
+    cap = download_timeout_ms(env)
+    raw = str(env.get(DOWNLOAD_START_TIMEOUT_MS_ENV, "")).strip()
+    if not raw:
+        return min(cap, DOWNLOAD_START_TIMEOUT_MS)
+    try:
+        v = int(float(raw))
+    except ValueError:
+        return min(cap, DOWNLOAD_START_TIMEOUT_MS)
+    return min(cap, max(5000, v))
 
 
 # WP SO4 (upload poll). `AFP_PACING_UPLOAD_POLL_V1`: unset/0 = the blind sleep above, exactly as before; `shadow` = poll
@@ -1535,6 +1552,50 @@ class HeadlessMuseClient:
             write_dispatch_receipt(expected_result_zip.parent, receipt)
         return True
 
+    async def _probe_expired_sandbox_zip(self, page: Any, expected_result_zip: Path, expected_zip_name: str,
+                                         account_id: Optional[str] = None) -> str:
+        """Read-only check when both button download and `fs.raw` failed: if the proven batch session's result zip
+        on `.metaaivm.com` returns HTTP 404/410/502/503/504, return ``sandbox_vm_expired_http_<code>``; else ``""``."""
+        expected_result_zip = Path(expected_result_zip)
+        receipt = read_dispatch_receipt(expected_result_zip.parent)
+        if not receipt:
+            return ""
+        handoff = receipt.get("handoff_zip")
+        if not (isinstance(handoff, str) and handoff) or receipt.get("expected_result_zip") not in (None, expected_zip_name):
+            return ""
+        batch_id = batch_id_of_result_zip(expected_zip_name)
+        if not batch_id:
+            return ""
+        sid = receipt.get("muse_session_id")
+        try:
+            if not (isinstance(sid, str) and muse_rpc.SESSION_ID_RE.match(sid)):
+                sid = await muse_rpc.find_batch_session(
+                    page, batch_id=batch_id, handoff_zip=handoff,
+                    submitted_epoch=receipt.get("submitted_epoch"), slack_s=600.0, timeout_ms=30000,
+                )
+            if not sid:
+                return ""
+            hist = await muse_rpc.rpc_read(page, "chat.history", {"session_id": sid, "limit": 1000})
+            if handoff not in muse_rpc._user_attachment_names(hist):
+                return ""
+            variant_url = muse_rpc.result_file_variant_url(hist, expected_zip_name)
+            if not variant_url:
+                return ""
+            req_ctx = getattr(getattr(page, "context", None), "request", None)
+            if req_ctx is None:
+                return ""
+            resp = await req_ctx.get(variant_url, timeout=15000, max_redirects=0)
+            status = int(getattr(resp, "status", 0) or 0)
+        except (BlockedException, QuotaExceededException, HaltedException):
+            raise
+        except Exception:
+            await self._check_page_errors(page, account_id)
+            return ""
+        await self._check_page_errors(page, account_id)
+        if status in (404, 410, 502, 503, 504):
+            return f"sandbox_vm_expired_http_{status}"
+        return ""
+
     async def _download_from_card(self, page: Page, found_card: Any, expected_result_zip: Path,
                                   expected_zip_name: str, account_id: Optional[str] = None,
                                   honour_halt: bool = False, exact_name: bool = False) -> Path:
@@ -1603,7 +1664,7 @@ class HeadlessMuseClient:
         await _halt_gate()
         download = None
         try:
-            async with page.expect_download(timeout=download_timeout_ms()) as download_info:
+            async with page.expect_download(timeout=download_start_timeout_ms()) as download_info:
                 await dl_btn.first.click(force=True)
             download = await download_info.value
             if exact_name:
@@ -2072,7 +2133,11 @@ class HeadlessMuseClient:
                 dialog = await page.evaluate(TASK_DIALOG_JS)
             except Exception:
                 dialog = None
-            if (isinstance(dialog, dict) and dialog.get("text")) or waited >= wait_s:
+            txt = str(dialog.get("text") or "").strip() if isinstance(dialog, dict) else ""
+            still_loading = bool(txt) and "loading activity details" in txt.lower() and not any(
+                w in txt.lower() for w in ("\ncomplete\n", "\nerror\n", "failed")
+            )
+            if (txt and not still_loading) or waited >= wait_s:
                 break
         return dialog if isinstance(dialog, dict) else None
 
@@ -2103,7 +2168,7 @@ class HeadlessMuseClient:
         *,
         max_chats: int = 40,
         pause_s: float = 2.5,
-        per_chat_wait_s: float = 6.0,
+        per_chat_wait_s: float = 15.0,
         profile_owner_check: Optional[Callable[[], bool]] = None,
         batch_id: Optional[str] = None,
         kind: Optional[str] = None,
@@ -2139,12 +2204,23 @@ class HeadlessMuseClient:
         now_local = datetime.fromtimestamp(now if now is not None else time.time())
         out: Dict[str, Any] = {"path": None, "chat_url": "", "candidates": 0, "scanned": 0, "activity_items": 0,
                                "matched": [], "muse_failure": None}
+        expired_vm_reason = ""
 
-        async def _download(card) -> Dict[str, Any]:
+        async def _download(card) -> Optional[Dict[str, Any]]:
+            nonlocal expired_vm_reason
             raise_if_halted(account_id)
-            out["path"] = await self._download_from_card(page, card, expected_result_zip, name, account_id,
-                                                         honour_halt=True, exact_name=True)
-            return out
+            try:
+                out["path"] = await self._download_from_card(page, card, expected_result_zip, name, account_id,
+                                                             honour_halt=True, exact_name=True)
+                return out
+            except (BlockedException, QuotaExceededException, HaltedException, NeedsLoginException):
+                raise
+            except Exception:
+                probe_reason = await self._probe_expired_sandbox_zip(page, expected_result_zip, name, account_id)
+                if probe_reason:
+                    expired_vm_reason = probe_reason
+                    return None
+                raise
 
         async with self._readonly_session(account_id, profile_owner_check) as page:
             await page.goto(self.muse_url, timeout=45000, wait_until="domcontentloaded")
@@ -2166,8 +2242,10 @@ class HeadlessMuseClient:
                 raise_if_halted(account_id)
                 await self._check_page_errors(page, account_id)
                 card = await self._find_attachment_card(page, name, exact=True)
-            if card is not None:
-                return await _download(card)
+            if card is not None and not expired_vm_reason:
+                got_dl = await _download(card)
+                if got_dl is not None:
+                    return got_dl
             # 2) The Activity panel: open the tasks that fit this batch, best first.
             items = await self.list_activity_items(page, account_id)
             out["activity_items"] = len(items)
@@ -2193,18 +2271,36 @@ class HeadlessMuseClient:
                            "time_delta_s": it.get("time_delta_s"), "opened": dialog is not None,
                            "ambiguous": bool(it.get("dup"))})
                 out["matched"].append(ev)
-                card = await self._find_attachment_card(page, name, exact=True)
+                card = None if expired_vm_reason else await self._find_attachment_card(page, name, exact=True)
                 if dialog is not None:
                     await self._close_task_dialog(page, account_id)
-                if card is None:
+                if card is None and not expired_vm_reason:
                     card = await self._find_attachment_card(page, name, exact=True)
-                if card is not None:
-                    return await _download(card)
+                if card is not None and not expired_vm_reason:
+                    got_dl = await _download(card)
+                    if got_dl is not None:
+                        return got_dl
             raise_if_halted(account_id)
             await self._check_page_errors(page, account_id)
-            card = await self._find_attachment_card(page, name, exact=True)
-            if card is not None:
-                return await _download(card)
+            card = None if expired_vm_reason else await self._find_attachment_card(page, name, exact=True)
+            if card is not None and not expired_vm_reason:
+                got_dl = await _download(card)
+                if got_dl is not None:
+                    return got_dl
+            bid = re.compile(r"(?<![0-9a-z])" + re.escape(batch_id.lower()) + r"(?![0-9a-z])") if batch_id else None
+
+            def _lines_name(lines: Any) -> bool:
+                return bool(bid) and bool(bid.search(" ".join(map(str, lines or [])).lower()))
+
+            if expired_vm_reason:
+                for e in out["matched"]:
+                    if (e.get("names_batch") or _lines_name(e.get("lines"))) and str(
+                        e.get("badge") or ""
+                    ).strip().lower() in ("complete", "error"):
+                        e["names_batch"] = True
+                        if not e.get("failure"):
+                            e["failure"] = expired_vm_reason
+
             named = [e for e in out["matched"] if e.get("names_batch")]
             # A task sharing its (group, title, time) with another may be a twin that is still running and could
             # not be told apart; a candidate whose dialog could not be read, or a listed task naming the batch that
@@ -2212,10 +2308,6 @@ class HeadlessMuseClient:
             ambiguous = any(e.get("ambiguous") for e in out["matched"])
             unread = any(not e.get("opened") for e in out["matched"])
             scanned_uids = {r.get("uid") for r in ranked[:out["scanned"]]}
-            bid = re.compile(r"(?<![0-9a-z])" + re.escape(batch_id.lower()) + r"(?![0-9a-z])") if batch_id else None
-
-            def _lines_name(lines: Any) -> bool:
-                return bool(bid) and bool(bid.search(" ".join(map(str, lines or [])).lower()))
             unopened_named = any(it.get("uid") not in scanned_uids and _lines_name(it.get("lines")) for it in items)
             # a task listed under this batch whose dialog no longer shows the id (or shows no failure), and any
             # opened candidate that has not finished, may still deliver the result
@@ -2231,10 +2323,14 @@ class HeadlessMuseClient:
                 reasons = sorted({str(e["failure"]) for e in named})
                 out["muse_failure"] = {"reason": reasons[0] if len(reasons) == 1 else "+".join(reasons),
                                        "items": len(named)}
+            elif expired_vm_reason and out["scanned"] >= 1 and not any(out["inconclusive"].values()):
+                out["muse_failure"] = {"reason": expired_vm_reason, "items": 1}
             if thread_check and batch_id:   # evidence (d): is the relay message in the thread at all?
                 out["thread"], card = await self._scan_request_chats(page, account_id, batch_id, name, thread_chat_url)
-                if card is not None:
-                    return await _download(card)
+                if card is not None and not expired_vm_reason:
+                    got_dl = await _download(card)
+                    if got_dl is not None:
+                        return got_dl
             return out
 
     async def generate_keyframes_batch(
