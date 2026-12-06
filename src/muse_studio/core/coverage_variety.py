@@ -55,8 +55,16 @@ def _size(beat: Mapping[str, Any]) -> str:
 
 
 def setup_of(beat: Mapping[str, Any]) -> Setup:
-    subjects = beat.get("characters_present")
-    subj = tuple(sorted({str(s) for s in subjects})) if isinstance(subjects, (list, tuple)) else ()
+    blk = beat.get("blocking")
+    if isinstance(blk, Mapping) and "in_frame" in blk and isinstance(blk.get("in_frame"), (list, tuple)):
+        subjects = blk.get("in_frame")
+    else:
+        subjects = beat.get("characters_present")
+    subj_set = {str(s) for s in subjects} if isinstance(subjects, (list, tuple)) else set()
+    ots_cid = str(beat.get("ots_shoulder_cid") or "").strip()
+    if ots_cid:
+        subj_set.add(f"ots:{ots_cid}")
+    subj = tuple(sorted(subj_set))
     return (_size(beat), str(beat.get("camera_angle") or "").strip().lower(), subj, str(beat.get("location") or ""))
 
 
@@ -67,12 +75,19 @@ def label(s: Setup) -> str:
 
 
 def _secs(beat: Mapping[str, Any]) -> float:
-    """Planned screen time of the beat: its source span (the cut follows the source timing)."""
+    """Planned screen time of the beat: source span when present, else beat duration_s / target_duration_s."""
     try:
-        d = float(beat.get("source_end_s")) - float(beat.get("source_start_s"))
+        if beat.get("source_end_s") is not None and beat.get("source_start_s") is not None:
+            d = float(beat.get("source_end_s")) - float(beat.get("source_start_s"))
+            if d > 0:
+                return d
     except (TypeError, ValueError):
-        return 0.0
-    return d if d > 0 else 0.0
+        pass
+    for k in ("duration_s", "target_duration_s"):
+        raw = beat.get(k)
+        if isinstance(raw, (int, float)) and not isinstance(raw, bool) and float(raw) > 0:
+            return float(raw)
+    return 0.0
 
 
 def _speaks(beat: Mapping[str, Any]) -> bool:

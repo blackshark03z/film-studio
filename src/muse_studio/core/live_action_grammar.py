@@ -30,6 +30,8 @@ LIVE_ACTION_CRAFTS: Tuple[str, ...] = (
     "asymmetric_vertical_power_ots",
     "short_sided_entrapment_single",
     "telephoto_z_stack_single",
+    "ots_listener_reaction",
+    "elevated_spatial_geography",
 )
 
 # Empirically measured archetype targets from the 80-shot live-action reference corpus
@@ -341,7 +343,7 @@ def assign_live_action_camera_move(
     if is_turn and push_in_used_ratio < max_push:
         return "push_in"
 
-    # 2) Tactile prop inserts & silent listener reaction holds stay rock-steady on sticks (0.00%/s)
+    # 2) Tactile prop inserts, elevated spatial geography & silent listener reaction holds stay rock-steady on sticks (0.00%/s)
     if craft in (
         "macro_prop_insert",
         "overhead_90_tabletop",
@@ -350,6 +352,7 @@ def assign_live_action_camera_move(
         "short_sided_entrapment_single",
         "offscreen_speaker_reaction",
         "ots_listener_reaction",
+        "elevated_spatial_geography",
     ):
         return "static"
 
@@ -383,6 +386,9 @@ def apply_live_action_cinematography_pass(
 
     n_total = len(beats)
     push_in_count = 0
+    prev_scene_key: Optional[str] = None
+    on_lip_streak = 0
+    relief_counter = 0
 
     for idx, b in enumerate(beats):
         arch = classify_beat_live_archetype(b)
@@ -400,6 +406,27 @@ def apply_live_action_cinematography_pass(
         blob = f"{act} {dlg}"
         cids = [str(c).strip() for c in (b.get("characters_present") or []) if str(c).strip()]
         craft = str(b.get("shot_craft") or "").strip().lower()
+        frm_low = str(b.get("framing") or "").strip().lower()
+        sc_key = str(b.get("scene_id") or f"{b.get('chapter_id')}|{b.get('location')}").strip()
+        is_new_scene = sc_key != prev_scene_key
+        if is_new_scene:
+            prev_scene_key = sc_key
+            on_lip_streak = 0
+
+        # Scene-entry arrival / ongoing-task motivation: prevent characters from standing frozen in a vacuum on cut-in
+        if is_new_scene and cids and "insert" not in frm_low and craft not in ("macro_prop_insert", "overhead_90_tabletop", "tactical_prop_isolation_insert"):
+            lead_nm_open = _human_name(cids[0], char_names)
+            if not str(b.get("scene_entry_motivate") or "").strip():
+                if re.search(r"\b(enter\w*|step\w*\s+(?:in|into|through)|walk\w*\s+(?:in|into|up|across)|approach\w*|push\w*\s+open|arriv\w*)\b", act, re.I):
+                    b["scene_entry_motivate"] = (
+                        f"{lead_nm_open} is already in physical motion crossing the room threshold as the scene cuts in"
+                    )
+                else:
+                    b["scene_entry_motivate"] = (
+                        f"{lead_nm_open} is already physically engaged in an ongoing room task in place before speaking"
+                    )
+            if not str(b.get("opening_state") or "").strip():
+                b["opening_state"] = b["scene_entry_motivate"]
 
         # Fix 1: Rescue silent action/tactical beats with cast that fell into faceless `pillow_atmospheric_cutaway`
         if craft == "pillow_atmospheric_cutaway" and cids and arch in (
@@ -463,6 +490,62 @@ def apply_live_action_cinematography_pass(
                 "stands offset in soft rear bokeh"
             )
 
+        # Fix 4b: Break monotonous >=4 consecutive on-lip talking-head runs in multi-person dialogue scenes with
+        # non-lip-sync coverage: alternating Dirty OTS Listener Reaction and Elevated 35mm Spatial Geography!
+        cur_lip = str(b.get("lip_visibility") or "on_camera").strip().lower()
+        is_turn_b = bool(b.get("is_scene_turn") or b.get("is_climax_closeup"))
+        if dlg.strip() and cur_lip == "on_camera" and not b.get("on_camera_listener") and not b.get("ots_shoulder_cid"):
+            on_lip_streak += 1
+        else:
+            on_lip_streak = 0
+
+        if (
+            on_lip_streak >= 4
+            and len(cids) >= 2
+            and not is_turn_b
+            and str(b.get("shot_craft") or "").strip().lower() not in (
+                "asymmetric_vertical_power_ots",
+                "telephoto_z_stack_single",
+                "ots_listener_reaction",
+                "elevated_spatial_geography",
+            )
+        ):
+            spk_cid = str(b.get("speaker_id") or cids[0]).strip()
+            partner_cids = [c for c in cids if c != spk_cid]
+            lst_cid = str(b.get("addressee") or (partner_cids[0] if partner_cids else cids[-1])).strip()
+            if lst_cid == spk_cid and partner_cids:
+                lst_cid = partner_cids[0]
+            spk_nm = _human_name(spk_cid, char_names)
+            lst_nm = _human_name(lst_cid, char_names)
+            blk_rel = dict(b.get("blocking") or {}) if isinstance(b.get("blocking"), Mapping) else {}
+            if relief_counter % 2 == 0 and lst_cid != spk_cid:
+                b["shot_craft"] = "ots_listener_reaction"
+                b["framing"] = "Over-the-Shoulder"
+                b["lip_visibility"] = "offscreen_speaker"
+                b["ots_shoulder_cid"] = spk_cid
+                b["on_camera_listener"] = lst_cid
+                b["primary_character_id"] = lst_cid
+                blk_rel["in_frame"] = [lst_cid]
+                b["blocking"] = blk_rel
+                b["lock_static_camera"] = True
+                b["camera_angle"] = (
+                    f"50mm dirty over-the-shoulder past {spk_nm}'s soft blurred foreground shoulder holding sharp focus "
+                    f"on {lst_nm}'s silent listening reaction"
+                )
+            else:
+                b["shot_craft"] = "elevated_spatial_geography"
+                b["framing"] = "Medium Wide Shot"
+                b["lip_visibility"] = "distant_wide"
+                blk_rel["in_frame"] = list(dict.fromkeys([spk_cid, lst_cid]))
+                b["blocking"] = blk_rel
+                b["lock_static_camera"] = True
+                b["camera_angle"] = (
+                    f"35mm elevated high-angle three-quarter spatial geography view looking down across {spk_nm} and "
+                    f"{lst_nm} within the room architecture"
+                )
+            relief_counter += 1
+            on_lip_streak = 0
+
         # Fix 5: Calibrate subpixel / post_camera_motion with real tripod lock-off discipline & push-in scarcity
         if not bool(b.get("force_native_camera_motion")):
             push_ratio = push_in_count / max(1, n_total)
@@ -518,6 +601,8 @@ def audit_live_action_grammar(
             }
         )
 
+    # Group contiguous scene runs to audit scene-opening spatial motivation and on-lip dialogue monotony
+    scene_groups: List[List[Tuple[int, Mapping[str, Any]]]] = []
     for i, b in enumerate(beats):
         act = str(b.get("action_summary") or "")
         bid = str(b.get("beat_id") or f"#{i+1}")
@@ -533,4 +618,64 @@ def audit_live_action_grammar(
                     ),
                 }
             )
+        sk = str(b.get("scene_id") or f"{b.get('chapter_id')}|{b.get('location')}").strip()
+        if scene_groups and str(scene_groups[-1][0][1].get("scene_id") or f"{scene_groups[-1][0][1].get('chapter_id')}|{scene_groups[-1][0][1].get('location')}").strip() == sk:
+            scene_groups[-1].append((i, b))
+        else:
+            scene_groups.append([(i, b)])
+
+    for grp in scene_groups:
+        if len(grp) >= 4:
+            first_two = [x[1] for x in grp[:2]]
+            has_wide_or_entry = any(
+                "wide" in str(fb.get("framing") or "").lower()
+                or "establish" in str(fb.get("framing") or "").lower()
+                or "elevated" in str(fb.get("camera_angle") or "").lower()
+                or bool(str(fb.get("scene_entry_motivate") or fb.get("opening_state") or "").strip())
+                for fb in first_two
+            )
+            b0 = grp[0][1]
+            f0 = str(b0.get("framing") or "").lower()
+            if not has_wide_or_entry and ("close-up" in f0 or "closeup" in f0):
+                findings.append(
+                    {
+                        "class": "LIVE_SCENE_UNMOTIVATED_COLD_TALKING_HEAD",
+                        "severity": "WARN",
+                        "beat_id": str(b0.get("beat_id") or f"#{grp[0][0]+1}"),
+                        "text": (
+                            "Scene opens cold on a tight close-up talking head without wide/elevated geography or "
+                            "threshold/task arrival motivation (`scene_entry_motivate` / `opening_state`)."
+                        ),
+                    }
+                )
+
+        run_bids: List[str] = []
+        for idx_g, bg in grp:
+            dlg_g = str(bg.get("dialogue") or "").strip()
+            cids_g = bg.get("characters_present") or []
+            lip_g = str(bg.get("lip_visibility") or "on_camera").strip().lower()
+            is_on_lip = (
+                bool(dlg_g)
+                and isinstance(cids_g, (list, tuple))
+                and len(cids_g) >= 2
+                and lip_g == "on_camera"
+                and not bg.get("on_camera_listener")
+                and not bg.get("ots_shoulder_cid")
+            )
+            if is_on_lip:
+                run_bids.append(str(bg.get("beat_id") or f"#{idx_g+1}"))
+                if len(run_bids) == 5:
+                    findings.append(
+                        {
+                            "class": "LIVE_ALL_ON_LIP_DIALOGUE_RUN",
+                            "severity": "WARN",
+                            "beat_id": run_bids[0],
+                            "text": (
+                                f"5+ consecutive multi-character dialogue shots ({run_bids[0]}..{run_bids[-1]}) show "
+                                "on-camera lip-sync without Dirty OTS listener reaction or elevated spatial geography relief."
+                            ),
+                        }
+                    )
+            else:
+                run_bids.clear()
     return findings

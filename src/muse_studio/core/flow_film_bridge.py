@@ -341,13 +341,22 @@ def build_flow_cinema_prompt(
         addr_vis = id_to_vis.get(addr_id, "")
         lst_vis = id_to_vis.get(listener_id, addr_vis or "the listener")
         pre_lead = f"[0-{pre_act_s:g}s] Before speaking: {pre_act_clean.rstrip('.')}. " if (pre_act_clean and pre_act_s > 0) else ""
+        ots_sh_id = str(shot.get("ots_shoulder_cid") or src_b.get("ots_shoulder_cid") or "").strip()
         if lip_vis == "offscreen_speaker":
-            audio_clause = (
-                f'{pre_lead}Off-screen voice of {spk_vis} speaks clearly in natural American English: "{dlg_text}". '
-                f"In frame, {lst_vis} listens and reacts silently with mouth completely closed and zero lip movement; "
-                f"the speaker remains completely off screen. "
-                f"Strictly no subtitles, no closed captions, and no burned-in text on screen."
-            )
+            if ots_sh_id and ots_sh_id == spk_id:
+                audio_clause = (
+                    f"{pre_lead}Over the soft out-of-focus foreground back shoulder of {spk_vis} (face and mouth completely unseen), "
+                    f'{spk_vis} speaks clearly in natural American English: "{dlg_text}". '
+                    f"In sharp focus, {lst_vis} listens and reacts silently with mouth completely closed and zero lip movement. "
+                    f"Strictly no subtitles, no closed captions, and no burned-in text on screen."
+                )
+            else:
+                audio_clause = (
+                    f'{pre_lead}Off-screen voice of {spk_vis} speaks clearly in natural American English: "{dlg_text}". '
+                    f"In frame, {lst_vis} listens and reacts silently with mouth completely closed and zero lip movement; "
+                    f"the speaker remains completely off screen. "
+                    f"Strictly no subtitles, no closed captions, and no burned-in text on screen."
+                )
         elif lip_vis == "back_of_speaker":
             audio_clause = (
                 f"{pre_lead}Over the foreground back shoulder of {spk_vis} (seen strictly from behind with face and mouth unseen), "
@@ -415,8 +424,14 @@ def build_flow_cinema_prompt(
         pieces.append("Short-sided framing: subject positioned near the looked-at frame edge with negative shadow space behind.")
     if eyeline_vid_clause:
         pieces.append(eyeline_vid_clause)
+    scene_entry_raw = str(shot.get("scene_entry_motivate") or src_b.get("scene_entry_motivate") or "").strip()
+    scene_entry_clean = _sanitize_outside_quotes(scene_entry_raw, subs) if scene_entry_raw else ""
     if opening_clean and in_frame:
         pieces.append(f"Opening state: {opening_clean.rstrip('.')}.")
+    elif scene_entry_clean and in_frame:
+        pieces.append(f"Opening state: {scene_entry_clean.rstrip('.')}.")
+    if scene_entry_clean and opening_clean and scene_entry_clean.lower() not in opening_clean.lower() and in_frame:
+        pieces.append(f"Arrival continuity: {scene_entry_clean.rstrip('.')}.")
     if action_clean:
         pieces.append(action_clean if action_clean.endswith(".") else f"{action_clean}.")
     if travel_bits:

@@ -54,8 +54,10 @@ def _check_handoff_size(zip_name: str, data: bytes) -> None:
 _PACK_CACHE_LOCK = threading.Lock()
 _MAX_T0_CACHE = 32
 _MAX_REF_CACHE = 64
+_MAX_SHA_CACHE = 512
 _T0_NORM_CACHE: Dict[Tuple[str, int, int, str], Tuple[bytes, Dict[str, Any]]] = {}
 _REF_SHRINK_CACHE: Dict[Tuple[str, int, int, int, int, int], Tuple[bytes, str]] = {}
+_PATH_SHA256_CACHE: Dict[Tuple[str, int, int, bytes], str] = {}
 
 
 def _stat_key(path: Path) -> Optional[Tuple[str, int, int]]:
@@ -67,10 +69,11 @@ def _stat_key(path: Path) -> Optional[Tuple[str, int, int]]:
 
 
 def clear_packager_caches() -> None:
-    """Clear in-memory T0 normalization and reference shrink caches."""
+    """Clear in-memory T0 normalization, reference shrink, and SHA-256 caches."""
     with _PACK_CACHE_LOCK:
         _T0_NORM_CACHE.clear()
         _REF_SHRINK_CACHE.clear()
+        _PATH_SHA256_CACHE.clear()
 
 
 def _shrink_reference(path: Path) -> Tuple[bytes, str]:
@@ -190,7 +193,7 @@ def normalize_first_frame(image_path: Path, aspect_ratio: str) -> Tuple[bytes, D
             crop_box = (left, top, left + cw, top + ch)
             out = im.resize((tw, th), Image.Resampling.LANCZOS, box=crop_box)
             buf = io.BytesIO()
-            out.save(buf, format="PNG", compress_level=9)
+            out.save(buf, format="PNG", compress_level=6)
             sent_bytes = buf.getvalue()
         record["normalization"] = {
             "status": "NORMALIZED",
@@ -215,14 +218,42 @@ def normalize_first_frame(image_path: Path, aspect_ratio: str) -> Tuple[bytes, D
 
 
 def compute_sha256(data: bytes | Path) -> str:
-    """Tính toán mã băm SHA-256."""
-    h = hashlib.sha256()
+    """Tính toán mã băm SHA-256 (có stat + 8KB head/tail memoization khi truyền Path)."""
     if isinstance(data, Path):
+        sk = _stat_key(data)
+        skey: Optional[Tuple[str, int, int, bytes]] = None
+        if sk is not None:
+            size = sk[2]
+            try:
+                with open(data, "rb") as fh:
+                    head = fh.read(8192)
+                    if size > 8192:
+                        fh.seek(max(0, size - 8192))
+                        tail = fh.read(8192)
+                    else:
+                        tail = b""
+                sig = hashlib.blake2b(head + tail, digest_size=12).digest()
+                skey = (*sk, sig)
+            except OSError:
+                skey = None
+        if skey is not None:
+            with _PACK_CACHE_LOCK:
+                hit = _PATH_SHA256_CACHE.get(skey)
+                if hit is not None:
+                    return hit
+        h = hashlib.sha256()
         with open(data, "rb") as f:
-            while chunk := f.read(65536):
+            while chunk := f.read(262144):
                 h.update(chunk)
-    else:
-        h.update(data)
+        digest = h.hexdigest()
+        if skey is not None:
+            with _PACK_CACHE_LOCK:
+                if len(_PATH_SHA256_CACHE) >= _MAX_SHA_CACHE:
+                    _PATH_SHA256_CACHE.pop(next(iter(_PATH_SHA256_CACHE)))
+                _PATH_SHA256_CACHE[skey] = digest
+        return digest
+    h = hashlib.sha256()
+    h.update(data)
     return h.hexdigest()
 
 
