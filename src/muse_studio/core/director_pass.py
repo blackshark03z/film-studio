@@ -89,7 +89,7 @@ _NEW_PLACE_LINE = re.compile(r"(?:In|At|Inside|Outside|Across)\b")
 _VEHICLE = re.compile(r"\b(?:car|taxi|truck|van|bus)\b", re.I)
 _TIME_CUE = _sb.TIME_CUE   # one pattern for every stage (moved unchanged to studio_face.scene_boundary)
 _ARRIVE = re.compile(
-    r"\b(?:arriv\w*|enter\w*|walk\w*|step\w* (?:in|onto|into|out|off|up)|appear\w*|approach\w*|come\w* in|"
+    r"\b(?:arriv\w*|enter\w*|walk\w*|step\w* (?:in|onto|into|out|off|up)|appear\w*|approach\w*|come\w* (?:in|into)|"
     r"push\w* (?:in|out|through)|turn\w* the corner|run\w*|hurr\w*|rush\w*|stride\w*)\b",
     re.I,
 )
@@ -961,7 +961,12 @@ def _sides(b: Dict[str, Any], cast: _Cast) -> Dict[str, str]:
                 if not last:
                     continue
                 between = sentence[last[0]:m.start()]
-                if re.search(r"\b(?:look\w*|gaz\w*|eyes|toward|towards|reach\w*|points?|arm|hand)\b", between, re.I):
+                if re.search(
+                    r"\b(?:look\w*|gaz\w*|glanc\w*|star(?:e|es|ed|ing)|watch\w*|peer\w*|"
+                    r"eyes|toward|towards|reach\w*|points?|nod\w*|gesture\w*|face\w*|facing|arm|hand)\b",
+                    between,
+                    re.I,
+                ):
                     continue   # a gaze or a reach toward a side, not where the character stands
                 sides[last[1]] = m.group(2).lower()
     anchor = _listener_anchor(b, cast)

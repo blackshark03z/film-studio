@@ -30,14 +30,47 @@ SHOT_REMOVED = "SHOT_REMOVED"
 MANIFEST_NAME = "shots_manifest.json"
 
 
+_FILE_SHA256_CACHE: Dict[tuple, str] = {}
+_FILE_SHA256_CACHE_MAX = 2048
+
+
+def _fast_head_tail_sig(p: Path, size: int) -> str:
+    b = hashlib.blake2b(digest_size=8)
+    with open(p, "rb") as fh:
+        b.update(fh.read(4096))
+        if size > 4096:
+            fh.seek(max(0, size - 4096))
+            b.update(fh.read(4096))
+    return b.hexdigest()
+
+
 def _sha256(data: bytes | Path) -> str:
-    h = hashlib.sha256()
     if isinstance(data, Path):
+        ck = None
+        try:
+            st = data.stat()
+            ck = (
+                os.path.normcase(os.path.abspath(data)),
+                int(st.st_size),
+                int(st.st_mtime_ns),
+                _fast_head_tail_sig(data, int(st.st_size)),
+            )
+            if ck in _FILE_SHA256_CACHE:
+                return _FILE_SHA256_CACHE[ck]
+        except OSError:
+            ck = None
+        h = hashlib.sha256()
         with open(data, "rb") as f:
-            while chunk := f.read(65536):
+            while chunk := f.read(1 << 20):
                 h.update(chunk)
-    else:
-        h.update(data)
+        digest = h.hexdigest()
+        if ck is not None:
+            if len(_FILE_SHA256_CACHE) >= _FILE_SHA256_CACHE_MAX:
+                _FILE_SHA256_CACHE.clear()
+            _FILE_SHA256_CACHE[ck] = digest
+        return digest
+    h = hashlib.sha256()
+    h.update(data)
     return h.hexdigest()
 
 

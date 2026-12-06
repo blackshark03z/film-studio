@@ -118,13 +118,40 @@ def _write_json(path: Path, doc: Any) -> None:
     os.replace(tmp, path)
 
 
+_AP_SHA256_CACHE: Dict[tuple, str] = {}
+_AP_SHA256_CACHE_MAX = 2048
+
+
+def _ap_head_tail_sig(p: Path, size: int) -> str:
+    b = hashlib.blake2b(digest_size=8)
+    with open(p, "rb") as fh:
+        b.update(fh.read(4096))
+        if size > 4096:
+            fh.seek(max(0, size - 4096))
+            b.update(fh.read(4096))
+    return b.hexdigest()
+
+
 def _sha256(path: Path) -> str:
     try:
+        st = path.stat()
+        ck = (
+            os.path.normcase(os.path.abspath(path)),
+            int(st.st_size),
+            int(st.st_mtime_ns),
+            _ap_head_tail_sig(path, int(st.st_size)),
+        )
+        if ck in _AP_SHA256_CACHE:
+            return _AP_SHA256_CACHE[ck]
         h = hashlib.sha256()
         with open(path, "rb") as fh:
             for chunk in iter(lambda: fh.read(1 << 20), b""):
                 h.update(chunk)
-        return h.hexdigest()
+        digest = h.hexdigest()
+        if len(_AP_SHA256_CACHE) >= _AP_SHA256_CACHE_MAX:
+            _AP_SHA256_CACHE.clear()
+        _AP_SHA256_CACHE[ck] = digest
+        return digest
     except OSError:
         return ""
 
@@ -242,11 +269,7 @@ def _render_fingerprint(film: Path, shot: Mapping[str, Any], simulate: bool = Fa
             p = film / str(raw)
         if not p.is_file():
             return None
-        h = hashlib.sha256()
-        with open(p, "rb") as fh:
-            for chunk in iter(lambda: fh.read(65536), b""):
-                h.update(chunk)
-        return h.hexdigest()
+        return _sha256(p) or None
 
     payload: Dict[str, Any] = {
         name: shot.get(name) for name in ("compiled_prompt", "duration_s", "audio_mode", "dialogue", "speaker")

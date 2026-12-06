@@ -23,8 +23,21 @@ def enabled(bible: Any) -> bool:
     return isinstance(rules, Mapping) and rules.get(FLAG) is True
 
 
+_FPS_PROBE_CACHE: Dict[Tuple[str, int, int], float] = {}
+_FPS_PROBE_CACHE_MAX = 1024
+
+
 def probe_fps(media_path: Path, default: float = DEFAULT_FPS) -> float:
     """Read the video frame rate from ``media_path`` via ffprobe, falling back to ``default``."""
+    p = Path(media_path)
+    ck: Optional[Tuple[str, int, int]] = None
+    try:
+        st = p.stat()
+        ck = (str(p.resolve()), int(st.st_size), int(st.st_mtime_ns))
+        if ck in _FPS_PROBE_CACHE:
+            return _FPS_PROBE_CACHE[ck]
+    except OSError:
+        ck = None
     try:
         out = subprocess.check_output(
             [
@@ -42,19 +55,29 @@ def probe_fps(media_path: Path, default: float = DEFAULT_FPS) -> float:
     if not out:
         return float(default)
     line = out.splitlines()[0].strip()
+    val_fps: Optional[float] = None
     if "/" in line:
         num_s, den_s = line.split("/", 1)
         try:
             num, den = float(num_s), float(den_s)
             if den > 0 and num > 0:
-                return round(num / den, 6)
+                val_fps = round(num / den, 6)
         except ValueError:
             return float(default)
-    try:
-        val = float(line)
-        return round(val, 6) if val > 0 else float(default)
-    except ValueError:
+    else:
+        try:
+            val = float(line)
+            if val > 0:
+                val_fps = round(val, 6)
+        except ValueError:
+            return float(default)
+    if val_fps is None:
         return float(default)
+    if ck is not None:
+        if len(_FPS_PROBE_CACHE) >= _FPS_PROBE_CACHE_MAX:
+            _FPS_PROBE_CACHE.clear()
+        _FPS_PROBE_CACHE[ck] = val_fps
+    return val_fps
 
 
 def rational_time(frames: float, rate: float) -> Dict[str, Any]:
