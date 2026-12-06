@@ -13,6 +13,7 @@ import re
 import shutil
 import subprocess
 import tempfile
+import threading
 import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
@@ -24,6 +25,11 @@ import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 from scipy.ndimage import minimum_filter1d, uniform_filter1d
 
+_VIDEO_INFO_LOCK = threading.Lock()
+_MAX_VIDEO_INFO_CACHE = 512
+_VIDEO_INFO_CACHE: Dict[Tuple[str, int, int], Tuple[float, int, int]] = {}
+_HAAR_TLS = threading.local()
+
 
 class PromoGateError(ValueError):
     """A rendered promo missed the loudness / true-peak gate."""
@@ -31,6 +37,8 @@ class PromoGateError(ValueError):
 
 class DeliveryPackager:
     """Renders broadcast slates, Netflix-spec subtitles, chapters, CapCut drafts, and promo kits."""
+
+    TITLE_SAFE_MAX_W = 1680  # 120px left/right action-title safe margin on 1920x1080
 
     # ----------------- 0. FILM TITLE -----------------
     @staticmethod
@@ -103,12 +111,24 @@ class DeliveryPackager:
 
     @staticmethod
     def _probe_video_info(media_path: Path) -> Tuple[float, int, int]:
+        mp = Path(media_path)
+        ckey: Optional[Tuple[str, int, int]] = None
+        try:
+            st = mp.stat()
+            ckey = (os.path.normcase(str(mp.resolve())), int(st.st_mtime_ns), int(st.st_size))
+        except OSError:
+            ckey = None
+        if ckey is not None:
+            with _VIDEO_INFO_LOCK:
+                hit = _VIDEO_INFO_CACHE.get(ckey)
+                if hit is not None:
+                    return hit
         cmd = [
             "ffprobe", "-v", "error",
             "-select_streams", "v:0",
             "-show_entries", "stream=width,height:format=duration",
             "-of", "json",
-            str(media_path),
+            str(mp),
         ]
         res = subprocess.run(cmd, capture_output=True, text=True, check=False)
         if res.returncode != 0 or not res.stdout.strip():
@@ -118,7 +138,13 @@ class DeliveryPackager:
         streams = data.get("streams") or []
         w = int(streams[0].get("width") or 1920) if streams else 1920
         h = int(streams[0].get("height") or 1080) if streams else 1080
-        return dur, w, h
+        info = (dur, w, h)
+        if ckey is not None and dur > 0.0:
+            with _VIDEO_INFO_LOCK:
+                if len(_VIDEO_INFO_CACHE) >= _MAX_VIDEO_INFO_CACHE:
+                    _VIDEO_INFO_CACHE.pop(next(iter(_VIDEO_INFO_CACHE)))
+                _VIDEO_INFO_CACHE[ckey] = info
+        return info
 
     @staticmethod
     def _load_font(size: int, bold: bool = False) -> ImageFont.ImageFont:
@@ -129,6 +155,112 @@ class DeliveryPackager:
             except Exception:
                 continue
         return ImageFont.load_default()
+
+    @staticmethod
+    def _balanced_word_split(words: Sequence[str], n_lines: int) -> List[str]:
+        ws = [w for w in words if w]
+        if not ws:
+            return [""]
+        if n_lines <= 1 or len(ws) == 1:
+            return [" ".join(ws)]
+        if n_lines == 2 or len(ws) == 2:
+            best_pair = (" ".join(ws[:-1]), ws[-1])
+            best_score = (max(len(best_pair[0]), len(best_pair[1])), abs(len(best_pair[0]) - len(best_pair[1])))
+            for i in range(1, len(ws)):
+                l1 = " ".join(ws[:i])
+                l2 = " ".join(ws[i:])
+                sc = (max(len(l1), len(l2)), abs(len(l1) - len(l2)))
+                if sc < best_score:
+                    best_score = sc
+                    best_pair = (l1, l2)
+            return [best_pair[0], best_pair[1]]
+        # 3 balanced lines
+        if len(ws) <= 30:
+            best_tri = [ws[0], ws[1], " ".join(ws[2:])]
+            best_sc3 = (max(len(x) for x in best_tri), max(len(x) for x in best_tri) - min(len(x) for x in best_tri))
+            for i in range(1, len(ws) - 1):
+                l1 = " ".join(ws[:i])
+                for j in range(i + 1, len(ws)):
+                    l2 = " ".join(ws[i:j])
+                    l3 = " ".join(ws[j:])
+                    m_hi = max(len(l1), len(l2), len(l3))
+                    m_lo = min(len(l1), len(l2), len(l3))
+                    sc3 = (m_hi, m_hi - m_lo)
+                    if sc3 < best_sc3:
+                        best_sc3 = sc3
+                        best_tri = [l1, l2, l3]
+            return best_tri
+        third = max(1, len(ws) // 3)
+        return [" ".join(ws[:third]), " ".join(ws[third : 2 * third]), " ".join(ws[2 * third :])]
+
+    @classmethod
+    def _fit_and_wrap_display_title(
+        cls,
+        draw: ImageDraw.ImageDraw,
+        text: str,
+        *,
+        max_width: int = 1680,
+        start_size: int = 74,
+        min_size: int = 34,
+        bold: bool = True,
+        max_lines: int = 3,
+    ) -> Tuple[ImageFont.ImageFont, List[str], int]:
+        """Fits and wraps an uppercase display title cleanly inside ``max_width`` on a 1920x1080 canvas.
+
+        Returns ``(font, lines, font_size)``. Short titles stay on 1 line; long 60-85 char drama titles wrap into
+        2-3 balanced lines and scale smoothly so glyphs never clip off the left/right edges of slates or posters.
+        """
+        clean = " ".join(str(text or "").strip().split()) or "UNTITLED PRODUCTION"
+        words = clean.split(" ")
+
+        def _fits(lines_cand: Sequence[str], fnt: ImageFont.ImageFont) -> bool:
+            for ln in lines_cand:
+                bb = draw.textbbox((0, 0), ln, font=fnt)
+                if (bb[2] - bb[0]) > max_width:
+                    return False
+            return True
+
+        # 1. Keep 1 line if it fits at >= 80% of start_size
+        s1_floor = max(min_size, int(round(start_size * 0.80)))
+        for sz in range(start_size, s1_floor - 1, -2):
+            fnt = cls._load_font(sz, bold=bold)
+            if _fits([clean], fnt):
+                return fnt, [clean], sz
+
+        # 2. Balanced 2-line cinema title block
+        if max_lines >= 2 and len(words) >= 2:
+            lines2 = cls._balanced_word_split(words, 2)
+            s2_top = min(start_size, max(min_size, int(round(start_size * 0.86))))
+            s2_floor = max(min_size, int(round(start_size * 0.54)))
+            for sz in range(s2_top, s2_floor - 1, -2):
+                fnt = cls._load_font(sz, bold=bold)
+                if _fits(lines2, fnt):
+                    return fnt, lines2, sz
+
+        # 3. Balanced 3-line cinema title block for very long titles
+        if max_lines >= 3 and len(words) >= 3:
+            lines3 = cls._balanced_word_split(words, 3)
+            s3_top = min(start_size, max(min_size, int(round(start_size * 0.72))))
+            for sz in range(s3_top, min_size - 1, -2):
+                fnt = cls._load_font(sz, bold=bold)
+                if _fits(lines3, fnt):
+                    return fnt, lines3, sz
+
+        # 4. Hard fallback for unbroken ultra-long tokens: greedy pixel wrap at min_size
+        fnt_min = cls._load_font(min_size, bold=bold)
+        wrapped: List[str] = []
+        cur = ""
+        for ch in clean:
+            cand = cur + ch
+            bb = draw.textbbox((0, 0), cand, font=fnt_min)
+            if cur and (bb[2] - bb[0]) > max_width:
+                wrapped.append(cur.strip() or cur)
+                cur = ch.lstrip()
+            else:
+                cur = cand
+        if cur:
+            wrapped.append(cur.strip() or cur)
+        return fnt_min, wrapped[: max(1, max_lines)], min_size
 
     # ----------------- 1. OPENING TITLE & END CREDITS SLATES -----------------
     @classmethod
@@ -155,26 +287,39 @@ class DeliveryPackager:
         draw = ImageDraw.Draw(img)
 
         if kind == "opening":
-            f_title = cls._load_font(68, bold=True)
-            f_sub = cls._load_font(30, bold=False)
             t_text = (title or "UNTITLED PRODUCTION").upper()
-            tb = draw.textbbox((0, 0), t_text, font=f_title)
-            tw, th = tb[2] - tb[0], tb[3] - tb[1]
-            tx = (1920 - tw) // 2
-            ty = 460 - th // 2
-            draw.text((tx, ty), t_text, font=f_title, fill=(248, 250, 252))
-            rule_w = min(680, max(240, tw // 2))
+            f_title, t_lines, f_sz = cls._fit_and_wrap_display_title(
+                draw, t_text, max_width=cls.TITLE_SAFE_MAX_W, start_size=68, min_size=34, bold=True, max_lines=3
+            )
+            line_boxes = [draw.textbbox((0, 0), ln, font=f_title) for ln in t_lines]
+            line_ws = [bb[2] - bb[0] for bb in line_boxes]
+            line_hs = [max(1, bb[3] - bb[1]) for bb in line_boxes]
+            line_gap = max(12, f_sz // 5)
+            total_h = sum(line_hs) + line_gap * (len(t_lines) - 1)
+            ty_cur = 455 - total_h // 2
+            for ln, lw, lh in zip(t_lines, line_ws, line_hs):
+                tx = max(60, (1920 - lw) // 2)
+                draw.text((tx, ty_cur), ln, font=f_title, fill=(248, 250, 252))
+                ty_cur += lh + line_gap
+            block_bottom = ty_cur - line_gap
+            max_tw = max(line_ws) if line_ws else 240
+            rule_w = min(680, max(240, max_tw // 2))
             draw.rectangle(
-                [(1920 - rule_w) // 2, ty + th + 28, (1920 + rule_w) // 2, ty + th + 31],
+                [(1920 - rule_w) // 2, block_bottom + 28, (1920 + rule_w) // 2, block_bottom + 31],
                 fill=(234, 179, 8),
             )
             if subtitle:
-                sb = draw.textbbox((0, 0), subtitle, font=f_sub)
-                sw = sb[2] - sb[0]
-                draw.text(((1920 - sw) // 2, ty + th + 54), subtitle, font=f_sub, fill=(186, 198, 216))
+                f_sub, sub_lines, _ = cls._fit_and_wrap_display_title(
+                    draw, subtitle, max_width=cls.TITLE_SAFE_MAX_W, start_size=30, min_size=20, bold=False, max_lines=2
+                )
+                sy = block_bottom + 54
+                for s_ln in sub_lines:
+                    sb = draw.textbbox((0, 0), s_ln, font=f_sub)
+                    sw, sh = sb[2] - sb[0], max(1, sb[3] - sb[1])
+                    draw.text((max(60, (1920 - sw) // 2), sy), s_ln, font=f_sub, fill=(186, 198, 216))
+                    sy += sh + 8
         else:
             f_hdr = cls._load_font(38, bold=True)
-            f_cast = cls._load_font(28, bold=False)
             f_cred = cls._load_font(22, bold=False)
 
             hdr = "CAST"
@@ -189,17 +334,20 @@ class DeliveryPackager:
                 c_name = str(c.get("name") or c.get("id") or "Cast")
                 c_role = str(c.get("role") or "Featured Role").split(",")[0].strip()
                 line = f"{c_name}   —   {c_role}"
-                lb = draw.textbbox((0, 0), line, font=f_cast)
+                f_cast, c_lines, _ = cls._fit_and_wrap_display_title(
+                    draw, line, max_width=cls.TITLE_SAFE_MAX_W, start_size=28, min_size=18, bold=False, max_lines=1
+                )
+                lb = draw.textbbox((0, 0), c_lines[0], font=f_cast)
                 lw = lb[2] - lb[0]
-                draw.text(((1920 - lw) // 2, y_cur), line, font=f_cast, fill=(241, 245, 249))
+                draw.text((max(60, (1920 - lw) // 2), y_cur), c_lines[0], font=f_cast, fill=(241, 245, 249))
                 y_cur += 54
 
             if production_credit:
                 cb = draw.textbbox((0, 0), production_credit, font=f_cred)
                 cw = cb[2] - cb[0]
-                draw.text(((1920 - cw) // 2, 930), production_credit, font=f_cred, fill=(148, 163, 184))
+                draw.text((max(60, (1920 - cw) // 2), 930), production_credit, font=f_cred, fill=(148, 163, 184))
 
-        with tempfile.TemporaryDirectory() as td:
+        with tempfile.TemporaryDirectory(prefix=".slate_tmp_", dir=str(output_mp4.parent)) as td:
             slate_png = Path(td) / "slate.png"
             img.save(slate_png, format="PNG")
             fade_out_st = max(0.1, dur - 0.50)
@@ -804,7 +952,11 @@ class DeliveryPackager:
 
         if cascade_cls is not None and xml_path and os.path.exists(xml_path):
             try:
-                det = cascade_cls(xml_path)
+                det = getattr(_HAAR_TLS, "det", None)
+                if det is None or getattr(_HAAR_TLS, "xml_path", "") != xml_path:
+                    det = cascade_cls(xml_path)
+                    _HAAR_TLS.det = det
+                    _HAAR_TLS.xml_path = xml_path
                 if not det.empty():
                     gray = cv2.cvtColor(bgr_img, cv2.COLOR_BGR2GRAY)
                     faces = det.detectMultiScale(gray, scaleFactor=1.1, minNeighbors=4, minSize=(40, 40))
@@ -848,12 +1000,33 @@ class DeliveryPackager:
         *,
         known_info: Optional[Tuple[float, int, int]] = None,
     ) -> Tuple[List[List[int]], int]:
-        dur, w, _ = known_info if known_info is not None else cls._probe_video_info(clip_path)
+        clip_p = Path(clip_path)
+        dur, w, _ = known_info if known_info is not None else cls._probe_video_info(clip_p)
         ts = min(max(0.05, sample_ts), max(0.05, dur - 0.05))
-        with tempfile.TemporaryDirectory() as td:
+        # Fast path: decode target frame directly in-memory via OpenCV VideoCapture (0 subprocesses, 0 temp PNGs).
+        cap_cls = getattr(cv2, "VideoCapture", None)
+        if cap_cls is not None:
+            cap = None
+            try:
+                cap = cap_cls(str(clip_p))
+                if cap.isOpened():
+                    cap.set(cv2.CAP_PROP_POS_MSEC, float(ts) * 1000.0)
+                    ok, bgr = cap.read()
+                    if ok and bgr is not None and bgr.size > 0:
+                        return cls.detect_face_boxes(bgr), int(bgr.shape[1])
+            except Exception:
+                pass
+            finally:
+                if cap is not None:
+                    try:
+                        cap.release()
+                    except Exception:
+                        pass
+        tmp_parent = str(clip_p.parent) if clip_p.parent.exists() else None
+        with tempfile.TemporaryDirectory(prefix=".fb_tmp_", dir=tmp_parent) as td:
             fp = Path(td) / "f.png"
             subprocess.run(
-                ["ffmpeg", "-y", "-threads", "2", "-ss", f"{ts:.2f}", "-i", str(clip_path), "-vframes", "1", str(fp)],
+                ["ffmpeg", "-y", "-threads", "2", "-ss", f"{ts:.2f}", "-i", str(clip_p), "-vframes", "1", str(fp)],
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
                 check=False,
@@ -1111,7 +1284,7 @@ class DeliveryPackager:
     @classmethod
     def loudness_gain_curve(
         cls, media: Path, work_wav: Path, target_lufs: float = -16.0, true_peak_db: float = -1.5,
-        fast: bool = False,
+        fast: bool = False, preloaded_pcm: Optional[np.ndarray] = None,
     ) -> Optional[Dict[str, Any]]:
         """The per-sample gain that brings ``media`` to ``target_lufs`` with true peak ``<= true_peak_db``.
 
@@ -1122,10 +1295,15 @@ class DeliveryPackager:
         WAV, and the per-sample peak computed once for every limiter pass. Same iteration rule.
         """
         if fast:
-            try:
-                pcm = cls.read_pcm_stereo(media)
-            except (OSError, ValueError, subprocess.SubprocessError):
-                return None   # no / undecodable audio: unmeasurable, as the scratch-WAV meter reports it
+            if preloaded_pcm is not None:
+                pcm = preloaded_pcm
+            else:
+                try:
+                    pcm = cls.read_pcm_stereo(media)
+                except (OSError, ValueError, subprocess.SubprocessError):
+                    return None   # no / undecodable audio: unmeasurable, as the scratch-WAV meter reports it
+            if pcm.size == 0:
+                return None
             first = cls.measure_constant_gain_ebur128_pcm(pcm, target_lufs, true_peak_db)
             abs_peak: Optional[np.ndarray] = np.maximum(np.abs(pcm[:, 0]), np.abs(pcm[:, 1])).astype(np.float64)
         else:
@@ -1199,21 +1377,27 @@ class DeliveryPackager:
         tmp_out = media.with_name(media.stem + ".ln_tmp" + media.suffix)
         # 0.5 dB under the ceiling: the AAC re-encode overshoots its input peaks.
         ceiling = true_peak_db - 0.5
-        pcm: Optional[np.ndarray] = None
+        try:
+            pcm = cls.read_pcm_stereo(media)
+        except (OSError, ValueError, subprocess.SubprocessError):
+            return None
+        if pcm.size == 0:
+            return None
         res: Optional[Dict[str, Any]] = None
         try:
             for _ in range(3):
-                res = cls.loudness_gain_curve(media, tmp_wav, target_lufs, ceiling, fast=True)
+                res = cls.loudness_gain_curve(
+                    media, tmp_wav, target_lufs, ceiling, fast=True, preloaded_pcm=pcm
+                )
                 if res is None:
                     return None
-                if pcm is None:
-                    pcm = cls.read_pcm_stereo(media)
-                cls.write_pcm_stereo(tmp_wav, pcm * res["curve"][:, None].astype(np.float32))
+                scaled_bytes = np.ascontiguousarray(pcm * res["curve"][:, None].astype(np.float32), dtype=np.float32).tobytes()
                 subprocess.run(
-                    ["ffmpeg", "-y", "-i", str(media), "-i", str(tmp_wav), "-map", "0:v:0?", "-map", "1:a:0",
+                    ["ffmpeg", "-y", "-i", str(media), "-f", "f32le", "-ar", "48000", "-ac", "2", "-i", "-",
+                     "-map", "0:v:0?", "-map", "1:a:0",
                      "-c:v", "copy", "-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-ac", "2",
                      "-movflags", "+faststart", str(tmp_out)],
-                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True,
+                    input=scaled_bytes, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True,
                 )
                 encoded = cls.measure_constant_gain(tmp_out, target_lufs, true_peak_db)
                 if encoded is None or encoded["input_tp"] <= true_peak_db:
@@ -1364,6 +1548,11 @@ class DeliveryPackager:
                     if len(selected) >= 4:
                         break
         else:
+            unique_paths = list(dict.fromkeys(Path(c_raw) for _s_m, c_raw in pairs))
+            if len(unique_paths) > 4:
+                with ThreadPoolExecutor(max_workers=min(6, len(unique_paths))) as p_pool:
+                    for p_u, p_info in zip(unique_paths, p_pool.map(cls._probe_video_info, unique_paths)):
+                        probe_memo[p_u] = p_info
             valid_indexed: List[Tuple[int, Dict[str, Any], Path, float, int, Optional[Tuple[float, float]]]] = []
             for i_orig, (s_m, c_raw) in enumerate(pairs):
                 cand = _candidate_tuple(i_orig, s_m, c_raw)
@@ -1400,7 +1589,7 @@ class DeliveryPackager:
         conformed: List[str] = []
         fallback_clips: List[str] = []
 
-        with tempfile.TemporaryDirectory() as td:
+        with tempfile.TemporaryDirectory(prefix=".kit_tmp_", dir=str(kit_dir)) as td:
             tmp = Path(td)
             # 1. Trailer 1080p (Opening Card <= 2.0s + trimmed highlight clips <= 2.2s each)
             t_open = cls.render_slate_clip(
@@ -1581,13 +1770,19 @@ class DeliveryPackager:
                 with Image.open(hero_raw) as im:
                     base_rgb = im.convert("RGB").resize((1920, 1080), Image.Resampling.LANCZOS)
 
+                p_title = (project_title or "MUSE FEATURE FILM").upper()
+                probe_draw = ImageDraw.Draw(base_rgb)
+                f_poster, p_lines, p_sz = cls._fit_and_wrap_display_title(
+                    probe_draw, p_title, max_width=cls.TITLE_SAFE_MAX_W, start_size=74, min_size=36, bold=True, max_lines=3
+                )
                 arr = np.asarray(base_rgb, dtype=np.float32)
                 yy = np.linspace(-1.0, 1.0, 1080, dtype=np.float32)[:, None]
                 xx = np.linspace(-1.0, 1.0, 1920, dtype=np.float32)[None, :]
                 rad2 = xx * xx + yy * yy
                 vignette = np.clip(1.0 - 0.38 * rad2, 0.35, 1.0)
-                # Darken lower quarter softly for title legibility
-                bottom_grad = np.clip(1.0 - 0.55 * np.maximum(0.0, (yy - 0.35) / 0.65), 0.35, 1.0)
+                # Darken lower region softly for 1-3 line title legibility
+                grad_top = 0.20 if len(p_lines) >= 2 else 0.35
+                bottom_grad = np.clip(1.0 - 0.58 * np.maximum(0.0, (yy - grad_top) / (1.0 - grad_top)), 0.32, 1.0)
                 graded = np.clip(arr * (vignette * bottom_grad)[:, :, None], 0.0, 255.0).astype(np.uint8)
 
                 poster = Image.fromarray(graded, mode="RGB")
@@ -1597,14 +1792,17 @@ class DeliveryPackager:
                 draw.rectangle([0, 0, 1920, bar_h], fill=(8, 10, 15))
                 draw.rectangle([0, 1080 - bar_h, 1920, 1080], fill=(8, 10, 15))
 
-                f_poster = cls._load_font(74, bold=True)
-                p_title = (project_title or "MUSE FEATURE FILM").upper()
-                tb = draw.textbbox((0, 0), p_title, font=f_poster)
-                tw, th = tb[2] - tb[0], tb[3] - tb[1]
-                tx = (1920 - tw) // 2
-                ty = 1080 - bar_h - th - 48
-                draw.text((tx + 3, ty + 3), p_title, font=f_poster, fill=(0, 0, 0))
-                draw.text((tx, ty), p_title, font=f_poster, fill=(248, 250, 252))
+                p_boxes = [draw.textbbox((0, 0), ln, font=f_poster) for ln in p_lines]
+                p_ws = [bb[2] - bb[0] for bb in p_boxes]
+                p_hs = [max(1, bb[3] - bb[1]) for bb in p_boxes]
+                p_gap = max(10, p_sz // 5)
+                p_total_h = sum(p_hs) + p_gap * (len(p_lines) - 1)
+                ty = 1080 - bar_h - p_total_h - (48 if len(p_lines) == 1 else 34)
+                for ln, lw, lh in zip(p_lines, p_ws, p_hs):
+                    tx = max(60, (1920 - lw) // 2)
+                    draw.text((tx + 3, ty + 3), ln, font=f_poster, fill=(0, 0, 0))
+                    draw.text((tx, ty), ln, font=f_poster, fill=(248, 250, 252))
+                    ty += lh + p_gap
                 poster.save(poster_tmp, format="PNG")
                 os.replace(trailer_tmp, trailer_mp4)
                 os.replace(shorts_tmp, shorts_mp4)

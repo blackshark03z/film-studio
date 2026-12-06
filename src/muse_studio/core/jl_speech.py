@@ -42,6 +42,29 @@ def _crosses_scene_boundary(sh_a: Mapping[str, Any], sh_b: Mapping[str, Any]) ->
     return False
 
 
+def _is_offlip_coverage(shot: Mapping[str, Any]) -> bool:
+    """True when a shot carries off-lip dialogue coverage (offscreen/back/distant, OTS listener reaction, or cutaway)."""
+    if not shot:
+        return False
+    lip_vis = str(shot.get("lip_visibility") or "").strip().lower()
+    if lip_vis in ("offscreen_speaker", "back_of_speaker", "distant_wide"):
+        return True
+    spk_id = str(shot.get("speaker_id") or "").strip()
+    if not spk_id:
+        return False
+    ots_cid = str(shot.get("ots_shoulder_cid") or "").strip()
+    if ots_cid and ots_cid == spk_id:
+        return True
+    listener_cid = str(shot.get("on_camera_listener") or "").strip()
+    if listener_cid and listener_cid != spk_id:
+        return True
+    blk = shot.get("blocking")
+    in_f = blk.get("in_frame") if isinstance(blk, Mapping) else None
+    if isinstance(in_f, list) and in_f and spk_id not in in_f:
+        return True
+    return False
+
+
 def enabled(bible: Optional[Mapping[str, Any]]) -> bool:
     rules = (bible or {}).get("world_rules")
     return isinstance(rules, dict) and rules.get(FLAG) is True   # only JSON true
@@ -148,9 +171,9 @@ def laps_for_boundaries(
         sh_cur = j.get("shot") if isinstance(j.get("shot"), Mapping) else {}
         sh_nxt = nxt.get("shot") if (nxt and isinstance(nxt.get("shot"), Mapping)) else {}
         crosses_next = _crosses_scene_boundary(sh_cur, sh_nxt)
+        is_offlip = _is_offlip_coverage(sh_cur)
         if editorial_v5 and max_lap_s is None:
-            lip_vis = str(sh_cur.get("lip_visibility") or "").strip().lower()
-            if lip_vis in ("offscreen_speaker", "back_of_speaker", "distant_wide"):
+            if is_offlip:
                 eff_max_lead = max(eff_max_lead, EDITORIAL_OFFLIP_LEAD_S)
             nxt_silent = bool(
                 nxt is not None
@@ -163,8 +186,7 @@ def laps_for_boundaries(
 
         pre_val = lead_s(j["words"], trim_in, prev_tail_free_s=ptf, max_lead_s=eff_max_lead)
         if editorial_v5 and max_lap_s is None and pre_val <= LEGACY_LAP_S:
-            lip_vis = str(sh_cur.get("lip_visibility") or "").strip().lower()
-            if lip_vis in ("offscreen_speaker", "back_of_speaker", "distant_wide") and trim_in >= EDITORIAL_OFFLIP_LEAD_S:
+            if is_offlip and trim_in >= EDITORIAL_OFFLIP_LEAD_S:
                 cand_pre = min(EDITORIAL_OFFLIP_LEAD_S, trim_in)
                 if ptf is not None:
                     cand_pre = min(cand_pre, float(ptf) - NEIGHBOUR_GUARD_S)
