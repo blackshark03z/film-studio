@@ -294,6 +294,7 @@ def build_flow_cinema_prompt(
         sanitize_carry_then_load_action,
         sanitize_crowd_onlooker_lead_in,
         sanitize_off_frame_accompaniment,
+        sanitize_pedestrian_ghost_vehicle_departure,
         sanitize_solo_unnamed_bystanders,
         sanitize_t0_arrival_action,
         sanitize_worn_gear_manipulation,
@@ -320,6 +321,10 @@ def build_flow_cinema_prompt(
                 char_map_flow[str(ch_f["id"]).strip()] = ch_f
     action_sanitized = sanitize_worn_gear_manipulation(action_raw)
     action_sanitized = sanitize_carry_then_load_action(action_sanitized)
+    if in_frame:
+        action_sanitized = sanitize_pedestrian_ghost_vehicle_departure(
+            action_sanitized, in_frame_ids=in_frame, char_map=char_map_flow
+        )
     if in_frame:
         action_sanitized = sanitize_crowd_onlooker_lead_in(action_sanitized, in_frame_count=len(in_frame))
     if in_frame and isinstance(blk.get("enter_side"), Mapping) and any(str(ec) in in_frame for ec in blk["enter_side"]):

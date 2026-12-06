@@ -999,6 +999,54 @@ def has_large_parked_vehicle(text: str) -> bool:
     return bool(text and _LARGE_VEHICLE_RE.search(text))
 
 
+_SELF_DRIVING_VEHICLE_RE = re.compile(
+    r"((?:[A-Z][A-Za-z\-]+'?s\s+|the\s+|his\s+|her\s+|their\s+)(?:[a-z\-]+\s+){0,3}"
+    r"(?:pickup(?:\s+truck)?|truck|sedan|car|suv|station\s+wagon|van|rig))\s+"
+    r"(?:rolls?|drives?|pulls?\s+(?:out|away)|cruises?|heads?|moves?|rumbles?)\s+"
+    r"(?:steadily\s+|slowly\s+|quietly\s+|smoothly\s+)?"
+    r"(?:out\b|away\b|off\b|toward\b|down\b|along\b|onto\b)",
+    re.I,
+)
+
+
+def sanitize_pedestrian_ghost_vehicle_departure(
+    action_text: str,
+    *,
+    in_frame_ids: Sequence[str],
+    char_map: Optional[Mapping[str, Mapping[str, Any]]] = None,
+) -> str:
+    """Prevent driverless 'ghost vehicle' departures when named characters are standing on foot in `in_frame` at `T=0`.
+
+    Fixes `SHOT_160_CH07` (`in_frame = ['CHAR_EARL', 'CHAR_MICAH']`) where `KF` framed Earl and Micah standing on foot
+    in the gravel lot while `action_summary` said `"Earl's faded blue pickup rolls steadily toward the pine-lined road"`,
+    causing the empty pickup truck to drive away by itself while Earl and Micah stood watching on foot.
+    """
+    if not action_text or not in_frame_ids:
+        return action_text
+    in_list = [str(c).strip() for c in in_frame_ids if str(c).strip()]
+    if not in_list or not _SELF_DRIVING_VEHICLE_RE.search(action_text):
+        return action_text
+    # Only rewrite if prose does NOT explicitly place the cast seated inside the cab/interior
+    if re.search(r"\b(?:inside\s+the\s+cab|behind\s+the\s+wheel|in\s+the\s+driver'?s\s+seat|through\s+the\s+windshield)\b", action_text, re.I):
+        return action_text
+
+    names: list[str] = []
+    if isinstance(char_map, Mapping):
+        for cid in in_list[:2]:
+            nm = str((char_map.get(cid) or {}).get("name") or "").strip()
+            if nm:
+                names.append(nm.split()[0])
+    subj = " and ".join(names) if len(names) == 2 else (names[0] if names else "the characters")
+    verb = "walk side by side at an unhurried pace toward" if len(in_list) >= 2 else "walks steadily toward"
+
+    def _repl(m: re.Match[str]) -> str:
+        veh = m.group(1).strip()
+        return f"{subj} {verb} {veh} parked near"
+
+    out = _SELF_DRIVING_VEHICLE_RE.sub(_repl, action_text, count=1)
+    return re.sub(r"\s{2,}", " ", out).strip()
+
+
 def hip_level_staging_for_location(
     loc_id: str,
     loc_name: str = "",
