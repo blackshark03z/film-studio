@@ -522,7 +522,12 @@ def import_fs_handoff_project(
     }
     use_flow_dur = bool(world_rules.get("flow_duration_plan_v1"))
     if world_rules.get("cinematic_camera_v2") is True:
-        _cam_v2.plan_cinematic_coverage(fs_beats, apply_duration_plan=use_flow_dur, char_names=char_first_by_id)
+        _cam_v2.plan_cinematic_coverage(
+            fs_beats,
+            apply_duration_plan=use_flow_dur,
+            char_names=char_first_by_id,
+            bible={"world_rules": world_rules},
+        )
     elif use_flow_dur:
         _cam_v2.assign_flow_duration_and_model(fs_beats)
 

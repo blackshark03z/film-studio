@@ -879,6 +879,7 @@ def plan_cinematic_coverage(
     *,
     apply_duration_plan: bool = True,
     char_names: Optional[Mapping[str, str]] = None,
+    bible: Optional[Mapping[str, Any]] = None,
 ) -> None:
     """In-place directing, 180-degree spatial blocking, v4 craft coverage, and Flow duration pass over ``fs_beats``.
 
@@ -2119,6 +2120,12 @@ def plan_cinematic_coverage(
                 b["post_camera_motion"] = post_move
                 if post_move != "static":
                     b["allow_post_zoom"] = True
+
+    if bible is not None:
+        from . import live_action_grammar as _lag
+
+        if _lag.enabled(bible):
+            _lag.apply_live_action_cinematography_pass(beats, bible)
 
     if apply_duration_plan:
         assign_flow_duration_and_model(beats)

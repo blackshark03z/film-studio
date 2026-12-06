@@ -30,6 +30,7 @@ Section numbers: story §2, direction §3, pre-production §4, shots §5, writin
 ## Related skills
 
 - `film-treatment` — before writing `02_direction.json` (visual treatment, motifs, colour script).
+- [LIVE_ACTION_CINEMA_GRAMMAR.md](../../../docs/director/LIVE_ACTION_CINEMA_GRAMMAR.md) — empirical live-action blocking, camera rig lock-off/push-in discipline, ASL pacing, Dirty-OTS power geometry, and RED-action-to-AI decomposition rules (`live_action_grammar_v1`, analyzer: `tools/cinema_reference_analyzer.py`).
 - `film-creative-review` — alongside technical QC at still, board, take and cut review.
 - `film-sound-design` — voice bible (`03_preprod` `characters.<id>.voice`) and the sound plan.
 - `film-lessons` — when a defect is found: which stage should have caught it, then the check.

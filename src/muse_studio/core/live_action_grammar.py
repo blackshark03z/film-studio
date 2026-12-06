@@ -1,0 +1,485 @@
+"""Live-Action Cinema Grammar (`live_action_grammar_v1`).
+
+Distilled empirically from multi-episode live-action thriller/drama telemetry
+(5 episodes, 15 continuous sequences, 80 calibrated shots; see
+`docs/director/LIVE_ACTION_CINEMA_GRAMMAR.md` and `tools/cinema_reference_analyzer.py`).
+
+Solves four gaps between synthetic YouTube/workshop defaults and theatrical live-action cinema:
+1. Silent action / tactical beats misrouted to faceless `pillow_atmospheric_cutaway`.
+2. Unmotivated `push_in` zoom spam (~50%+) instead of live-action tripod lock-off discipline
+   (~48-52% static lock-off during high-stakes speech/listening; `push_in` <= 8% reserved for turns).
+3. Missing vertical power geometry (standing vs seated OTS), short-sided entrapment framing,
+   telephoto Z-stacking, and sculpted chiaroscuro / warm-vs-cold spatial contrast directives.
+4. Multi-limb / small-prop RED action beats left in one long clip instead of decomposed into
+   100% AI-generable single-vector micro-beats + tactile prop inserts + reaction landing holds.
+"""
+from __future__ import annotations
+
+import copy
+import re
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
+
+FLAG = "live_action_grammar_v1"
+
+LIVE_ACTION_CRAFTS: Tuple[str, ...] = (
+    "kinetic_pursuit_tracking",
+    "action_impact_micro_cut",
+    "tactical_perimeter_silhouette",
+    "tactical_prop_isolation_insert",
+    "reaction_landing_hold",
+    "asymmetric_vertical_power_ots",
+    "short_sided_entrapment_single",
+    "telephoto_z_stack_single",
+)
+
+# Empirically measured archetype targets from the 80-shot live-action reference corpus
+LIVE_ACTION_ARCHETYPE_PROFILES: Dict[str, Dict[str, Any]] = {
+    "action_combat_or_chase": {
+        "target_asl_s": 1.65,
+        "asl_range_s": (0.8, 2.8),
+        "max_closeup_ratio": 0.48,
+        "lock_off_target_ratio": 0.38,
+        "max_push_in_ratio": 0.08,
+        "dirty_ots_target_ratio": 0.24,
+        "silent_reaction_target_ratio": 0.16,
+        "lighting_default": "dramatic split-contrast with warm tungsten/sodium or headlight rim separation (contrast ~3.5:1)",
+    },
+    "tactical_suspense_or_stalking": {
+        "target_asl_s": 1.85,
+        "asl_range_s": (1.2, 3.5),
+        "max_closeup_ratio": 0.35,
+        "lock_off_target_ratio": 0.46,
+        "max_push_in_ratio": 0.06,
+        "dirty_ots_target_ratio": 0.33,
+        "silent_reaction_target_ratio": 0.19,
+        "lighting_default": "low-key tactical shadow with cold cyan steel vs warm practical spotlight contrast (contrast ~3.9:1)",
+    },
+    "dialogue_power_confrontation": {
+        "target_asl_s": 2.75,
+        "asl_range_s": (1.8, 6.0),
+        "max_closeup_ratio": 0.62,
+        "lock_off_target_ratio": 0.52,
+        "max_push_in_ratio": 0.05,
+        "dirty_ots_target_ratio": 0.52,
+        "silent_reaction_target_ratio": 0.22,
+        "lighting_default": "sculpted low-key chiaroscuro three-quarter key light with deep shadow falloff (contrast ~4.5:1)",
+    },
+    "intimate_parting_or_grief": {
+        "target_asl_s": 3.80,
+        "asl_range_s": (2.2, 6.8),
+        "max_closeup_ratio": 0.70,
+        "lock_off_target_ratio": 0.60,
+        "max_push_in_ratio": 0.12,
+        "dirty_ots_target_ratio": 0.45,
+        "silent_reaction_target_ratio": 0.35,
+        "lighting_default": "soft directional window key with shallow telephoto Z-depth bokeh separation",
+    },
+    "dialogue_exchange": {
+        "target_asl_s": 2.40,
+        "asl_range_s": (1.5, 4.5),
+        "max_closeup_ratio": 0.30,
+        "lock_off_target_ratio": 0.50,
+        "max_push_in_ratio": 0.06,
+        "dirty_ots_target_ratio": 0.30,
+        "silent_reaction_target_ratio": 0.18,
+        "lighting_default": "natural motivated mid-key with clean skin-tone separation (contrast ~2.6:1)",
+    },
+}
+
+_ACTION_CHASE_RE = re.compile(
+    r"\b(sprint\w*|flee\w*|chase[sd]?|chasing|pursu\w*|run(?:s|ning)?\s+(?:down|across|through|away|past)|"
+    r"lunge[sd]?|shove[sd]?|tackle[sd]?|strike[sd]?|punch\w*|kick\w*|fight\w*|grappl\w*|dodge[sd]?|"
+    r"slam(?:s|med|ming)?|crash\w*|speed(?:s|ing)?|getaway|checkpoint|swerve[sd]?|leap[sd]?)\b",
+    re.I,
+)
+_TACTICAL_COVERT_RE = re.compile(
+    r"\b(tactical|operative\w*|guard\w*|patrol\w*|flashlight\w*|perimeter|covert\w*|stalk\w*|crouch\w*|"
+    r"retriev\w*|hidden|conceal\w*|holster\w*|earpiece|surveillance|raid|deploy\w*|van\s+door|headlights?)\b",
+    re.I,
+)
+_RED_MULTI_LIMB_RE = re.compile(
+    r"\b(grappl\w*|wrestl\w*|straddl\w*|tackle[sd]?|shove[sd]?\s+\w+\s+(?:onto|into|against|down)|"
+    r"punch\w*\s+and\s+|disarm\w*|scuffl\w*|brawl\w*|hand[- ]to[- ]hand|spin\w*\s+and\s+strike\w*)\b",
+    re.I,
+)
+_SMALL_PROP_TACTILE_RE = re.compile(
+    r"\b(coins?|phone\s+screen|video\s+call|keycard|usb|chip|pill|syringe|ring|trigger|pin|hidden\s+device|"
+    r"loudspeaker|pa\s+speaker|splint|bandage|remote|watch|earpiece|slot)\b",
+    re.I,
+)
+_VERTICAL_POWER_RE = re.compile(
+    r"\b(loom\w*\s+over|stand\w*\s+over|tower\w*\s+over|seated\s+while\s+\w+\s+stands?|across\s+the\s+desk|"
+    r"interrogat\w*|kneel\w*|bow(?:s|ed|ing)?)\b",
+    re.I,
+)
+_ENTRAPMENT_DECEPTION_RE = re.compile(
+    r"\b(cornered|trapped|blackmail\w*|deceiv\w*|lie[sd]?\s+on\s+the\s+phone|hostage|no\s+choice|"
+    r"silent\w*\s+absorbs?|clench\w*|swallow\w*\s+hard|watches?\s+warily)\b",
+    re.I,
+)
+_PARTING_GRIEF_RE = re.compile(
+    r"\b(farewell|parting|goodbye|grief|mourn\w*|corpse|wistful\w*|bittersweet|tears?|heartbroken|"
+    r"another\s+life|better\s+time)\b",
+    re.I,
+)
+_SETTLE_BLOCKING_RE = re.compile(
+    r"\b(sits?\s+down|settles?\s+onto|stands?\s+up|rises?\s+from|steps?\s+out|turns?\s+toward)\b",
+    re.I,
+)
+
+
+def enabled(bible: Optional[Mapping[str, Any]]) -> bool:
+    """True strictly when `bible['world_rules']['live_action_grammar_v1'] is True`."""
+    if not isinstance(bible, Mapping):
+        return False
+    wr = bible.get("world_rules")
+    return isinstance(wr, Mapping) and wr.get(FLAG) is True
+
+
+def classify_beat_live_archetype(beat: Mapping[str, Any]) -> str:
+    """Classify a beat into one of the 5 empirical live-action cinema archetypes."""
+    explicit = str(beat.get("live_archetype") or "").strip()
+    if explicit in LIVE_ACTION_ARCHETYPE_PROFILES:
+        return explicit
+
+    act = str(beat.get("action_summary") or "")
+    dlg = str(beat.get("dialogue") or "")
+    vo = str(beat.get("voiceover_text") or "")
+    blob = f"{act} {dlg} {vo}"
+
+    try:
+        raw_int = beat.get("dramatic_intensity")
+        intensity = float(raw_int) if isinstance(raw_int, (int, float)) and not isinstance(raw_int, bool) else 2.0
+        if 0.0 < intensity <= 1.0:
+            intensity *= 5.0
+    except (TypeError, ValueError):
+        intensity = 2.0
+
+    if _ACTION_CHASE_RE.search(act):
+        return "action_combat_or_chase"
+    if _TACTICAL_COVERT_RE.search(blob) and not dlg.strip():
+        return "tactical_suspense_or_stalking"
+    if _PARTING_GRIEF_RE.search(blob):
+        return "intimate_parting_or_grief"
+    if dlg.strip() and (intensity >= 3.5 or _VERTICAL_POWER_RE.search(blob) or _ENTRAPMENT_DECEPTION_RE.search(blob)):
+        return "dialogue_power_confrontation"
+    if _TACTICAL_COVERT_RE.search(blob):
+        return "tactical_suspense_or_stalking"
+    if intensity >= 4.0:
+        return "dialogue_power_confrontation"
+    return "dialogue_exchange"
+
+
+def decompose_red_action_to_generable_shots(beat: Mapping[str, Any]) -> List[Dict[str, Any]]:
+    """Decompose a complex multi-limb / small-prop live-action beat into atomic AI-generable micro-shots.
+
+    Mirrors real live-action editing in *The K2*:
+    - Multi-limb grapple/takedown (`ep01_s2 f12..16`) -> [1.5s approach vector] + [1.0s tight impact] + [1.8s reaction landing].
+    - Chase/getaway + small prop (`ep01_s1 f13..16`, `ep15_s2 f07..16`) -> [2.0s single-vector move] + [1.5s clean static prop insert].
+    """
+    act = str(beat.get("action_summary") or "").strip()
+    base_id = str(beat.get("beat_id") or "B01")
+    cast = [str(c).strip() for c in (beat.get("characters_present") or []) if str(c).strip()]
+    lead = cast[0] if cast else str(beat.get("speaker_id") or "CHAR_LEAD")
+    second = cast[1] if len(cast) >= 2 else ""
+
+    has_multi_limb = bool(_RED_MULTI_LIMB_RE.search(act))
+    prop_match = _SMALL_PROP_TACTILE_RE.search(act)
+
+    if not has_multi_limb and not (prop_match and _ACTION_CHASE_RE.search(act)):
+        single = copy.deepcopy(dict(beat))
+        single.setdefault("ai_generability_tier", "GREEN")
+        return [single]
+
+    micro_shots: List[Dict[str, Any]] = []
+    if has_multi_limb:
+        # Beat A: Single-vector commitment / lunge (no tangled limbs)
+        s1 = copy.deepcopy(dict(beat))
+        s1["beat_id"] = f"{base_id}_A"
+        s1["dialogue"] = ""
+        s1["characters_present"] = [lead]
+        s1["framing"] = "Medium Close-up"
+        s1["shot_craft"] = "kinetic_pursuit_tracking"
+        s1["camera_move"] = "pan_right"
+        s1["duration_s"] = 2
+        s1["needed_duration_s"] = 1.4
+        s1["action_summary"] = f"{lead} steps forward decisively along a single clean forward vector with shoulders squared."
+        s1["ai_generability_tier"] = "GREEN"
+        s1["decomposed_from"] = base_id
+        micro_shots.append(s1)
+
+        # Beat B: Tight kinetic impact / whip pass (avoids full-body physics entanglement)
+        s2 = copy.deepcopy(dict(beat))
+        s2["beat_id"] = f"{base_id}_B"
+        s2["dialogue"] = ""
+        s2["characters_present"] = [lead]
+        s2["framing"] = "Close-up"
+        s2["shot_craft"] = "action_impact_micro_cut"
+        s2["camera_move"] = "pan_left"
+        s2["duration_s"] = 2
+        s2["needed_duration_s"] = 0.9
+        s2["action_summary"] = f"Tight kinetic shoulder-and-forearm momentum surge from {lead} across frame on impact."
+        s2["ai_generability_tier"] = "GREEN"
+        s2["decomposed_from"] = base_id
+        micro_shots.append(s2)
+
+        # Beat C: Clean single reaction landing hold (carries the physical consequence)
+        target = second or lead
+        s3 = copy.deepcopy(dict(beat))
+        s3["beat_id"] = f"{base_id}_C"
+        s3["characters_present"] = [target]
+        s3["framing"] = "Medium Close-up"
+        s3["shot_craft"] = "reaction_landing_hold"
+        s3["camera_move"] = "static"
+        s3["lock_static_camera"] = True
+        s3["duration_s"] = 4 if str(beat.get("dialogue") or "").strip() else 2
+        s3["needed_duration_s"] = 2.2 if str(beat.get("dialogue") or "").strip() else 1.5
+        s3["action_summary"] = f"{target} absorbs the momentum, chest heaving, eyes locking sharply off-frame."
+        s3["ai_generability_tier"] = "GREEN"
+        s3["decomposed_from"] = base_id
+        micro_shots.append(s3)
+        return micro_shots
+
+    # Action + small tactile prop -> separate body stride from clean faceless macro prop insert
+    prop_name = prop_match.group(1) if prop_match else "object"
+    s1 = copy.deepcopy(dict(beat))
+    s1["beat_id"] = f"{base_id}_A"
+    s1["dialogue"] = ""
+    s1["characters_present"] = [lead]
+    s1["framing"] = "Medium Shot"
+    s1["shot_craft"] = "kinetic_pursuit_tracking"
+    s1["camera_move"] = "pan_right"
+    s1["duration_s"] = 4
+    s1["needed_duration_s"] = 2.2
+    s1["action_summary"] = f"{lead} moves purposefully into position and reaches down toward the {prop_name} off-frame."
+    s1["ai_generability_tier"] = "GREEN"
+    s1["decomposed_from"] = base_id
+
+    s2 = copy.deepcopy(dict(beat))
+    s2["beat_id"] = f"{base_id}_B"
+    s2["characters_present"] = []
+    s2["framing"] = "Static Prop Insert"
+    s2["shot_craft"] = "tactical_prop_isolation_insert"
+    s2["camera_move"] = "static"
+    s2["lock_static_camera"] = True
+    s2["lead_face_required"] = False
+    s2["duration_s"] = 4
+    s2["needed_duration_s"] = 1.6
+    s2["action_summary"] = f"100mm macro static close-up of the {prop_name} resting clearly on the surface under directional light."
+    s2["ai_generability_tier"] = "GREEN"
+    s2["decomposed_from"] = base_id
+    return [s1, s2]
+
+
+def assign_live_action_camera_move(
+    beat_or_shot: Mapping[str, Any],
+    *,
+    idx: int = 0,
+    push_in_used_ratio: float = 0.0,
+) -> str:
+    """Assign live-action camera rig motion obeying tripod lock-off discipline and push-in scarcity (`<= 8%`)."""
+    if bool(beat_or_shot.get("lock_static_camera")):
+        return "static"
+
+    arch = classify_beat_live_archetype(beat_or_shot)
+    profile = LIVE_ACTION_ARCHETYPE_PROFILES.get(arch, LIVE_ACTION_ARCHETYPE_PROFILES["dialogue_exchange"])
+    max_push = float(profile["max_push_in_ratio"])
+
+    act = str(beat_or_shot.get("action_summary") or "")
+    dlg = str(beat_or_shot.get("dialogue") or "")
+    craft = str(beat_or_shot.get("shot_craft") or "").strip().lower()
+    is_turn = bool(beat_or_shot.get("is_scene_turn") or beat_or_shot.get("is_climax_closeup"))
+
+    try:
+        raw_int = beat_or_shot.get("dramatic_intensity")
+        intensity = float(raw_int) if isinstance(raw_int, (int, float)) and not isinstance(raw_int, bool) else 2.0
+        if 0.0 < intensity <= 1.0:
+            intensity *= 5.0
+    except (TypeError, ValueError):
+        intensity = 2.0
+
+    # 1) Earned scene turn / grief realization gets rare slow dolly push_in ONLY while under push_in scarcity cap
+    if is_turn and push_in_used_ratio < max_push:
+        return "push_in"
+
+    # 2) Tactile prop inserts & silent listener reaction holds stay rock-steady on sticks (0.00%/s)
+    if craft in (
+        "macro_prop_insert",
+        "overhead_90_tabletop",
+        "tactical_prop_isolation_insert",
+        "reaction_landing_hold",
+        "short_sided_entrapment_single",
+        "offscreen_speaker_reaction",
+        "ots_listener_reaction",
+    ):
+        return "static"
+
+    # 3) High-stakes power speech (`intensity >= 4` with dialogue): real cinema locks the tripod so micro-expressions read!
+    if arch in ("dialogue_power_confrontation", "intimate_parting_or_grief") and dlg.strip() and intensity >= 4.0:
+        return "static" if (idx % 3 != 2) else ("pan_right" if idx % 2 == 0 else "pan_left")
+
+    # 4) Blocking settle (actor sitting/rising/stepping out) -> gentle vertical/lateral settle
+    if _SETTLE_BLOCKING_RE.search(act):
+        return "tilt_down" if "sit" in act.lower() or "settle" in act.lower() else "tilt_up"
+
+    # 5) Kinetic chase / tactical pursuit -> lateral tracking pan or vertical reveal, never constant zoom
+    if arch in ("action_combat_or_chase", "tactical_suspense_or_stalking"):
+        kinetic_cycle = ("pan_right", "pan_left", "static", "tilt_up", "tilt_down")
+        return kinetic_cycle[idx % len(kinetic_cycle)]
+
+    # 6) Balanced dialogue exchange (~50% static sticks, ~50% subtle lateral parallax)
+    dlg_cycle = ("static", "pan_right", "static", "pan_left")
+    return dlg_cycle[idx % len(dlg_cycle)]
+
+
+def apply_live_action_cinematography_pass(
+    beats: List[Dict[str, Any]],
+    bible: Optional[Mapping[str, Any]] = None,
+) -> None:
+    """Upgrade planned beats in-place with live-action blocking, camera rig discipline, and lighting contrast."""
+    if not enabled(bible) or not beats:
+        return
+
+    n_total = len(beats)
+    push_in_count = 0
+
+    for idx, b in enumerate(beats):
+        arch = classify_beat_live_archetype(b)
+        profile = LIVE_ACTION_ARCHETYPE_PROFILES[arch]
+        b["live_archetype"] = arch
+        b["target_asl_s"] = profile["target_asl_s"]
+        b.setdefault("lighting_directive", profile["lighting_default"])
+
+        act = str(b.get("action_summary") or "")
+        dlg = str(b.get("dialogue") or "")
+        blob = f"{act} {dlg}"
+        cids = [str(c).strip() for c in (b.get("characters_present") or []) if str(c).strip()]
+        craft = str(b.get("shot_craft") or "").strip().lower()
+
+        # Fix 1: Rescue silent action/tactical beats with cast that fell into faceless `pillow_atmospheric_cutaway`
+        if craft == "pillow_atmospheric_cutaway" and cids and arch in (
+            "action_combat_or_chase",
+            "tactical_suspense_or_stalking",
+        ):
+            lead = cids[0]
+            blk = dict(b.get("blocking") or {}) if isinstance(b.get("blocking"), Mapping) else {}
+            blk["in_frame"] = [lead]
+            blk.setdefault("z_depth", {lead: "mid"})
+            blk["foreground_element"] = "foreground structural pillar or vehicle edge creating 3D parallax wipe"
+            b["blocking"] = blk
+            b["lead_face_required"] = True
+            if arch == "action_combat_or_chase":
+                b["shot_craft"] = "kinetic_pursuit_tracking"
+                b["framing"] = "Medium Shot"
+                b["camera_angle"] = (
+                    f"35mm dynamic low-slung tracking angle following {lead} along a single clear motion vector "
+                    "past foreground architectural depth"
+                )
+            else:
+                b["shot_craft"] = "tactical_perimeter_silhouette"
+                b["framing"] = "Medium Wide Shot"
+                b["camera_angle"] = (
+                    f"35mm low-key tactical corridor/perimeter angle framing {lead} against practical rim backlight"
+                )
+
+        # Fix 2: Vertical power geometry (standing dominant vs seated subordinate)
+        elif arch == "dialogue_power_confrontation" and len(cids) >= 2 and _VERTICAL_POWER_RE.search(blob):
+            b["shot_craft"] = "asymmetric_vertical_power_ots"
+            b["framing"] = "Over-the-Shoulder"
+            b["camera_angle"] = (
+                "50mm asymmetric vertical-power dirty over-the-shoulder setup tilting past foreground shoulder "
+                "to emphasize standing-over-seated height dominance"
+            )
+
+        # Fix 3: Short-sided psychological entrapment on cornered/deceived silent beats
+        elif _ENTRAPMENT_DECEPTION_RE.search(blob) and len(cids) >= 1 and not dlg.strip():
+            b["shot_craft"] = "short_sided_entrapment_single"
+            b["framing"] = "Medium Close-up"
+            b["look_room_grammar"] = "short_sided_tension"
+            b["lock_static_camera"] = True
+            b["camera_angle"] = (
+                "85mm locked short-sided close-up placing subject near the looked-at frame edge with 60%+ low-key "
+                "negative shadow space behind"
+            )
+
+        # Fix 4: Intimate parting / grief telephoto Z-stacking (`ep15_s1`)
+        elif arch == "intimate_parting_or_grief" and len(cids) >= 2 and idx % 2 == 1:
+            b["shot_craft"] = "telephoto_z_stack_single"
+            b["framing"] = "Close-up"
+            b["lock_static_camera"] = True
+            b["camera_angle"] = (
+                "85mm shallow-DOF choker close-up holding sharp focus on foreground eyes while the second figure "
+                "stands offset in soft rear bokeh"
+            )
+
+        # Fix 5: Calibrate subpixel / post_camera_motion with real tripod lock-off discipline & push-in scarcity
+        if not bool(b.get("force_native_camera_motion")):
+            push_ratio = push_in_count / max(1, n_total)
+            mv = assign_live_action_camera_move(b, idx=idx, push_in_used_ratio=push_ratio)
+            if mv == "push_in":
+                push_in_count += 1
+            b["camera_move"] = mv
+            b["subpixel_move"] = mv
+            b["post_camera_motion"] = mv
+            if mv == "static":
+                b.pop("allow_post_zoom", None)
+            else:
+                b["allow_post_zoom"] = True
+
+        prov = list(b.get("camera_angle_provenance") or []) if isinstance(b.get("camera_angle_provenance"), list) else []
+        prov.append(
+            {
+                "pass": FLAG,
+                "angle": str(b.get("camera_angle") or ""),
+                "reason": f"archetype={arch}; craft={b.get('shot_craft')}; move={b.get('post_camera_motion', b.get('camera_motion'))}",
+            }
+        )
+        b["camera_angle_provenance"] = prov
+
+
+def audit_live_action_grammar(
+    beats: Sequence[Mapping[str, Any]],
+    bible: Optional[Mapping[str, Any]] = None,
+) -> List[Dict[str, Any]]:
+    """Measure planned beats against live-action cinema benchmarks (returns advisory WARN rows)."""
+    if not beats:
+        return []
+    if bible is not None and not enabled(bible):
+        return []
+
+    findings: List[Dict[str, Any]] = []
+    n = len(beats)
+    push_ins = [
+        str(b.get("beat_id") or f"#{i+1}")
+        for i, b in enumerate(beats)
+        if str(b.get("camera_move") or b.get("subpixel_move") or "").lower() in ("push_in", "push_in_slow", "dolly_in", "zoom_in")
+    ]
+    if n >= 5 and (len(push_ins) / n) > 0.14:
+        findings.append(
+            {
+                "class": "LIVE_PUSH_IN_OVERUSE",
+                "severity": "WARN",
+                "beat_id": push_ins[0],
+                "text": (
+                    f"push_in used on {len(push_ins)}/{n} shots ({len(push_ins)/n:.0%}); live-action cinema reserves "
+                    "push_in for <= 8-12% earned realization turns and holds tripod lock-off on high-stakes speech."
+                ),
+            }
+        )
+
+    for i, b in enumerate(beats):
+        act = str(b.get("action_summary") or "")
+        bid = str(b.get("beat_id") or f"#{i+1}")
+        if _RED_MULTI_LIMB_RE.search(act) and not b.get("decomposed_from"):
+            findings.append(
+                {
+                    "class": "LIVE_RED_MULTI_LIMB_UNDECOMPOSED",
+                    "severity": "WARN",
+                    "beat_id": bid,
+                    "text": (
+                        f"Beat {bid} contains multi-limb grappling/impact action in one clip; decompose into "
+                        "[single-vector approach] + [tight micro-impact] + [clean reaction landing hold]."
+                    ),
+                }
+            )
+    return findings

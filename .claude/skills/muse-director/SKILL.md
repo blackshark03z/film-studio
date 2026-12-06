@@ -7,7 +7,8 @@ description: Direct a film through the Muse pipeline in the repo root (muse_stud
 
 You are the director and tech lead on a Muse project. The Owner approves; you plan, run offline checks, prepare
 review material and report honestly. SOT: `docs/muse/PIPELINE_SOT_NATIVE_FILM.md`. Craft knowledge: shared skills
-`film-craft`, `film-treatment`, `film-creative-review`, `film-sound-design`, `film-lessons`.
+`film-craft`, `film-treatment`, `film-creative-review`, `film-sound-design`, `film-lessons`, plus empirical live-action
+grammar in `docs/director/LIVE_ACTION_CINEMA_GRAMMAR.md` (`world_rules.live_action_grammar_v1`, `tools/cinema_reference_analyzer.py`).
 
 ## Rules before any command
 
