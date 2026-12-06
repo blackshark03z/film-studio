@@ -666,13 +666,14 @@ _EXT_BROAD_RE = re.compile(
 _INT_STRICT_PRIMARY_RE = re.compile(
     r"\b(?:int\.?|interior|indoor|inside|dining\s+floor|kitchen|inspection\s+(?:room|bay)|inspect_bay|"
     r"weld_floor|welding\s+booth|luthier\s+shop|luthier_shop|workshop|auditorium|school_lobby|"
-    r"recital\s+foyer|classroom|courtroom|office|bedroom|hallway|cabin|studio)\b",
+    r"recital\s+foyer|foyer|concourse|podium|award_stage|pavilion|atrium|classroom|courtroom|office|"
+    r"bedroom|hallway|cabin|studio)\b",
     re.I,
 )
 _INT_BROAD_RE = re.compile(
     r"\b(?:int\.?|interior|indoor|kitchen|dining|diner|cafe|restaurant|bar|tavern|classroom|office|"
-    r"bedroom|hallway|courtroom|cabin|workshop|garage|warehouse|lobby|vestibule|floor|room|studio|"
-    r"auditorium|shop|store)\b",
+    r"bedroom|hallway|courtroom|cabin|workshop|garage|warehouse|lobby|foyer|concourse|podium|pavilion|"
+    r"atrium|vestibule|floor|room|studio|auditorium|shop|store)\b",
     re.I,
 )
 _WORKSHOP_SETTING_RE = re.compile(
@@ -774,6 +775,44 @@ def hip_level_staging_for_location(
         else f"table-level 35mm upward oblique view past clean architectural foreground toward {subj}"
     )
     return fg, ang, "TABLE_HIP"
+
+
+def interior_margin_anchors_for_location(
+    loc_id: str,
+    loc_name: str = "",
+    loc_desc: str = "",
+) -> Tuple[str, ...]:
+    """Return location-appropriate clean architectural margin anchors so booth backs never leak into workshops/auditoriums."""
+    probe = f"{loc_id or ''} {loc_name or ''} {loc_desc or ''}"
+    if _CULINARY_SETTING_RE.search(probe):
+        return _CLEAN_WALL_ANCHORS
+    if _WORKSHOP_SETTING_RE.search(probe):
+        return (
+            "solid matte workshop wall",
+            "structural steel or timber post",
+            "painted industrial partition",
+            "painted vertical door jamb",
+        )
+    return (
+        "solid matte plaster wall",
+        "structural load-bearing pillar",
+        "clean architectural wall pilaster",
+        "painted vertical door jamb",
+    )
+
+
+def interior_fg_frame_for_location(
+    loc_id: str,
+    loc_name: str = "",
+    loc_desc: str = "",
+) -> str:
+    """Return location-appropriate interior frame-within-a-frame silhouette so workshop beams never leak into diners/halls."""
+    probe = f"{loc_id or ''} {loc_name or ''} {loc_desc or ''}"
+    if _WORKSHOP_SETTING_RE.search(probe):
+        return "architectural doorway jamb, window mullion, or workshop beam framing foreground depth"
+    if _CULINARY_SETTING_RE.search(probe):
+        return "architectural doorway jamb, frosted diner window mullion, or booth partition framing foreground depth"
+    return "architectural doorway jamb, window mullion, or structural pilaster framing foreground depth"
 
 
 def _location_stage_business(loc_str: str, *, multi: bool, is_exterior: bool = False) -> str:
@@ -1371,12 +1410,19 @@ def plan_cinematic_coverage(
             is_turn = bool(b.get("is_scene_turn"))
             loc_str = str(b.get("location") or b.get("location_name") or sc_id)
             is_ext_beat = _is_exterior_loc(loc_str, b)
-            margin_anchors = _CLEAN_EXTERIOR_ANCHORS if is_ext_beat else _CLEAN_WALL_ANCHORS
+            lm_cur = bible_loc_meta.get(loc_str) or {}
+            loc_name_cur = f"{b.get('location_name') or ''} {lm_cur.get('name') or ''}".strip()
+            loc_desc_cur = lm_cur.get("desc") or ""
+            margin_anchors = (
+                _CLEAN_EXTERIOR_ANCHORS
+                if is_ext_beat
+                else interior_margin_anchors_for_location(loc_str, loc_name=loc_name_cur, loc_desc=loc_desc_cur)
+            )
             margin_kind = "clean environmental margin" if is_ext_beat else "clean architectural edge"
             ext_fg_frame = (
                 "natural outdoor foreground silhouette (vehicle fender, timber post, tree trunk, or terrain berm) framing foreground depth"
             )
-            int_fg_frame = "architectural doorway jamb, window mullion, or workshop beam framing foreground depth"
+            int_fg_frame = interior_fg_frame_for_location(loc_str, loc_name=loc_name_cur, loc_desc=loc_desc_cur)
             tod_str = str(b.get("time_of_day") or b.get("lighting_mood") or "DAY")
             loc_changed = (idx == 0) or (global_prev_loc is not None and loc_str != global_prev_loc) or (
                 global_prev_tod is not None and tod_str != global_prev_tod
@@ -2127,11 +2173,7 @@ def plan_cinematic_coverage(
                         lens_mm = 28 if (idx % 2 == 0 and use_v4_fg) else 35
                         in_frame = [c_left, c_right]
                         z_depth = {c_left: "mid", c_right: "bg"}
-                        fg_elem = (
-                            ext_fg_frame
-                            if is_ext_beat
-                            else "structural doorway jamb, window mullion, or workshop beam flanking foreground depth"
-                        )
+                        fg_elem = ext_fg_frame if is_ext_beat else int_fg_frame
                         angle = (
                             f"environmental {lens_mm}mm frame-within-a-frame wide composition layering two characters across outdoor foreground and background"
                             if is_ext_beat
@@ -2246,7 +2288,7 @@ def plan_cinematic_coverage(
                     camera_craft_v4 = "deep_focus_foreground_frame"
                     framing = "Medium Wide Shot"
                     lens_mm = 28 if (idx % 2 == 0 and use_v4_fg) else 35
-                    fg_elem = ext_fg_frame if is_ext_beat else "doorway jamb, window mullion, or workshop beam framing foreground depth"
+                    fg_elem = ext_fg_frame if is_ext_beat else int_fg_frame
                     angle = (
                         f"deep-focus {lens_mm}mm frame-within-a-frame diagonal angle peering past outdoor foreground silhouette onto {_d(subj) if subj else 'subject'}"
                         if is_ext_beat
