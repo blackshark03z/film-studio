@@ -1429,7 +1429,10 @@ class ScreenplayCompiler:
                 from core import preprod_carry as _carry
         editorial_v5_on = (bible.get("world_rules") or {}).get("editorial_continuity_v5") is True
         live_grammar_on = (bible.get("world_rules") or {}).get("live_action_grammar_v1") is True
-        cinema_v2_on = (bible.get("world_rules") or {}).get("cinematic_camera_v2") is True
+        cinema_v2_on = bool(
+            (bible.get("world_rules") or {}).get("cinematic_camera_v2") is True
+            or (bible.get("world_rules") or {}).get("cinema_v2") is True
+        )
         sdh_on = (bible.get("world_rules") or {}).get("sdh_v1") is True   # default OFF
         if sdh_on:
             try:
@@ -1574,6 +1577,19 @@ class ScreenplayCompiler:
                     "A hand moves into frame and gently rests on ",
                     "The hovering hand lowers and the fingertips gently rest on ",
                     1,
+                )
+            _eff_action_cast = list((blk.get("in_frame") if blk else None) or frame_chars or [])
+            if (editorial_v5_on or live_grammar_on or cinema_v2_on) and not source_action and not is_prop_insert:
+                from muse_studio.core.cinematic_camera_v2 import (
+                    sanitize_absent_cast_touch as _san_touch,
+                    sanitize_worn_gear_manipulation as _san_gear,
+                )
+                action_safe = _san_gear(action_safe)
+                action_safe = _san_touch(
+                    action_safe,
+                    in_frame_ids=_eff_action_cast,
+                    char_map=char_map,
+                    has_enter=bool((blk or {}).get("enter_side")),
                 )
             combined_beat_text = f"{action_safe} {dialogue or ''} {narration or ''}" + (f" {pre_text}" if pre_text else "")
             cs_matched: List[str] = []
@@ -1909,6 +1925,13 @@ class ScreenplayCompiler:
                     and not is_ots_listener
                 ):
                     cast_clause = f"{cast_clause} No extra people, hands, or arms entering from off-screen edges.".strip()
+                if (editorial_v5_on or live_grammar_on or cinema_v2_on) and _eff_dlg_cast:
+                    from muse_studio.core.cinematic_camera_v2 import has_worn_head_or_eye_gear as _has_gear
+                    if _has_gear(f"{char_desc} {wardrobe or ''} {action_raw}"):
+                        cast_clause = (
+                            f"{cast_clause} Worn eyewear, face shield, or headgear stays firmly in its opening position "
+                            "from start to finish without vanishing or shifting."
+                        ).strip()
                 if addressee_on and not no_face and not is_offscreen_vo:
                     gaze = cls.addressee_plan(
                         bible, b, voice_char.get("id") if listen_cast else primary_cid, char_map,
@@ -2182,6 +2205,13 @@ class ScreenplayCompiler:
                     and not ((blk or {}).get("enter_side"))
                 ):
                     cast_clause = f"{cast_clause} No extra people, hands, or arms entering from off-screen edges.".strip()
+                if (editorial_v5_on or live_grammar_on or cinema_v2_on) and _eff_sil_cast:
+                    from muse_studio.core.cinematic_camera_v2 import has_worn_head_or_eye_gear as _has_gear
+                    if _has_gear(f"{char_desc} {wardrobe or ''} {action_raw}"):
+                        cast_clause = (
+                            f"{cast_clause} Worn eyewear, face shield, or headgear stays firmly in its opening position "
+                            "from start to finish without vanishing or shifting."
+                        ).strip()
                 dur_int = int(shot_duration_s)
                 if allow_camera_motion:
                     cam_motion_clause = (

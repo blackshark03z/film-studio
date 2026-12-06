@@ -285,7 +285,12 @@ def build_flow_cinema_prompt(
                 # First concise clause of location look
                 loc_desc = _sanitize_outside_quotes(raw_loc.split(";")[0].strip().rstrip("."), subs)
                 break
-    from muse_studio.core.cinematic_camera_v2 import is_exterior_setting
+    from muse_studio.core.cinematic_camera_v2 import (
+        has_worn_head_or_eye_gear,
+        is_exterior_setting,
+        sanitize_absent_cast_touch,
+        sanitize_worn_gear_manipulation,
+    )
 
     is_ext_flow_vid = is_exterior_setting(
         loc_id,
@@ -301,7 +306,19 @@ def build_flow_cinema_prompt(
     spatial_anchor = _sanitize_outside_quotes(str(blk.get("spatial_anchor") or "").strip(), subs)
 
     action_raw = str(src_b.get("action_summary") or shot.get("action_summary") or shot.get("action") or "").strip()
-    action_clean = _sanitize_outside_quotes(action_raw, subs)
+    char_map_flow: dict[str, Mapping[str, Any]] = {}
+    if isinstance(story_bible, Mapping):
+        for ch_f in story_bible.get("characters") or []:
+            if isinstance(ch_f, Mapping) and ch_f.get("id"):
+                char_map_flow[str(ch_f["id"]).strip()] = ch_f
+    action_sanitized = sanitize_worn_gear_manipulation(action_raw)
+    action_sanitized = sanitize_absent_cast_touch(
+        action_sanitized,
+        in_frame_ids=in_frame,
+        char_map=char_map_flow,
+        has_enter=bool(blk.get("enter_side")),
+    )
+    action_clean = _sanitize_outside_quotes(action_sanitized, subs)
     if not in_frame and re.search(r"\bthe \d+-year-old\b", action_clean):
         # Faceless establishing/cutaway shot: drop trailing human action clause so empty plate stays human-free
         action_clean = re.split(r"\s+(?:and|while|as)\s+the \d+-year-old\b", action_clean, maxsplit=1)[0].strip()
@@ -489,6 +506,15 @@ def build_flow_cinema_prompt(
         pieces.append("Keep all people, hands, and arms completely out of frame from start to finish.")
     elif len(in_frame) == 1 and not blk.get("enter_side"):
         pieces.append("Solo single-person frame: no extra people, hands, or arms entering from off-screen edges.")
+    if in_frame:
+        gear_probe = " ".join(
+            f"{char_map_flow.get(str(c), {}).get('look_verbatim', '')} {char_map_flow.get(str(c), {}).get('visual_description', '')}"
+            for c in in_frame
+        ) + f" {shot.get('wardrobe_resolved') or ''} {action_raw}"
+        if has_worn_head_or_eye_gear(gear_probe):
+            pieces.append(
+                "Worn eyewear, face shield, or headgear stays firmly in its opening position from start to finish without vanishing or shifting."
+            )
     pieces.append(
         "Single continuous shot scale from start to finish with zero mid-shot jump cut or macro zoom-in. "
         f"Ambient sound: {amb_sound}, no background music. Photorealistic 35mm cinema film, natural film grain, zero on-screen text or watermarks."
@@ -724,7 +750,12 @@ def build_flow_keyframe_prompt(
         pieces.append(f"Lighting: {light_kf.rstrip('.')}.")
     if look_room_kf == "short_sided_tension":
         pieces.append("Short-sided tension composition: subject placed near the looked-at frame edge with 60%+ negative shadow space behind.")
-    from muse_studio.core.cinematic_camera_v2 import is_exterior_setting
+    from muse_studio.core.cinematic_camera_v2 import (
+        has_worn_head_or_eye_gear,
+        is_exterior_setting,
+        sanitize_absent_cast_touch,
+        sanitize_worn_gear_manipulation,
+    )
 
     loc_obj_kf: Mapping[str, Any] = {}
     if isinstance(story_bible, Mapping):

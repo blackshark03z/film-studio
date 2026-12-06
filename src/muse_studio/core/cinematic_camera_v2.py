@@ -735,6 +735,98 @@ def sanitize_t0_arrival_action(action_text: str) -> str:
     return re.sub(r"\s{2,}", " ", out).strip()
 
 
+_WORN_GEAR_NOUN_RE = (
+    r"(?:face\s+shield|welding\s+(?:hood|helmet|mask|shield)|safety\s+(?:goggles|glasses|visor)|"
+    r"polycarbonate\s+(?:shield|visor)|visor|goggles|eyeglasses|spectacles|hard\s+hat|respirator)"
+)
+_WORN_GEAR_MANIP_RE = re.compile(
+    rf"\b(?:lifts?|flips?\s+(?:up|down|back)|pushes?\s+(?:up|back|down)|pulls?\s+(?:off|up|down)|"
+    rf"takes?\s+off|removes?|slides?\s+(?:up|down|off)|raises?|lowers?|doffs?)\s+"
+    rf"(?:his|her|their|the|a)\s+(?:[a-z0-9\-]+\s+){{0,3}}{_WORN_GEAR_NOUN_RE}\b",
+    re.I,
+)
+_WORN_GEAR_PRESENT_RE = re.compile(rf"\b{_WORN_GEAR_NOUN_RE}\b", re.I)
+
+_CROSS_PERSON_HAND_TOUCH_RE = re.compile(
+    r"\b(?:rests?|places?|lays?|sets?|puts?)\s+(?:his|her|their|a)\s+(?:[a-z\-]+\s+){0,3}hands?\b"
+    r"[^.;]*?\b(?:on|atop|upon|against|over)\b[^.;]*?\b(?:shoulder|arm|back|elbow|neck)\b"
+    r"|\b(?:pats?|clasps?|squeezes?|claps?)\s+(?:[A-Z][A-Za-z\-]+'?s|the\s+[^.;]{1,45}?'s)\s+"
+    r"(?:[a-z\-]+\s+){0,3}(?:shoulder|arm|back|elbow)\b",
+    re.I,
+)
+
+
+def has_worn_head_or_eye_gear(text: str) -> bool:
+    """Return True if wardrobe/look/action mentions transparent or structured head/eye PPE prone to I2V morphing."""
+    return bool(text and _WORN_GEAR_PRESENT_RE.search(text))
+
+
+def sanitize_worn_gear_manipulation(action_text: str) -> str:
+    """Rewrite mid-shot lifting/flipping/removing of worn face shields, welding hoods, goggles, or glasses.
+
+    In I2V generation from a `T=0` keyframe (`SHOT_090_CH04`), asking a character to lift or remove a clear
+    polycarbonate face shield, welding hood, or eyeglasses mid-take causes the gear to vanish or warp across hair.
+    """
+    if not action_text or not _WORN_GEAR_MANIP_RE.search(action_text):
+        return action_text
+    out = _WORN_GEAR_MANIP_RE.sub("steadies posture", action_text)
+    return re.sub(r"\s{2,}", " ", out).strip()
+
+
+def sanitize_absent_cast_touch(
+    action_text: str,
+    *,
+    in_frame_ids: Sequence[str],
+    char_map: Optional[Mapping[str, Mapping[str, Any]]] = None,
+    has_enter: bool = False,
+) -> str:
+    """Prevent disembodied edge arms on solo shots when prose describes an off-screen character touching the subject.
+
+    Fixes `SHOT_094_CH04` where `in_frame = ['CHAR_MICAH']` (solo frame) while `action_summary` says
+    `"Earl lets out one quiet steady breath and rests his weathered hand briefly atop Micah's slate-gray shoulder."`,
+    which forced the video model to hallucinate a disembodied arm reaching in from the right frame edge.
+    """
+    if not action_text or has_enter:
+        return action_text
+    in_set = [str(c).strip() for c in (in_frame_ids or ()) if str(c).strip()]
+    if len(in_set) != 1:
+        return action_text
+
+    solo_cid = in_set[0]
+    solo_name = "The character"
+    in_tokens: set[str] = set()
+    absent_tokens: set[str] = set()
+    if isinstance(char_map, Mapping):
+        s_info = char_map.get(solo_cid) or {}
+        raw_sn = str(s_info.get("name") or "").strip()
+        if raw_sn:
+            solo_name = raw_sn.split()[0]
+            for tok in re.findall(r"[A-Za-z]{3,}", raw_sn):
+                in_tokens.add(tok.lower())
+        for cid, cinfo in char_map.items():
+            if str(cid).strip() == solo_cid or not isinstance(cinfo, Mapping):
+                continue
+            nm = str(cinfo.get("name") or "").strip()
+            for tok in re.findall(r"[A-Za-z]{3,}", nm):
+                if tok.lower() not in in_tokens:
+                    absent_tokens.add(tok.lower())
+
+    has_cross_touch = bool(_CROSS_PERSON_HAND_TOUCH_RE.search(action_text))
+    if not has_cross_touch and absent_tokens:
+        low_words = {w.lower() for w in re.findall(r"[A-Za-z]{3,}", action_text)}
+        if low_words & absent_tokens and re.search(
+            r"\b(?:shoulder|arm|back|hand|hands|hug(?:s|ged|ging)?|embrace[sd]?|touch(?:es|ed)?)\b",
+            action_text,
+            re.I,
+        ):
+            has_cross_touch = True
+
+    if not has_cross_touch:
+        return action_text
+
+    return f"{solo_name} holds a steady, grounded posture with quiet composure, shoulders settled and untouched."
+
+
 def hip_level_staging_for_location(
     loc_id: str,
     loc_name: str = "",
