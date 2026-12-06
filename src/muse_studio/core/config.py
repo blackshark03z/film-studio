@@ -11,7 +11,7 @@ except ImportError:
 BASE_DIR = Path(__file__).resolve().parent.parent
 DATA_DIR = require_test_owned(resolve_data_dir())
 PROFILES_DIR = require_test_owned(DATA_DIR / "profiles")
-PROJECTS_DIR = DATA_DIR / "projects"
+PROJECTS_DIR = Path(os.environ["MUSE_PROJECTS_DIR"]) if os.environ.get("MUSE_PROJECTS_DIR") else (DATA_DIR / "projects")
 OUTPUT_DIR = DATA_DIR / "output"
 ACCOUNTS_FILE = require_test_owned(DATA_DIR / "accounts.json")
 

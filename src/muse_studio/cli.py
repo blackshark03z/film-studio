@@ -339,20 +339,35 @@ def _sync_project_to_web_ui_locked(project_dir: Path, project_id: str, atomic: b
     clips_dir.mkdir(parents=True, exist_ok=True)
     refs_dir.mkdir(parents=True, exist_ok=True)
 
+    min_free_gb = float(os.environ.get("STUDIO_UI_SYNC_MIN_FREE_GB", "4.0") or "4.0")
+
     def _mirror_media(src: Path, dst: Path) -> Path:
         if src.resolve() == dst.resolve():
             return dst
         if dst.exists():
             try:
-                if dst.stat().st_ino == src.stat().st_ino and dst.stat().st_size == src.stat().st_size:
+                ds, ss = dst.stat(), src.stat()
+                if ds.st_size == ss.st_size and (ds.st_ino == ss.st_ino or abs(ds.st_mtime_ns - ss.st_mtime_ns) < 2_000_000_000):
                     return dst
             except Exception:
                 pass
             dst.unlink()
         try:
             os.link(src, dst)
+            return dst
         except Exception:
-            shutil.copyfile(src, dst)
+            pass
+        try:
+            os.symlink(src, dst)
+            return dst
+        except Exception:
+            pass
+        try:
+            if shutil.disk_usage(dst.parent).free < int(min_free_gb * (1024 ** 3)):
+                return src
+        except Exception:
+            pass
+        shutil.copy2(src, dst)
         return dst
 
     now_iso = datetime.now().isoformat()
