@@ -713,6 +713,28 @@ def is_exterior_setting(
     return False
 
 
+def sanitize_t0_arrival_action(action_text: str) -> str:
+    """Rewrite off-screen doorway/kitchen entrance verbs into in-place T=0 forward settling.
+
+    When `arrival_eyeline_bridge` already places the arriving character inside `in_frame` at `T=0` (`Image 1`),
+    keeping phrases like `"strides out from the kitchen pass-through"` or `"walks in through the doorway"`
+    causes I2V generators to spawn a duplicate clone walking out from the back (`SHOT_045_CH02_v197_t1`).
+    """
+    if not action_text:
+        return action_text
+    out = re.sub(
+        r"\b(?:strides?|walks?|steps?|hurries|comes?|emerges?|pushes?|bursts?|slips?)\s+"
+        r"(?:out\s+from|in\s+from|in\s+through|through|from)\s+"
+        r"(?:the\s+)?(?:kitchen(?:\s+pass-through|\s+door)?|pass-through|back(?:\s+room|\s+hall)?|"
+        r"doorway|storm\s+door|entry(?:\s+door|\s+threshold)?|hallway|foyer|vestibule)"
+        r"(?:\s+(?:down|into|across)\s+(?:the\s+)?[A-Za-z0-9_\- ]+?(?=\s+toward\b|[.,;]|$))?",
+        "steps forward steadily",
+        action_text,
+        flags=re.I,
+    )
+    return re.sub(r"\s{2,}", " ", out).strip()
+
+
 def hip_level_staging_for_location(
     loc_id: str,
     loc_name: str = "",
@@ -1548,6 +1570,8 @@ def plan_cinematic_coverage(
                 lead_face_required = True
                 setup_tag = f"ARRIVAL_{arr_c}"
                 prev_was_closeup = False
+                if b.get("action_summary"):
+                    b["action_summary"] = sanitize_t0_arrival_action(str(b["action_summary"]))
 
             # 3) Scene opener (`loc_i == 0`) or location/time shift without urgent lip dialogue
             elif (loc_i == 0 or loc_changed) and is_silent_lips:
