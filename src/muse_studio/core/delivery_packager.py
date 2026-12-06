@@ -15,6 +15,7 @@ import subprocess
 import tempfile
 import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
@@ -1293,6 +1294,9 @@ class DeliveryPackager:
             tr_parts: List[Path] = [t_open]
             v_parts: List[Path] = []
 
+            from muse_studio.core import cinematic_camera_v2 as _cam_v2_kit
+
+            seg_specs: List[Tuple[int, Dict[str, Any], Path, float, int, Optional[Tuple[float, float]], Path, float, float]] = []
             for idx, (s_meta, c_path, c_dur, c_w, clean_rng) in enumerate(selected):
                 sid_tl = str((s_meta or {}).get("shot_id") or "")
                 if clean_rng is not None:
@@ -1308,48 +1312,48 @@ class DeliveryPackager:
                     src_path = c_path
                     src_ss = st_off
                     fallback_clips.append(sid_tl)
+                seg_specs.append((idx, s_meta, c_path, c_dur, c_w, clean_rng, src_path, src_ss, seg_len))
 
-                v_fi = min(0.15, seg_len * 0.25)
-                v_fo = min(0.18, seg_len * 0.25)
-                v_fo_st = max(v_fi, seg_len - v_fo)
-                a_fi = min(0.05, seg_len * 0.20)
-                a_fo = min(0.10, seg_len * 0.25)
-                a_fo_st = max(a_fi, seg_len - a_fo)
-                a_fo_v = min(0.08, seg_len * 0.25)
-                a_fo_v_st = max(a_fi, seg_len - a_fo_v)
+            def _render_promo_pair(item: Tuple[int, Dict[str, Any], Path, float, int, Optional[Tuple[float, float]], Path, float, float]) -> Tuple[int, Path, Path]:
+                idx_i, s_meta_i, c_path_i, _c_dur_i, c_w_i, clean_rng_i, src_path_i, src_ss_i, seg_len_i = item
+                v_fi = min(0.15, seg_len_i * 0.25)
+                v_fo = min(0.18, seg_len_i * 0.25)
+                v_fo_st = max(v_fi, seg_len_i - v_fo)
+                a_fi = min(0.05, seg_len_i * 0.20)
+                a_fo = min(0.10, seg_len_i * 0.25)
+                a_fo_st = max(a_fi, seg_len_i - a_fo)
+                a_fo_v = min(0.08, seg_len_i * 0.25)
+                a_fo_v_st = max(a_fi, seg_len_i - a_fo_v)
 
-                tr_seg = tmp / f"tr_{idx:02d}.mp4"
+                tr_seg_i = tmp / f"tr_{idx_i:02d}.mp4"
                 tr_prefix = [
-                    "ffmpeg", "-y", "-ss", f"{src_ss:.3f}", "-t", f"{seg_len:.3f}", "-i", str(src_path),
+                    "ffmpeg", "-y", "-ss", f"{src_ss_i:.3f}", "-t", f"{seg_len_i:.3f}", "-i", str(src_path_i),
                     "-vf", f"scale=1920:1080:flags=lanczos,fps=24,format=yuv420p,fade=t=in:st=0:d={v_fi:.3f},fade=t=out:st={v_fo_st:.3f}:d={v_fo:.3f}",
                     "-af", f"aformat=sample_rates=48000:channel_layouts=stereo,afade=t=in:st=0:d={a_fi:.3f},afade=t=out:st={a_fo_st:.3f}:d={a_fo:.3f}",
                 ]
                 tr_tail = [
                     "-pix_fmt", "yuv420p", "-r", "24", "-video_track_timescale", "12288",
                     "-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-ac", "2",
-                    str(tr_seg),
+                    str(tr_seg_i),
                 ]
-                from muse_studio.core import cinematic_camera_v2 as _cam_v2_kit
                 _cam_v2_kit.run_ffmpeg_nvenc_or_x264(
                     tr_prefix + ["-c:v", "h264_nvenc", "-profile:v", "high", "-preset", "p4", "-cq", "19", "-b:v", "0"] + tr_tail,
                     tr_prefix + ["-c:v", "libx264", "-profile:v", "high", "-preset", "fast", "-crf", "19"] + tr_tail,
-                    out_path=tr_seg, min_bytes=1, capture_output=False,
+                    out_path=tr_seg_i, min_bytes=1, capture_output=False,
                 )
-                tr_parts.append(tr_seg)
 
-                # Determine face X-center (0..1) for 9:16 vertical crop
-                sid = str(s_meta.get("shot_id") or "")
-                qc_entry = (qc_reports or {}).get(sid, {})
+                sid_i = str(s_meta_i.get("shot_id") or "")
+                qc_entry = (qc_reports or {}).get(sid_i, {})
                 qc_metrics = qc_entry.get("metrics") or {}
                 fb = (
                     qc_entry.get("face_boxes")
                     or qc_metrics.get("face_boxes")
                     or (qc_metrics.get("actor_consistency") or {}).get("face_boxes")
                 )
-                ref_w = c_w
+                ref_w = c_w_i
                 if not fb:
-                    face_src = src_path if clean_rng is not None else c_path
-                    face_ts = (src_ss + min(0.6, seg_len * 0.5)) if clean_rng is not None else 0.6
+                    face_src = src_path_i if clean_rng_i is not None else c_path_i
+                    face_ts = (src_ss_i + min(0.6, seg_len_i * 0.5)) if clean_rng_i is not None else 0.6
                     fb, ref_w = cls.extract_clip_face_boxes(face_src, sample_ts=face_ts)
                 parsed_faces = cls._parse_normalized_centers_and_areas(fb or [], ref_width=ref_w)
                 if parsed_faces:
@@ -1358,73 +1362,75 @@ class DeliveryPackager:
                 else:
                     cx_norm = 0.5
 
-                # Scale 16:9 -> 3414x1920 and crop 1080x1920 centered around cx_norm
                 scaled_w = 3414
                 crop_x = int(round(cx_norm * scaled_w - 540))
                 crop_x = max(0, min(scaled_w - 1080, crop_x))
                 crop_x -= crop_x % 2
 
-                v_seg = tmp / f"vert_{idx:02d}.mp4"
+                v_seg_i = tmp / f"vert_{idx_i:02d}.mp4"
                 v_prefix = [
-                    "ffmpeg", "-y", "-ss", f"{src_ss:.3f}", "-t", f"{seg_len:.3f}", "-i", str(src_path),
+                    "ffmpeg", "-y", "-ss", f"{src_ss_i:.3f}", "-t", f"{seg_len_i:.3f}", "-i", str(src_path_i),
                     "-vf", f"scale={scaled_w}:1920:flags=lanczos,crop=1080:1920:{crop_x}:0,fps=24,format=yuv420p",
                     "-af", f"aformat=sample_rates=48000:channel_layouts=stereo,afade=t=in:st=0:d={a_fi:.3f},afade=t=out:st={a_fo_v_st:.3f}:d={a_fo_v:.3f}",
                 ]
                 v_tail = [
                     "-pix_fmt", "yuv420p", "-r", "24", "-video_track_timescale", "12288",
                     "-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-ac", "2",
-                    str(v_seg),
+                    str(v_seg_i),
                 ]
                 _cam_v2_kit.run_ffmpeg_nvenc_or_x264(
                     v_prefix + ["-c:v", "h264_nvenc", "-profile:v", "high", "-preset", "p4", "-cq", "19", "-b:v", "0"] + v_tail,
                     v_prefix + ["-c:v", "libx264", "-profile:v", "high", "-preset", "fast", "-crf", "19"] + v_tail,
-                    out_path=v_seg, min_bytes=1, capture_output=False,
+                    out_path=v_seg_i, min_bytes=1, capture_output=False,
                 )
-                v_parts.append(v_seg)
+                return idx_i, tr_seg_i, v_seg_i
+
+            if len(seg_specs) > 1:
+                # Cap concurrency at 2 pairs (at most 2 concurrent NVENC sessions) for deterministic GPU safety
+                with ThreadPoolExecutor(max_workers=min(2, len(seg_specs))) as pool:
+                    rendered_pairs = sorted(pool.map(_render_promo_pair, seg_specs), key=lambda r: r[0])
+            else:
+                rendered_pairs = [_render_promo_pair(seg_specs[0])]
+
+            for _idx_r, tr_seg_r, v_seg_r in rendered_pairs:
+                tr_parts.append(tr_seg_r)
+                v_parts.append(v_seg_r)
 
             pid = os.getpid()
             trailer_tmp = kit_dir / f".trailer_1080p.{pid}.tmp.mp4"
             shorts_tmp = kit_dir / f".shorts_vertical_9x16.{pid}.tmp.mp4"
             poster_tmp = kit_dir / f".poster_1080p.{pid}.tmp.png"
             try:
-                tr_list = tmp / "tr_concat.txt"
-                tr_list.write_text(
-                    "\n".join(f"file '{str(p.resolve()).replace(chr(92), '/')}'" for p in tr_parts),
-                    encoding="utf-8",
-                )
-                subprocess.run(
-                    [
-                        "ffmpeg", "-y", "-f", "concat", "-safe", "0", "-i", str(tr_list),
-                        "-c", "copy", "-movflags", "+faststart", str(trailer_tmp),
-                    ],
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                    check=True,
-                )
+                def _concat_and_loudnorm(list_file: Path, parts: Sequence[Path], dst_tmp: Path, label: str) -> Tuple[str, Optional[float], bool, Dict[str, Optional[float]]]:
+                    list_file.write_text(
+                        "\n".join(f"file '{str(p.resolve()).replace(chr(92), '/')}'" for p in parts),
+                        encoding="utf-8",
+                    )
+                    subprocess.run(
+                        [
+                            "ffmpeg", "-y", "-f", "concat", "-safe", "0", "-i", str(list_file),
+                            "-c", "copy", "-movflags", "+faststart", str(dst_tmp),
+                        ],
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        check=True,
+                    )
+                    gain_val = cls.loudnorm_audio_inplace(dst_tmp, target_lufs, true_peak_db)
+                    ok_val, metrics_val = cls.check_promo_loudness(dst_tmp, target_lufs, true_peak_db)
+                    return label, gain_val, ok_val, metrics_val
 
-                v_list = tmp / "v_concat.txt"
-                v_list.write_text(
-                    "\n".join(f"file '{str(p.resolve()).replace(chr(92), '/')}'" for p in v_parts),
-                    encoding="utf-8",
-                )
-                subprocess.run(
-                    [
-                        "ffmpeg", "-y", "-f", "concat", "-safe", "0", "-i", str(v_list),
-                        "-c", "copy", "-movflags", "+faststart", str(shorts_tmp),
-                    ],
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                    check=True,
-                )
+                with ThreadPoolExecutor(max_workers=2) as pool:
+                    f_tr = pool.submit(_concat_and_loudnorm, tmp / "tr_concat.txt", tr_parts, trailer_tmp, "trailer")
+                    f_sh = pool.submit(_concat_and_loudnorm, tmp / "v_concat.txt", v_parts, shorts_tmp, "shorts")
+                    _, trailer_gain, ok_tr, m_tr = f_tr.result()
+                    _, shorts_gain, ok_sh, m_sh = f_sh.result()
 
-                trailer_gain = cls.loudnorm_audio_inplace(trailer_tmp, target_lufs, true_peak_db)
-                shorts_gain = cls.loudnorm_audio_inplace(shorts_tmp, target_lufs, true_peak_db)
-                promo_loudness: Dict[str, Dict[str, Optional[float]]] = {}
+                promo_loudness: Dict[str, Dict[str, Optional[float]]] = {"trailer": m_tr, "shorts": m_sh}
                 failed: List[str] = []
-                for label, promo in (("trailer", trailer_tmp), ("shorts", shorts_tmp)):
-                    ok, promo_loudness[label] = cls.check_promo_loudness(promo, target_lufs, true_peak_db)
-                    if not ok:
-                        failed.append(f"{label} {promo_loudness[label]}")
+                if not ok_tr:
+                    failed.append(f"trailer {m_tr}")
+                if not ok_sh:
+                    failed.append(f"shorts {m_sh}")
                 if failed:
                     # Nothing that misses the gate is ever published into kit_dir.
                     trailer_mp4.unlink(missing_ok=True)

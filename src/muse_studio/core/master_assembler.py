@@ -1519,7 +1519,7 @@ class MasterAssembler:
         cmd_x264 = cmd_base + ["-c:v", "libx264", "-profile:v", "high", "-preset", "medium", "-crf", "18", "-threads", "2"] + v_tail
         from muse_studio.core import cinematic_camera_v2 as _cam_v2_dissolve
         _cam_v2_dissolve.run_ffmpeg_nvenc_or_x264(
-            cmd_nv, cmd_x264, out_path=out_path, min_bytes=1, capture_output=False,
+            cmd_nv, cmd_x264, out_path=None, capture_output=False,
         )
         got = cls._probe_duration(out_path)
         if abs(got - length) > 0.35:

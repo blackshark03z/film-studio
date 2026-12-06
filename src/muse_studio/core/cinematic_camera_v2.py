@@ -877,6 +877,27 @@ def _record_angle_provenance(beat: Dict[str, Any], pass_name: str, angle: str, r
     beat["camera_angle_provenance"] = prov
 
 
+def _framing_scale_rung(framing: str) -> str:
+    f = str(framing or "").strip().lower()
+    if "insert" in f:
+        return "insert"
+    if ("close" in f and "medium" not in f) or "ecu" in f or "choker" in f:
+        return "cu"
+    if "medium close" in f or "mcu" in f:
+        return "mcu"
+    if "over-the-shoulder" in f or "ots" in f:
+        return "ots"
+    if "two-shot" in f or "two shot" in f:
+        return "two"
+    if "medium wide" in f or "cowboy" in f:
+        return "mws"
+    if "medium" in f:
+        return "ms"
+    if "wide" in f:
+        return "ws"
+    return f
+
+
 def plan_cinematic_coverage(
     beats: List[Dict[str, Any]],
     *,
@@ -1109,6 +1130,8 @@ def plan_cinematic_coverage(
         prev_was_off_lip_dlg = False
         prev_dlg_speaker = ""
         prev_dlg_craft = ""
+        prev_sc_in_frame: List[str] = []
+        prev_sc_framing = ""
 
         for loc_i, b in enumerate(sc_beats):
             idx = sc_start + loc_i
@@ -1980,11 +2003,73 @@ def plan_cinematic_coverage(
             else:
                 prev_was_off_lip_dlg = False
 
+            # Anti-jump-cut continuity guard: never repeat the exact same solo character + framing rung + shot_craft
+            # back-to-back within a scene (pivot to 180-degree partner Dirty OTS when a partner is present, else step 1 rung).
+            _DISTINCT_VERTICAL_CRAFTS = (
+                "low_angle_authority",
+                "low_angle_dominance",
+                "high_angle_vulnerability",
+                "high_angle_isolation",
+                "deep_focus_foreground_frame",
+                "frame_within_a_frame",
+            )
+            if (
+                loc_i > 0
+                and not loc_changed
+                and len(in_frame) == 1
+                and in_frame == prev_sc_in_frame
+                and _framing_scale_rung(framing) == _framing_scale_rung(prev_sc_framing)
+                and (
+                    shot_craft == prev_craft
+                    or (shot_craft not in _DISTINCT_VERTICAL_CRAFTS and prev_craft not in _DISTINCT_VERTICAL_CRAFTS)
+                )
+                and authored_in_frame is None
+                and not bool(b.get("director_angle_locked"))
+                and shot_craft not in FACELESS_CRAFTS
+                and lip_visibility in ("on_camera", "none")
+            ):
+                subj_jc = in_frame[0]
+                partner_jc = next((c for c in active_scene_cast if c != subj_jc), "")
+                if partner_jc:
+                    shot_craft = "dirty_ots_axis_pair"
+                    camera_craft_v4 = "dirty_ots_axis_pair"
+                    framing = "Over-the-Shoulder"
+                    lens_mm = 50
+                    ots_shoulder_cid = partner_jc
+                    in_frame = [subj_jc, partner_jc]
+                    z_depth = {subj_jc: "mid", partner_jc: "fore"}
+                    t_side_jc = screen_sides.get(subj_jc, "left")
+                    s_side_jc = "right" if t_side_jc == "left" else "left"
+                    fg_elem = f"soft-focus foreground shoulder of {_d(partner_jc)} anchored on screen-{s_side_jc}"
+                    angle = (
+                        f"180-degree axis dirty over-the-shoulder three-quarter view on the viewer side of the line "
+                        f"past {_d(partner_jc)}'s screen-{s_side_jc} shoulder toward {_d(subj_jc)} on screen-{t_side_jc}"
+                    )
+                    setup_tag = f"OTS_{subj_jc}_OVER_{partner_jc}"
+                else:
+                    cur_rung = _framing_scale_rung(framing)
+                    s_side_jc = screen_sides.get(subj_jc, "left")
+                    if cur_rung == "ms":
+                        framing = "Medium Wide Shot"
+                        lens_mm = 35
+                        angle = (
+                            f"35mm oblique three-quarter medium-wide setup revealing workspace depth around "
+                            f"{_d(subj_jc)} on screen-{s_side_jc}"
+                        )
+                        setup_tag = f"STEP_MWS_{subj_jc}_{idx}"
+                    else:
+                        framing = "Medium Shot"
+                        lens_mm = 50
+                        angle = f"50mm shifted 35-degree medium single framing {_d(subj_jc)} on screen-{s_side_jc}"
+                        setup_tag = f"STEP_MS_{subj_jc}_{idx}"
+
             # Enforce 30-degree rule: adjacent beats NEVER get identical camera_angle string
             if angle == prev_angle:
                 angle = f"{angle} (oblique 30-degree shifted setup)"
             prev_angle = angle
             prev_craft = shot_craft
+            prev_sc_in_frame = list(in_frame)
+            prev_sc_framing = framing
             emitted_crafts.add(shot_craft)
 
             # Synthesize grounded anti-mannequin opening_state & safe pre-speech motivation when unauthored
