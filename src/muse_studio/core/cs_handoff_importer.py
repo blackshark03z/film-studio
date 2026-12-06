@@ -248,6 +248,8 @@ def import_fs_handoff_project(
         "causal_state_v1": True,
         "prop_holder_v1": True,
         "character_state_v1": True,
+        "foley_on_action_v1": True,
+        "blank_sign_v1": True,
         "name_tag_text_only_v1": True,
         "dialogue_speech_only_v1": True,
         "quoted_speech_dialogue_v1": True,

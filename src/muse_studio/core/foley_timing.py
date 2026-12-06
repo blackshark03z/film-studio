@@ -10,7 +10,9 @@ The picking is pure (`pick_onsets`, `kinds_in_text_order`, `place_events`) and u
 """
 from __future__ import annotations
 
+import os
 import re
+import threading
 from pathlib import Path
 from typing import Any, List, Mapping, Optional, Sequence, Tuple
 
@@ -33,6 +35,15 @@ MIN_ENERGY = 0.8          # mean absolute grey difference below this is noise / 
 MAD_K = 3.0               # an onset stands this many robust sigmas above the shot's own baseline
 EDGE_S = 0.15             # no hit inside the first / last stretch of the window
 
+_PROFILE_LOCK = threading.Lock()
+_MAX_PROFILE_CACHE = 128
+_MOTION_PROFILE_CACHE: dict[tuple[str, int, int, float, float, float, int], List[Tuple[float, float]]] = {}
+
+
+def clear_caches() -> None:
+    with _PROFILE_LOCK:
+        _MOTION_PROFILE_CACHE.clear()
+
 
 def enabled(bible: Optional[Mapping[str, Any]]) -> bool:
     rules = (bible or {}).get("world_rules")
@@ -43,6 +54,27 @@ def motion_profile(clip: Path, trim_in: float, window_s: float, fps: float = SAM
     """[(seconds from the window start, mean |grey frame difference|)] over the kept window; [] if unreadable."""
     if cv2 is None:
         return []
+    clip_p = Path(clip)
+    pkey = None
+    try:
+        st = clip_p.stat()
+        pkey = (
+            os.path.normcase(str(clip_p.resolve())),
+            int(st.st_mtime_ns),
+            int(st.st_size),
+            round(float(trim_in), 3),
+            round(float(window_s), 3),
+            round(float(fps), 2),
+            id(cv2.VideoCapture),
+        )
+    except OSError:
+        pkey = None
+    if pkey is not None:
+        with _PROFILE_LOCK:
+            cached = _MOTION_PROFILE_CACHE.get(pkey)
+            if cached is not None:
+                return list(cached)
+
     cap = cv2.VideoCapture(str(clip))
     if not cap.isOpened():
         return []
@@ -66,6 +98,11 @@ def motion_profile(clip: Path, trim_in: float, window_s: float, fps: float = SAM
             idx += 1
     finally:
         cap.release()
+    if pkey is not None and out:
+        with _PROFILE_LOCK:
+            if len(_MOTION_PROFILE_CACHE) >= _MAX_PROFILE_CACHE:
+                _MOTION_PROFILE_CACHE.pop(next(iter(_MOTION_PROFILE_CACHE)))
+            _MOTION_PROFILE_CACHE[pkey] = list(out)
     return out
 
 

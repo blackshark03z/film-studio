@@ -639,11 +639,17 @@ def build_flow_keyframe_prompt(
             f"while {tgt_vis} faces forward in sharp midground focus."
         )
     action_raw = str(shot.get("action_summary") or shot.get("action") or "").strip()
+    # causal_state_v1 parity: when `kf_context` (`state_in`) is present on the shot, use it instead of raw
+    # `action_summary` so Flow T0 keyframes never depict the end-state of the beat's action!
+    causal_kf_raw = str(shot.get("kf_context") or "").strip()
+    effective_scene_raw = causal_kf_raw if causal_kf_raw else action_raw
     # Strip any quoted text stamps from prop descriptions so image model never renders gibberish text
-    action_no_quotes = re.sub(r"'[^']*'|\"[^\"]*\"", "plain unlettered", action_raw)
+    action_no_quotes = re.sub(r"'[^']*'|\"[^\"]*\"", "plain unlettered", effective_scene_raw)
     action_clean = _sanitize_outside_quotes(action_no_quotes, subs)
     if not in_frame and re.search(r"\bthe \d+-year-old\b", action_clean):
         action_clean = re.split(r"\s+(?:and|while|as)\s+the \d+-year-old\b", action_clean, maxsplit=1)[0].strip()
+    prop_gone_raw = str(shot.get("prop_state_carried") or "").strip()
+    prop_gone_clean = _sanitize_outside_quotes(re.sub(r"'[^']*'|\"[^\"]*\"", "plain unlettered", prop_gone_raw), subs) if prop_gone_raw else ""
 
     pieces = [
         f"Wide 16:9 horizontal photorealistic 35mm cinema film still (ARRI Alexa Mini LF, natural film grain): {framing}, {angle}."
@@ -681,6 +687,8 @@ def build_flow_keyframe_prompt(
         pieces.append(f"Opening posture & state: {opening_clean_kf.rstrip('.')}.")
     if action_clean:
         pieces.append(action_clean if action_clean.endswith(".") else f"{action_clean}.")
+    if prop_gone_clean:
+        pieces.append(f"Continuity: {prop_gone_clean.rstrip('.')}; do not draw it.")
     if spatial_anchor:
         pieces.append(spatial_anchor)
     if not in_frame:
@@ -777,6 +785,19 @@ async def mint_missing_keyframes_via_flow_async(
     already_present: list[str] = []
     failed: list[dict[str, Any]] = []
     halted_reason = ""
+    ref_sha_memo: dict[tuple[str, int, int], str] = {}
+
+    def _memo_file_sha256(p: Path) -> str:
+        try:
+            st = p.stat()
+            sk = (os.path.normcase(str(p.resolve())), int(st.st_mtime_ns), int(st.st_size))
+        except OSError:
+            return hashlib.sha256(p.read_bytes()).hexdigest()
+        hit = ref_sha_memo.get(sk)
+        if hit is None:
+            hit = hashlib.sha256(p.read_bytes()).hexdigest()
+            ref_sha_memo[sk] = hit
+        return hit
 
     # Pass 1.5: Auto-mint any missing PLATES/<loc_id>.png and ANCHORS/<char_id>.png via 0-credit Flow Image mode
     if isinstance(story_bible, Mapping):
@@ -893,7 +914,7 @@ async def mint_missing_keyframes_via_flow_async(
         prompt_file = kf_prompts_dir / f"{sid}.txt"
         prompt_file.write_text(prompt_text, encoding="utf-8")
 
-        ref_shas = [(r, hashlib.sha256(r.read_bytes()).hexdigest()) for r in refs]
+        ref_shas = [(r, _memo_file_sha256(r)) for r in refs]
         success = False
         last_res = ""
         for att in range(1, 3):
