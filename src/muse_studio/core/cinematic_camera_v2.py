@@ -827,6 +827,40 @@ def sanitize_absent_cast_touch(
     return f"{solo_name} holds a steady, grounded posture with quiet composure, shoulders settled and untouched."
 
 
+_SOLO_TRAILING_BYSTANDER_RE = re.compile(
+    r",\s*(?:where|while|as)\s+"
+    r"(?:the|a|an|both|other|another|two|several|nearby)\s+"
+    r"(?:runner-up|finalists?|mentors?|welders?|judges?|clerks?|customers?|workers?|"
+    r"bystanders?|onlookers?|spectators?|students?|musicians?|guests?|patrons?|crowd|audience)\b"
+    r"[^.;]*",
+    re.I,
+)
+
+
+def sanitize_solo_unnamed_bystanders(
+    action_text: str,
+    *,
+    in_frame_ids: Sequence[str],
+    has_enter: bool = False,
+) -> str:
+    """Strip trailing subordinate clauses introducing unnamed bystanders on solo single-character shots.
+
+    Fixes `SHOT_140_CH06` (`in_frame = ['CHAR_MICAH']`) where `", where the runner-up looks up surprised from his metal rod case"`
+    prompted an unanchored second person inside a solo shot (`IDENTITY_DRIFT_IN_TAKE`).
+    """
+    if not action_text or has_enter:
+        return action_text
+    in_set = [str(c).strip() for c in (in_frame_ids or ()) if str(c).strip()]
+    if len(in_set) != 1:
+        return action_text
+    if not _SOLO_TRAILING_BYSTANDER_RE.search(action_text):
+        return action_text
+    out = _SOLO_TRAILING_BYSTANDER_RE.sub("", action_text).strip()
+    if out and out[-1] not in ".!?" and action_text.rstrip()[-1:] in ".!?":
+        out += action_text.rstrip()[-1]
+    return re.sub(r"\s{2,}", " ", out).strip()
+
+
 def hip_level_staging_for_location(
     loc_id: str,
     loc_name: str = "",

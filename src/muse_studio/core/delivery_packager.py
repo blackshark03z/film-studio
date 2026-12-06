@@ -1843,3 +1843,38 @@ class DeliveryPackager:
             "shorts_gain_db": shorts_gain,
             "promo_loudness": promo_loudness,
         }
+
+    @classmethod
+    def build_overview_contact_sheet(
+        cls,
+        mp4_path: Path,
+        out_jpg: Path,
+        *,
+        cols: int = 6,
+        rows: int = 8,
+        max_width: int = 1280,
+        keyframes_only: bool = True,
+    ) -> Path:
+        """Build a <=1280px visual QC contact sheet using `-skip_frame nokey` (~40x faster, low CPU/RAM)."""
+        mp4_path = Path(mp4_path)
+        out_jpg = Path(out_jpg)
+        out_jpg.parent.mkdir(parents=True, exist_ok=True)
+        dur, _, _ = cls._probe_video_info(mp4_path)
+        total_cells = max(1, int(cols) * int(rows))
+        interval = max(0.5, (max(1.0, dur) - 0.15) / float(total_cells))
+        cell_w = max(80, int(max_width) // max(1, int(cols)))
+        cell_h = max(45, int(round(cell_w * 9.0 / 16.0)))
+        vf = f"fps=1/{interval:.4f},scale={cell_w}:{cell_h},tile={cols}x{rows},scale='min({int(max_width)},iw)':-1"
+        cmd: List[str] = ["ffmpeg", "-y", "-v", "error", "-threads", "2"]
+        if keyframes_only and dur >= 30.0:
+            cmd.extend(["-skip_frame", "nokey"])
+        cmd.extend(["-i", str(mp4_path), "-vf", vf, "-frames:v", "1", "-q:v", "3", str(out_jpg)])
+        low_kw: Dict[str, Any] = {}
+        try:
+            from studio_face.cpu_governor import subprocess_low_priority_kwargs
+
+            low_kw = subprocess_low_priority_kwargs()
+        except Exception:
+            pass
+        subprocess.run(cmd, check=True, **low_kw)
+        return out_jpg

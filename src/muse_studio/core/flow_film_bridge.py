@@ -289,6 +289,7 @@ def build_flow_cinema_prompt(
         has_worn_head_or_eye_gear,
         is_exterior_setting,
         sanitize_absent_cast_touch,
+        sanitize_solo_unnamed_bystanders,
         sanitize_worn_gear_manipulation,
     )
 
@@ -312,6 +313,11 @@ def build_flow_cinema_prompt(
             if isinstance(ch_f, Mapping) and ch_f.get("id"):
                 char_map_flow[str(ch_f["id"]).strip()] = ch_f
     action_sanitized = sanitize_worn_gear_manipulation(action_raw)
+    action_sanitized = sanitize_solo_unnamed_bystanders(
+        action_sanitized,
+        in_frame_ids=in_frame,
+        has_enter=bool(blk.get("enter_side")),
+    )
     action_sanitized = sanitize_absent_cast_touch(
         action_sanitized,
         in_frame_ids=in_frame,
@@ -754,6 +760,7 @@ def build_flow_keyframe_prompt(
         has_worn_head_or_eye_gear,
         is_exterior_setting,
         sanitize_absent_cast_touch,
+        sanitize_solo_unnamed_bystanders,
         sanitize_worn_gear_manipulation,
     )
 
