@@ -498,11 +498,13 @@ def build(tag: str, root: "Path | str | None" = None, repo: "Path | str | None" 
     uv = shutil.which("uv")
     if not uv:
         raise RuntimeFault("RUNTIME_BUILD_TOOL", "uv is required to build the venv")
-    proc = _run([uv, "venv", "--python", PINNED_PYTHON, str(paths["venv"])])
+    uv_cache_dir = Path(os.environ.get("UV_CACHE_DIR") or str(root / "_uv_cache"))
+    uv_env = {**os.environ, "UV_CACHE_DIR": str(uv_cache_dir)}
+    proc = _run([uv, "venv", "--python", PINNED_PYTHON, str(paths["venv"])], env=uv_env)
     if proc.returncode != 0:
         raise RuntimeFault("RUNTIME_BUILD_VENV", f"uv venv failed: {proc.stderr.strip()[:200]}")
     py = venv_python(paths["venv"])
-    proc = _run([uv, "pip", "install", "--python", str(py), "-r", str(tree / "constraints" / "runtime.txt")])
+    proc = _run([uv, "pip", "install", "--python", str(py), "-r", str(tree / "constraints" / "runtime.txt")], env=uv_env)
     if proc.returncode != 0:
         raise RuntimeFault("RUNTIME_BUILD_VENV", f"uv pip install failed: {proc.stderr.strip()[-300:]}")
     lines, site = venv_freeze(paths["venv"])

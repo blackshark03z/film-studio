@@ -164,6 +164,7 @@ class FilmQCEngine:
     _PROBE_CACHE: Dict[Tuple[str, int, int, int], Dict[str, Any]] = {}
     _REF_VISUAL_CACHE: Dict[Tuple[str, int, int], Tuple[np.ndarray, np.ndarray]] = {}
     _PCM16K_CACHE: Dict[Tuple[str, int, int], np.ndarray] = {}
+    _DECODE_CACHE: Dict[Tuple[str, int, int], Tuple[bool, str]] = {}
     _CACHE_STATS: Dict[str, int] = {
         "probe_hits": 0,
         "probe_misses": 0,
@@ -171,6 +172,8 @@ class FilmQCEngine:
         "ref_visual_misses": 0,
         "pcm16k_hits": 0,
         "pcm16k_misses": 0,
+        "decode_hits": 0,
+        "decode_misses": 0,
     }
     _HAAR_LOCK = threading.Lock()
     _HAAR_CASCADE: Any = None
@@ -178,11 +181,12 @@ class FilmQCEngine:
 
     @classmethod
     def clear_caches(cls) -> None:
-        """Clear in-memory QC probe/visual/PCM/face embedding caches."""
+        """Clear in-memory QC probe/visual/PCM/decode/face embedding caches."""
         with cls._CACHE_LOCK:
             cls._PROBE_CACHE.clear()
             cls._REF_VISUAL_CACHE.clear()
             cls._PCM16K_CACHE.clear()
+            cls._DECODE_CACHE.clear()
             for k in cls._CACHE_STATS:
                 cls._CACHE_STATS[k] = 0
         try:
@@ -193,13 +197,14 @@ class FilmQCEngine:
 
     @classmethod
     def cache_stats(cls) -> Dict[str, Any]:
-        """Return cache hit/miss counters across probe, visual ref, PCM16k, and face embeddings."""
+        """Return cache hit/miss counters across probe, visual ref, PCM16k, decode, and face embeddings."""
         with cls._CACHE_LOCK:
             out: Dict[str, Any] = {
                 **cls._CACHE_STATS,
                 "probe_cached": len(cls._PROBE_CACHE),
                 "ref_visual_cached": len(cls._REF_VISUAL_CACHE),
                 "pcm16k_cached": len(cls._PCM16K_CACHE),
+                "decode_cached": len(cls._DECODE_CACHE),
             }
         try:
             from studio_face import face_identity as _fid
@@ -612,14 +617,33 @@ class FilmQCEngine:
         except Exception as e:
             return None, f"Lỗi ffprobe: {e}"
 
-    @staticmethod
-    def verify_full_decode(clip_path: Path) -> Tuple[bool, str]:
-        """Gate 1: Giải mã 100% luồng video qua FFmpeg để phát hiện rách frame / corrupt stream."""
-        cmd = ["ffmpeg", "-v", "error", "-i", str(clip_path), "-f", "null", "-"]
+    @classmethod
+    def verify_full_decode(cls, clip_path: Path) -> Tuple[bool, str]:
+        """Gate 1: Giải mã 100% luồng video qua FFmpeg (-threads 2 + stat-keyed cache tránh giải mã lặp clip không đổi)."""
+        p = Path(clip_path)
+        ck = cls._stat_cache_key(p)
+        if ck is not None:
+            with cls._CACHE_LOCK:
+                hit = cls._DECODE_CACHE.get(ck)
+                if hit is not None:
+                    cls._CACHE_STATS["decode_hits"] += 1
+                    return hit
+        cmd = ["ffmpeg", "-v", "error", "-threads", "2", "-i", str(p), "-f", "null", "-"]
         res = subprocess.run(cmd, capture_output=True, text=True)
         if res.returncode == 0 and not res.stderr.strip():
-            return True, "Giải mã luồng sạch sẽ, không có lỗi stream."
-        return False, f"Lỗi giải mã: {res.stderr.strip()}"
+            verdict = (True, "Giải mã luồng sạch sẽ, không có lỗi stream.")
+        else:
+            verdict = (False, f"Lỗi giải mã: {res.stderr.strip()}")
+        if ck is not None:
+            with cls._CACHE_LOCK:
+                cls._CACHE_STATS["decode_misses"] += 1
+                if ck not in cls._DECODE_CACHE and len(cls._DECODE_CACHE) >= cls._MAX_CACHE_ENTRIES:
+                    try:
+                        del cls._DECODE_CACHE[next(iter(cls._DECODE_CACHE))]
+                    except StopIteration:
+                        pass
+                cls._DECODE_CACHE[ck] = verdict
+        return verdict
 
     @staticmethod
     def analyze_temporal_motion_and_freeze(
