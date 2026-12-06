@@ -1531,15 +1531,15 @@ def plan_cinematic_coverage(
                 if is_ext_here:
                     cam_motion_str = "smooth 3D 35mm environmental pan across the outdoor approach orienting eyelines toward cast"
                     angle = (
-                        f"35mm medium-wide exterior approach angle capturing {_d(arr_c)} arriving from "
-                        f"screen-{screen_sides.get(arr_c, 'left')}{eyeline_clause}"
+                        f"35mm medium-wide exterior approach angle framing {_d(arr_c)} newly positioned near "
+                        f"screen-{screen_sides.get(arr_c, 'left')} stepping forward{eyeline_clause}"
                     )
                     fg_elem = "natural environmental foreground depth framing the outdoor approach without indoor doorway frames"
                 else:
                     cam_motion_str = "smooth 3D 35mm architectural pan across the entry threshold orienting eyelines toward cast"
                     angle = (
-                        f"35mm medium-wide entry threshold angle capturing {_d(arr_c)} entering from "
-                        f"screen-{screen_sides.get(arr_c, 'left')}{eyeline_clause}"
+                        f"35mm medium-wide entry threshold angle framing {_d(arr_c)} newly positioned near "
+                        f"screen-{screen_sides.get(arr_c, 'left')} stepping forward{eyeline_clause}"
                     )
                     fg_elem = "entry threshold jamb anchoring depth between doorway and existing interior cast"
                 in_frame = list(dict.fromkeys([arr_c, *[c for c in active_scene_cast if c != arr_c]]))[:3]
