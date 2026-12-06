@@ -658,6 +658,7 @@ class Ctx:
     handoff_on = False   # WP SO1 flag; class default for a Ctx built without __init__ (tests)
     judge_on = False     # WP SO2 flag; same
     ls_on = False        # lane_stability_v1 flag; same
+    sc_on = sc_adv = False   # WP-C still_continuity_v1 flags; same
     _vprobed = _vprobe_now = False   # S6 video probe of this process; same
     _probe_excluded: Set[str] = frozenset()   # type: ignore[assignment]  # WP SO4c: failed re-probe this round (flag on only)
 
@@ -917,15 +918,16 @@ class Ctx:
         unclear: Dict[str, Tuple[str, List[str]]] = {}
         for w in list(cur["initial"]) + list(st["fed_waves"]):
             video = w["kind"] == "video"
+            live_ids = [i for i in w["ids"] if i in (self.video if video else self.stills)]
             check, gate = ((self._rating_block, self._rating_gate) if video
                            else (self._review_block, self._review_gate))
-            blocked = [i for i in w["ids"] if check(i)]
+            blocked = [i for i in live_ids if check(i)]
             kind = "RATING" if video else "REVIEW"
             if video and self.handoff_on and "--handoff-pin" not in (w.get("spec_args") or []):
                 # WP SO1: a video wave planned while inrun_handoff_v1 was off carries no pin: never resumed unbound
-                blocked, kind = list(w["ids"]), "HANDOFF"
+                blocked, kind = list(live_ids), "HANDOFF"
             if not blocked:
-                for ident in w["ids"]:
+                for ident in live_ids:
                     gate(ident)   # passes: only logs an override of this resumed send
                 continue
             if state is None:
@@ -1241,7 +1243,7 @@ class Ctx:
 
     # -- stills --
     def _proc_stills(self, wid: str, row: Mapping[str, Any], meta: Mapping[str, Any]) -> None:
-        all_ids, jd = list(meta["ids"]), str(row.get("job_dir") or "")
+        all_ids, jd = [i for i in meta["ids"] if i in self.stills], str(row.get("job_dir") or "")
         for i in all_ids:
             if wid in self.stills[i]["pending"]:
                 self.stills[i]["pending"].remove(wid)
@@ -1526,7 +1528,7 @@ class Ctx:
     # -- video --
     def _proc_video(self, wid: str, row: Mapping[str, Any], meta: Mapping[str, Any]) -> None:
         row_in = row
-        all_ids, jd = list(meta["ids"]), str(row.get("job_dir") or "")
+        all_ids, jd = [i for i in meta["ids"] if i in self.video], str(row.get("job_dir") or "")
         unsent = set(row.get("custody_unsent") or [])
         for sid in all_ids:   # SPEC_TAKES_V1: the take 1 settled first: a spare not built yet is not needed any more
             if self.video[sid].get("spare_ok") == wid:
@@ -4006,7 +4008,7 @@ class Ctx:
         ids = [i for w in plan_ids for i in (st["wmeta"].get(w) or {}).get("ids", [])]
         kinds = [st["wmeta"][w]["kind"] for w in plan_ids if w in st["wmeta"]]
         items = {**{i: self.stills[i] for i in self.stills}, **{i: self.video[i] for i in self.video}}
-        picked = [i for i in dict.fromkeys(ids)]
+        picked = [i for i in dict.fromkeys(ids) if i in items]
         report = _read_json(self.muse / "qc_audit_report.json", {}) or {}
         passed = report.get("passed_clips") if isinstance(report.get("passed_clips"), Mapping) else {}
         v2 = [i for w in plan_ids if w in st["wmeta"] for i in st["wmeta"][w]["ids"] if _item_take(st["wmeta"][w], i) >= 2]

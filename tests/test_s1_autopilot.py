@@ -997,3 +997,27 @@ def test_streaming_followups_drain_without_feeding_when_pause_requested(tmp_path
     out, rc = w.go(run_round=pause_on_pull_round)
     assert rc == 1 and out["code"] == "STOP_PAUSED" and "mid-round pause" in out["stop_reason"]
 
+
+def test_resumed_round_tolerates_still_removed_from_spec(tmp_path):
+    """When a shot switches to reusing an earlier still (e.g. Editorial v5 reuse_still_shot_id), a resumed round whose
+    wmeta still lists the retired KF_SHOT_* id must settle cleanly without KeyError in _round_summary/_proc_stills."""
+    w = World(tmp_path, stills=("S1", "S2"), video=("V1",), needs={"V1": ["S1"]}, wave_size=2)
+
+    def crash_mid_round(p, feed=None):
+        raise RuntimeError("interrupted after plan persisted")
+
+    with pytest.raises(RuntimeError):
+        w.go(run_round=crash_mid_round)
+
+    # S2 is retired from spec["stills"] and state["stills"] before resume (simulating KF_SHOT_050_CH03 -> reuse)
+    w.spec["stills"] = ["S1"]
+    st_path = w.film / "_autopilot" / "r1" / "autopilot_state.json"
+    st_doc = json.loads(st_path.read_text(encoding="utf-8"))
+    st_doc["stills"].pop("S2", None)
+    AP._write_json(st_path, st_doc)
+    out, rc = w.go()
+    assert rc == 0 and out["code"] == "DONE"
+    assert out["items"]["stills"] == {"S1": "PASS"}
+    assert out["items"]["video"] == {"V1": "PASS"}
+
+
