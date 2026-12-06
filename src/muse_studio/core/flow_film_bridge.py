@@ -276,15 +276,25 @@ def build_flow_cinema_prompt(
 
     loc_id = str(shot.get("location") or src_b.get("location") or "").strip()
     loc_desc = ""
-    amb_sound = "quiet natural room tone and winter air"
+    loc_obj_flow: Mapping[str, Any] = {}
     if isinstance(story_bible, Mapping):
         for loc in story_bible.get("locations") or []:
             if isinstance(loc, Mapping) and str(loc.get("id") or "").strip() == loc_id:
+                loc_obj_flow = loc
                 raw_loc = str(loc.get("look_verbatim") or loc.get("name") or "").strip()
                 # First concise clause of location look
                 loc_desc = _sanitize_outside_quotes(raw_loc.split(";")[0].strip().rstrip("."), subs)
-                amb_sound = str(loc.get("ambient_sound") or amb_sound).strip()
                 break
+    from muse_studio.core.cinematic_camera_v2 import is_exterior_setting
+
+    is_ext_flow_vid = is_exterior_setting(
+        loc_id,
+        loc_name=f"{shot.get('location_name') or ''} {loc_obj_flow.get('name') or ''}".strip(),
+        loc_desc=f"{loc_desc} {loc_obj_flow.get('description') or ''} {loc_obj_flow.get('look_verbatim') or ''}".strip(),
+        env_type=f"{loc_obj_flow.get('environment_type') or ''} {loc_obj_flow.get('setting_type') or ''}".strip(),
+    )
+    default_amb = "open outdoor air and natural environmental ambience" if is_ext_flow_vid else "quiet natural room tone and winter air"
+    amb_sound = str(loc_obj_flow.get("ambient_sound") or default_amb).strip()
 
     blk = shot.get("blocking") if isinstance(shot.get("blocking"), Mapping) else {}
     in_frame = list(blk.get("in_frame") or []) if "in_frame" in blk else list(shot.get("characters_present") or [])
@@ -707,22 +717,21 @@ def build_flow_keyframe_prompt(
         pieces.append(f"Lighting: {light_kf.rstrip('.')}.")
     if look_room_kf == "short_sided_tension":
         pieces.append("Short-sided tension composition: subject placed near the looked-at frame edge with 60%+ negative shadow space behind.")
+    from muse_studio.core.cinematic_camera_v2 import is_exterior_setting
+
+    loc_obj_kf: Mapping[str, Any] = {}
+    if isinstance(story_bible, Mapping):
+        for loc_k in story_bible.get("locations") or []:
+            if isinstance(loc_k, Mapping) and str(loc_k.get("id") or "").strip() == loc_id:
+                loc_obj_kf = loc_k
+                break
+    is_ext_flow = is_exterior_setting(
+        loc_id,
+        loc_name=f"{shot.get('location_name') or ''} {loc_obj_kf.get('name') or ''}".strip(),
+        loc_desc=f"{loc_desc} {loc_obj_kf.get('description') or ''} {loc_obj_kf.get('look_verbatim') or ''}".strip(),
+        env_type=f"{loc_obj_kf.get('environment_type') or ''} {loc_obj_kf.get('setting_type') or ''}".strip(),
+    )
     if in_frame and isinstance(blk.get("enter_side"), Mapping) and blk["enter_side"]:
-        loc_probe = f"{loc_id} {shot.get('location_name') or ''} {loc_desc}"
-        is_ext_flow = bool(
-            re.search(
-                r"\b(?:ext\.?|exterior|outside|outdoor|highway|milepost|road\w*|street|forest|woods|ditch|"
-                r"snowbank|field|yard|dock|parking|bridge|river\w*|trail|sidewalk|alley|porch|veranda|stoop|"
-                r"driveway|courtyard|patio|loading[\s_-]*bay|lot)\b",
-                loc_probe,
-                re.I,
-            )
-            and not re.search(
-                r"\b(?:int\.?|interior|indoor|kitchen|dining|diner|cafe|restaurant|classroom|office|bedroom|hallway|courtroom|workshop|warehouse|lobby|floor|room|studio|shop|store)\b",
-                loc_probe,
-                re.I,
-            )
-        )
         if is_ext_flow:
             ent_kf = [
                 f"{id_to_vis.get(str(ec), 'the arriving subject')} positioned at the screen-{es} frame edge stepping forward across open exterior depth ahead (no indoor doorway or wooden doorjamb)"
@@ -754,7 +763,11 @@ def build_flow_keyframe_prompt(
     if spatial_anchor:
         pieces.append(spatial_anchor)
     if not in_frame:
-        pieces.append("Empty architectural/prop composition with zero human figures or faces in frame.")
+        pieces.append(
+            "Empty outdoor environmental composition with zero human figures or faces in frame."
+            if is_ext_flow
+            else "Empty architectural/prop composition with zero human figures or faces in frame."
+        )
     else:
         pieces.append("Every visible person has their mouth naturally closed (calm/tense expression, never open mid-speech).")
     pieces.append(

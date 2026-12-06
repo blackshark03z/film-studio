@@ -1042,35 +1042,18 @@ class KeyframeComposer:
                 kf_cinema_notes.append(
                     "Short-sided tension composition: position subject near the looked-at frame edge with wide negative shadow space behind."
                 )
+            loc_obj = (loc_map.get(loc_id) or {}) if loc_id else {}
+            from muse_studio.core.cinematic_camera_v2 import is_exterior_setting
+
+            is_ext_kf = is_exterior_setting(
+                loc_id or "",
+                loc_name=f"{shot.get('location_name') or ''} {loc_obj.get('name') or ''}".strip(),
+                loc_desc=" ".join(
+                    str(loc_obj.get(k) or "") for k in ("description", "look_verbatim", "visual_dna")
+                ).strip(),
+                env_type=f"{loc_obj.get('environment_type') or ''} {loc_obj.get('setting_type') or ''}".strip(),
+            )
             if cinema_v2_on and raw_shot_blk is not None and isinstance(raw_shot_blk.get("enter_side"), dict) and raw_shot_blk["enter_side"]:
-                loc_obj = (loc_map.get(loc_id) or {}) if loc_id else {}
-                loc_blob = " ".join(
-                    str(x)
-                    for x in (
-                        loc_id or "",
-                        shot.get("location_name") or "",
-                        loc_obj.get("name") or "",
-                        loc_obj.get("environment_type") or "",
-                        loc_obj.get("setting_type") or "",
-                        loc_obj.get("description") or "",
-                        loc_obj.get("look_verbatim") or "",
-                        loc_obj.get("visual_dna") or "",
-                    )
-                )
-                is_ext_kf = bool(
-                    re.search(
-                        r"\b(?:ext\.?|exterior|outside|outdoor|highway|milepost|road\w*|street|forest|woods|ditch|"
-                        r"snowbank|field|yard|dock|parking|bridge|river\w*|trail|sidewalk|alley|porch|veranda|stoop|"
-                        r"driveway|courtyard|patio|loading[\s_-]*bay|lot)\b",
-                        loc_blob,
-                        re.I,
-                    )
-                    and not re.search(
-                        r"\b(?:int\.?|interior|indoor|kitchen|dining|diner|cafe|restaurant|classroom|office|bedroom|hallway|courtroom|workshop|warehouse|lobby|floor|room|studio|shop|store)\b",
-                        loc_blob,
-                        re.I,
-                    )
-                )
                 if is_ext_kf:
                     ent_clauses = [
                         f"{(char_map.get(str(ecid)) or {}).get('name') or str(ecid)} positioned at the screen-{eside} frame edge stepping forward across open exterior depth ahead (no indoor doorway or wooden doorjamb)"
@@ -1108,15 +1091,27 @@ class KeyframeComposer:
             if cinema_v2_on and not (state_insert or is_prop_insert or rest_insert or empty_scene or authored_insert):
                 f_low_v2 = (framing or "").lower()
                 if "wide" in f_low_v2 and "medium" not in f_low_v2:
-                    kf_cinema_notes.append(
-                        "Wide spatial distance: pull the camera well back to reveal full room architecture, floor-to-ceiling depth, "
-                        "and characters at full-body scale (25-40% of frame height), never a medium or close-up crop."
-                    )
+                    if is_ext_kf:
+                        kf_cinema_notes.append(
+                            "Wide spatial distance: pull the camera well back to reveal open outdoor terrain, full sky-to-ground environmental depth, "
+                            "and characters at full-body scale (25-40% of frame height), never a medium or close-up crop."
+                        )
+                    else:
+                        kf_cinema_notes.append(
+                            "Wide spatial distance: pull the camera well back to reveal full room architecture, floor-to-ceiling depth, "
+                            "and characters at full-body scale (25-40% of frame height), never a medium or close-up crop."
+                        )
                 elif any(k in f_low_v2 for k in ("two-shot", "two shot", "medium wide", "cowboy")):
-                    kf_cinema_notes.append(
-                        "Medium-wide spatial distance: frame characters from waist or knees up with generous surrounding room geography "
-                        "and furniture visible (figures <= 55% of frame height), never a tight head-and-shoulders crop."
-                    )
+                    if is_ext_kf:
+                        kf_cinema_notes.append(
+                            "Medium-wide spatial distance: frame characters from waist or knees up with generous surrounding outdoor environment "
+                            "and exterior landmarks visible (figures <= 55% of frame height), never a tight head-and-shoulders crop."
+                        )
+                    else:
+                        kf_cinema_notes.append(
+                            "Medium-wide spatial distance: frame characters from waist or knees up with generous surrounding room geography "
+                            "and furniture visible (figures <= 55% of frame height), never a tight head-and-shoulders crop."
+                        )
                 elif "close" not in f_low_v2:
                     kf_cinema_notes.append(
                         "Balanced 35mm-50mm waist-to-chest distance with clear environmental background depth and natural headroom, "

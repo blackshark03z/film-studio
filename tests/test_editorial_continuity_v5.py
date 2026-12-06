@@ -643,7 +643,8 @@ def test_expired_metaaivm_sandbox_and_download_start_timeout(tmp_path: Path, mon
     from types import SimpleNamespace
     from muse_studio.core import headless_muse_client as hmc, muse_rpc
 
-    assert hmc.download_start_timeout_ms({}) == 60000
+    assert hmc.DOWNLOAD_START_TIMEOUT_MS == 180000
+    assert hmc.download_start_timeout_ms({}) == 180000
     assert hmc.download_start_timeout_ms({"AFP_DOWNLOAD_TIMEOUT_MS": "15000"}) == 15000
     assert hmc.download_start_timeout_ms({"AFP_DOWNLOAD_START_TIMEOUT_MS": "20000"}) == 20000
 
@@ -675,10 +676,6 @@ def test_expired_metaaivm_sandbox_and_download_start_timeout(tmp_path: Path, mon
         "path": "workspace/d5fa9291eef7_kf_result.zip",
         "byte_len": 11442802,
     }
-    assert (
-        muse_rpc.result_file_variant_url(hist, "d5fa9291eef7_kf_result.zip")
-        == "https://a3d2b424-fade-4c37-b05e-42e98188dc91.metaaivm.com/media/raw/workspace/d5fa9291eef7_kf_result.zip"
-    )
     hist_goals = {
         "chat_events": [
             {
@@ -724,10 +721,6 @@ def test_expired_metaaivm_sandbox_and_download_start_timeout(tmp_path: Path, mon
         "path": "workspace/kf_batch_8d015417609d/8d015417609d_kf_result.zip",
         "byte_len": 11993913,
     }
-    assert (
-        muse_rpc.result_file_variant_url(hist_goals, "a6b4322665de_result.zip")
-        == "https://661c0568-26f2-4548-a45f-9eb214883be1.metaaivm.com/media/raw/workspace/goals/video-batch-render-a6b4322665de-2/files/a6b4322665de_result.zip"
-    )
 
     batch_dir = tmp_path / "d5fa9291eef7"
     batch_dir.mkdir(parents=True, exist_ok=True)

@@ -649,9 +649,142 @@ def _named_actor_in_text(
     return best[1] if best else None
 
 
-def _location_stage_business(loc_str: str, *, multi: bool) -> str:
+_EXT_PRIMARY_FORCE_RE = re.compile(
+    r"\b(?:ext\.?|exterior|outside|outdoor|parking(?:\s+lot|\s+apron)?|loc_parking\w*|loading[\s_-]*bay|"
+    r"loc_loading_bay\w*|milepost|highway|interstate|freeway|snowbank|ditch|town[\s_-]*square|"
+    r"loc_town_square\w*|plaza|commons|porch|veranda|stoop|courtyard|farmyard|fairgrounds|"
+    r"sidewalk|alley|dock|pier|wharf|bridge|overpass|driveway|patio|trail|woods|forest)\b",
+    re.I,
+)
+_EXT_BROAD_RE = re.compile(
+    r"\b(?:ext\.?|exterior|outside|outdoor|highway|milepost|road\w*|street|avenue|forest|woods|ditch|"
+    r"snowbank|field|farmyard|yard|courtyard|square|plaza|park|commons|campus|walkway|dock|pier|wharf|"
+    r"parking|apron|loading[\s_-]*bay|bridge|overpass|river\w*|creek|lake\w*|shore|trail|sidewalk|curb|"
+    r"alley|porch|veranda|stoop|driveway|patio|fairgrounds|lot)\b",
+    re.I,
+)
+_INT_STRICT_PRIMARY_RE = re.compile(
+    r"\b(?:int\.?|interior|indoor|inside|dining\s+floor|kitchen|inspection\s+(?:room|bay)|inspect_bay|"
+    r"weld_floor|welding\s+booth|luthier\s+shop|luthier_shop|workshop|auditorium|school_lobby|"
+    r"recital\s+foyer|classroom|courtroom|office|bedroom|hallway|cabin|studio)\b",
+    re.I,
+)
+_INT_BROAD_RE = re.compile(
+    r"\b(?:int\.?|interior|indoor|kitchen|dining|diner|cafe|restaurant|bar|tavern|classroom|office|"
+    r"bedroom|hallway|courtroom|cabin|workshop|garage|warehouse|lobby|vestibule|floor|room|studio|"
+    r"auditorium|shop|store)\b",
+    re.I,
+)
+_WORKSHOP_SETTING_RE = re.compile(
+    r"\b(?:workshop|weld\w*|luthier|shipyard|boatyard|garage|forge|machine\s+shop|woodshop|carpentry|"
+    r"inspect\w*|metallurg\w*|foundry|mill|hangar|repair\s+bay|tool\s+room)\b",
+    re.I,
+)
+_CULINARY_SETTING_RE = re.compile(
+    r"\b(?:diner|kitchen|cafe|coffee|restaurant|bakery|galley|bar|tavern|cafeteria|grill)\b",
+    re.I,
+)
+
+
+def is_exterior_setting(
+    loc_id: str,
+    loc_name: str = "",
+    loc_desc: str = "",
+    env_type: str = "",
+) -> bool:
+    """Canonical exterior-vs-interior classifier prioritizing primary location identity over adjacent-building prose."""
+    env_clean = (env_type or "").strip()
+    name_clean = (loc_name or "").strip()
+    if re.match(r"^(?:ext\b|exterior\b|outdoor\b)", env_clean, re.I) or re.match(r"^ext\.?\b", name_clean, re.I):
+        return True
+    if re.match(r"^(?:int\b|interior\b|indoor\b)", env_clean, re.I) or re.match(r"^int\.?\b", name_clean, re.I):
+        return False
+
+    primary = f"{loc_id or ''} {name_clean} {env_clean}".strip()
+    if _INT_STRICT_PRIMARY_RE.search(primary):
+        return False
+    if _EXT_PRIMARY_FORCE_RE.search(primary):
+        return True
+
+    blob = f"{primary} {loc_desc or ''}".strip()
+    if _EXT_BROAD_RE.search(blob) and not _INT_BROAD_RE.search(blob):
+        return True
+    return False
+
+
+def hip_level_staging_for_location(
+    loc_id: str,
+    loc_name: str = "",
+    loc_desc: str = "",
+    *,
+    is_exterior: bool,
+    subject_label: str,
+    variant: str = "oblique",
+) -> Tuple[str, str, str]:
+    """Return location-appropriate `(fg_elem, angle, tag_prefix)` so non-workshops never get shop workbenches/tools."""
+    subj = subject_label or "subject"
+    if is_exterior:
+        fg = (
+            "vehicle fender, outdoor railing, or natural terrain contour in immediate foreground"
+            if variant == "solo"
+            else "vehicle fender, outdoor railing, or waist-high environmental contour in foreground"
+        )
+        ang = (
+            f"waist-level 35mm outdoor upward angle across environmental foreground toward {subj}"
+            if variant == "solo"
+            else f"waist-level 35mm outdoor upward oblique view past environmental foreground toward {subj}"
+        )
+        return fg, ang, "EXT_HIP"
+
+    probe = f"{loc_id or ''} {loc_name or ''} {loc_desc or ''}"
+    if _WORKSHOP_SETTING_RE.search(probe):
+        fg = (
+            "workbench tools, rig surface, or mug in immediate foreground"
+            if variant == "solo"
+            else "waist-high workbench surface and foreground tools/equipment"
+        )
+        ang = (
+            f"workbench hip-level 35mm upward angle across foreground tools toward {subj}"
+            if variant == "solo"
+            else f"workbench hip-level 35mm upward oblique view skimming past tools toward {subj}"
+        )
+        return fg, ang, "WORKBENCH"
+
+    if _CULINARY_SETTING_RE.search(probe):
+        fg = (
+            "diner counter edge, ceramic coffee mug, or tabletop surface in immediate foreground"
+            if variant == "solo"
+            else "waist-high diner counter surface and ceramic tableware in foreground"
+        )
+        ang = (
+            f"counter-level 35mm upward angle across diner tabletop foreground toward {subj}"
+            if variant == "solo"
+            else f"counter-level 35mm upward oblique view skimming past diner counter depth toward {subj}"
+        )
+        return fg, ang, "COUNTER_HIP"
+
+    fg = (
+        "tabletop edge, console rail, or architectural balustrade in immediate foreground"
+        if variant == "solo"
+        else "waist-high tabletop edge or clean architectural rail in foreground"
+    )
+    ang = (
+        f"table-level 35mm upward angle across clean architectural foreground toward {subj}"
+        if variant == "solo"
+        else f"table-level 35mm upward oblique view past clean architectural foreground toward {subj}"
+    )
+    return fg, ang, "TABLE_HIP"
+
+
+def _location_stage_business(loc_str: str, *, multi: bool, is_exterior: bool = False) -> str:
     """Grounded, 100% RED-free / kf_staging-safe opening activity in progress for scene heads."""
     low = (loc_str or "").lower()
+    if is_exterior or any(k in low for k in ("ext", "yard", "road", "milepost", "highway", "snow", "square", "plaza", "line", "dock", "field", "porch", "parking", "loading_bay", "lot", "bridge", "gate", "county")):
+        return (
+            "Already standing out in the open air mid-exchange, posture braced against the weather and angled toward the partner, hands in pockets."
+            if multi
+            else "Positioned out in the open air, posture braced and attentive to the surroundings, hands in pockets."
+        )
     if any(k in low for k in ("kitchen", "diner", "cook", "galley", "cafe", "bakery")):
         return (
             "Stationed mid-shift in the work area, posture already engaged in kitchen prep before attention turns across the room, hands out of frame."
@@ -664,17 +797,11 @@ def _location_stage_business(loc_str: str, *, multi: bool) -> str:
             if multi
             else "Already stationed in the work bay mid-task, posture grounded and focused in the space, hands below the bottom frame."
         )
-    if any(k in low for k in ("office", "hall", "court", "board", "chamber", "desk", "study", "atelier", "loft", "lobby")):
+    if any(k in low for k in ("office", "hall", "court", "board", "chamber", "desk", "study", "atelier", "loft", "lobby", "auditorium")):
         return (
             "Already mid-discussion inside the room, posture attentive and angled into the exchange, hands still and out of frame."
             if multi
             else "Positioned attentively inside the room mid-review, posture composed and focused, hands still and out of frame."
-        )
-    if any(k in low for k in ("ext", "yard", "road", "line", "dock", "field", "porch", "lot", "bridge", "gate", "county")):
-        return (
-            "Already standing out in the open air mid-exchange, posture braced against the weather and angled toward the partner, hands in pockets."
-            if multi
-            else "Positioned out in the open air, posture braced and attentive to the surroundings, hands in pockets."
         )
     return (
         "Already engaged in the space mid-exchange, posture grounded and attentive toward the partner, hands out of frame."
@@ -699,6 +826,7 @@ def _synthesize_safe_opening_state(
     framing: str,
     disp_names: Mapping[str, str],
     relocated: bool = False,
+    is_exterior: bool = False,
 ) -> str:
     """Synthesize a non-mannequin, continuity-aware ``opening_state`` free of RED and kf_staging conflicts."""
     if shot_craft in FACELESS_CRAFTS or not in_frame:
@@ -721,10 +849,17 @@ def _synthesize_safe_opening_state(
             "with grounded posture, hands out of frame."
         )
 
-    # 2) Arrival threshold bridge: dynamic mid-stride entrance orientation
+    # 2) Arrival threshold / exterior approach bridge: dynamic mid-stride orientation
     if arriving_here:
         arr_nm = _human_char_label(arriving_here[0], disp_names)
         others = [_human_char_label(c, disp_names) for c in in_frame if c != arriving_here[0]]
+        if is_exterior:
+            if others:
+                return (
+                    f"{arr_nm} strides forward across the open approach while {others[0]} turns attention toward them, "
+                    "hands at sides."
+                )
+            return f"{arr_nm} strides forward into the outdoor space with purposeful momentum, hands at sides."
         if others:
             return (
                 f"{arr_nm} steps across the threshold into the space while {others[0]} turns attention toward the entrance, "
@@ -764,7 +899,7 @@ def _synthesize_safe_opening_state(
                 "Newly arrived in the space and settling into position at the start of the scene, posture carrying subtle "
                 "forward momentum before engaging, hands out of frame."
             )
-        base_bus = _location_stage_business(loc_str, multi=(len(in_frame) >= 2))
+        base_bus = _location_stage_business(loc_str, multi=(len(in_frame) >= 2), is_exterior=is_exterior)
         if len(in_frame) >= 2:
             return base_bus.rstrip(".") + ", torsos angled in an open three-quarter turn toward the camera side of the 180-degree axis with faces unobstructed."
         return base_bus
@@ -960,7 +1095,7 @@ def plan_cinematic_coverage(
         return _human_char_label(cid, disp_names)
 
     bible_axis_gaze: Dict[str, str] = {}
-    bible_loc_blob: Dict[str, str] = {}
+    bible_loc_meta: Dict[str, Dict[str, str]] = {}
     if isinstance(bible, Mapping):
         for ch_b in bible.get("characters") or []:
             if isinstance(ch_b, Mapping) and ch_b.get("id") and ch_b.get("axis_gaze"):
@@ -968,29 +1103,24 @@ def plan_cinematic_coverage(
         for loc_b in bible.get("locations") or []:
             if isinstance(loc_b, Mapping) and loc_b.get("id"):
                 lid = str(loc_b["id"]).strip()
-                bible_loc_blob[lid] = " ".join(
-                    str(loc_b.get(k) or "")
-                    for k in ("id", "name", "environment_type", "setting_type", "description", "look_verbatim", "visual_dna")
-                )
-
-    _EXT_LOC_RE = re.compile(
-        r"\b(?:ext\.?|exterior|outside|outdoor|highway|milepost|road\w*|street|forest|woods|ditch|"
-        r"snowbank|field|farmyard|yard|dock|pier|parking|bridge|river\w*|trail|sidewalk|alley|"
-        r"porch|veranda|stoop|driveway|courtyard|patio|loading[\s_-]*bay|lot)\b",
-        re.I,
-    )
-    _INT_LOC_RE = re.compile(
-        r"\b(?:int\.?|interior|indoor|kitchen|dining|diner|cafe|restaurant|bar|tavern|classroom|office|"
-        r"bedroom|hallway|courtroom|cabin|workshop|garage|warehouse|lobby|vestibule|floor|room|studio|shop|store)\b",
-        re.I,
-    )
+                bible_loc_meta[lid] = {
+                    "name": str(loc_b.get("name") or ""),
+                    "env": f"{loc_b.get('environment_type') or ''} {loc_b.get('setting_type') or ''}".strip(),
+                    "desc": " ".join(
+                        str(loc_b.get(k) or "") for k in ("description", "look_verbatim", "visual_dna")
+                    ).strip(),
+                }
 
     def _is_exterior_loc(loc_key: str, beat_obj: Mapping[str, Any]) -> bool:
-        blob = f"{loc_key} {beat_obj.get('location_name') or ''} {bible_loc_blob.get(loc_key, '')}"
-        if _EXT_LOC_RE.search(blob) and not re.match(r"^\s*int\b", blob, re.I):
-            if not _INT_LOC_RE.search(blob):
-                return True
-        return False
+        lm = bible_loc_meta.get(loc_key) or {}
+        b_name = str(beat_obj.get("location_name") or "").strip()
+        comb_name = f"{b_name} {lm.get('name') or ''}".strip()
+        return is_exterior_setting(
+            loc_key,
+            loc_name=comb_name,
+            loc_desc=lm.get("desc") or "",
+            env_type=lm.get("env") or "",
+        )
 
     max_closeups = max(1, int(math.floor(n_total * MAX_CLOSEUP_RATIO)))
     used_closeups = 0
@@ -1385,11 +1515,19 @@ def plan_cinematic_coverage(
                     lead_face_required = False
                     native_3d = True
                     motion_kind = "architectural_drift"
-                    cam_motion_str = "slow sweeping 3D 24mm deep-focus architectural establishing drift across space and structure"
+                    cam_motion_str = (
+                        "slow sweeping 3D 24mm deep-focus environmental establishing drift across outdoor terrain and structure"
+                        if is_ext_here
+                        else "slow sweeping 3D 24mm deep-focus architectural establishing drift across space and structure"
+                    )
                     angle = (
                         "24mm elevated architectural establishing wide view sweeping across geography before figures dominate"
                         if (idx % 2 == 0)
-                        else "24mm low-slung wide architectural exterior/room geometry sweep"
+                        else (
+                            "24mm low-slung wide outdoor terrain and exterior structure sweep"
+                            if is_ext_here
+                            else "24mm low-slung wide architectural exterior/room geometry sweep"
+                        )
                     )
                     fg_elem = (
                         "natural terrain or environmental foreground framing open exterior depth"
@@ -1521,14 +1659,22 @@ def plan_cinematic_coverage(
                 if prefer_hold:
                     shot_craft = "departure_hold_lingering"
                     motion_kind = "departure_hold_lingering"
-                    cam_motion_str = "slow lingering 35mm hold settling across the room before cross-dissolve"
+                    cam_motion_str = (
+                        "slow lingering 35mm hold settling across the open exterior space before cross-dissolve"
+                        if is_ext_beat
+                        else "slow lingering 35mm hold settling across the room before cross-dissolve"
+                    )
                     angle = "35mm lingering elevated three-quarter wide hold before cross-dissolve"
                     setup_tag = f"LINGER_HOLD_{loc_str}"
                 else:
                     shot_craft = "pull_back_isolation_wide"
                     motion_kind = "pull_back_isolation_wide"
                     cam_motion_str = "slow native 3D 35mm pull-back widening the surrounding environment to isolate the figure before cross-dissolve"
-                    angle = "35mm slow pull-back isolation perspective receding across the room before cross-dissolve"
+                    angle = (
+                        "35mm slow pull-back isolation perspective receding across the open exterior space before cross-dissolve"
+                        if is_ext_beat
+                        else "35mm slow pull-back isolation perspective receding across the room before cross-dissolve"
+                    )
                     setup_tag = f"PULLBACK_{loc_str}"
                 for ci in in_frame:
                     z_depth[ci] = "mid"
@@ -1851,9 +1997,16 @@ def plan_cinematic_coverage(
                     lens_mm = 35
                     in_frame = [spk_cid]
                     z_depth = {spk_cid: "mid"}
-                    fg_elem = "waist-high workbench surface and foreground tools/equipment"
-                    angle = f"workbench hip-level 35mm upward oblique view skimming past tools toward {_d(spk_cid)}"
-                    setup_tag = f"WORKBENCH_{spk_cid}"
+                    lm_wb4 = bible_loc_meta.get(loc_str) or {}
+                    fg_elem, angle, wb_tag4 = hip_level_staging_for_location(
+                        loc_str,
+                        loc_name=f"{b.get('location_name') or ''} {lm_wb4.get('name') or ''}".strip(),
+                        loc_desc=lm_wb4.get("desc") or "",
+                        is_exterior=is_ext_beat,
+                        subject_label=_d(spk_cid),
+                        variant="oblique",
+                    )
+                    setup_tag = f"{wb_tag4}_{spk_cid}"
                     prev_was_closeup = False
                 elif slot in (2, 4) and (len(beat_cids) >= 2 or "ots" in hint_low or "over-the-shoulder" in hint_low):
                     shot_craft = "dirty_ots_axis_pair"
@@ -1991,13 +2144,16 @@ def plan_cinematic_coverage(
                         lens_mm = 35
                         in_frame = [spk_cid]
                         z_depth = {spk_cid: "mid"}
-                        fg_elem = (
-                            "vehicle tailgate, rig hood, or waist-high outdoor equipment in foreground"
-                            if is_ext_beat
-                            else "waist-high workbench surface and foreground tools/equipment"
+                        lm_wb5 = bible_loc_meta.get(loc_str) or {}
+                        fg_elem, angle, wb_tag5 = hip_level_staging_for_location(
+                            loc_str,
+                            loc_name=f"{b.get('location_name') or ''} {lm_wb5.get('name') or ''}".strip(),
+                            loc_desc=lm_wb5.get("desc") or "",
+                            is_exterior=is_ext_beat,
+                            subject_label=_d(spk_cid),
+                            variant="oblique",
                         )
-                        angle = f"workbench hip-level 35mm upward oblique view skimming past tools toward {_d(spk_cid)}"
-                        setup_tag = f"WORKBENCH_{spk_cid}"
+                        setup_tag = f"{wb_tag5}_{spk_cid}"
                     elif has_on_camera_dlg and loc_i >= 2 and spk_cid:
                         shot_craft = "tight_single_clean_wall_anchor"
                         framing = "Medium Shot"
@@ -2101,13 +2257,16 @@ def plan_cinematic_coverage(
                     shot_craft = "workbench_hip_level"
                     framing = "Medium Wide Shot"
                     lens_mm = 35
-                    fg_elem = (
-                        "vehicle tailgate, rig surface, or outdoor gear in immediate foreground"
-                        if is_ext_beat
-                        else "workbench tools, rig surface, or mug in immediate foreground"
+                    lm_wbs = bible_loc_meta.get(loc_str) or {}
+                    fg_elem, angle, wb_tags = hip_level_staging_for_location(
+                        loc_str,
+                        loc_name=f"{b.get('location_name') or ''} {lm_wbs.get('name') or ''}".strip(),
+                        loc_desc=lm_wbs.get("desc") or "",
+                        is_exterior=is_ext_beat,
+                        subject_label=_d(subj) if subj else "subject",
+                        variant="solo",
                     )
-                    angle = f"workbench hip-level 35mm upward angle across foreground tools toward {_d(subj) if subj else 'subject'}"
-                    setup_tag = f"WORKBENCH_{subj or loc_str}"
+                    setup_tag = f"{wb_tags}_{subj or loc_str}"
                 else:
                     shot_craft = "deep_focus_z_staging"
                     framing = "Wide Shot"
@@ -2195,7 +2354,7 @@ def plan_cinematic_coverage(
                         framing = "Medium Wide Shot"
                         lens_mm = 35
                         angle = (
-                            f"35mm oblique three-quarter medium-wide setup revealing workspace depth around "
+                            f"35mm oblique three-quarter medium-wide setup revealing {'outdoor' if is_ext_beat else 'workspace'} depth around "
                             f"{_d(subj_jc)} on screen-{s_side_jc}"
                         )
                         setup_tag = f"STEP_MWS_{subj_jc}_{idx}"
@@ -2231,6 +2390,7 @@ def plan_cinematic_coverage(
                     framing=framing,
                     disp_names=disp_names,
                     relocated=(loc_i == 0 and scene_relocated),
+                    is_exterior=is_ext_beat,
                 )
                 if synth_open:
                     b["opening_state"] = synth_open
