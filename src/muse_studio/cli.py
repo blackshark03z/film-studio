@@ -1443,6 +1443,11 @@ def _read_bible_quiet(pdir: Path) -> Any:
 
 def cmd_qc_audit(args) -> int:
     # Every project-state writer holds the project lock (generation, keyframes, qc-audit, promote-take).
+    try:
+        from studio_face.cpu_governor import apply_worker_governor, trim_process_working_set
+        apply_worker_governor(set_cv2=True)
+    except Exception:
+        trim_process_working_set = None  # type: ignore[assignment]
     stage_timings = _lazy("stage_timings")
     SessionConflictError = _lazy("SessionConflictError")
     with stage_timings.timed(Path(args.project_dir), "qc_audit") as span:
@@ -1477,6 +1482,11 @@ def cmd_qc_audit(args) -> int:
                     else _qc_audit(args, stats, prefetched, claim_deadline=claim_deadline))
         finally:
             lock.release()
+            if callable(trim_process_working_set):
+                try:
+                    trim_process_working_set()
+                except Exception:
+                    pass
         span.set(stage_timings.status_for_exit(code), exit_code=code, lock_wait_s=round(waited, 1), **stats)
         return code
 

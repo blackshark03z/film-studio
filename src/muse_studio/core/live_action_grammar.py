@@ -384,6 +384,33 @@ def apply_live_action_cinematography_pass(
     if not enabled(bible) or not beats:
         return
 
+    bible_loc_blob: Dict[str, str] = {}
+    if isinstance(bible, Mapping):
+        for loc_b in bible.get("locations") or []:
+            if isinstance(loc_b, Mapping) and loc_b.get("id"):
+                lid = str(loc_b["id"]).strip()
+                bible_loc_blob[lid] = " ".join(
+                    str(loc_b.get(k) or "")
+                    for k in ("id", "name", "environment_type", "setting_type", "description", "look_verbatim", "visual_dna")
+                )
+
+    _EXT_RE = re.compile(
+        r"\b(?:ext\.?|exterior|outside|outdoor|highway|milepost|road\w*|street|forest|woods|ditch|"
+        r"snowbank|field|farmyard|yard|dock|pier|parking|bridge|river\w*|trail|sidewalk|alley|"
+        r"porch|veranda|stoop|driveway|courtyard|patio|loading[\s_-]*bay|lot)\b",
+        re.I,
+    )
+    _INT_RE = re.compile(
+        r"\b(?:int\.?|interior|indoor|kitchen|dining|diner|cafe|restaurant|bar|tavern|classroom|office|"
+        r"bedroom|hallway|courtroom|cabin|workshop|garage|warehouse|lobby|vestibule|floor|room|studio|shop|store)\b",
+        re.I,
+    )
+    _DEPARTURE_RE = re.compile(
+        r"\b(?:exit\w*|leav\w*|walk\w*\s+(?:out|away|toward\s+the\s+door)|step\w*\s+out|head\w*\s+(?:out|away)|"
+        r"turn\w*\s+to\s+leave|driv\w*\s+(?:off|away)|pull\w*\s+away|depart\w*)\b",
+        re.I,
+    )
+
     n_total = len(beats)
     push_in_count = 0
     prev_scene_key: Optional[str] = None
@@ -408,6 +435,16 @@ def apply_live_action_cinematography_pass(
         craft = str(b.get("shot_craft") or "").strip().lower()
         frm_low = str(b.get("framing") or "").strip().lower()
         sc_key = str(b.get("scene_id") or f"{b.get('chapter_id')}|{b.get('location')}").strip()
+        loc_id_cur = str(b.get("location") or b.get("location_id") or "").strip()
+        loc_blob_cur = f"{loc_id_cur} {b.get('location_name') or ''} {bible_loc_blob.get(loc_id_cur, '')}"
+        is_ext_live = bool(_EXT_RE.search(loc_blob_cur) and not _INT_RE.search(loc_blob_cur))
+        nxt_b = beats[idx + 1] if idx + 1 < n_total else None
+        nxt_sc_key = (
+            str(nxt_b.get("scene_id") or f"{nxt_b.get('chapter_id')}|{nxt_b.get('location')}").strip()
+            if nxt_b is not None
+            else None
+        )
+        is_scene_last_beat = nxt_b is not None and nxt_sc_key != sc_key
         is_new_scene = sc_key != prev_scene_key
         if is_new_scene:
             prev_scene_key = sc_key
@@ -419,14 +456,31 @@ def apply_live_action_cinematography_pass(
             if not str(b.get("scene_entry_motivate") or "").strip():
                 if re.search(r"\b(enter\w*|step\w*\s+(?:in|into|through)|walk\w*\s+(?:in|into|up|across)|approach\w*|push\w*\s+open|arriv\w*)\b", act, re.I):
                     b["scene_entry_motivate"] = (
-                        f"{lead_nm_open} is already in physical motion crossing the room threshold as the scene cuts in"
+                        f"{lead_nm_open} is already in physical motion approaching along the outdoor path as the scene cuts in"
+                        if is_ext_live
+                        else f"{lead_nm_open} is already in physical motion crossing the room threshold as the scene cuts in"
                     )
                 else:
                     b["scene_entry_motivate"] = (
-                        f"{lead_nm_open} is already physically engaged in an ongoing room task in place before speaking"
+                        f"{lead_nm_open} is already physically engaged in an ongoing outdoor task in place before speaking"
+                        if is_ext_live
+                        else f"{lead_nm_open} is already physically engaged in an ongoing room task in place before speaking"
                     )
             if not str(b.get("opening_state") or "").strip():
                 b["opening_state"] = b["scene_entry_motivate"]
+
+        # Scene-exit departure / transition motivation: prevent abrupt scene-end cuts when cast relocates or exits
+        if is_scene_last_beat and cids and "insert" not in frm_low and not str(b.get("scene_exit_motivate") or "").strip():
+            nxt_cids = {str(c).strip() for c in (nxt_b.get("characters_present") or []) if str(c).strip()} if nxt_b else set()
+            nxt_loc = str(nxt_b.get("location") or nxt_b.get("location_id") or "").strip() if nxt_b else ""
+            shared_relocated = bool(nxt_loc and loc_id_cur and nxt_loc != loc_id_cur and (set(cids) & nxt_cids))
+            if _DEPARTURE_RE.search(act) or shared_relocated:
+                dep_cid = next((c for c in cids if c in nxt_cids), cids[0])
+                dep_nm = _human_name(dep_cid, char_names)
+                b["scene_exit_motivate"] = (
+                    f"{dep_nm} orienting body and eyeline toward the {'outdoor departure path' if is_ext_live else 'exit threshold'} to bridge the cut to the next location"
+                )
+                b.setdefault("continuity_link_out", f"departure_bridge_to_{nxt_loc.lower() or 'next_scene'}")
 
         # Fix 1: Rescue silent action/tactical beats with cast that fell into faceless `pillow_atmospheric_cutaway`
         if craft == "pillow_atmospheric_cutaway" and cids and arch in (
@@ -525,8 +579,14 @@ def apply_live_action_cinematography_pass(
                 b["ots_shoulder_cid"] = spk_cid
                 b["on_camera_listener"] = lst_cid
                 b["primary_character_id"] = lst_cid
-                blk_rel["in_frame"] = [lst_cid]
+                blk_rel["tier"] = "ots"
+                blk_rel["in_frame"] = [lst_cid, spk_cid]
+                z_rel = dict(blk_rel.get("z_depth") or {}) if isinstance(blk_rel.get("z_depth"), Mapping) else {}
+                z_rel[lst_cid] = "mid"
+                z_rel[spk_cid] = "fore"
+                blk_rel["z_depth"] = z_rel
                 b["blocking"] = blk_rel
+                b["foreground_element"] = f"soft-focus foreground shoulder of {spk_nm} (seen strictly from behind)"
                 b["lock_static_camera"] = True
                 b["camera_angle"] = (
                     f"50mm dirty over-the-shoulder past {spk_nm}'s soft blurred foreground shoulder holding sharp focus "
@@ -536,12 +596,13 @@ def apply_live_action_cinematography_pass(
                 b["shot_craft"] = "elevated_spatial_geography"
                 b["framing"] = "Medium Wide Shot"
                 b["lip_visibility"] = "distant_wide"
+                blk_rel["tier"] = "wide"
                 blk_rel["in_frame"] = list(dict.fromkeys([spk_cid, lst_cid]))
                 b["blocking"] = blk_rel
                 b["lock_static_camera"] = True
                 b["camera_angle"] = (
                     f"35mm elevated high-angle three-quarter spatial geography view looking down across {spk_nm} and "
-                    f"{lst_nm} within the room architecture"
+                    f"{lst_nm} within the {'outdoor terrain' if is_ext_live else 'room architecture'}"
                 )
             relief_counter += 1
             on_lip_streak = 0

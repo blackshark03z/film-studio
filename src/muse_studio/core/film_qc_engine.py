@@ -40,6 +40,29 @@ except ImportError:
     from core.staging import is_legacy_generated_cutaway
 
 
+try:
+    from studio_face.cpu_governor import subprocess_low_priority_kwargs
+except ImportError:
+    def subprocess_low_priority_kwargs() -> Dict[str, Any]:
+        return {}
+
+_STDLIB_SUBPROCESS_RUN = subprocess.run
+
+
+def _run_qc_subprocess(cmd: List[str], **kwargs: Any) -> subprocess.CompletedProcess:
+    """Run an ffprobe/ffmpeg QC helper at BelowNormal priority when using real ``subprocess.run``.
+
+    Preserves monkeypatched ``subprocess.run`` fakes in unit tests without passing unexpected ``creationflags``.
+    """
+    if subprocess.run is _STDLIB_SUBPROCESS_RUN:
+        merged = {**subprocess_low_priority_kwargs(), **kwargs}
+        try:
+            return subprocess.run(cmd, **merged)
+        except TypeError:
+            return subprocess.run(cmd, **kwargs)
+    return subprocess.run(cmd, **kwargs)
+
+
 # Version of the per-clip QC verdict logic. `qc-audit` reuses a candidate's cached evaluation only while this matches,
 # so BUMP IT (any new string) whenever a change can alter what `evaluate_generated_clip` returns for the same clip and
 # shot: a threshold, a gate, a defect rule, the quality score, a metric, the ASR model or its normalisation. Pure
@@ -611,7 +634,7 @@ class FilmQCEngine:
             str(p)
         ]
         try:
-            res = subprocess.run(cmd, capture_output=True, text=True, check=True)
+            res = _run_qc_subprocess(cmd, capture_output=True, text=True, check=True)
             data = json.loads(res.stdout)
             v_stream = next((s for s in data.get("streams", []) if s.get("codec_type") == "video"), None)
             a_stream = next((s for s in data.get("streams", []) if s.get("codec_type") == "audio"), None)
@@ -656,7 +679,7 @@ class FilmQCEngine:
                     cls._CACHE_STATS["decode_hits"] += 1
                     return hit
         cmd = ["ffmpeg", "-v", "error", "-threads", "2", "-i", str(p), "-f", "null", "-"]
-        res = subprocess.run(cmd, capture_output=True, text=True)
+        res = _run_qc_subprocess(cmd, capture_output=True, text=True)
         if res.returncode == 0 and not res.stderr.strip():
             verdict = (True, "Giải mã luồng sạch sẽ, không có lỗi stream.")
         else:
@@ -1301,11 +1324,26 @@ class FilmQCEngine:
                 used_seq = False
             if not used_seq:
                 sampled_bgr = []
-                for f_idx in indices:
-                    cap.set(cv2.CAP_PROP_POS_FRAMES, f_idx)
-                    ok, frm = cap.read()
-                    if ok and frm is not None:
-                        sampled_bgr.append(frm)
+                if hasattr(cap, "grab") and hasattr(cap, "retrieve") and max(indices) <= 720:
+                    target_idx_set = set(indices)
+                    max_target_idx = max(indices)
+                    cur_i = 0
+                    while cur_i <= max_target_idx and cap.grab():
+                        if cur_i in target_idx_set:
+                            ok, frm = cap.retrieve()
+                            if ok and frm is not None:
+                                sampled_bgr.append(frm)
+                        cur_i += 1
+                    if len(sampled_bgr) != len(indices):
+                        sampled_bgr = []
+                        cap.release()
+                        cap = cv2.VideoCapture(str(clip_path))
+                if not sampled_bgr:
+                    for f_idx in indices:
+                        cap.set(cv2.CAP_PROP_POS_FRAMES, f_idx)
+                        ok, frm = cap.read()
+                        if ok and frm is not None:
+                            sampled_bgr.append(frm)
 
         if not sampled_bgr:
             # Zero-buffer two-pass grab when container header omits CAP_PROP_FRAME_COUNT (avoids 1.5 GB RAM spike)
@@ -1446,9 +1484,9 @@ class FilmQCEngine:
                 if cached is not None:
                     cls._CACHE_STATS["pcm16k_hits"] += 1
                     return cached.copy()
-        res = subprocess.run(
+        res = _run_qc_subprocess(
             [
-                "ffmpeg", "-v", "error", "-i", str(p),
+                "ffmpeg", "-v", "error", "-threads", "2", "-i", str(p),
                 "-vn", "-ac", "1", "-ar", "16000", "-f", "s16le", "-",
             ],
             capture_output=True,
