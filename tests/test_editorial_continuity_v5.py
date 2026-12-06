@@ -1133,6 +1133,32 @@ def test_d52_slot_handoff_hashes_and_relay_message_request_id(tmp_path: Path) ->
     assert kids_bad[0]["reason"] == "REQUEST_ID_MISMATCH"
 
 
+def test_cleanup_one_recognizes_flat_takes_dir_storage(tmp_path: Path) -> None:
+    import zipfile
+    from film_pipeline.agentic import lane_autopilot as ap
+
+    muse = tmp_path / "muse"
+    film = tmp_path / "film"
+    jdir = muse / "jobs" / "b1"
+    tdir = film / "takes" / "jobs" / "b1"  # intentionally absent; intake stored take in flat film/takes/
+    (film / "takes").mkdir(parents=True)
+    media = b"png-keyframe-bytes-" * 50
+    (film / "takes" / "KF_SHOT_001_CH01_v1_t1.png").write_bytes(media)
+
+    rz = jdir / "BATCHES_V2" / "b1" / "b1_kf_result.zip"
+    rz.parent.mkdir(parents=True)
+    with zipfile.ZipFile(rz, "w") as zf:
+        zf.writestr("KF_SHOT_001_CH01.png", media)
+        zf.writestr("kf_receipt.json", "{}")
+
+    cx = ap.Ctx.__new__(ap.Ctx)
+    cx.muse, cx.film_root, cx.D, cx.now = muse, film, film / "_autopilot" / "r1", lambda: 0.0
+    cx.iso = lambda: "2026-12-06T00:00:00Z"
+    freed = cx._cleanup_one(rz, jdir, tdir)
+    assert freed > 0 and not rz.exists()
+
+
+
 
 
 

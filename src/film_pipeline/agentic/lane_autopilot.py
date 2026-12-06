@@ -3409,6 +3409,8 @@ class Ctx:
         by_wave: Dict[str, List[Mapping[str, Any]]] = {}
         for a in attempts:
             by_wave.setdefault(str(a.get("wave_id") or ""), []).append(a)
+        takes_root = self.film_root / "takes"
+        flat_shas: Optional[Set[str]] = None
         freed = 0
         for jd, info in list(self.st["jobs"].items()):
             wid = info.get("wave")
@@ -3416,12 +3418,15 @@ class Ctx:
             if wid not in self.st["processed"] or not rows or not all(
                     a.get("status") == "RESOLVED" and a.get("reason") == "RESULT_RECEIVED" for a in rows):
                 continue
-            jdir, tdir = self.muse / "jobs" / jd, self.film_root / "takes" / "jobs" / jd
-            for z in sorted(jdir.glob("BATCHES_V2/*/*_handoff.zip")) + sorted(jdir.glob("BATCHES_V2/*/*_result.zip")):
-                freed += self._cleanup_one(z, jdir, tdir)
+            jdir, tdir = self.muse / "jobs" / jd, takes_root / "jobs" / jd
+            zips = sorted(jdir.glob("BATCHES_V2/*/*_handoff.zip")) + sorted(jdir.glob("BATCHES_V2/*/*_result.zip"))
+            if zips and flat_shas is None:
+                flat_shas = {_sha256(f) for f in takes_root.glob("*") if f.is_file()} if takes_root.is_dir() else set()
+            for z in zips:
+                freed += self._cleanup_one(z, jdir, tdir, stored_shas=flat_shas)
         return freed
 
-    def _cleanup_one(self, z: Path, jdir: Path, tdir: Path) -> int:
+    def _cleanup_one(self, z: Path, jdir: Path, tdir: Path, *, stored_shas: Optional[Set[str]] = None) -> int:
         is_result = z.name.endswith("_result.zip")
         row = {"at": self.iso(), "path": str(z), "bytes": 0, "sha256": "", "nlink_before": 0, "action": ""}
         try:
@@ -3436,7 +3441,12 @@ class Ctx:
         links = [z]
         if is_result:
             row["sha256"] = _sha256(z)
-            have = {_sha256(f) for f in tdir.rglob("*") if f.is_file()} if tdir.is_dir() else set()
+            have = set(stored_shas) if stored_shas is not None else (
+                {_sha256(f) for f in (self.film_root / "takes").glob("*") if f.is_file()}
+                if (self.film_root / "takes").is_dir() else set()
+            )
+            if tdir.is_dir():
+                have |= {_sha256(f) for f in tdir.rglob("*") if f.is_file()}
             try:
                 with zipfile.ZipFile(z) as zf:
                     members = [m for m in zf.namelist() if m.lower().endswith(MEDIA_EXT)]
