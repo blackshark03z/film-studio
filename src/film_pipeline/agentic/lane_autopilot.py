@@ -1215,6 +1215,8 @@ class Ctx:
             return   # WP S (i): a batch the lane refused before any send says nothing about Muse being up or down
         if self.ls_on and children and all(c[1] == "NOT_SENT" for c in children):
             return   # ship2-readiness W5 (D21): nothing reached Muse (broker refusal, stop before Enter): not a dead wave
+        if row.get("producer_rc") == LR.EXIT_QUOTA_OUT and not any(c[1] in REGISTERED for c in children):
+            return   # Dev Pkg #37: an account 24h quota-out is parked per-account in the broker, never a service outage
         if any(c[1] in REGISTERED for c in children):
             if b is self.st.get("vbreaker") and b["open"] and b.get("cls") == "VIDEO_UNAVAILABLE" and not probe:
                 return   # S6 (Codex r2 #3): only the probe closes a 403 hold, not a wave queued before the 403
@@ -1249,6 +1251,34 @@ class Ctx:
         path = str(self.muse / "jobs" / jd)
         return sid in LR.LaneRunner._outage_ids(path) or any(
             s == sid and LR.VIDEO_UNAVAILABLE_TEXT in t for s, t in LR.LaneRunner._failed_texts(path))
+
+    def _quota_unrendered_send(self, jd: str, sid: str, row: Mapping[str, Any], children: Sequence[Any]) -> bool:
+        """Dev Pkg #37: ``sid`` failed unregistered because the leased account hit its 24h quota limit before rendering
+        anything (``producer_rc == EXIT_QUOTA_OUT`` or explicit 24h quota receipt with no video/still produced)."""
+        states = [str(c[1]) for c in children
+                  if isinstance(c, (list, tuple)) and len(c) > 1 and str(c[0]) == sid]
+        if not jd or not states or any(s in REGISTERED or s == "AMBIGUOUS" for s in states):
+            return False
+        if row.get("producer_rc") == LR.EXIT_QUOTA_OUT:
+            return True
+        path = str(self.muse / "jobs" / jd)
+        return any(
+            s == sid and any(q in t for q in QUOTA_UNRENDERED_TEXTS)
+            for s, t in LR.LaneRunner._failed_texts(path)
+        )
+
+    def _quota_refund(self, kind: str, ident: str) -> bool:
+        """Refund an unpaid 24h account quota-out send so pool quota exhaustion never caps an unrendered shot."""
+        it = self.st[kind][ident]
+        n = int(it.get("quota_refunds") or 0)
+        if n >= QUOTA_REFUND_MAX:
+            return False
+        _refund(it)
+        it["quota_refunds"] = n + 1
+        if kind == "stills":
+            it["take_index"] = int(it["take_index"]) + 1
+        it["reason"] = "QUOTA_OUT_UNRENDERED: account hit 24h limit before rendering; attempt refunded"
+        return True
 
     def _outage_refund(self, kind: str, ident: str) -> bool:
         """Give the attempt of a provider-outage send back (it never counts toward ``max_attempts_per_shot``), at most
@@ -1324,6 +1354,9 @@ class Ctx:
                     continue
             if passes:
                 self._promote(i, passes[-1])
+            elif (not mine and self._quota_unrendered_send(jd, i, row, row.get("children") or [])
+                    and self._quota_refund("stills", i)):
+                continue
             elif (self.ls_on and not mine and self._outage_send(jd, i, row.get("children") or [])
                     and self._outage_refund("stills", i)):
                 continue
@@ -1616,7 +1649,8 @@ class Ctx:
         if self.ls_on and jd:   # W5: one unregistered send that was no provider outage makes the attempt count
             for sid in ids:
                 if sid not in held and sid not in reg | refused and sid not in uncounted and children \
-                        and not self._outage_send(jd, sid, children):
+                        and not self._outage_send(jd, sid, children) \
+                        and not self._quota_unrendered_send(jd, sid, row_in, children):
                     self.video[sid]["counted_fail"] = True
         # S6 (lane_stability_v1): a 403 video_not_available is a provider block, not a render: refund, no resend loop
         vu = self.ls_on and self._video_unavailable(row_in)
@@ -1659,6 +1693,8 @@ class Ctx:
             elif not it["reg_any"]:
                 if no_ev:
                     self.set_status("video", sid, "FLAGGED", "DONE_WITHOUT_JOB_EVIDENCE")
+                elif self._quota_unrendered_send(jd, sid, row, children) and self._quota_refund("video", sid):
+                    pass
                 elif not (self.ls_on and not it.get("counted_fail") and self._outage_refund("video", sid)):
                     self._retry_or_cap("video", sid, "NOT_REGISTERED")
             elif row.get("qc_unverified") or it.get("qc_unv_any"):
@@ -1709,8 +1745,10 @@ class Ctx:
         drift = take_drift_codes(lines)
         if drift and self._route_take_drift(sid, lines, drift):
             return
-        if codes == ["IDENTITY_DRIFT"] and not it.get("drift_resent") and _drift_in_take(lines):
-            # AP1 S605/S613: the face drifts only later in the take and the keyframe matches the anchor (the face gate
+        if ("IDENTITY_DRIFT" in codes and set(codes) <= {"IDENTITY_DRIFT", "PROVIDER_ARTEFACT"}
+                and not it.get("drift_resent") and _drift_in_take(lines)):
+            # AP1 S605/S613 + Dev Pkg #37: the face drifts only later in the take (often right after a mid-clip
+            # HARD_CUT / INTERNAL_SCENE_CUT) and the keyframe matches the anchor: the still is not the cause.
             # adds "keyframe itself is off identity" otherwise): the still is not the cause. Re-keying a good still
             # wasted a still and, at the still's cap, flagged the shot with no send. Resend the take once; a second
             # drift on this shot takes the restage route (quality stop rule: 2nd occurrence -> change approach).
@@ -1797,6 +1835,13 @@ class Ctx:
             self.set_status("video", sid, "FLAGGED", "RESTAGE_SHARED_STILL")
         elif any(self.video[o]["pending"] for o in sharers):
             it["status"], it["reason"] = "RESTAGE_WAIT", f"RESTAGE_WAIT:{action}"   # R4: decide after the sharer settles
+        elif all(str(self.stills[n].get("reason") or "").startswith("AGENT_REVIEW_PASS:") for n in needs):
+            # Dev Pkg #37: never silently overwrite an explicitly human/agent-approved still from an auto video miss;
+            # retry the video take while within max_attempts, otherwise flag for explicit review.
+            if int(it.get("attempts") or 0) < self.max_attempts:
+                it["reason"] = "RETRY_TAKE:SIGNED_STILL_HELD"
+            else:
+                self.set_status("video", sid, "FLAGGED", "RESTAGE_SIGNED_STILL")
         else:
             for n in needs:
                 s = self.stills[n]
@@ -5016,6 +5061,13 @@ REFUSED_UNSENT_MAX = 2   # WP S (i): refused-before-send refunds per shot before
 UNDELIVERED_MAX = 2   # ship2-readiness W1: undelivered sends refunded and queued again per item; the next one FLAGS it
 NEVER_PROBED_RETRY_S = 7200.0   # W4: OWNER_POLICY allows one login attempt per account per 2 h
 OUTAGE_REFUND_MAX = 4   # ship2-readiness W5: provider-outage sends given back per item; the next one counts
+QUOTA_REFUND_MAX = 24   # Dev Pkg #37: unpaid 24h account quota-out sends refunded per item across pool rotation
+QUOTA_UNRENDERED_TEXTS = (
+    "daily video limit",
+    "video_daily_budget_exhausted",
+    "limit for the last 24 hours",
+    "no video was produced",
+)
 CHAIN_REFRESH_BACKOFF_S = (5.0, 15.0, 45.0)   # WP S (iv): waits between tries of a refresh that could not start
 HANDOFF_TRIES = 2   # WP SO1: hand-off passes per pick before a shot whose opening will not bind is FLAGGED
 HANDOFF_WORKERS = 4   # parallel read-only describes per pass
@@ -5125,6 +5177,7 @@ def requeue(spec_path: Any, ids: Sequence[str], reason: str = "", *, pid_alive: 
             attempts = 0 if changed[i] else int(it.get("attempts") or 0)
             it.pop("undelivered", None)       # W1 / W5: a requeued item gets its give-back budgets again
             it.pop("outage_refunds", None)
+            it.pop("quota_refunds", None)
             it.pop("promote_owed", None)      # W6: requeued = a new take is asked for
             it.pop("frame_unflagged", None)   # W7
             if i in st["stills"]:
