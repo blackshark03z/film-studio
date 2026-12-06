@@ -1883,6 +1883,14 @@ class ScreenplayCompiler:
                             f"{cast_clause} Keep the off-screen margin backed cleanly by a solid architectural surface "
                             "with zero stray hair, ear, or shoulder intrusion along frame edges."
                         ).strip()
+                _eff_dlg_cast = list((blk.get("in_frame") if blk else None) or frame_chars or [])
+                if (
+                    (editorial_v5_on or live_grammar_on or cinema_v2_on)
+                    and len(_eff_dlg_cast) == 1
+                    and not ((blk or {}).get("enter_side"))
+                    and not is_ots_listener
+                ):
+                    cast_clause = f"{cast_clause} No extra people, hands, or arms entering from off-screen edges.".strip()
                 if addressee_on and not no_face and not is_offscreen_vo:
                     gaze = cls.addressee_plan(
                         bible, b, voice_char.get("id") if listen_cast else primary_cid, char_map,
@@ -1935,7 +1943,11 @@ class ScreenplayCompiler:
                     speech_lead = "Off-screen voiceover by a calm, weathered 55-year-old American male narrator in a steady warm baritone voice says:"
                     tail_text = "Visual action settles quietly with no spoken on-camera dialogue."
                     if empty_scene:
-                        cast_clause = "Keep all people, figures, and silhouettes out of frame."
+                        cast_clause = (
+                            "Keep all people, hands, and arms completely out of frame for the entire take."
+                            if (editorial_v5_on or live_grammar_on or cinema_v2_on)
+                            else "Keep all people, figures, and silhouettes out of frame."
+                        )
                         hand_clause = ""
                 else:
                     speech_lead = f"Speaking directly in English ({voice_prof}{subtext_clause}), the character says verbatim:"
@@ -2145,6 +2157,13 @@ class ScreenplayCompiler:
                             f"{cast_clause} Keep the off-screen margin backed cleanly by a solid architectural surface "
                             "with zero stray hair, ear, or shoulder intrusion along frame edges."
                         ).strip()
+                _eff_sil_cast = list((blk.get("in_frame") if blk else None) or frame_chars or [])
+                if (
+                    (editorial_v5_on or live_grammar_on or cinema_v2_on)
+                    and len(_eff_sil_cast) == 1
+                    and not ((blk or {}).get("enter_side"))
+                ):
+                    cast_clause = f"{cast_clause} No extra people, hands, or arms entering from off-screen edges.".strip()
                 dur_int = int(shot_duration_s)
                 if allow_camera_motion:
                     cam_motion_clause = (
@@ -2196,7 +2215,11 @@ class ScreenplayCompiler:
                     subject = f"Subject: the empty setting itself. {prop_notes}"
                     hold = f"Hold the exact opening state of image 1: {opening_state.rstrip('.')}. " if opening_state else ""
                     timeline = f"{hold}{action_safe} "
-                    cast_clause = "Keep all people, figures and silhouettes out of frame for the entire take."
+                    cast_clause = (
+                        "Keep all people, hands, and arms completely out of frame for the entire take."
+                        if (editorial_v5_on or live_grammar_on or cinema_v2_on)
+                        else "Keep all people, figures and silhouettes out of frame for the entire take."
+                    )
                 else:
                     opening = f"Image 1 is the exact first frame of the shot, {framing_p}, {locked_gaze}. "
                     silence_clause = (

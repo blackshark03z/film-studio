@@ -414,7 +414,10 @@ def build_flow_cinema_prompt(
     travel_bits: list[str] = []
     if isinstance(blk.get("enter_side"), Mapping):
         for cid_e, side_e in blk["enter_side"].items():
-            travel_bits.append(f"{id_to_vis.get(str(cid_e), 'the character')} enters frame from screen-{side_e}.")
+            if str(cid_e) in in_frame:
+                travel_bits.append(f"{id_to_vis.get(str(cid_e), 'the character')} steps forward from near screen-{side_e}.")
+            else:
+                travel_bits.append(f"{id_to_vis.get(str(cid_e), 'the character')} enters frame from screen-{side_e}.")
     if isinstance(blk.get("exit_side"), Mapping):
         for cid_x, side_x in blk["exit_side"].items():
             travel_bits.append(f"{id_to_vis.get(str(cid_x), 'the character')} exits frame toward screen-{side_x}.")
@@ -482,6 +485,10 @@ def build_flow_cinema_prompt(
     if spatial_anchor:
         pieces.append(spatial_anchor)
     pieces.append(audio_clause)
+    if not in_frame:
+        pieces.append("Keep all people, hands, and arms completely out of frame from start to finish.")
+    elif len(in_frame) == 1 and not blk.get("enter_side"):
+        pieces.append("Solo single-person frame: no extra people, hands, or arms entering from off-screen edges.")
     pieces.append(
         "Single continuous shot scale from start to finish with zero mid-shot jump cut or macro zoom-in. "
         f"Ambient sound: {amb_sound}, no background music. Photorealistic 35mm cinema film, natural film grain, zero on-screen text or watermarks."
