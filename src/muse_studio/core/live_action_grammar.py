@@ -430,6 +430,11 @@ def apply_live_action_cinematography_pass(
             b["framing"] = "Medium Close-up"
             b["look_room_grammar"] = "short_sided_tension"
             b["lock_static_camera"] = True
+            blk_ss = b.get("blocking") if isinstance(b.get("blocking"), Mapping) else {}
+            sp_map = blk_ss.get("screen_positions") if isinstance(blk_ss.get("screen_positions"), Mapping) else {}
+            lead_pos = str(sp_map.get(cids[0]) or "screen-left").lower()
+            # Short-siding faces the actor TOWARD the near frame edge (leaving 60%+ negative shadow space behind)
+            b["gaze"] = "looking screen-right" if "right" in lead_pos else "looking screen-left"
             b["camera_angle"] = (
                 "85mm locked short-sided close-up placing subject near the looked-at frame edge with 60%+ low-key "
                 "negative shadow space behind"

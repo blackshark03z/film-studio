@@ -938,6 +938,12 @@ def plan_cinematic_coverage(
     def _d(cid: str) -> str:
         return _human_char_label(cid, disp_names)
 
+    bible_axis_gaze: Dict[str, str] = {}
+    if isinstance(bible, Mapping):
+        for ch_b in bible.get("characters") or []:
+            if isinstance(ch_b, Mapping) and ch_b.get("id") and ch_b.get("axis_gaze"):
+                bible_axis_gaze[str(ch_b["id"]).strip()] = str(ch_b["axis_gaze"]).strip()
+
     max_closeups = max(1, int(math.floor(n_total * MAX_CLOSEUP_RATIO)))
     used_closeups = 0
     prev_was_closeup = False
@@ -2091,6 +2097,31 @@ def plan_cinematic_coverage(
                 )
                 if synth_open:
                     b["opening_state"] = synth_open
+
+            # Lock 180-degree complementary eyeline polarity (`looking screen-right` vs `looking screen-left`) on on-camera beats
+            # (skip off-lip beats where b['speaker'] is off-screen so preprod_review never misattributes listener gaze to speaker)
+            if (
+                not str(b.get("gaze") or "").strip()
+                and shot_craft not in FACELESS_CRAFTS
+                and in_frame
+                and lip_visibility in ("on_camera", "none")
+            ):
+                gaze_subj = spk if (has_on_camera_dlg and spk and spk in screen_sides) else (
+                    visual_primary_cid if (visual_primary_cid and visual_primary_cid in screen_sides) else in_frame[0]
+                )
+                if gaze_subj in bible_axis_gaze:
+                    b["gaze"] = bible_axis_gaze[gaze_subj]
+                else:
+                    subj_side_g = screen_sides.get(gaze_subj, "left")
+                    addr_g = str(b.get("addressee") or "").strip()
+                    gaze_tgt = next(
+                        (c for c in (addr_g, spk, *active_scene_cast) if c and c != gaze_subj and c in screen_sides),
+                        "",
+                    )
+                    if gaze_tgt and screen_sides[gaze_tgt] != subj_side_g:
+                        b["gaze"] = f"looking screen-{screen_sides[gaze_tgt]}"
+                    else:
+                        b["gaze"] = "looking screen-right" if subj_side_g == "left" else "looking screen-left"
 
             if (
                 has_on_camera_dlg

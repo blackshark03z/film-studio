@@ -1178,22 +1178,31 @@ class FilmQCEngine:
                     sampled_bgr.append(frm)
 
         if not sampled_bgr:
-            cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
-            all_read: List[np.ndarray] = []
-            while True:
-                ok, frm = cap.read()
-                if not ok or frm is None:
-                    break
-                all_read.append(frm)
-            if len(all_read) <= 3:
-                sampled_bgr = all_read
-            else:
-                sampled_bgr = [
-                    all_read[int(len(all_read) * 0.10)],
-                    all_read[int(len(all_read) * 0.50)],
-                    all_read[int(len(all_read) * 0.85)],
-                ]
-        cap.release()
+            # Zero-buffer two-pass grab when container header omits CAP_PROP_FRAME_COUNT (avoids 1.5 GB RAM spike)
+            cap.release()
+            cap_cnt = cv2.VideoCapture(str(clip_path))
+            n_grab = 0
+            while cap_cnt.grab():
+                n_grab += 1
+            cap_cnt.release()
+            if n_grab > 0:
+                target_set = (
+                    set(range(n_grab))
+                    if n_grab <= 3
+                    else {int(n_grab * 0.10), int(n_grab * 0.50), int(n_grab * 0.85)}
+                )
+                max_t = max(target_set)
+                cap = cv2.VideoCapture(str(clip_path))
+                f_cur = 0
+                while f_cur <= max_t and cap.grab():
+                    if f_cur in target_set:
+                        ok, frm = cap.retrieve()
+                        if ok and frm is not None:
+                            sampled_bgr.append(frm)
+                    f_cur += 1
+                cap.release()
+        else:
+            cap.release()
 
         if not sampled_bgr:
             return {

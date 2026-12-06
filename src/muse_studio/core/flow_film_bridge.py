@@ -400,6 +400,12 @@ def build_flow_cinema_prompt(
         for cid_x, side_x in blk["exit_side"].items():
             travel_bits.append(f"{id_to_vis.get(str(cid_x), 'the character')} exits frame toward screen-{side_x}.")
 
+    gaze_vid = _sanitize_outside_quotes(str(shot.get("gaze") or src_b.get("gaze") or "").strip(), subs)
+    eyeline_vid_clause = ""
+    if in_frame and gaze_vid and ("screen-left" in gaze_vid.lower() or "screen-right" in gaze_vid.lower()):
+        foc_cid = str(shot.get("on_camera_listener") or shot.get("primary_character_id") or in_frame[0]).strip()
+        eyeline_vid_clause = f"180-degree eyeline lock: {id_to_vis.get(foc_cid, 'the subject')} is {gaze_vid.rstrip('.')}."
+
     pieces = [cam_lead]
     if loc_desc:
         pieces.append(f"Setting: {loc_desc}.")
@@ -407,6 +413,8 @@ def build_flow_cinema_prompt(
         pieces.append(f"Lighting: {light_dir.rstrip('.')}.")
     if look_room == "short_sided_tension":
         pieces.append("Short-sided framing: subject positioned near the looked-at frame edge with negative shadow space behind.")
+    if eyeline_vid_clause:
+        pieces.append(eyeline_vid_clause)
     if opening_clean and in_frame:
         pieces.append(f"Opening state: {opening_clean.rstrip('.')}.")
     if action_clean:
@@ -647,6 +655,10 @@ def build_flow_keyframe_prompt(
         pieces.append(f"Lighting: {light_kf.rstrip('.')}.")
     if look_room_kf == "short_sided_tension":
         pieces.append("Short-sided tension composition: subject placed near the looked-at frame edge with 60%+ negative shadow space behind.")
+    gaze_kf = _sanitize_outside_quotes(str(shot.get("gaze") or "").strip(), subs)
+    if in_frame and gaze_kf and ("screen-left" in gaze_kf.lower() or "screen-right" in gaze_kf.lower()):
+        foc_kf = str(shot.get("on_camera_listener") or shot.get("primary_character_id") or in_frame[0]).strip()
+        pieces.append(f"180-degree eyeline lock: {id_to_vis.get(foc_kf, 'the subject')} is {gaze_kf.rstrip('.')}.")
     if ots_clause_kf:
         pieces.append(ots_clause_kf)
     if opening_clean_kf and in_frame:

@@ -267,7 +267,7 @@ def import_fs_handoff_project(
     native_vo_on = bool(world_rules.get("flow_native_all_v1"))
 
     characters: List[Dict[str, Any]] = []
-    for c in payload.get("cast") or []:
+    for c_idx, c in enumerate(payload.get("cast") or []):
         cid = str(c["id"])
         role_parts = [str(c.get("role_archetype") or "").strip(), str(c.get("profession") or "").strip()]
         role_str = " — ".join(p for p in role_parts if p) or "Cast"
@@ -284,6 +284,7 @@ def import_fs_handoff_project(
                 "voice_profile": c.get("voice_profile"),
                 "traits": list(c.get("traits") or []),
                 "reaction_rules": list(c.get("reaction_rules") or []),
+                "axis_gaze": str(c.get("axis_gaze") or ("looking screen-right" if c_idx % 2 == 0 else "looking screen-left")),
                 "anchor_image": f"{cid}.png",
             }
         )
