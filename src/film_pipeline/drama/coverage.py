@@ -22,11 +22,11 @@ from ..core import ContractModel
 from .axis import AxisBook, ShotAxisRecord, axis_record, check_axis
 from .script import ScriptScene
 
-Coverage = Literal["MASTER", "TWO_SHOT", "OTS", "SINGLE", "REACTION"]
+Coverage = Literal["MASTER", "ELEVATED_MASTER", "TWO_SHOT", "OTS", "OTS_LISTENER", "SINGLE", "REACTION"]
 ShotSize = Literal["WIDE", "MEDIUM", "MEDIUM_CLOSE", "CLOSE"]
 
-_SIZE: dict[str, ShotSize] = {"MASTER": "WIDE", "TWO_SHOT": "MEDIUM",
-                              "OTS": "MEDIUM_CLOSE", "SINGLE": "CLOSE",
+_SIZE: dict[str, ShotSize] = {"MASTER": "WIDE", "ELEVATED_MASTER": "WIDE", "TWO_SHOT": "MEDIUM",
+                              "OTS": "MEDIUM_CLOSE", "OTS_LISTENER": "MEDIUM_CLOSE", "SINGLE": "CLOSE",
                               "REACTION": "MEDIUM_CLOSE"}
 # beats that earn a clean single instead of an over-the-shoulder
 _SINGLE_BEATS = {"REVEAL", "DECISION", "REACTION", "PRESSURE"}
@@ -39,6 +39,8 @@ class SceneTiming(ContractModel):
     syllables_per_second: float = 4.0   # (*)
     establish_s: float = 1.5        # extra hold on the master
     reaction_s: float = 3.0         # silence held on the listener
+    elevated_master: bool = False   # opt-in 35mm elevated high-angle spatial geography master
+    listener_ots_relief: bool = False  # opt-in Dirty OTS onto silent listener during dialogue runs
 
 
 class SpokenLine(ContractModel):
@@ -69,7 +71,8 @@ class CoverageShot(ContractModel):
         if not self.subject and not self.axis.visible:
             # film04 SC04_g4: a prop-only insert read "silent close-up of  looking none"
             return "static insert, no people in frame"
-        if self.coverage == "MASTER":
+        if self.coverage in ("MASTER", "ELEVATED_MASTER"):
+            prefix = "elevated high-angle " if self.coverage == "ELEVATED_MASTER" else ""
             # film04 SC01_g1 asked for a "two-shot, THEO left" with MARA alone in
             # frame, because the scene's axis book lists both people
             alone = [c for c in self.axis.visible if c in book.sides]
@@ -77,17 +80,19 @@ class CoverageShot(ContractModel):
             # dropped and the master read "wide two-shot" for three people
             extra = [c for c in self.axis.eyelines if c not in book.sides]
             if len(self.axis.visible) == 1 and alone and not extra:
-                return f"wide shot, {alone[0]} {book.sides[alone[0]].lower()}"
+                return f"{prefix}wide shot, {alone[0]} {book.sides[alone[0]].lower()}"
             placed = ", ".join(f"{c} {s.lower()}"
                                for c, s in book.sides.items())
-            kind = "wide two-shot" if len(book.sides) <= 2 and not extra \
-                else "wide shot"
+            kind = f"{prefix}wide two-shot" if len(book.sides) <= 2 and not extra \
+                else f"{prefix}wide shot"
             also = f", with {' and '.join(extra)} also in frame" if extra else ""
             return f"{kind}, {placed}{also}"
         if self.coverage == "TWO_SHOT":
             return "medium two-shot, profiles facing each other"
         if self.coverage == "OTS":
             return f"over {self.foreground}'s shoulder onto {self.subject}"
+        if self.coverage == "OTS_LISTENER":
+            return f"over {self.foreground}'s blurred foreground shoulder onto silent listener {self.subject}"
         # the shot's own eyeline (set from its off-frame listener) wins over
         # the axis partner; film08 HOLLIS has no partner and read "looking none"
         # an explicit "none" (gaze on a set object, film08 SC04_g10) drops
@@ -147,7 +152,7 @@ class _Segment:
     def weight(self, timing: SceneTiming) -> float:
         speech = sum(l.syllables for l in self.lines) / \
             timing.syllables_per_second
-        if self.coverage == "MASTER":
+        if self.coverage in ("MASTER", "ELEVATED_MASTER"):
             speech += timing.establish_s
         if self.coverage == "REACTION":
             speech = max(speech, timing.reaction_s)
@@ -171,7 +176,7 @@ class CoveragePlanner:
             shot_id = f"{scene.scene_id}_S{index + 1}"
             visible = self._visible(segment, book)
             foreground = (book.partner(segment.subject) or ""
-                          if segment.coverage == "OTS" else "")
+                          if segment.coverage in ("OTS", "OTS_LISTENER") else "")
             shots.append(CoverageShot(
                 shot_id=shot_id, coverage=segment.coverage,  # type: ignore[arg-type]
                 shot_size=_SIZE[segment.coverage], subject=segment.subject,
@@ -197,26 +202,38 @@ class CoveragePlanner:
                     line_no=element.line_no), element.beat))
             elif element.kind == "action" and not lines:
                 opening_action.append(element.text)
-        master = _Segment("MASTER", action=" ".join(opening_action))
+        master_cov = "ELEVATED_MASTER" if self.timing.elevated_master else "MASTER"
+        master = _Segment(master_cov, action=" ".join(opening_action))
         if not lines:
             return [master]
         segments = [master]
         # the master also carries the first line: geography + who speaks
         master.lines.append(lines[0][0])
         previous_speaker = lines[0][0].character
+        ots_count = 0
         for line, beat in lines[1:]:
             same_speaker = line.character == previous_speaker
             # a key beat from the same speaker earns a punch-in single;
             # _fit_count folds it back if the shot budget is exceeded
             punch_in = beat in _SINGLE_BEATS and \
                 segments[-1].coverage != "SINGLE"
-            if segments[-1].coverage != "MASTER" and same_speaker and \
+            if segments[-1].coverage not in ("MASTER", "ELEVATED_MASTER") and same_speaker and \
                     not punch_in:
                 segments[-1].lines.append(line)
                 continue
-            coverage = "SINGLE" if beat in _SINGLE_BEATS or \
-                book.partner(line.character) is None else "OTS"
-            segments.append(_Segment(coverage, subject=line.character,
+            partner = book.partner(line.character)
+            if beat in _SINGLE_BEATS or partner is None:
+                coverage = "SINGLE"
+                subj = line.character
+            else:
+                ots_count += 1
+                if self.timing.listener_ots_relief and ots_count % 2 == 0:
+                    coverage = "OTS_LISTENER"
+                    subj = partner
+                else:
+                    coverage = "OTS"
+                    subj = line.character
+            segments.append(_Segment(coverage, subject=subj,
                                      lines=[line], beat=beat))
             previous_speaker = line.character
         listener = book.partner(lines[-1][0].character)
@@ -273,9 +290,9 @@ class CoveragePlanner:
 
     @staticmethod
     def _visible(segment: _Segment, book: AxisBook) -> list[str]:
-        if segment.coverage in ("MASTER", "TWO_SHOT"):
+        if segment.coverage in ("MASTER", "ELEVATED_MASTER", "TWO_SHOT"):
             return list(book.axis_pair)
-        if segment.coverage == "OTS":
+        if segment.coverage in ("OTS", "OTS_LISTENER"):
             partner = book.partner(segment.subject)
             return [segment.subject] + ([partner] if partner else [])
         return [segment.subject]

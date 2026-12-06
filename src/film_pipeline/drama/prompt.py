@@ -154,12 +154,24 @@ def compile_scene_prompt(unit: SceneUnit, *,
                 # P14-05: the same voice words in every shot, so a character keeps one voice across generations
                 voice = voices.get(line.character, "").strip()
                 how = f", in {'an' if voice[:1].lower() in 'aeiou' else 'a'} {voice}," if voice else ""
-                dialogue.append(f"{who[0].upper() + who[1:]}{how} says in {dialogue_language}: {line.text}")
+                if shot.coverage == "OTS_LISTENER":
+                    lst = name_to_handle.get(shot.subject) or shot.subject
+                    dialogue.append(
+                        f"Over {who}'s blurred foreground shoulder (mouth unseen), {who}{how} says in "
+                        f"{dialogue_language}: {line.text} {lst[0].upper() + lst[1:]} listens silently with mouth closed."
+                    )
+                else:
+                    dialogue.append(f"{who[0].upper() + who[1:]}{how} says in {dialogue_language}: {line.text}")
                 continue
             voice = f", {voices[line.character]}" \
                 if line.character in voices else ""
-            dialogue.append(f'{line.character} (shot {index}{voice}): '
-                            f'"{line.text}"')
+            if shot.coverage == "OTS_LISTENER":
+                dialogue.append(
+                    f'{line.character} (shot {index}, off-lip over shoulder onto silent {shot.subject}{voice}): "{line.text}"'
+                )
+            else:
+                dialogue.append(f'{line.character} (shot {index}{voice}): '
+                                f'"{line.text}"')
     setting_text = setting.strip().rstrip(".") + "."
     if location is not None:
         # locked set text verbatim, then environment rules, then the rest

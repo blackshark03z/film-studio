@@ -29,12 +29,15 @@ class ContinuityState(ContractModel):
     time_of_day: str = ""
     location: str = ""     # LocationLook.look_id
     blocking: dict[str, ActorPose] = Field(default_factory=dict)  # NORA: mark + posture (interaction contract)
+    entry_motion: dict[str, str] = Field(default_factory=dict)    # MARA: "steps in through the shop doorway"
 
     @model_serializer(mode="wrap")
     def _omit_empty_blocking(self, handler: Any) -> dict[str, Any]:
         data = handler(self)
         if not self.blocking:  # films without the interaction contract keep their golden dumps
             data.pop("blocking", None)
+        if not self.entry_motion:
+            data.pop("entry_motion", None)
         return data
 
     def as_dict(self) -> dict:
@@ -42,7 +45,8 @@ class ContinuityState(ContractModel):
 
     def describe(self) -> str:
         """Prompt sentence for the start of a generation ("" if empty)."""
-        parts = [f"{who} {where}" for who, where in self.positions.items()]
+        parts = [f"{who} {how}" for who, how in self.entry_motion.items()]
+        parts += [f"{who} {where}" for who, where in self.positions.items()]
         parts += [f"{prop} {where}" for prop, where in self.props.items()]
         if not parts:
             return ""

@@ -263,21 +263,49 @@ def frame_at(clip: Path, at_s: float):
     return frame
 
 
+_DEFAULT_READ_AT = _read_at
+
+
 def sample_frames(clip: Path, n: int = 8, *, start_s: float = 0.0,
                   end_s: float | None = None) -> list:
-    """``n`` frames at the centres of equal slices of [start_s, end_s]."""
+    """``n`` frames at the centres of equal slices of [start_s, end_s].
+
+    Uses a single forward ``cap.grab()`` pass with ``cap.retrieve()`` only on target frame indices (avoiding ``n``
+    separate H.264 GOP rewinds via ``CAP_PROP_POS_FRAMES``), falling back to ``_read_at`` if monkeypatched.
+    """
+    if n <= 0:
+        return []
     import cv2
     cap = _open(clip)
     try:
         fps = cap.get(cv2.CAP_PROP_FPS) or 24.0
         total = cap.get(cv2.CAP_PROP_FRAME_COUNT)
         end = min(end_s if end_s is not None else total / fps, total / fps)
+        targets = [max(0, int((start_s + (end - start_s) * (i + 0.5) / n) * fps)) for i in range(n)]
+        if _read_at is not _DEFAULT_READ_AT:
+            frames = []
+            for t_idx in targets:
+                frame = _read_at(cap, t_idx)
+                if frame is not None:
+                    frames.append(frame)
+            return frames
+        first_idx = targets[0]
+        last_idx = targets[-1]
+        if first_idx > 0:
+            cap.set(cv2.CAP_PROP_POS_FRAMES, first_idx)
+        wanted: dict[int, int] = {}
+        for t_idx in targets:
+            wanted[t_idx] = wanted.get(t_idx, 0) + 1
         frames = []
-        for i in range(n):
-            t = start_s + (end - start_s) * (i + 0.5) / n
-            frame = _read_at(cap, int(t * fps))
-            if frame is not None:
-                frames.append(frame)
+        cur = first_idx
+        while cur <= last_idx and cap.grab():
+            cnt = wanted.get(cur, 0)
+            if cnt > 0:
+                ok, frame = cap.retrieve()
+                if ok and frame is not None:
+                    for _ in range(cnt):
+                        frames.append(frame)
+            cur += 1
         return frames
     finally:
         cap.release()
@@ -403,7 +431,8 @@ def identity_report(clip: Path, anchors: list[IdentityAnchor], *,
                     side_of: dict[str, str], n: int = 8,
                     mean_min: float = IDENTITY_MEAN_MIN,
                     min_min: float = IDENTITY_MIN_MIN,
-                    window: tuple[float, float] | None = None
+                    window: tuple[float, float] | None = None,
+                    _predecoded: list[tuple[Any, list[FaceBox]]] | None = None,
                     ) -> IdentityReport:
     by_char: dict[str, list[IdentityAnchor]] = {}
     for a in anchors:
@@ -418,8 +447,11 @@ def identity_report(clip: Path, anchors: list[IdentityAnchor], *,
                                   for a in by_char[who] if a.head_hist))
 
     kw = {} if window is None else {"start_s": window[0], "end_s": window[1]}
-    for frame in sample_frames(clip, n, **kw):
-        boxes = people_faces(detect_faces(frame))
+    frame_pairs = _predecoded if _predecoded is not None else [
+        (frame, detect_faces(frame)) for frame in sample_frames(clip, n, **kw)
+    ]
+    for frame, raw_boxes in frame_pairs:
+        boxes = people_faces(raw_boxes)
         assigned = assign_faces_by_side(
             boxes, {c: s for c, s in side_of.items() if c in by_char})
         if assigned:
@@ -476,10 +508,17 @@ def judge_scale(planned: str, per_frame: list[str]
 
 
 def shot_scale_report(clip: Path, planned: str, n: int = 8, *,
-                      window: tuple[float, float] | None = None
+                      window: tuple[float, float] | None = None,
+                      _predecoded: list[tuple[Any, list[FaceBox]]] | None = None,
                       ) -> ShotScaleReport:
     kw = {} if window is None else {"start_s": window[0], "end_s": window[1]}
-    per_frame = [shot_scale(f) for f in sample_frames(clip, n, **kw)]
+    if _predecoded is not None:
+        per_frame = [
+            shot_scale_from_ratio(max((b.height_ratio for b in boxes), default=None))
+            for _frame, boxes in _predecoded
+        ]
+    else:
+        per_frame = [shot_scale(f) for f in sample_frames(clip, n, **kw)]
     majority, dist = judge_scale(planned, per_frame)
     issues = []
     if dist is None or dist > 1:
@@ -566,12 +605,17 @@ def run_autoqc(clip: Path, *, anchors: list[IdentityAnchor] | None = None,
                previous_clip: Path | None = None, n: int = 8
                ) -> AutoQCReport:
     report = AutoQCReport(clip=str(clip))
+    shared_pairs: list[tuple[Any, list[FaceBox]]] | None = None
+    if anchors and planned_scale:
+        shared_pairs = [(frame, detect_faces(frame)) for frame in sample_frames(clip, n)]
     if anchors:
         report.identity = identity_report(clip, anchors,
-                                          side_of=side_of or {}, n=n)
+                                          side_of=side_of or {}, n=n,
+                                          _predecoded=shared_pairs)
         report.issues += report.identity.issues
     if planned_scale:
-        report.shot_scale = shot_scale_report(clip, planned_scale, n)
+        report.shot_scale = shot_scale_report(clip, planned_scale, n,
+                                              _predecoded=shared_pairs)
         report.issues += report.shot_scale.issues
     if previous_clip is not None:
         report.handoff_set = handoff_set_report(previous_clip, clip)
