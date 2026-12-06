@@ -1047,6 +1047,42 @@ def sanitize_pedestrian_ghost_vehicle_departure(
     return re.sub(r"\s{2,}", " ", out).strip()
 
 
+_TRAILING_BEFORE_WALK_RE = re.compile(
+    r"\s+before\s+(?:walking|striding|heading|stepping|crossing|turning\s+to\s+walk)\b[^.;]*",
+    re.I,
+)
+_PHANTOM_TAILGATE_LEAN_RE = re.compile(
+    r"\bleans?\s+(?:forward\s+|back\s+)?(?:casually\s+|easily\s+|lightly\s+)?(?:off|against|on)\s+"
+    r"(?:the\s+|his\s+|her\s+|their\s+)?(?:open\s+)?(?:tailgate(?:\s+rail)?|pickup\s+bed|truck\s+bed)\b",
+    re.I,
+)
+
+
+def sanitize_trailing_before_walk_clause(action_text: str, *, has_exit: bool = False) -> str:
+    """Strip trailing `before walking beside <Char>` 2nd-stage travel clauses on non-exit shots (`SHOT_128_CH05`).
+
+    Prevents the video model from flipping 180 degrees behind characters' backs into a wall/curtain mid-take.
+    """
+    if not action_text or has_exit or not _TRAILING_BEFORE_WALK_RE.search(action_text):
+        return action_text
+    out = _TRAILING_BEFORE_WALK_RE.sub("", action_text).strip()
+    if out and out[-1] not in ".!?" and action_text.rstrip()[-1:] in ".!?":
+        out += action_text.rstrip()[-1]
+    return re.sub(r"\s{2,}", " ", out).strip()
+
+
+def sanitize_phantom_tailgate_lean(action_text: str) -> str:
+    """Rewrite `leans forward casually off the tailgate rail` into grounded stance (`SHOT_154_CH07`).
+
+    Prevents I2V generators from sliding a second phantom pickup tailgate into the foreground edge when the real
+    pickup truck is parked in the background.
+    """
+    if not action_text or not _PHANTOM_TAILGATE_LEAN_RE.search(action_text):
+        return action_text
+    out = _PHANTOM_TAILGATE_LEAN_RE.sub("stands relaxed with easy posture", action_text)
+    return re.sub(r"\s{2,}", " ", out).strip()
+
+
 def hip_level_staging_for_location(
     loc_id: str,
     loc_name: str = "",

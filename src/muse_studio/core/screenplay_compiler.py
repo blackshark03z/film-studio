@@ -1587,12 +1587,16 @@ class ScreenplayCompiler:
                     sanitize_crowd_onlooker_lead_in as _san_crowd,
                     sanitize_off_frame_accompaniment as _san_off_acc,
                     sanitize_pedestrian_ghost_vehicle_departure as _san_ghost_veh,
+                    sanitize_phantom_tailgate_lean as _san_tailgate,
                     sanitize_solo_unnamed_bystanders as _san_byst,
                     sanitize_t0_arrival_action as _san_arr_t0,
+                    sanitize_trailing_before_walk_clause as _san_bwalk,
                     sanitize_worn_gear_manipulation as _san_gear,
                 )
                 action_safe = _san_gear(action_safe)
                 action_safe = _san_load(action_safe)
+                action_safe = _san_tailgate(action_safe)
+                action_safe = _san_bwalk(action_safe, has_exit=bool((blk or {}).get("exit_side")))
                 if _eff_action_cast:
                     action_safe = _san_ghost_veh(action_safe, in_frame_ids=_eff_action_cast, char_map=char_map)
                 if _eff_action_cast:
