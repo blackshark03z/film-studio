@@ -163,11 +163,14 @@ class FilmQCEngine:
     _MAX_CACHE_ENTRIES = 2048
     _PROBE_CACHE: Dict[Tuple[str, int, int, int], Dict[str, Any]] = {}
     _REF_VISUAL_CACHE: Dict[Tuple[str, int, int], Tuple[np.ndarray, np.ndarray]] = {}
+    _PCM16K_CACHE: Dict[Tuple[str, int, int], np.ndarray] = {}
     _CACHE_STATS: Dict[str, int] = {
         "probe_hits": 0,
         "probe_misses": 0,
         "ref_visual_hits": 0,
         "ref_visual_misses": 0,
+        "pcm16k_hits": 0,
+        "pcm16k_misses": 0,
     }
     _HAAR_LOCK = threading.Lock()
     _HAAR_CASCADE: Any = None
@@ -175,10 +178,11 @@ class FilmQCEngine:
 
     @classmethod
     def clear_caches(cls) -> None:
-        """Clear in-memory QC probe/visual/face embedding caches."""
+        """Clear in-memory QC probe/visual/PCM/face embedding caches."""
         with cls._CACHE_LOCK:
             cls._PROBE_CACHE.clear()
             cls._REF_VISUAL_CACHE.clear()
+            cls._PCM16K_CACHE.clear()
             for k in cls._CACHE_STATS:
                 cls._CACHE_STATS[k] = 0
         try:
@@ -189,12 +193,13 @@ class FilmQCEngine:
 
     @classmethod
     def cache_stats(cls) -> Dict[str, Any]:
-        """Return cache hit/miss counters across probe, visual ref, and face embeddings."""
+        """Return cache hit/miss counters across probe, visual ref, PCM16k, and face embeddings."""
         with cls._CACHE_LOCK:
             out: Dict[str, Any] = {
                 **cls._CACHE_STATS,
                 "probe_cached": len(cls._PROBE_CACHE),
                 "ref_visual_cached": len(cls._REF_VISUAL_CACHE),
+                "pcm16k_cached": len(cls._PCM16K_CACHE),
             }
         try:
             from studio_face import face_identity as _fid
@@ -1105,7 +1110,7 @@ class FilmQCEngine:
         haar_dir = getattr(getattr(cv2, "data", None), "haarcascades", "") or ""
         xml_path = haar_dir + "haarcascade_frontalface_default.xml"
         with cls._HAAR_LOCK:
-            if cls._HAAR_CASCADE is not None and cls._HAAR_PATH == xml_path:
+            if cls._HAAR_CASCADE is not None and cls._HAAR_PATH == xml_path and isinstance(cls._HAAR_CASCADE, cascade_cls):
                 return cls._HAAR_CASCADE
             try:
                 cascade = cascade_cls(xml_path)
@@ -1305,20 +1310,40 @@ class FilmQCEngine:
             "identity_similarity": identity_sim_val,
         }
 
-    @staticmethod
-    def _decode_pcm16k(clip_path: Path) -> np.ndarray:
-        """Mono 16 kHz float32 PCM of the clip's audio via ffmpeg (empty when there is no audio stream)."""
+    @classmethod
+    def _decode_pcm16k(cls, clip_path: Path) -> np.ndarray:
+        """Mono 16 kHz float32 PCM of the clip's audio via ffmpeg (bounded stat-keyed LRU cache across Gate 5/5B/5C)."""
+        p = Path(clip_path)
+        ck = cls._stat_cache_key(p)
+        if ck is not None:
+            with cls._CACHE_LOCK:
+                cached = cls._PCM16K_CACHE.get(ck)
+                if cached is not None:
+                    cls._CACHE_STATS["pcm16k_hits"] += 1
+                    return cached.copy()
         res = subprocess.run(
             [
-                "ffmpeg", "-v", "error", "-i", str(clip_path),
+                "ffmpeg", "-v", "error", "-i", str(p),
                 "-vn", "-ac", "1", "-ar", "16000", "-f", "s16le", "-",
             ],
             capture_output=True,
         )
         raw_bytes = res.stdout[: (len(res.stdout) // 2) * 2] if res.stdout else b""
-        if len(raw_bytes) < 2:
-            return np.zeros(0, dtype=np.float32)
-        return np.frombuffer(raw_bytes, dtype=np.int16).astype(np.float32) / 32768.0
+        pcm = (
+            np.zeros(0, dtype=np.float32)
+            if len(raw_bytes) < 2
+            else (np.frombuffer(raw_bytes, dtype=np.int16).astype(np.float32) / 32768.0)
+        )
+        if ck is not None:
+            with cls._CACHE_LOCK:
+                cls._CACHE_STATS["pcm16k_misses"] += 1
+                if ck not in cls._PCM16K_CACHE and len(cls._PCM16K_CACHE) >= 64:
+                    try:
+                        del cls._PCM16K_CACHE[next(iter(cls._PCM16K_CACHE))]
+                    except StopIteration:
+                        pass
+                cls._PCM16K_CACHE[ck] = pcm.copy()
+        return pcm
 
     @classmethod
     def analyze_audio_signal_and_lipsync(
@@ -2028,9 +2053,15 @@ class FilmQCEngine:
             }
 
         try:
+            p_in = Path(clip_path)
+            asr_audio_src: Any = str(clip_path)
+            if p_in.is_file():
+                pcm_in = cls._decode_pcm16k(p_in)
+                if pcm_in.size > 0:
+                    asr_audio_src = pcm_in
             with cls._whisper_transcribe_lock:
                 segments_gen, _ = model.transcribe(
-                    str(clip_path),
+                    asr_audio_src,
                     beam_size=5,
                     word_timestamps=True,
                     language="en"

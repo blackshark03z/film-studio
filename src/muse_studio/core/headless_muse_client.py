@@ -1243,6 +1243,7 @@ class HeadlessMuseClient:
                         "--no-first-run",
                         "--no-default-browser-check",
                         "--disable-blink-features=AutomationControlled",
+                        *AccountManager.chromium_disk_cache_args(profile_dir),
                     ],
                 }
                 if proxy_cfg:
@@ -1737,8 +1738,12 @@ class HeadlessMuseClient:
                     "user_data_dir": str(profile_dir),
                     "headless": True,
                     "accept_downloads": True,
-                    "args": ["--no-first-run", "--no-default-browser-check",
-                             "--disable-blink-features=AutomationControlled"],
+                    "args": [
+                        "--no-first-run",
+                        "--no-default-browser-check",
+                        "--disable-blink-features=AutomationControlled",
+                        *AccountManager.chromium_disk_cache_args(profile_dir),
+                    ],
                 }
                 if proxy_cfg:
                     launch_args["proxy"] = proxy_cfg

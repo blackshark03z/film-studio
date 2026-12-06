@@ -2,6 +2,7 @@ import json
 import os
 import re
 import shutil
+import tempfile
 import time
 import uuid
 import threading
@@ -596,6 +597,22 @@ class AccountManager:
             
         return {"server": f"http://{raw}"}
 
+    @staticmethod
+    def chromium_disk_cache_args(profile_dir: Path) -> List[str]:
+        """Redirect ephemeral Chromium HTTP/media disk cache off the profile root (e.g. C: -> TEMP on D:) with a 16 MB cap."""
+        base_raw = os.environ.get("MUSE_HTTP_CACHE_DIR") or ""
+        cache_root = Path(base_raw) if base_raw.strip() else (Path(tempfile.gettempdir()) / "muse_chromium_cache")
+        prof_cache = cache_root / Path(profile_dir).name
+        try:
+            prof_cache.mkdir(parents=True, exist_ok=True)
+        except OSError:
+            return ["--disk-cache-size=16777216", "--media-cache-size=16777216"]
+        return [
+            f"--disk-cache-dir={prof_cache}",
+            "--disk-cache-size=16777216",
+            "--media-cache-size=16777216",
+        ]
+
     def launch_login_browser_process(self, account_id: str, target_url: str = DEFAULT_MUSE_URL):
         """Mở trình duyệt trực quan để người dùng đăng nhập trong một thread riêng."""
         acc = self.get_account(account_id)
@@ -618,7 +635,8 @@ class AccountManager:
                     "args": [
                         "--no-first-run",
                         "--no-default-browser-check",
-                        "--disable-blink-features=AutomationControlled"
+                        "--disable-blink-features=AutomationControlled",
+                        *self.chromium_disk_cache_args(profile_dir),
                     ]
                 }
                 if proxy_cfg:
@@ -1099,6 +1117,7 @@ class AccountManager:
                         "--no-first-run",
                         "--no-default-browser-check",
                         "--disable-blink-features=AutomationControlled",
+                        *self.chromium_disk_cache_args(profile_dir),
                     ],
                 }
                 if proxy_cfg:
@@ -1201,7 +1220,8 @@ class AccountManager:
                     "args": [
                         "--no-first-run",
                         "--no-default-browser-check",
-                        "--disable-blink-features=AutomationControlled"
+                        "--disable-blink-features=AutomationControlled",
+                        *self.chromium_disk_cache_args(profile_dir),
                     ]
                 }
                 if proxy_cfg:
