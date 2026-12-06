@@ -1691,11 +1691,24 @@ class ScreenplayCompiler:
             elif lighting_directive:
                 cinematography_extras.append(f"Lighting: {lighting_directive.rstrip('.')}.")
             if cinematic_cam_on:
+                entry_mot_sc = " ".join(str(b.get("scene_entry_motivate") or "").split())
+                exit_mot_sc = " ".join(str(b.get("scene_exit_motivate") or "").split())
+                if wording_on:
+                    entry_mot_sc = cls.lint_wording(entry_mot_sc) if entry_mot_sc else ""
+                    exit_mot_sc = cls.lint_wording(exit_mot_sc) if exit_mot_sc else ""
+                if entry_mot_sc and chars_present:
+                    cinematography_extras.append(f"Arrival continuity: {entry_mot_sc.rstrip('.')}.")
                 link_out_sc = str(b.get("continuity_link_out") or "").strip()
                 if link_out_sc.startswith("eyeline_to_"):
                     prop_lbl_sc = link_out_sc[len("eyeline_to_") :].replace("_", " ").strip() or "object"
                     cinematography_extras.append(
                         f"Edit lead-out: near the end of the shot, eyes shift naturally toward the {prop_lbl_sc} off-frame to motivate the next insert cut."
+                    )
+                elif exit_mot_sc and chars_present:
+                    cinematography_extras.append(f"Departure continuity: {exit_mot_sc.rstrip('.')}.")
+                elif (link_out_sc.startswith("departure_to_") or link_out_sc == "cast_exit") and chars_present:
+                    cinematography_extras.append(
+                        "Departure continuity: near the end of the beat, subject shifts posture toward the exit to motivate the scene transition."
                     )
                 elif link_out_sc.startswith("bridge_to_") and not spoken_check:
                     cinematography_extras.append(
@@ -2492,7 +2505,13 @@ class ScreenplayCompiler:
                 shots[-1]["lock_static_camera"] = True
             if b.get("subpixel_move"):
                 shots[-1]["subpixel_move"] = str(b["subpixel_move"])
-            for k_kul in ("kuleshov_role", "continuity_link_in", "continuity_link_out"):
+            for k_kul in (
+                "kuleshov_role",
+                "continuity_link_in",
+                "continuity_link_out",
+                "scene_entry_motivate",
+                "scene_exit_motivate",
+            ):
                 if b.get(k_kul):
                     shots[-1][k_kul] = str(b[k_kul])
             if force_native_cam or "force_native_camera_motion" in b:

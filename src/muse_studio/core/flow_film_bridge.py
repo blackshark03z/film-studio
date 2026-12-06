@@ -436,11 +436,19 @@ def build_flow_cinema_prompt(
         pieces.append(action_clean if action_clean.endswith(".") else f"{action_clean}.")
     if travel_bits:
         pieces.append("Screen direction: " + " ".join(travel_bits))
+    scene_exit_raw = str(shot.get("scene_exit_motivate") or src_b.get("scene_exit_motivate") or "").strip()
+    scene_exit_clean = _sanitize_outside_quotes(scene_exit_raw, subs) if scene_exit_raw else ""
     link_out_fl = str(shot.get("continuity_link_out") or src_b.get("continuity_link_out") or "").strip()
     if link_out_fl.startswith("eyeline_to_") and in_frame:
         prop_lbl_fl = _sanitize_outside_quotes(link_out_fl[len("eyeline_to_") :].replace("_", " ").strip() or "object", subs)
         pieces.append(
             f"Edit lead-out: near the end of the shot, eyes shift naturally toward the {prop_lbl_fl} off-frame to motivate the next insert cut."
+        )
+    elif scene_exit_clean and in_frame:
+        pieces.append(f"Departure continuity: {scene_exit_clean.rstrip('.')}.")
+    elif (link_out_fl.startswith("departure_to_") or link_out_fl == "cast_exit") and in_frame:
+        pieces.append(
+            "Departure continuity: near the end of the beat, subject shifts posture toward the exit to motivate the scene transition."
         )
     elif link_out_fl.startswith("bridge_to_") and not dlg_text and not vo_text:
         pieces.append("Scene bridge tail: hold final beat with settled transitional poise before the location cut.")
