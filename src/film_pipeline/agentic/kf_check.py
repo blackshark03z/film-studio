@@ -36,7 +36,7 @@ from studio_face.characters import (  # noqa: F401 - re-exported
     ref_pack_enabled, ref_pack_gate_files, shot_lead,
 )
 from studio_face import kf_drift, kf_insert, kf_text
-from studio_face.design_exempt import UNVERIFIED_BY_DESIGN, unverified_by_design
+from studio_face.design_exempt import UNVERIFIED_BY_DESIGN, ots_foreground_character, unverified_by_design
 from studio_face.speaker_lip import shot_speaker
 
 FACE_MIN_SCORE = 0.7     # YuNet score of a face that counts
@@ -136,7 +136,7 @@ def judge_kf(shot: dict[str, Any], chars: list[dict[str, Any]], faces: list[dict
         raw_present = [c for c in raw_present if c in in_set] or raw_present
     expected = [c for c in raw_present if c in by_id and c in human_ids]
     expected += [c for c in raw_present if c not in by_id and isinstance(c, str)]
-    ots_cid = str(shot.get("ots_shoulder_cid") or "").strip()
+    ots_cid = ots_foreground_character(shot, chars)
     focal_expected = [c for c in expected if c != ots_cid] if (ots_cid and ots_cid in expected) else []
     people = _people(faces)
     named = [_identify(f.get("cos") or {}, human_ids) for f in people]
@@ -190,9 +190,10 @@ def judge_kf(shot: dict[str, Any], chars: list[dict[str, Any]], faces: list[dict
         listener_cid = str(shot.get("on_camera_listener") or "").strip()
         if speaker is None:
             items["speaker"] = {"status": NOT_RUN, "reasons": [how]}
-        elif lip_vis == "back_of_speaker" and ots_cid and speaker == ots_cid:
-            if listener_cid and listener_cid in known:
-                items["speaker"] = {"status": PASS, "reasons": [], "speaker": speaker, "listener_verified": listener_cid}
+        elif (lip_vis == "back_of_speaker" or ots_focal_confirmed) and ots_cid and speaker == ots_cid:
+            verified_partner = listener_cid if (listener_cid and listener_cid in known) else (focal_expected[0] if ots_focal_confirmed else "")
+            if verified_partner:
+                items["speaker"] = {"status": PASS, "reasons": [], "speaker": speaker, "listener_verified": verified_partner}
             else:
                 items["speaker"] = {"status": NOT_RUN, "reasons": [f"LISTENER_NOT_SEEN:{listener_cid or 'UNKNOWN'}"],
                                     "speaker": speaker, "blocking": True}

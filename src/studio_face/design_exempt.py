@@ -116,22 +116,69 @@ def _hits(segment: str) -> list[tuple[int, str]]:
     return sorted(hits)
 
 
+_OTS_FRAME_RE = re.compile(r"over[- ]the[- ]shoulder|\bots\b", re.I)
+
+
+def ots_foreground_character(shot: Mapping[str, Any], chars: list[dict[str, Any]]) -> str:
+    """Return the character id occupying the soft-focus foreground shoulder of an OTS shot, else ``""``.
+
+    Honours explicit ``ots_shoulder_cid`` first, then structured OTS blocking (``tier == 'ots'`` + single ``z_depth == 'fore'``
+    distinct from ``primary_character_id``) or explicit ``foreground_element`` / ``camera_angle`` shoulder attribution.
+    """
+    by_id = {str(c.get("id")): c for c in chars if isinstance(c, dict) and c.get("id")}
+    blk = shot.get("blocking") if isinstance(shot.get("blocking"), Mapping) else {}
+    explicit = str(shot.get("ots_shoulder_cid") or blk.get("ots_shoulder_cid") or "").strip()
+    if explicit and (not by_id or explicit in by_id):
+        return explicit
+
+    present = [str(c) for c in shot.get("characters_present") or [] if isinstance(c, str)]
+    humans = [c for c in dict.fromkeys(present) if c in by_id and not is_animal(by_id[c]) and not is_extra(by_id[c])]
+    if len(humans) < 2:
+        return ""
+
+    is_ots = bool(_OTS_FRAME_RE.search(str(shot.get("framing") or ""))) or str(blk.get("tier") or "").strip().lower() == "ots"
+    if not is_ots:
+        return ""
+
+    prim = str(shot.get("primary_character_id") or "").strip()
+    z_depth = blk.get("z_depth") if isinstance(blk.get("z_depth"), Mapping) else {}
+    if z_depth:
+        fore = [c for c in humans if str(z_depth.get(c) or "").strip().lower() == "fore"]
+        non_fore = [c for c in humans if str(z_depth.get(c) or "").strip().lower() in ("mid", "bg", "back")]
+        if len(fore) == 1 and non_fore and fore[0] != prim:
+            return fore[0]
+
+    fg_txt = f"{shot.get('foreground_element') or ''}; {shot.get('camera_angle') or ''}"
+    if "shoulder" in fg_txt.lower():
+        tokens = {cid: name_tokens(by_id[cid]) for cid in humans}
+        matched = [
+            cid
+            for cid in humans
+            if any(re.search(rf"\b{re.escape(tok)}\b", fg_txt, re.I) for tok in tokens[cid])
+        ]
+        if len(matched) == 1 and matched[0] != prim:
+            return matched[0]
+    return ""
+
+
 def unverified_by_design(shot: dict[str, Any], chars: list[dict[str, Any]]) -> dict[str, str]:
     """``{character id: reason}`` of the human characters in ``characters_present`` whose face the shot's
-    ``opening_state`` puts out of reach (back to camera, face down/away, cropped by the frame edge). Every phrase counts
-    for the character named closest before it in its own segment (the text is split on ``;``, ``.``, 'while', 'but'
-    ...; an 'unlike X' aside is ignored); a phrase with nobody named counts for the only human of the shot. A segment
-    that says the face is visible exempts nobody for an edge position. Never decided from anything but that text.
-    Extras are never gated, so never listed; beside them an unnamed phrase may be about them and exempts nobody."""
+    ``opening_state`` (or structured Dirty OTS foreground-shoulder blocking) puts out of reach (back to camera,
+    face down/away, cropped by the frame edge, or OTS foreground shoulder). Extras are never gated."""
     by_id = {str(c.get("id")): c for c in chars if isinstance(c, dict) and c.get("id")}
     present = [str(c) for c in shot.get("characters_present") or [] if isinstance(c, str)]
     people = [c for c in dict.fromkeys(present) if c in by_id and not is_animal(by_id[c])]
     humans = [c for c in people if not is_extra(by_id[c])]
-    text = str(shot.get("opening_state") or "")
-    if not humans or not text:
+    if not humans:
         return {}
-    tokens = {cid: name_tokens(c) for cid, c in by_id.items() if not is_animal(c)}
     out: dict[str, str] = {}
+    ots_cid = ots_foreground_character(shot, chars)
+    if ots_cid and ots_cid in humans and any(h != ots_cid for h in humans):
+        out[ots_cid] = "Dirty OTS foreground shoulder puts the face out of reach of the identity gates"
+    text = str(shot.get("opening_state") or "")
+    if not text:
+        return out
+    tokens = {cid: name_tokens(c) for cid, c in by_id.items() if not is_animal(c)}
     for clause in _CLAUSE_SPLIT_RE.split(text):
         clause = _ASIDE_RE.sub(" ", clause)
         for segment in _SEGMENT_SPLIT_RE.split(clause):
