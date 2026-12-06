@@ -2523,6 +2523,64 @@ def run_vidstab_two_pass(
     return raw_clip
 
 
+def infer_axial_lead_bias(shot: Mapping[str, Any]) -> str:
+    """Return horizontal rule-of-thirds target ('left' | 'right' | 'center') for an axial cut-in."""
+    blk = shot.get("blocking")
+    if not isinstance(blk, Mapping):
+        return "center"
+    marks = blk.get("marks")
+    if not isinstance(marks, Mapping) or not marks:
+        return "center"
+    in_frame = [str(c) for c in (blk.get("in_frame") or ()) if str(c).strip()]
+    primary = str(shot.get("primary_character_id") or shot.get("speaker") or "").strip()
+    if primary and primary in marks and isinstance(marks[primary], Mapping):
+        side = str(marks[primary].get("side") or "").strip().lower()
+        if side in ("left", "right"):
+            return side
+    if len(in_frame) == 1 and in_frame[0] in marks and isinstance(marks[in_frame[0]], Mapping):
+        side = str(marks[in_frame[0]].get("side") or "").strip().lower()
+        if side in ("left", "right"):
+            return side
+    return "center"
+
+
+def pick_axial_cut_u(
+    words: Sequence[Mapping[str, Any]],
+    *,
+    trim_in: float = 0.0,
+    raw_in_dur: float = 8.0,
+    idx: int = 0,
+) -> float:
+    """Snap an axial cut-in timestamp fraction to the cleanest inter-word pause inside [0.36, 0.64]."""
+    dur = max(0.5, float(raw_in_dur))
+    t0 = float(trim_in)
+    best_gap = -1.0
+    best_u: Optional[float] = None
+    valid: List[Tuple[float, float]] = []
+    for w in words or ():
+        if not isinstance(w, Mapping):
+            continue
+        try:
+            ws = float(w["start"])
+            we = float(w["end"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        if we >= ws:
+            valid.append((ws, we))
+    valid.sort(key=lambda p: p[0])
+    for ( _s1, e1), (s2, _e2) in zip(valid, valid[1:]):
+        gap = s2 - e1
+        if gap < 0.06:
+            continue
+        mid_u = ((e1 + s2) * 0.5 - t0) / dur
+        if 0.36 <= mid_u <= 0.64 and gap > best_gap:
+            best_gap = gap
+            best_u = mid_u
+    if best_u is not None:
+        return round(max(0.36, min(0.64, best_u)), 4)
+    return 0.46 if (int(idx) % 2 == 0) else 0.54
+
+
 def compute_subpixel_view_window(
     move: str,
     progress_u: float,
@@ -2530,6 +2588,9 @@ def compute_subpixel_view_window(
     canvas_h: int = 1215,
     out_w: int = 1920,
     out_h: int = 1080,
+    *,
+    cut_u: float = 0.5,
+    lead_bias: str = "center",
 ) -> Tuple[float, float, float, float]:
     """Return exact floating-point `(cx, cy, win_w, win_h)` on the overscan canvas for S-curve `progress_u` in [0, 1].
 
@@ -2599,17 +2660,25 @@ def compute_subpixel_view_window(
         return cx, cy0, win_w, win_h
 
     if m == "axial_cut_in":
-        if u < 0.5:
-            u_a = u * 2.0
+        split_u = max(0.30, min(0.70, float(cut_u)))
+        if u < split_u:
+            u_a = u / max(1e-6, split_u)
             zoom = 1.00 + 0.030 * u_a
             win_w = (canvas_w * 0.988) / zoom
             win_h = win_w * (out_h / out_w)
             return cx0, cy0, win_w, win_h
-        u_b = (u - 0.5) * 2.0
+        u_b = (u - split_u) / max(1e-6, 1.0 - split_u)
         zoom = 1.185 + 0.035 * u_b
         win_w = (canvas_w * 0.988) / zoom
         win_h = win_w * (out_h / out_w)
-        return cx0, canvas_h * 0.465, win_w, win_h
+        bias_low = str(lead_bias or "center").strip().lower()
+        if bias_low == "left":
+            cx_b = canvas_w * 0.445
+        elif bias_low == "right":
+            cx_b = canvas_w * 0.555
+        else:
+            cx_b = cx0
+        return cx_b, canvas_h * 0.465, win_w, win_h
 
     return cx0, cy0, float(canvas_w), float(canvas_h)
 
@@ -2625,6 +2694,8 @@ def render_subpixel_virtual_camera(
     target_fps: int = 24,
     out_w: int = 1920,
     out_h: int = 1080,
+    cut_u: float = 0.5,
+    lead_bias: str = "center",
 ) -> Optional[Path]:
     """Render a 100% sub-pixel smooth `1920x1080 @ 24fps` virtual camera move via `cv2.warpAffine(INTER_LANCZOS4)`.
 
@@ -2651,6 +2722,10 @@ def render_subpixel_virtual_camera(
         "ffmpeg",
         "-v",
         "error",
+        "-threads",
+        "2",
+        "-filter_threads",
+        "2",
         "-ss",
         f"{trim_in:.3f}",
         "-t",
@@ -2702,9 +2777,11 @@ def render_subpixel_virtual_camera(
                     break
                 frame = np.frombuffer(buf, dtype=np.uint8).reshape((canvas_h, canvas_w, 3))
                 denom = max(1, n_out_frames - 1)
-                u = 0.5 - 0.5 * math.cos(math.pi * min(written_frames, denom) / denom)
+                t_frac = min(written_frames, denom) / denom
+                u = t_frac if canon == "axial_cut_in" else (0.5 - 0.5 * math.cos(math.pi * t_frac))
                 cx, cy, win_w, win_h = compute_subpixel_view_window(
-                    canon, u, canvas_w=canvas_w, canvas_h=canvas_h, out_w=out_w, out_h=out_h
+                    canon, u, canvas_w=canvas_w, canvas_h=canvas_h, out_w=out_w, out_h=out_h,
+                    cut_u=cut_u, lead_bias=lead_bias,
                 )
                 sx = win_w / float(out_w)
                 sy = win_h / float(out_h)
@@ -2719,7 +2796,7 @@ def render_subpixel_virtual_camera(
                     borderMode=cv2.BORDER_REFLECT_101,
                 )
                 try:
-                    enc_proc.stdin.write(warped.tobytes())
+                    enc_proc.stdin.write(memoryview(warped))
                 except OSError:
                     break
                 written_frames += 1

@@ -2075,7 +2075,8 @@ class MasterAssembler:
         capcut_clip_segments: List[Dict[str, Any]] = []
         timeline_cursor_s = 0.0
 
-        if with_titles:
+        cold_open_on = editorial_v5_on and (wr_cfg.get("cold_open_v1", True) is not False)
+        if with_titles and not cold_open_on:
             opening_mp4 = norm_dir / "00_opening_title.mp4"
             DeliveryPackager.render_slate_clip(
                 opening_mp4,
@@ -2128,7 +2129,8 @@ class MasterAssembler:
         a_timbre: List[Tuple[int, str, Optional[str], Path]] = []
         tag_probe_tasks: List[Dict[str, Any]] = []
         vo_dur_by_path: Dict[str, float] = {}
-        a_workers = max(1, min(os.cpu_count() or 4, 8, len(usable_shots)))
+        _bg_cap = 3 if str(os.environ.get("MUSE_BG_PRIORITY") or "").strip().lower() in ("below_normal", "low", "idle", "1") else 6
+        a_workers = _gov_cap(max(1, min(os.cpu_count() or 4, _bg_cap, len(usable_shots))), per_worker_mb=180, reserve_mb=1800)
         if fast_on:
             uniq_pre_vo = list(dict.fromkeys(
                 str(Path(str(sh["voiceover_path"])))
@@ -2689,8 +2691,16 @@ class MasterAssembler:
                 if not do_stab and not do_subpx:
                     return None
 
+                ax_cut_u = 0.5
+                ax_bias = "center"
+                if do_subpx and move_name == "axial_cut_in":
+                    ax_cut_u = _cam_v2_mod.pick_axial_cut_u(
+                        job.get("words") or (), trim_in=t_in, raw_in_dur=r_read, idx=jb_idx
+                    )
+                    ax_bias = _cam_v2_mod.infer_axial_lead_bias(sh)
+
                 raw_sha = _memo_sha256(rc_path)
-                cache_payload = {
+                cache_payload: Dict[str, Any] = {
                     "v": "cam_v2_cache_v1",
                     "raw_sha256": raw_sha,
                     "trim_in": f"{t_in:.3f}",
@@ -2701,6 +2711,9 @@ class MasterAssembler:
                     "ffmpeg": cam_ffmpeg_ver,
                     "cv2": cam_cv2_ver if do_subpx else "",
                 }
+                if do_subpx and move_name == "axial_cut_in":
+                    cache_payload["cut_u"] = f"{ax_cut_u:.4f}"
+                    cache_payload["lead_bias"] = ax_bias
                 c_key = hashlib.sha256(
                     json.dumps(cache_payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
                 ).hexdigest()
@@ -2752,6 +2765,8 @@ class MasterAssembler:
                             trim_in=cur_t_in,
                             raw_in_dur=cur_in_dur,
                             speed_factor=sf_v,
+                            cut_u=ax_cut_u,
+                            lead_bias=ax_bias,
                         )
                         if rendered is not None and rendered.is_file():
                             subpx_final = cam_v2_dir / f"subpx_{s_id}.mp4"
@@ -2772,7 +2787,7 @@ class MasterAssembler:
                                 [
                                     "ffmpeg", "-y", "-v", "error", "-i", str(cur_src),
                                     "-vf", sp_vf, "-an",
-                                    "-c:v", "libx264", "-crf", "14", "-preset", "veryfast", "-pix_fmt", "yuv420p",
+                                    "-c:v", "libx264", "-crf", "14", "-preset", "veryfast", "-threads", "2", "-pix_fmt", "yuv420p",
                                     str(sp_tmp),
                                 ],
                                 out_path=sp_tmp, min_bytes=1, check=False, capture_output=False,
@@ -2807,13 +2822,14 @@ class MasterAssembler:
                             except OSError:
                                 pass
 
-            v2_workers = max(1, min((os.cpu_count() or 4) // 2, 6, len(norm_jobs)))
+            v2_workers = _gov_cap(max(1, min((os.cpu_count() or 4) // 2, _bg_cap, len(norm_jobs))), per_worker_mb=450, reserve_mb=2200)
             indexed_jobs = list(enumerate(norm_jobs))
             if v2_workers > 1 and len(indexed_jobs) > 1:
                 with ThreadPoolExecutor(max_workers=v2_workers) as pool:
                     v2_results = list(pool.map(_prep_cam_v2_job, indexed_jobs))
             else:
                 v2_results = [_prep_cam_v2_job(ij) for ij in indexed_jobs]
+            _gov_trim()
 
             for job, p_clip in zip(norm_jobs, v2_results):
                 if p_clip is None or not p_clip.is_file():
@@ -2862,10 +2878,11 @@ class MasterAssembler:
         if fast_on:
             # assemble_fast_v1: one pipelined job per clip (cache, exposure probe, one encode, checks).
             _t_norm = time.perf_counter()
-            fast_workers = max(1, min((os.cpu_count() or 4) // 2, len(norm_jobs)))
+            fast_workers = _gov_cap(max(1, min((os.cpu_count() or 4) // 2, _bg_cap, len(norm_jobs))), per_worker_mb=350, reserve_mb=2000)
             fast_norm = cls._fast_normalise(
                 norm_jobs, scene_grade_on, fast_workers, atomic=prewarm_on, nvenc=nvenc_on, sha_fn=_memo_sha256
             )
+            _gov_trim()
             norm_durs = fast_norm["durs"]
             clip_means: List[Optional[float]] = fast_norm["means"]
             exposure_retried: List[str] = fast_norm["relifted"]
