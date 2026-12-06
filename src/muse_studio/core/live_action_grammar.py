@@ -128,6 +128,18 @@ _SETTLE_BLOCKING_RE = re.compile(
 )
 
 
+def _human_name(cid: str, char_names: Optional[Mapping[str, str]] = None) -> str:
+    raw = str(cid or "").strip()
+    if not raw:
+        return "the subject"
+    if isinstance(char_names, Mapping) and char_names.get(raw):
+        return str(char_names[raw]).strip()
+    if raw.upper().startswith("CHAR_"):
+        cleaned = raw[5:].replace("_", " ").strip().title()
+        return cleaned or "the subject"
+    return raw
+
+
 def enabled(bible: Optional[Mapping[str, Any]]) -> bool:
     """True strictly when `bible['world_rules']['live_action_grammar_v1'] is True`."""
     if not isinstance(bible, Mapping):
@@ -170,7 +182,11 @@ def classify_beat_live_archetype(beat: Mapping[str, Any]) -> str:
     return "dialogue_exchange"
 
 
-def decompose_red_action_to_generable_shots(beat: Mapping[str, Any]) -> List[Dict[str, Any]]:
+def decompose_red_action_to_generable_shots(
+    beat: Mapping[str, Any],
+    *,
+    char_names: Optional[Mapping[str, str]] = None,
+) -> List[Dict[str, Any]]:
     """Decompose a complex multi-limb / small-prop live-action beat into atomic AI-generable micro-shots.
 
     Mirrors real live-action editing in *The K2*:
@@ -182,6 +198,7 @@ def decompose_red_action_to_generable_shots(beat: Mapping[str, Any]) -> List[Dic
     cast = [str(c).strip() for c in (beat.get("characters_present") or []) if str(c).strip()]
     lead = cast[0] if cast else str(beat.get("speaker_id") or "CHAR_LEAD")
     second = cast[1] if len(cast) >= 2 else ""
+    lead_nm = _human_name(lead, char_names)
 
     has_multi_limb = bool(_RED_MULTI_LIMB_RE.search(act))
     prop_match = _SMALL_PROP_TACTILE_RE.search(act)
@@ -193,7 +210,7 @@ def decompose_red_action_to_generable_shots(beat: Mapping[str, Any]) -> List[Dic
 
     micro_shots: List[Dict[str, Any]] = []
     if has_multi_limb:
-        # Beat A: Single-vector commitment / lunge (no tangled limbs)
+        # Beat A: Single-vector commitment / lunge (no tangled limbs; 4s veo_lite request trimmed to 1.5s)
         s1 = copy.deepcopy(dict(beat))
         s1["beat_id"] = f"{base_id}_A"
         s1["dialogue"] = ""
@@ -201,14 +218,16 @@ def decompose_red_action_to_generable_shots(beat: Mapping[str, Any]) -> List[Dic
         s1["framing"] = "Medium Close-up"
         s1["shot_craft"] = "kinetic_pursuit_tracking"
         s1["camera_move"] = "pan_right"
-        s1["duration_s"] = 2
+        s1["duration_s"] = 4
+        s1["flow_model_hint"] = "veo_lite"
+        s1["target_trim_duration_s"] = 1.5
         s1["needed_duration_s"] = 1.4
-        s1["action_summary"] = f"{lead} steps forward decisively along a single clean forward vector with shoulders squared."
+        s1["action_summary"] = f"{lead_nm} steps forward decisively along a single clean forward vector with shoulders squared."
         s1["ai_generability_tier"] = "GREEN"
         s1["decomposed_from"] = base_id
         micro_shots.append(s1)
 
-        # Beat B: Tight kinetic impact / whip pass (avoids full-body physics entanglement)
+        # Beat B: Tight kinetic impact / whip pass (avoids full-body physics entanglement; 4s request trimmed to 1.0s)
         s2 = copy.deepcopy(dict(beat))
         s2["beat_id"] = f"{base_id}_B"
         s2["dialogue"] = ""
@@ -216,15 +235,19 @@ def decompose_red_action_to_generable_shots(beat: Mapping[str, Any]) -> List[Dic
         s2["framing"] = "Close-up"
         s2["shot_craft"] = "action_impact_micro_cut"
         s2["camera_move"] = "pan_left"
-        s2["duration_s"] = 2
+        s2["duration_s"] = 4
+        s2["flow_model_hint"] = "veo_lite"
+        s2["target_trim_duration_s"] = 1.0
         s2["needed_duration_s"] = 0.9
-        s2["action_summary"] = f"Tight kinetic shoulder-and-forearm momentum surge from {lead} across frame on impact."
+        s2["action_summary"] = f"Tight kinetic shoulder-and-forearm momentum surge from {lead_nm} across frame on impact."
         s2["ai_generability_tier"] = "GREEN"
         s2["decomposed_from"] = base_id
         micro_shots.append(s2)
 
         # Beat C: Clean single reaction landing hold (carries the physical consequence)
         target = second or lead
+        target_nm = _human_name(target, char_names)
+        has_dlg = bool(str(beat.get("dialogue") or "").strip())
         s3 = copy.deepcopy(dict(beat))
         s3["beat_id"] = f"{base_id}_C"
         s3["characters_present"] = [target]
@@ -232,15 +255,17 @@ def decompose_red_action_to_generable_shots(beat: Mapping[str, Any]) -> List[Dic
         s3["shot_craft"] = "reaction_landing_hold"
         s3["camera_move"] = "static"
         s3["lock_static_camera"] = True
-        s3["duration_s"] = 4 if str(beat.get("dialogue") or "").strip() else 2
-        s3["needed_duration_s"] = 2.2 if str(beat.get("dialogue") or "").strip() else 1.5
-        s3["action_summary"] = f"{target} absorbs the momentum, chest heaving, eyes locking sharply off-frame."
+        s3["duration_s"] = 6 if has_dlg else 4
+        s3["flow_model_hint"] = "veo_lite"
+        s3["target_trim_duration_s"] = 2.4 if has_dlg else 1.8
+        s3["needed_duration_s"] = 2.2 if has_dlg else 1.5
+        s3["action_summary"] = f"{target_nm} absorbs the momentum, chest heaving, eyes locking sharply off-frame."
         s3["ai_generability_tier"] = "GREEN"
         s3["decomposed_from"] = base_id
         micro_shots.append(s3)
         return micro_shots
 
-    # Action + small tactile prop -> separate body stride from clean faceless macro prop insert
+    # Action + small tactile prop -> separate body stride from clean faceless macro prop insert (0-cr still insert eligible)
     prop_name = prop_match.group(1) if prop_match else "object"
     s1 = copy.deepcopy(dict(beat))
     s1["beat_id"] = f"{base_id}_A"
@@ -250,8 +275,10 @@ def decompose_red_action_to_generable_shots(beat: Mapping[str, Any]) -> List[Dic
     s1["shot_craft"] = "kinetic_pursuit_tracking"
     s1["camera_move"] = "pan_right"
     s1["duration_s"] = 4
+    s1["flow_model_hint"] = "veo_lite"
+    s1["target_trim_duration_s"] = 2.2
     s1["needed_duration_s"] = 2.2
-    s1["action_summary"] = f"{lead} moves purposefully into position and reaches down toward the {prop_name} off-frame."
+    s1["action_summary"] = f"{lead_nm} moves purposefully into position and reaches down toward the {prop_name} off-frame."
     s1["ai_generability_tier"] = "GREEN"
     s1["decomposed_from"] = base_id
 
@@ -263,7 +290,10 @@ def decompose_red_action_to_generable_shots(beat: Mapping[str, Any]) -> List[Dic
     s2["camera_move"] = "static"
     s2["lock_static_camera"] = True
     s2["lead_face_required"] = False
+    s2["still_prop_insert_v1"] = True
     s2["duration_s"] = 4
+    s2["flow_model_hint"] = "veo_lite"
+    s2["target_trim_duration_s"] = 1.6
     s2["needed_duration_s"] = 1.6
     s2["action_summary"] = f"100mm macro static close-up of the {prop_name} resting clearly on the surface under directional light."
     s2["ai_generability_tier"] = "GREEN"
@@ -335,6 +365,8 @@ def assign_live_action_camera_move(
 def apply_live_action_cinematography_pass(
     beats: List[Dict[str, Any]],
     bible: Optional[Mapping[str, Any]] = None,
+    *,
+    char_names: Optional[Mapping[str, str]] = None,
 ) -> None:
     """Upgrade planned beats in-place with live-action blocking, camera rig discipline, and lighting contrast."""
     if not enabled(bible) or not beats:
@@ -362,6 +394,7 @@ def apply_live_action_cinematography_pass(
             "tactical_suspense_or_stalking",
         ):
             lead = cids[0]
+            lead_nm = _human_name(lead, char_names)
             blk = dict(b.get("blocking") or {}) if isinstance(b.get("blocking"), Mapping) else {}
             blk["in_frame"] = [lead]
             blk.setdefault("z_depth", {lead: "mid"})
@@ -372,14 +405,14 @@ def apply_live_action_cinematography_pass(
                 b["shot_craft"] = "kinetic_pursuit_tracking"
                 b["framing"] = "Medium Shot"
                 b["camera_angle"] = (
-                    f"35mm dynamic low-slung tracking angle following {lead} along a single clear motion vector "
+                    f"35mm dynamic low-slung tracking angle following {lead_nm} along a single clear motion vector "
                     "past foreground architectural depth"
                 )
             else:
                 b["shot_craft"] = "tactical_perimeter_silhouette"
                 b["framing"] = "Medium Wide Shot"
                 b["camera_angle"] = (
-                    f"35mm low-key tactical corridor/perimeter angle framing {lead} against practical rim backlight"
+                    f"35mm low-key tactical corridor/perimeter angle framing {lead_nm} against practical rim backlight"
                 )
 
         # Fix 2: Vertical power geometry (standing dominant vs seated subordinate)

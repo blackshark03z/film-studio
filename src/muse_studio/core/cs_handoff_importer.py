@@ -239,6 +239,7 @@ def import_fs_handoff_project(
     world_rules: Dict[str, Any] = {
         "camera_stabilize_v1": True,
         "cinematic_camera_v2": True,
+        "live_action_grammar_v1": True,
         "editorial_continuity_v5": True,
         "jl_speech_v1": True,
         "flow_native_all_v1": bool(flow_native_all),
@@ -436,10 +437,11 @@ def import_fs_handoff_project(
         if audio_mode in ("SILENT_ACTION", "HYBRID_VO") and _PROCESS_KEYWORDS_RE.search(act_text):
             speed_factor = 1.35
 
-        # Keep Scene 0 Hook (0:00) clean in-media-res (no opening text box clutter); emit card only on later jumps
+        # Keep Scene 0 Hook (0:00) clean in-media-res on pure native_drama; emit card on VO/docu openers & later jumps
+        is_vo_opener = audio_mode in ("HYBRID_VO", "NATIVE_OFFSCREEN_VO") or str(payload.get("fs_audio_mode") or "").lower() != "native_drama"
         scene_card = (
             _format_scene_card(sc_obj, prev_scene_map.get(sc_id))
-            if (is_first_in_scene and prev_scene_map.get(sc_id) is not None)
+            if (is_first_in_scene and (prev_scene_map.get(sc_id) is not None or is_vo_opener))
             else None
         )
 
@@ -607,9 +609,15 @@ def import_fs_handoff_project(
             "speaker_id",
             "opening_state",
             "pre_action",
+            "lighting_directive",
+            "live_archetype",
+            "look_room_grammar",
+            "subpixel_move",
         ):
             if src_b.get(k_copy) is not None and not shot.get(k_copy):
                 shot[k_copy] = src_b[k_copy]
+        if src_b.get("lock_static_camera") is True:
+            shot["lock_static_camera"] = True
         if "speaker_in_frame" in src_b and "speaker_in_frame" not in shot:
             shot["speaker_in_frame"] = bool(src_b["speaker_in_frame"])
         if src_b.get("pre_action_s") and not shot.get("pre_action_s"):

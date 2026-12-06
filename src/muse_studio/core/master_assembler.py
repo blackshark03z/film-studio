@@ -2656,6 +2656,7 @@ class MasterAssembler:
                 if (
                     editorial_v5_on
                     and move_name == "static"
+                    and "subpixel_move" not in sh
                     and not native_3d_sh
                     and not bool(sh.get("allow_camera_motion"))
                     and not bool(sh.get("lock_static_camera"))

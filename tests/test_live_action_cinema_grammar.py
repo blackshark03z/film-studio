@@ -102,6 +102,10 @@ def test_red_multi_limb_and_prop_action_decomposition() -> None:
     assert all(s["ai_generability_tier"] == "GREEN" for s in decomposed)
     assert decomposed[2]["camera_move"] == "static"
     assert decomposed[2]["dialogue"] == "Today I stop being polite."
+    from muse_studio.core.screenplay_compiler import ScreenplayCompiler
+    for ds in decomposed:
+        assert ScreenplayCompiler.beat_duration_issues(ds, allow_flow_durations=True) == []
+        assert "CHAR_" not in ds["action_summary"]
 
     chase_prop_beat = {
         "beat_id": "ACT_02",
@@ -134,10 +138,11 @@ def test_camera_v2_with_live_action_grammar_enforces_lockoff_and_rescues_silent_
     assert beats[1]["look_room_grammar"] == "short_sided_tension"
     assert beats[1]["post_camera_motion"] == "static"
 
-    # Silent action beats must keep active character in frame (never faceless pillow_atmospheric_cutaway!)
+    # Silent action beats must keep active character in frame and humanize CHAR_* IDs in camera_angle!
     for idx_act in (3, 4, 5):
         assert beats[idx_act]["shot_craft"] != "pillow_atmospheric_cutaway"
         assert len(beats[idx_act]["blocking"]["in_frame"]) >= 1
+        assert "CHAR_" not in beats[idx_act]["camera_angle"]
 
     # Push-in scarcity: across 6 beats, at most 1 shot (the explicit scene turn B03) may use push_in
     push_count = sum(
@@ -316,13 +321,15 @@ def test_cs_handoff_importer_wires_live_action_grammar_and_humanizes_ids(tmp_pat
     res = import_fs_handoff_project(
         payload,
         tmp_path / "k2_proj",
-        extra_world_rules={"live_action_grammar_v1": True},
     )
+    bible_out = json.loads(Path(res["story_bible"]).read_text(encoding="utf-8"))
+    assert bible_out["world_rules"]["live_action_grammar_v1"] is True
     manifest = json.loads(Path(res["shots_manifest"]).read_text(encoding="utf-8"))
     shots = manifest["shots"]
     assert len(shots) == 2
     assert shots[1]["shot_craft"] == "short_sided_entrapment_single"
     assert shots[1]["post_camera_motion"] == "static"
+    assert shots[1].get("lighting_directive")
     assert "CHAR_" not in shots[0]["camera_angle"]
     assert "CHAR_" not in shots[1]["camera_angle"]
 

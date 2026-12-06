@@ -520,13 +520,16 @@ def assign_motivated_subpixel_move(beat_or_shot: Mapping[str, Any], *, idx: int 
 
     if craft in ("macro_prop_insert", "overhead_90_tabletop", "prop_tilt_up_to_face_reveal") or "insert" in framing:
         return "push_in" if (idx % 3 != 2) else "pan_right"
-    if high_tension or "close-up" in framing or craft in (
-        "offscreen_speaker_reaction",
+    if craft in ("offscreen_speaker_reaction", "ots_listener_reaction"):
+        return "static"
+    if high_tension or craft in (
         "low_angle_authority",
         "low_angle_dominance",
         "dolly_push_in_realization",
     ):
         return "push_in"
+    if idx % 4 == 2:
+        return "static"
     if craft in (
         "high_angle_vulnerability",
         "high_angle_isolation",
@@ -535,14 +538,14 @@ def assign_motivated_subpixel_move(beat_or_shot: Mapping[str, Any], *, idx: int 
         "pull_back_isolation_wide",
     ) or role == "scene_establish":
         return "pull_out" if (idx % 2 == 0) else ("pan_right" if (idx % 4 == 1) else "pan_left")
+    if idx % 4 == 3:
+        return "static"
     if "wide" in framing or "two-shot" in framing or "two shot" in framing:
-        cycle = ("pan_left", "pan_right", "push_in", "static")
-        return cycle[idx % 4]
+        return "pan_left" if (idx % 2 == 0) else "pan_right"
     if "over-the-shoulder" in framing or "ots" in framing or craft in ("dirty_ots_axis_pair", "ots_listener_reaction"):
-        return "push_in" if (idx % 2 == 1) else "static"
-    # Medium Shot / single reaction / counter-angle: ~67% subtle push_in or lateral drift, ~33% locked anchor
-    med_cycle = ("push_in", "static", "pan_right" if (idx % 2 == 0) else "pan_left")
-    return med_cycle[idx % 3]
+        return "pan_left" if (idx % 2 == 1) else "pan_right"
+    # Medium Shot / single reaction / counter-angle: lateral parallax + tripod stillness (reserve push_in for turns!)
+    return "pan_right" if (idx % 2 == 0) else "pan_left"
 
 
 def should_stabilize_raw(qc_entry: Optional[Mapping[str, Any]], shot: Optional[Mapping[str, Any]] = None) -> bool:
@@ -2125,7 +2128,7 @@ def plan_cinematic_coverage(
         from . import live_action_grammar as _lag
 
         if _lag.enabled(bible):
-            _lag.apply_live_action_cinematography_pass(beats, bible)
+            _lag.apply_live_action_cinematography_pass(beats, bible, char_names=char_names)
 
     if apply_duration_plan:
         assign_flow_duration_and_model(beats)

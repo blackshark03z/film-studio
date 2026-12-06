@@ -338,13 +338,15 @@ class ScreenplayCompiler:
             else:
                 dur_f = float(dur)
         if trim is not None:
+            is_micro = bool(beat.get("decomposed_from") or beat.get("micro_cut_v1") or beat.get("still_prop_insert_v1"))
+            min_trim = 0.8 if is_micro else cls.BEAT_TRIM_MIN_S
             max_trim = max(cls.BEAT_TRIM_MAX_S, dur_f) if (use_flow and dur_f is not None and dur_f > 10.0) else cls.BEAT_TRIM_MAX_S
             if isinstance(trim, bool) or not isinstance(trim, (int, float)) or not (
-                cls.BEAT_TRIM_MIN_S <= float(trim) <= max_trim
+                min_trim <= float(trim) <= max_trim
             ):
                 issues.append(
                     f"target_trim_duration_s {trim!r} must be a number in "
-                    f"[{cls.BEAT_TRIM_MIN_S:g}, {max_trim:g}]"
+                    f"[{min_trim:g}, {max_trim:g}]"
                 )
             elif dur_f is not None and (not use_flow or dur_f <= 10.0) and float(trim) > dur_f - cls.BEAT_TRIM_TAIL_S:
                 issues.append(
