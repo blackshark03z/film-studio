@@ -288,6 +288,7 @@ def build_flow_cinema_prompt(
     from muse_studio.core.cinematic_camera_v2 import (
         has_worn_head_or_eye_gear,
         is_exterior_setting,
+        reconcile_opening_state_for_carried_prop,
         sanitize_absent_cast_touch,
         sanitize_solo_unnamed_bystanders,
         sanitize_worn_gear_manipulation,
@@ -330,6 +331,7 @@ def build_flow_cinema_prompt(
         action_clean = re.split(r"\s+(?:and|while|as)\s+the \d+-year-old\b", action_clean, maxsplit=1)[0].strip()
 
     opening_raw = str(shot.get("opening_state") or src_b.get("opening_state") or "").strip()
+    opening_raw = reconcile_opening_state_for_carried_prop(opening_raw, action_sanitized) if opening_raw else ""
     opening_clean = _sanitize_outside_quotes(opening_raw, subs) if opening_raw else ""
     pre_act_raw = str(shot.get("pre_action") or src_b.get("pre_action") or "").strip()
     pre_act_clean = _sanitize_outside_quotes(pre_act_raw, subs) if pre_act_raw else ""
@@ -713,7 +715,12 @@ def build_flow_keyframe_prompt(
     in_frame = list(blk.get("in_frame") or []) if "in_frame" in blk else list(shot.get("characters_present") or [])
     spatial_anchor = _sanitize_outside_quotes(str(blk.get("spatial_anchor") or "").strip(), subs)
     fg = _sanitize_outside_quotes(str(shot.get("foreground_element") or "").strip(), subs)
+    from muse_studio.core.cinematic_camera_v2 import (
+        is_exterior_setting,
+        reconcile_opening_state_for_carried_prop,
+    )
     opening_raw_kf = re.sub(r"'[^']*'|\"[^\"]*\"", "plain unlettered", str(shot.get("opening_state") or "").strip())
+    opening_raw_kf = reconcile_opening_state_for_carried_prop(opening_raw_kf, str(shot.get("action_summary") or shot.get("action") or "")) if opening_raw_kf else ""
     opening_clean_kf = _sanitize_outside_quotes(opening_raw_kf, subs) if opening_raw_kf else ""
     ots_shd_kf = str(shot.get("ots_shoulder_cid") or "").strip()
     primary_kf = str(shot.get("primary_character_id") or "").strip()
@@ -756,13 +763,6 @@ def build_flow_keyframe_prompt(
         pieces.append(f"Lighting: {light_kf.rstrip('.')}.")
     if look_room_kf == "short_sided_tension":
         pieces.append("Short-sided tension composition: subject placed near the looked-at frame edge with 60%+ negative shadow space behind.")
-    from muse_studio.core.cinematic_camera_v2 import (
-        has_worn_head_or_eye_gear,
-        is_exterior_setting,
-        sanitize_absent_cast_touch,
-        sanitize_solo_unnamed_bystanders,
-        sanitize_worn_gear_manipulation,
-    )
 
     loc_obj_kf: Mapping[str, Any] = {}
     if isinstance(story_bible, Mapping):

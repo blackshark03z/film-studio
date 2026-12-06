@@ -861,6 +861,30 @@ def sanitize_solo_unnamed_bystanders(
     return re.sub(r"\s{2,}", " ", out).strip()
 
 
+_CARRY_ACTION_RE = re.compile(
+    r"\b(?:carr(?:y|ies|ied|ying)|cradl(?:es?|ed|ing)|clutch(?:es|ed|ing)?|"
+    r"hug(?:s|ged|ging)?|tuck(?:s|ed|ing)?\s+under\s+(?:his|her|their)\s+arm)\b",
+    re.I,
+)
+_OPENING_HANDS_IDLE_RE = re.compile(
+    r",\s*hands\s+(?:still\s+and\s+)?(?:out\s+of\s+frame|below\s+the\s+bottom\s+frame|in\s+pockets|at\s+sides)\b",
+    re.I,
+)
+
+
+def reconcile_opening_state_for_carried_prop(opening_state: str, action_text: str) -> str:
+    """Ensure `opening_state` never hides/empties hands (`hands below the bottom frame` / `hands out of frame`)
+    when `action_text` says the subject is carrying, cradling, or clutching an item (`SHOT_139_CH06`).
+    """
+    if not opening_state or not action_text:
+        return opening_state
+    if not _CARRY_ACTION_RE.search(action_text):
+        return opening_state
+    if not _OPENING_HANDS_IDLE_RE.search(opening_state):
+        return opening_state
+    return _OPENING_HANDS_IDLE_RE.sub(", hands holding the carried item steadily", opening_state)
+
+
 def hip_level_staging_for_location(
     loc_id: str,
     loc_name: str = "",

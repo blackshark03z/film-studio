@@ -1762,6 +1762,9 @@ class ScreenplayCompiler:
             opening_state = " ".join(opening_state.split()) if isinstance(opening_state, str) else ""
             if wording_on:
                 opening_state = cls.lint_wording(opening_state)
+            if (editorial_v5_on or live_grammar_on or cinema_v2_on) and opening_state:
+                from muse_studio.core.cinematic_camera_v2 import reconcile_opening_state_for_carried_prop as _rec_carry
+                opening_state = _rec_carry(opening_state, action_safe)
             cs = cs_states[idx - 1] if cs_states is not None else None
             kf_state_in = kf_context = ""
             if cs is not None:  # causal_state_v1: the still gets state_in only, the video prompt the change
@@ -1792,9 +1795,14 @@ class ScreenplayCompiler:
                 combined_for_hands += f" {pre_text.lower()}"
             # Word-start match: "hands"/"holding" count, a name like "Chandler" does not.
             needs_hand_guard = any(re.search(rf"\b{k}", combined_for_hands) for k in cls.HAND_KEYWORDS)
-            if needs_hand_guard:
+            has_carry_clutch = (editorial_v5_on or live_grammar_on or cinema_v2_on) and bool(
+                cls._CARRY_CLUTCH_RE.search(combined_for_hands)
+            )
+            if needs_hand_guard and has_carry_clutch:
+                hand_clause = f"{cls.HAND_GUARD} {cls.CARRY_PROP_GUARD}"
+            elif needs_hand_guard:
                 hand_clause = cls.HAND_GUARD
-            elif (editorial_v5_on or live_grammar_on) and cls._CARRY_CLUTCH_RE.search(combined_for_hands):
+            elif has_carry_clutch:
                 hand_clause = cls.CARRY_PROP_GUARD
             else:
                 hand_clause = "Hands stay naturally out of frame or relaxed at sides."
