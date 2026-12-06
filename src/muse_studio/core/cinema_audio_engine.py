@@ -472,6 +472,7 @@ class CinemaAudioEngine:
         total_duration_s: Optional[float] = None,
         assets_audio_dir: Optional[Path] = None,
         crossfade_s: float = 0.5,
+        pre_lap_s: float = 0.0,
         sr: int = 48000,
     ) -> Path:
         """
@@ -503,9 +504,23 @@ class CinemaAudioEngine:
         master = np.zeros((total_n, 2), dtype=np.float32)
         half_cf_s = max(0.02, float(crossfade_s) * 0.5)
 
+        # Compute per-cut center timestamps only when J-cut pre-lap is active; keep pre_lap_s<=0 bit-identical to golden
+        use_prelap = float(pre_lap_s) > 0.0
+        cut_centers: List[float] = []
+        if use_prelap:
+            for k in range(1, len(merged)):
+                prev_len = max(0.0, merged[k - 1][1] - merged[k - 1][0])
+                max_shift = max(0.0, 0.35 * prev_len - half_cf_s)
+                shift_k = min(float(pre_lap_s), max_shift)
+                cut_centers.append(merged[k][0] - shift_k)
+
         for idx, (st_s, en_s, loc_str) in enumerate(merged):
-            ext_st = st_s - (half_cf_s if idx > 0 else 0.0)
-            ext_en = en_s + (half_cf_s if idx < len(merged) - 1 else 0.0)
+            if use_prelap:
+                ext_st = (cut_centers[idx - 1] - half_cf_s) if idx > 0 else st_s
+                ext_en = (cut_centers[idx] + half_cf_s) if idx < len(merged) - 1 else en_s
+            else:
+                ext_st = st_s - (half_cf_s if idx > 0 else 0.0)
+                ext_en = en_s + (half_cf_s if idx < len(merged) - 1 else 0.0)
             i0 = max(0, int(round(ext_st * sr)))
             i1 = min(total_n, int(round(ext_en * sr)))
             seg_len = i1 - i0
@@ -822,44 +837,78 @@ class CinemaAudioEngine:
         return default_mood if default_mood in cls.VALID_SCORE_MOODS else "tension"
 
     @staticmethod
-    def _synthesize_score_segment(mood: str, n_samples: int, sr: int = 48000) -> np.ndarray:
+    def _synthesize_score_segment(mood: str, n_samples: int, sr: int = 48000, *, sub_bass_contrast: bool = True) -> np.ndarray:
         """Synthesizes evolving multi-chord harmonic progression + pulse per mood."""
         if mood == "silence" or n_samples <= 0:
             return np.zeros((max(0, n_samples), 2), dtype=np.float32)
 
-        progressions: Dict[str, Tuple[List[Tuple[float, ...]], float, float]] = {
-            # (4 chords in Hz, pulse_hz, target_amp)
-            "tension": (
-                [(73.42, 110.00, 146.83, 174.61), (58.27, 116.54, 146.83, 196.00),
-                 (98.00, 146.83, 174.61, 220.00), (55.00, 110.00, 146.83, 164.81)],
-                0.85,
-                0.15,
-            ),
-            "investigation": (
-                [(110.00, 164.81, 220.00, 246.94), (87.31, 130.81, 174.61, 220.00),
-                 (73.42, 110.00, 174.61, 261.63), (82.41, 123.47, 164.81, 220.00)],
-                1.35,
-                0.14,
-            ),
-            "escalation": (
-                [(65.41, 98.00, 130.81, 155.56), (103.83, 155.56, 207.65, 261.63),
-                 (87.31, 130.81, 174.61, 207.65), (98.00, 146.83, 196.00, 246.94)],
-                1.95,
-                0.28,
-            ),
-            "warm_flashback": (
-                [(87.31, 130.81, 174.61, 220.00), (82.41, 130.81, 196.00, 261.63),
-                 (73.42, 110.00, 174.61, 220.00), (116.54, 174.61, 220.00, 293.66)],
-                0.35,
-                0.20,
-            ),
-            "emotional_resolution": (
-                [(73.42, 110.00, 146.83, 185.00), (110.00, 164.81, 220.00, 293.66),
-                 (123.47, 185.00, 220.00, 293.66), (98.00, 146.83, 196.00, 246.94)],
-                0.55,
-                0.22,
-            ),
-        }
+        if sub_bass_contrast:
+            progressions: Dict[str, Tuple[List[Tuple[float, ...]], float, float]] = {
+                # (4 chords in Hz, pulse_hz, target_amp)
+                "tension": (
+                    [(73.42, 110.00, 146.83, 174.61), (58.27, 116.54, 146.83, 196.00),
+                     (98.00, 146.83, 174.61, 220.00), (55.00, 110.00, 146.83, 164.81)],
+                    0.85,
+                    0.15,
+                ),
+                "investigation": (
+                    [(110.00, 164.81, 220.00, 246.94), (87.31, 130.81, 174.61, 220.00),
+                     (73.42, 110.00, 174.61, 261.63), (82.41, 123.47, 164.81, 220.00)],
+                    1.35,
+                    0.14,
+                ),
+                "escalation": (
+                    [(65.41, 98.00, 130.81, 155.56), (103.83, 155.56, 207.65, 261.63),
+                     (87.31, 130.81, 174.61, 207.65), (98.00, 146.83, 196.00, 246.94)],
+                    1.95,
+                    0.28,
+                ),
+                "warm_flashback": (
+                    [(87.31, 130.81, 174.61, 220.00), (82.41, 130.81, 196.00, 261.63),
+                     (73.42, 110.00, 174.61, 220.00), (116.54, 174.61, 220.00, 293.66)],
+                    0.35,
+                    0.20,
+                ),
+                "emotional_resolution": (
+                    [(73.42, 110.00, 146.83, 185.00), (110.00, 164.81, 220.00, 293.66),
+                     (123.47, 185.00, 220.00, 293.66), (98.00, 146.83, 196.00, 246.94)],
+                    0.55,
+                    0.22,
+                ),
+            }
+        else:
+            progressions = {
+                "tension": (
+                    [(73.42, 110.00, 146.83, 174.61), (58.27, 116.54, 146.83, 196.00),
+                     (98.00, 146.83, 174.61, 220.00), (55.00, 110.00, 146.83, 164.81)],
+                    1.0,
+                    0.22,
+                ),
+                "investigation": (
+                    [(110.00, 164.81, 220.00, 246.94), (87.31, 130.81, 174.61, 220.00),
+                     (73.42, 110.00, 174.61, 261.63), (82.41, 123.47, 164.81, 220.00)],
+                    1.5,
+                    0.20,
+                ),
+                "escalation": (
+                    [(65.41, 98.00, 130.81, 155.56), (103.83, 155.56, 207.65, 261.63),
+                     (87.31, 130.81, 174.61, 207.65), (98.00, 146.83, 196.00, 246.94)],
+                    1.85,
+                    0.25,
+                ),
+                "warm_flashback": (
+                    [(87.31, 130.81, 174.61, 220.00), (82.41, 130.81, 196.00, 261.63),
+                     (73.42, 110.00, 174.61, 220.00), (116.54, 174.61, 220.00, 293.66)],
+                    0.35,
+                    0.20,
+                ),
+                "emotional_resolution": (
+                    [(73.42, 110.00, 146.83, 185.00), (110.00, 164.81, 220.00, 293.66),
+                     (123.47, 185.00, 220.00, 293.66), (98.00, 146.83, 196.00, 246.94)],
+                    0.55,
+                    0.22,
+                ),
+            }
         chords, pulse_hz, target_amp = progressions.get(mood, progressions["tension"])
 
         n = n_samples
@@ -885,7 +934,11 @@ class CinemaAudioEngine:
             weights = (0.44, 0.28, 0.18, 0.10)
             for n_idx, (w_note, f_hz) in enumerate(zip(weights, notes)):
                 # Analog cello/synth-pad harmonic stack (deep <120Hz sub-bass surge on escalation vs sparse chamber pad)
-                sub_gain = 0.62 if mood == "escalation" else (0.10 if mood in ("tension", "investigation") else 0.24)
+                sub_gain = (
+                    (0.62 if mood == "escalation" else (0.10 if mood in ("tension", "investigation") else 0.24))
+                    if sub_bass_contrast
+                    else 0.24
+                )
                 sub_oct = sub_gain * np.sin(2 * np.pi * (f_hz * 0.5) * tt) if n_idx == 0 else 0.0
                 seg_l += w_note * (
                     sub_oct
@@ -936,13 +989,15 @@ class CinemaAudioEngine:
         assets_audio_dir: Optional[Path] = None,
         crossfade_s: float = 1.0,
         sr: int = 48000,
+        *,
+        sub_bass_contrast: bool = True,
     ) -> Path:
         """
         Builds chapter-mood dynamic musical score track with 1.0s cosine crossfades.
         """
         if not segments:
             dur = total_duration_s or 1.0
-            buf = cls._synthesize_score_segment("tension", max(sr, int(math.ceil(dur * sr))), sr=sr)
+            buf = cls._synthesize_score_segment("tension", max(sr, int(math.ceil(dur * sr))), sr=sr, sub_bass_contrast=sub_bass_contrast)
             return _write_stereo_wav_48k(output_path, buf[:, 0], buf[:, 1], sr=sr)
 
         merged: List[Tuple[float, float, str]] = []
@@ -983,7 +1038,7 @@ class CinemaAudioEngine:
                 raw_bgm = _load_audio_48k_stereo(custom_wav, sr=sr)
                 seg_buf = _loop_or_trim_stereo(raw_bgm, seg_len)
             else:
-                seg_buf = cls._synthesize_score_segment(m_str, seg_len, sr=sr)
+                seg_buf = cls._synthesize_score_segment(m_str, seg_len, sr=sr, sub_bass_contrast=sub_bass_contrast)
 
             env = np.ones(seg_len, dtype=np.float32)
             fade_in_len = min(seg_len // 2, int(round((crossfade_s if idx > 0 else 0.6) * sr)))

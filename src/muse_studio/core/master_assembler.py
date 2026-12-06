@@ -3206,44 +3206,85 @@ class MasterAssembler:
             enable_j_l_cuts=enable_j_l_cuts,
         )
 
-        if room_tone_path and Path(room_tone_path).exists():
-            room_wav = Path(room_tone_path)
-        else:
-            room_wav = audio_dir / "scene_ambience.wav"
-            CinemaAudioEngine.build_scene_ambience_track(
-                ambience_segments,
-                output_path=room_wav,
-                total_duration_s=total_dur + 0.5,
-                assets_audio_dir=assets_audio_dir,
-            )
-
-        foley_wav = audio_dir / "foley_sfx.wav"
-        CinemaAudioEngine.build_foley_track(
-            total_dur + 0.5,
-            sfx_events,
-            output_path=foley_wav,
-            assets_audio_dir=assets_audio_dir,
-        )
-
-        # Music policy: "none" builds no score track at all (and no sidechain); "bgm_file" uses the given file;
-        # "score" synthesizes the dynamic score.
+        amb_pre_lap_s = 0.38 if editorial_v5_on else 0.0
         music_mode = music_info["policy"]
         bgm_wav: Optional[Path] = None
+        need_synth_room = not (room_tone_path and Path(room_tone_path).exists())
+        room_wav = (audio_dir / "scene_ambience.wav") if need_synth_room else Path(room_tone_path)  # type: ignore[arg-type]
+        foley_wav = audio_dir / "foley_sfx.wav"
+        need_synth_score = False
         if music_mode == "bgm_file" and bgm_path and Path(bgm_path).exists():
             bgm_wav = Path(bgm_path)
         elif music_mode == "score":
             bgm_wav = audio_dir / "dynamic_score.wav"
-            CinemaAudioEngine.build_dynamic_score_track(
-                score_segments,
-                output_path=bgm_wav,
-                total_duration_s=total_dur + 0.5,
-                assets_audio_dir=assets_audio_dir,
-            )
+            need_synth_score = True
         else:
             music_mode = "none"
             stale_score = audio_dir / "dynamic_score.wav"
             if stale_score.exists():
                 stale_score.unlink()  # a score left by an earlier run must not be picked up by the delivery
+
+        if fast_on:
+            with ThreadPoolExecutor(max_workers=3) as audio_pool:
+                fut_room = (
+                    audio_pool.submit(
+                        CinemaAudioEngine.build_scene_ambience_track,
+                        ambience_segments,
+                        output_path=room_wav,
+                        total_duration_s=total_dur + 0.5,
+                        assets_audio_dir=assets_audio_dir,
+                        pre_lap_s=amb_pre_lap_s,
+                    )
+                    if need_synth_room
+                    else None
+                )
+                fut_foley = audio_pool.submit(
+                    CinemaAudioEngine.build_foley_track,
+                    total_dur + 0.5,
+                    sfx_events,
+                    output_path=foley_wav,
+                    assets_audio_dir=assets_audio_dir,
+                )
+                fut_score = (
+                    audio_pool.submit(
+                        CinemaAudioEngine.build_dynamic_score_track,
+                        score_segments,
+                        output_path=bgm_wav,  # type: ignore[arg-type]
+                        total_duration_s=total_dur + 0.5,
+                        assets_audio_dir=assets_audio_dir,
+                        sub_bass_contrast=editorial_v5_on,
+                    )
+                    if need_synth_score and bgm_wav is not None
+                    else None
+                )
+                if fut_room is not None:
+                    fut_room.result()
+                fut_foley.result()
+                if fut_score is not None:
+                    fut_score.result()
+        else:
+            if need_synth_room:
+                CinemaAudioEngine.build_scene_ambience_track(
+                    ambience_segments,
+                    output_path=room_wav,
+                    total_duration_s=total_dur + 0.5,
+                    assets_audio_dir=assets_audio_dir,
+                    pre_lap_s=amb_pre_lap_s,
+                )
+            CinemaAudioEngine.build_foley_track(
+                total_dur + 0.5,
+                sfx_events,
+                output_path=foley_wav,
+                assets_audio_dir=assets_audio_dir,
+            )
+            if need_synth_score and bgm_wav is not None:
+                CinemaAudioEngine.build_dynamic_score_track(
+                    score_segments,
+                    output_path=bgm_wav,
+                    total_duration_s=total_dur + 0.5,
+                    assets_audio_dir=assets_audio_dir,
+                    sub_bass_contrast=editorial_v5_on,
+                )
         if editorial_v5_on and bgm_wav is not None and bgm_wav.exists():
             drop_wins = CinemaAudioEngine.detect_punchline_drop_windows(shot_timeline, usable_shots)
             if drop_wins:

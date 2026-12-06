@@ -2227,6 +2227,42 @@ def plan_cinematic_coverage(
                 if post_move != "static":
                     b["allow_post_zoom"] = True
 
+        # Kuleshov Continuity Triad pass within the scene: link [eyeline_lead_in -> prop_insert -> reaction_payoff]
+        for k_tri, b_tri in enumerate(sc_beats):
+            c_tri = str(b_tri.get("shot_craft") or "").strip().lower()
+            blk_tri = b_tri.get("blocking") if isinstance(b_tri.get("blocking"), Mapping) else {}
+            if c_tri in ("macro_prop_insert", "overhead_90_tabletop", "tactical_prop_isolation_insert") and not (blk_tri.get("in_frame") or []):
+                raw_prop = _prop_signature(b_tri, str(b_tri.get("action_summary") or ""), craft=c_tri) or "object"
+                prop_lbl = raw_prop.split(",")[0].replace("_", " ").strip() or "object"
+                prop_tok = re.sub(r"[^a-z0-9]+", "_", prop_lbl.lower()).strip("_") or "prop"
+                b_tri["kuleshov_role"] = "prop_insert"
+                if k_tri >= 1:
+                    prev_tri = sc_beats[k_tri - 1]
+                    p_blk = prev_tri.get("blocking") if isinstance(prev_tri.get("blocking"), Mapping) else {}
+                    if p_blk.get("in_frame") and not prev_tri.get("kuleshov_role"):
+                        prev_tri["kuleshov_role"] = "eyeline_lead_in"
+                        prev_tri["continuity_link_out"] = f"eyeline_to_{prop_tok}"
+                if k_tri + 1 < sc_len:
+                    nxt_tri = sc_beats[k_tri + 1]
+                    n_blk = nxt_tri.get("blocking") if isinstance(nxt_tri.get("blocking"), Mapping) else {}
+                    if n_blk.get("in_frame") and not nxt_tri.get("kuleshov_role"):
+                        nxt_tri["kuleshov_role"] = "reaction_payoff"
+                        nxt_tri["continuity_link_in"] = f"reaction_from_{prop_tok}"
+                        cur_op = str(nxt_tri.get("opening_state") or "").strip()
+                        if cur_op.startswith("Continuing the exchange") or cur_op.startswith("Continuing the active exchange"):
+                            nxt_tri["opening_state"] = (
+                                f"Registering the visual detail of the {prop_lbl} as attention locks back onto the exchange, "
+                                "hands out of frame."
+                            )
+                        elif "mid-exchange" in cur_op:
+                            nxt_tri["opening_state"] = cur_op.replace(
+                                "mid-exchange", f"registering the visual detail of the {prop_lbl}"
+                            )
+                        elif "of the exchange" in cur_op:
+                            nxt_tri["opening_state"] = cur_op.replace(
+                                "of the exchange", f"of seeing the {prop_lbl}"
+                            )
+
     if bible is not None:
         from . import live_action_grammar as _lag
 

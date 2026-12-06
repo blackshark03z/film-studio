@@ -613,6 +613,9 @@ def import_fs_handoff_project(
             "live_archetype",
             "look_room_grammar",
             "subpixel_move",
+            "kuleshov_role",
+            "continuity_link_in",
+            "continuity_link_out",
         ):
             if src_b.get(k_copy) is not None and not shot.get(k_copy):
                 shot[k_copy] = src_b[k_copy]

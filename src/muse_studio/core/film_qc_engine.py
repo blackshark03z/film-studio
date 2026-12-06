@@ -1345,20 +1345,18 @@ class FilmQCEngine:
             roi_diffs: List[float] = []
             prev_roi: Optional[np.ndarray] = None
             idx = 0
-            while True:
-                ok, frm = cap.read()
-                if not ok or frm is None:
-                    break
+            while cap.grab():
                 t_s = idx / fps
                 if t_s > win_end + (1.0 / fps):
                     break
                 if t_s >= max(0.0, win_start) and (idx % step == 0):
-                    gray = cv2.cvtColor(frm, cv2.COLOR_BGR2GRAY)
-                    fh, fw = gray.shape[:2]
-                    roi = gray[
-                        int(fh * 0.20) : int(fh * 0.65),
-                        int(fw * 0.25) : int(fw * 0.75),
-                    ].astype(np.float32)
+                    ok, frm = cap.retrieve()
+                    if not ok or frm is None:
+                        idx += 1
+                        continue
+                    fh, fw = frm.shape[:2]
+                    frm_roi = frm[int(fh * 0.20) : int(fh * 0.65), int(fw * 0.25) : int(fw * 0.75)]
+                    roi = cv2.cvtColor(frm_roi, cv2.COLOR_BGR2GRAY).astype(np.float32)
                     if prev_roi is not None and prev_roi.shape == roi.shape:
                         roi_diffs.append(float(np.mean(np.abs(roi - prev_roi))))
                     prev_roi = roi

@@ -2459,6 +2459,9 @@ class ScreenplayCompiler:
                 shots[-1]["lock_static_camera"] = True
             if b.get("subpixel_move"):
                 shots[-1]["subpixel_move"] = str(b["subpixel_move"])
+            for k_kul in ("kuleshov_role", "continuity_link_in", "continuity_link_out"):
+                if b.get(k_kul):
+                    shots[-1][k_kul] = str(b[k_kul])
             if force_native_cam or "force_native_camera_motion" in b:
                 shots[-1]["force_native_camera_motion"] = bool(force_native_cam)
             if isinstance(b.get("scene_cast"), list):
