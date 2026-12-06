@@ -841,13 +841,19 @@ class DeliveryPackager:
         return boxes[:4]
 
     @classmethod
-    def extract_clip_face_boxes(cls, clip_path: Path, sample_ts: float = 0.6) -> Tuple[List[List[int]], int]:
-        dur, w, _ = cls._probe_video_info(clip_path)
+    def extract_clip_face_boxes(
+        cls,
+        clip_path: Path,
+        sample_ts: float = 0.6,
+        *,
+        known_info: Optional[Tuple[float, int, int]] = None,
+    ) -> Tuple[List[List[int]], int]:
+        dur, w, _ = known_info if known_info is not None else cls._probe_video_info(clip_path)
         ts = min(max(0.05, sample_ts), max(0.05, dur - 0.05))
         with tempfile.TemporaryDirectory() as td:
             fp = Path(td) / "f.png"
             subprocess.run(
-                ["ffmpeg", "-y", "-ss", f"{ts:.2f}", "-i", str(clip_path), "-vframes", "1", str(fp)],
+                ["ffmpeg", "-y", "-threads", "2", "-ss", f"{ts:.2f}", "-i", str(clip_path), "-vframes", "1", str(fp)],
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
                 check=False,
@@ -882,6 +888,55 @@ class DeliveryPackager:
                 area = max(1.0, w * h) / (rw * rw)
             out.append((max(0.0, min(1.0, cx)), area))
         return out
+
+    @classmethod
+    def choose_vertical_crop_cx(
+        cls,
+        face_boxes: Optional[Sequence[Any]],
+        shot_meta: Optional[Dict[str, Any]] = None,
+        ref_width: int = 1920,
+    ) -> float:
+        """Choose normalized horizontal center `cx` (`0.0..1.0`) for `9:16` (`1080x1920` from `3414x1920`) smart crop.
+
+        Avoids the wide two-shot midpoint trap (`0.25` + `0.75` -> `0.50` empty wall between both actors):
+        when faces span `<= 0.24` width they fit together inside the `31.6%` crop window so their area-weighted
+        centroid is used; when faces are wider apart (`> 0.24`), locks onto the speaking/primary actor's side
+        or largest face. Falls back to `blocking.screen_positions` (`0.35` left / `0.65` right) when no face box exists.
+        """
+        meta = shot_meta or {}
+        blk = meta.get("blocking") if isinstance(meta.get("blocking"), dict) else {}
+        sp_map = blk.get("screen_positions") if isinstance(blk.get("screen_positions"), dict) else {}
+        in_f = blk.get("in_frame") if isinstance(blk.get("in_frame"), list) else (meta.get("characters_present") or [])
+        pref_cid = str(
+            meta.get("on_camera_listener")
+            or meta.get("speaker_id")
+            or meta.get("primary_character_id")
+            or (in_f[0] if in_f else "")
+        ).strip()
+        raw_pos = str(sp_map.get(pref_cid) or "").lower()
+        pref_side = "left" if "left" in raw_pos else ("right" if "right" in raw_pos else "")
+
+        parsed = cls._parse_normalized_centers_and_areas(face_boxes or [], ref_width=ref_width)
+        if parsed:
+            cxs = [cx for cx, _ in parsed]
+            if (max(cxs) - min(cxs)) <= 0.24:
+                total_a = sum(a for _, a in parsed) or 1.0
+                return sum(cx * a for cx, a in parsed) / total_a
+            if pref_side == "left":
+                left_f = [fa for fa in parsed if fa[0] < 0.5]
+                if left_f:
+                    return max(left_f, key=lambda fa: fa[1])[0]
+            elif pref_side == "right":
+                right_f = [fa for fa in parsed if fa[0] >= 0.5]
+                if right_f:
+                    return max(right_f, key=lambda fa: fa[1])[0]
+            return max(parsed, key=lambda fa: fa[1])[0]
+
+        if pref_side == "left":
+            return 0.35
+        if pref_side == "right":
+            return 0.65
+        return 0.5
 
     @classmethod
     def choose_face_aware_tag_x(
@@ -1148,7 +1203,7 @@ class DeliveryPackager:
         res: Optional[Dict[str, Any]] = None
         try:
             for _ in range(3):
-                res = cls.loudness_gain_curve(media, tmp_wav, target_lufs, ceiling)
+                res = cls.loudness_gain_curve(media, tmp_wav, target_lufs, ceiling, fast=True)
                 if res is None:
                     return None
                 if pcm is None:
@@ -1237,14 +1292,35 @@ class DeliveryPackager:
             else:
                 pairs = [({"shot_id": "MASTER"}, output_mp4)]
 
-        # Prioritize climax shots + key narrative beats (up to 4 highlights)
-        climax_pairs = [pr for pr in pairs if pr[0].get("is_climax_closeup")]
-        other_pairs = [pr for pr in pairs if not pr[0].get("is_climax_closeup")]
-        ordered_pairs = climax_pairs + other_pairs
-        conformed: List[str] = []
-        fallback_clips: List[str] = []
+        def _promo_dramatic_score(s_m: Dict[str, Any]) -> float:
+            sc = 0.0
+            if s_m.get("is_climax_closeup"):
+                sc += 50.0
+            if s_m.get("is_scene_turn"):
+                sc += 30.0
+            raw_i = s_m.get("dramatic_intensity")
+            if isinstance(raw_i, (int, float)) and not isinstance(raw_i, bool):
+                val_i = float(raw_i) * 5.0 if 0.0 < float(raw_i) <= 1.0 else float(raw_i)
+                sc += max(0.0, min(25.0, val_i * 5.0))
+            if str(s_m.get("dialogue") or "").strip():
+                sc += 8.0
+            blk_s = s_m.get("blocking") if isinstance(s_m.get("blocking"), dict) else {}
+            cast_s = blk_s.get("in_frame") if "in_frame" in blk_s else (s_m.get("characters_present") or [])
+            craft_s = str(s_m.get("shot_craft") or "").lower()
+            frm_s = str(s_m.get("framing") or "").lower()
+            if "insert" in frm_s or craft_s in ("macro_prop_insert", "overhead_90_tabletop", "pillow_atmospheric_cutaway"):
+                sc -= 25.0
+            elif cast_s or s_m.get("primary_character_id"):
+                sc += 10.0
+            return sc
 
         MIN_PROMO_SEG_S = 0.25
+        probe_memo: Dict[Path, Tuple[float, int, int]] = {}
+
+        def _memo_probe(p_in: Path) -> Tuple[float, int, int]:
+            if p_in not in probe_memo:
+                probe_memo[p_in] = cls._probe_video_info(p_in)
+            return probe_memo[p_in]
 
         def _clean_master_range(sid_key: str, clip_dur_s: float) -> Optional[Tuple[float, float]]:
             tl_e = timeline.get(sid_key)
@@ -1262,24 +1338,67 @@ class DeliveryPackager:
             c_len = min(clip_dur_s, tl_dur_f) - ov_i - ov_o
             return (c_start, c_len)
 
-        selected: List[Tuple[Dict[str, Any], Path, float, int, Optional[Tuple[float, float]]]] = []
-        for s_meta, c_path_raw in ordered_pairs:
+        def _candidate_tuple(orig_idx: int, s_meta: Dict[str, Any], c_path_raw: Any) -> Optional[Tuple[int, Dict[str, Any], Path, float, int, Optional[Tuple[float, float]]]]:
             c_p = Path(c_path_raw)
-            c_dur, c_w, _ = cls._probe_video_info(c_p)
+            c_dur, c_w, _ = _memo_probe(c_p)
             sid_tl = str((s_meta or {}).get("shot_id") or "")
             clean_rng: Optional[Tuple[float, float]] = None
             if use_master and sid_tl in timeline:
                 clean_rng = _clean_master_range(sid_tl, c_dur)
                 if clean_rng is not None and clean_rng[1] < MIN_PROMO_SEG_S:
-                    continue  # dissolved/short shot has no clean non-overlapping frames: try next highlight
+                    return None  # dissolved/short shot has no clean non-overlapping frames
             elif c_dur < MIN_PROMO_SEG_S:
-                continue
-            selected.append((s_meta, c_p, c_dur, c_w, clean_rng))
-            if len(selected) >= 4:
-                break
+                return None
+            return (orig_idx, s_meta, c_p, c_dur, c_w, clean_rng)
+
+        selected: List[Tuple[Dict[str, Any], Path, float, int, Optional[Tuple[float, float]]]] = []
+        hero_override: Optional[Tuple[Dict[str, Any], Path, float, int, Optional[Tuple[float, float]]]] = None
+
+        if len(pairs) <= 4:
+            climax_indexed = [(i, pr[0], pr[1]) for i, pr in enumerate(pairs) if pr[0].get("is_climax_closeup")]
+            other_indexed = [(i, pr[0], pr[1]) for i, pr in enumerate(pairs) if not pr[0].get("is_climax_closeup")]
+            for i_orig, s_m, c_raw in (climax_indexed + other_indexed):
+                cand = _candidate_tuple(i_orig, s_m, c_raw)
+                if cand is not None:
+                    selected.append(cand[1:])
+                    if len(selected) >= 4:
+                        break
+        else:
+            valid_indexed: List[Tuple[int, Dict[str, Any], Path, float, int, Optional[Tuple[float, float]]]] = []
+            for i_orig, (s_m, c_raw) in enumerate(pairs):
+                cand = _candidate_tuple(i_orig, s_m, c_raw)
+                if cand is not None:
+                    valid_indexed.append(cand)
+            if valid_indexed:
+                n_v = len(valid_indexed)
+                picked_indices: set[int] = set()
+                chosen: List[Tuple[int, Dict[str, Any], Path, float, int, Optional[Tuple[float, float]]]] = []
+                # Stratify 1 dramatic highlight per narrative quarter (Hook -> Rising -> Confrontation -> Climax)
+                for q in range(4):
+                    q0 = (q * n_v) // 4
+                    q1 = ((q + 1) * n_v) // 4
+                    bucket = [c for c in valid_indexed[q0:q1] if c[0] not in picked_indices]
+                    if bucket:
+                        best_q = max(bucket, key=lambda c: (_promo_dramatic_score(c[1]), -c[0]))
+                        picked_indices.add(best_q[0])
+                        chosen.append(best_q)
+                if len(chosen) < 4:
+                    rem = sorted(
+                        [c for c in valid_indexed if c[0] not in picked_indices],
+                        key=lambda c: (-_promo_dramatic_score(c[1]), c[0]),
+                    )
+                    for r_c in rem[: 4 - len(chosen)]:
+                        picked_indices.add(r_c[0])
+                        chosen.append(r_c)
+                chosen.sort(key=lambda c: c[0])
+                selected = [c[1:] for c in chosen[:4]]
+                best_hero = max(chosen, key=lambda c: (_promo_dramatic_score(c[1]), -c[0]))
+                hero_override = best_hero[1:]
 
         if not selected:
             raise PromoGateError("promo conform failed: no highlight shot has >=0.25s of clean frames")
+        conformed: List[str] = []
+        fallback_clips: List[str] = []
 
         with tempfile.TemporaryDirectory() as td:
             tmp = Path(td)
@@ -1354,13 +1473,10 @@ class DeliveryPackager:
                 if not fb:
                     face_src = src_path_i if clean_rng_i is not None else c_path_i
                     face_ts = (src_ss_i + min(0.6, seg_len_i * 0.5)) if clean_rng_i is not None else 0.6
-                    fb, ref_w = cls.extract_clip_face_boxes(face_src, sample_ts=face_ts)
-                parsed_faces = cls._parse_normalized_centers_and_areas(fb or [], ref_width=ref_w)
-                if parsed_faces:
-                    total_a = sum(a for _, a in parsed_faces) or 1.0
-                    cx_norm = sum(cx * a for cx, a in parsed_faces) / total_a
-                else:
-                    cx_norm = 0.5
+                    fb, ref_w = cls.extract_clip_face_boxes(
+                        face_src, sample_ts=face_ts, known_info=_memo_probe(face_src)
+                    )
+                cx_norm = cls.choose_vertical_crop_cx(fb, shot_meta=s_meta_i, ref_width=ref_w)
 
                 scaled_w = 3414
                 crop_x = int(round(cx_norm * scaled_w - 540))
@@ -1441,15 +1557,16 @@ class DeliveryPackager:
                         f"true peak <= {true_peak_db}): {'; '.join(failed)}"
                     )
 
-                # 3. Hero Poster 1920x1080 PNG (use clean highlight range when conformed from master)
-                hero_clip = Path(selected[0][1])
-                hero_clean = selected[0][4]
+                # 3. Hero Poster 1920x1080 PNG (use dramatic climax highlight range when conformed from master)
+                hero_entry = hero_override if hero_override is not None else selected[0]
+                hero_clip = Path(hero_entry[1])
+                hero_clean = hero_entry[4]
                 if hero_clean is not None:
                     hero_src = output_mp4
                     hero_ss = hero_clean[0] + hero_clean[1] * 0.5
                 else:
                     hero_src = hero_clip
-                    h_dur, _, _ = cls._probe_video_info(hero_clip)
+                    h_dur, _, _ = _memo_probe(hero_clip)
                     hero_ss = max(0.2, h_dur * 0.5)
                 hero_raw = tmp / "hero_raw.png"
                 subprocess.run(
