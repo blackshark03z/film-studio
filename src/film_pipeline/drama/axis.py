@@ -67,12 +67,15 @@ class ShotAxisRecord(ContractModel):
     # person anchored off frame); their lateral eyeline is not checked
     # against the partner
     off_partner: list[str] = Field(default_factory=list)
+    # optional foreground shoulder anchor in Dirty OTS coverage
+    ots_foreground: str = ""
 
 
 def axis_record(book: AxisBook, shot_id: str, visible: list[str], *,
                 looking_at_partner: bool = True,
                 eyelines: dict[str, Eyeline] | None = None,
-                gaze_target: str = "") -> ShotAxisRecord:
+                gaze_target: str = "",
+                ots_foreground: str = "") -> ShotAxisRecord:
     """Build the record a compliant shot should have.
 
     ``eyelines`` overrides the partner-derived eyeline per character: with
@@ -89,7 +92,7 @@ def axis_record(book: AxisBook, shot_id: str, visible: list[str], *,
     return ShotAxisRecord(
         shot_id=shot_id,
         visible={c: book.sides[c] for c in visible if c in book.sides},
-        eyelines=looks, off_partner=off_partner)
+        eyelines=looks, off_partner=off_partner, ots_foreground=ots_foreground)
 
 
 def check_axis(book: AxisBook, shots: list[ShotAxisRecord]) -> list[str]:
@@ -109,6 +112,19 @@ def check_axis(book: AxisBook, shots: list[ShotAxisRecord]) -> list[str]:
             elif side != expected:
                 problems.append(f"{shot.shot_id}: {character} on {side}, "
                                 f"axis book says {expected}")
+        if shot.ots_foreground:
+            fg_expected = book.sides.get(shot.ots_foreground)
+            if fg_expected is None:
+                problems.append(f"{shot.shot_id}: ots_foreground {shot.ots_foreground} "
+                                "has no side in the axis book")
+            else:
+                for character, side in shot.visible.items():
+                    if character != shot.ots_foreground and side == fg_expected:
+                        problems.append(f"{shot.shot_id}: ots_foreground {shot.ots_foreground} "
+                                        f"collides on {side} with {character}")
+                if shot.eyelines.get(shot.ots_foreground) == "camera":
+                    problems.append(f"{shot.shot_id}: ots_foreground {shot.ots_foreground} "
+                                    "cannot look into the lens")
         for character, eyeline in shot.eyelines.items():
             if eyeline == "camera":
                 problems.append(f"{shot.shot_id}: {character} looks into "

@@ -14,11 +14,25 @@ import tempfile
 import textwrap
 import wave
 from concurrent.futures import ThreadPoolExecutor
+from functools import lru_cache
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
+
+
+def _animatic_tmp_root() -> Optional[str]:
+    for cand in (os.environ.get("FILMSTUDIO_TMP"), r"D:\film-work\_tmp"):
+        if cand:
+            p = Path(cand)
+            if p.drive and Path(p.anchor).exists():
+                try:
+                    p.mkdir(parents=True, exist_ok=True)
+                    return str(p)
+                except OSError:
+                    pass
+    return None
 
 
 class AnimaticBuilder:
@@ -29,6 +43,7 @@ class AnimaticBuilder:
     SAMPLE_RATE = 48000
 
     @staticmethod
+    @lru_cache(maxsize=16)
     def _load_font(size: int, bold: bool = False) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
         candidates = ["arialbd.ttf", "segoeuib.ttf", "consolab.ttf"] if bold else ["arial.ttf", "segoeui.ttf", "consola.ttf"]
         for name in candidates:
@@ -145,6 +160,10 @@ class AnimaticBuilder:
         framing = str(shot.get("framing") or "MCU")
         speaker = str(shot.get("speaker") or ("VO" if shot.get("narration") else "SILENT"))
         hud_line = f"{shot_id} | {chapter_id} | {framing} | {speaker} | {dur_s:.1f}s"
+        if shot.get("ots_shoulder_cid"):
+            hud_line += " | OTS"
+        if str(shot.get("dialogue_lip_mode") or "").lower() in ("off_lip", "elevated_spatial_geography", "ots_listener_reaction"):
+            hud_line += " | OFF-LIP"
         if shot.get("is_flashback"):
             hud_line += " | FLASHBACK"
 
@@ -213,7 +232,7 @@ class AnimaticBuilder:
         srt_blocks: List[str] = []
         cur_time = 0.0
 
-        with tempfile.TemporaryDirectory(prefix="muse_animatic_") as tmp_dir:
+        with tempfile.TemporaryDirectory(prefix="muse_animatic_", dir=_animatic_tmp_root()) as tmp_dir:
             tmp_p = Path(tmp_dir)
             seg_jobs: List[Tuple[List[str], Path]] = []
 

@@ -249,6 +249,12 @@ _OTS_FOREGROUND = re.compile(r"(?P<name>[A-Z][a-z]{2,})['’]s\s+(?:\w+\s+)?shou
 
 def ots_owner(item: Dict[str, Any], bible: Dict[str, Any]) -> Optional[str]:
     """Character id whose shoulder / back is the foreground of an over-the-shoulder shot, else None."""
+    blk = item.get("blocking") if isinstance(item.get("blocking"), dict) else {}
+    explicit_shd = str(item.get("ots_shoulder_cid") or blk.get("ots_shoulder_cid") or "").strip()
+    if explicit_shd:
+        known_ids = {str(c.get("id")) for c in (bible or {}).get("characters") or [] if isinstance(c, dict) and c.get("id")}
+        if not known_ids or explicit_shd in known_ids:
+            return explicit_shd
     cam = str(item.get("camera_angle") or "")
     text = " ".join(str(item.get(k) or "") for k in ("action_summary", "opening_state"))
     is_ots = bool(_OTS_FRAMING.search(str(item.get("framing") or ""))) or bool(_OTS_OWNER.search(cam))
@@ -477,12 +483,20 @@ def lead_face_findings(items: List[Dict[str, Any]], bible: Dict[str, Any]) -> Li
 WIDE_DIALOGUE_MAX_WORDS = 12
 
 
+_OFF_LIP_MODES = frozenset({"off_lip", "elevated_spatial_geography", "ots_listener_reaction"})
+_OFF_LIP_VIS = frozenset({"distant_wide", "back_of_speaker", "offscreen_speaker"})
+
+
 def wide_dialogue_findings(items: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     """WARN ``WIDE_LONG_DIALOGUE`` for a beat/shot framed wide or full body whose ``dialogue`` has more than
-    ``WIDE_DIALOGUE_MAX_WORDS`` words. Inserts are skipped."""
+    ``WIDE_DIALOGUE_MAX_WORDS`` words. Inserts and intentional non-lip dialogue coverage shots are skipped."""
     out: List[Dict[str, Any]] = []
     for it in items:
         if not isinstance(it, dict) or is_insert_item(it):
+            continue
+        lip_mode = str(it.get("dialogue_lip_mode") or "").strip().lower()
+        lip_vis = str(it.get("lip_visibility") or "").strip().lower()
+        if lip_mode in _OFF_LIP_MODES or lip_vis in _OFF_LIP_VIS:
             continue
         words = len(str(it.get("dialogue") or "").split())
         framing = str(it.get("framing") or "")

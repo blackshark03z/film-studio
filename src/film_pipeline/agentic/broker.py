@@ -514,6 +514,8 @@ class Broker:
         for col in ("bonus_remaining_pct", "daily_video_cap", "quota_out_until", "quota_out_strikes"):
             if col not in acols:
                 conn.execute(f"ALTER TABLE accounts ADD COLUMN {col} REAL")
+        if "quota_out_scope" not in acols:
+            conn.execute("ALTER TABLE accounts ADD COLUMN quota_out_scope TEXT")
 
     @staticmethod
     def _audit(conn: sqlite3.Connection, lease_key: str, child_key: str, action: str, *, incarnation: str = "",
@@ -722,9 +724,11 @@ class Broker:
             return f"{aid} is busy (lease {held['lease_key']} {held['state']})", False
         if acct["cooldown_until"] > ts:
             return f"{aid} cools down for {acct['cooldown_until'] - ts:.0f} s", False
-        if (acct["quota_out_until"] or 0.0) > ts:
-            return f"{aid} is out of quota until {datetime.fromtimestamp(float(acct['quota_out_until'])):%Y-%m-%d %H:%M} " \
-                   f"(the provider reported quota-out) [retry in {float(acct['quota_out_until']) - ts:.0f} s]", False
+        q_until = float(acct["quota_out_until"] or 0.0)
+        q_scope = str(acct["quota_out_scope"] or "all").strip().lower() or "all"
+        if q_until > ts and (q_scope != "video" or req.job_kind == "video"):
+            return f"{aid} is out of quota until {datetime.fromtimestamp(q_until):%Y-%m-%d %H:%M} " \
+                   f"(the provider reported quota-out) [retry in {q_until - ts:.0f} s]", False
         slots = self._slots(acct).get(req.job_kind, 0)
         if len(req.children) > slots:
             return f"{aid} has {slots} {req.job_kind} slot(s); the batch has {len(req.children)}", False
@@ -1194,6 +1198,18 @@ class Broker:
                 if req.epoch is not None and int(req.epoch) != int(rows[0]["epoch"]):   # a fenced lane learns it first
                     return refuse("STALE_EPOCH", f"{rows[0]['account_id']}: epoch {req.epoch} is not the current "
                                                  f"epoch {rows[0]['epoch']}")
+                if not pinned and req.job_kind == "stills":
+                    # Prefer video-quota-parked accounts for stills so fresh video-capable accounts stay free for video
+                    rows.sort(
+                        key=lambda r: (
+                            0
+                            if (
+                                float(r["quota_out_until"] or 0.0) > ts
+                                and str(r["quota_out_scope"] or "all").strip().lower() == "video"
+                            )
+                            else 1
+                        )
+                    )
                 why_not, reprobe, cap_codes = [], [], []
                 for row in rows:
                     reason, probe = self._account_refusal(conn, row, req, total, ts, day)
@@ -1614,9 +1630,13 @@ class Broker:
                              "AND quota_mode = 'constant' AND quota_unit = ?",
                              (float(spent), _iso_now(), lease["account_id"], lease["unit"]))
                 # a send that succeeded after the quota-out park ended is the re-probe: clear the park and the count
-                conn.execute("UPDATE accounts SET quota_out_until = NULL, quota_out_strikes = NULL WHERE account_id = ? "
+                # (a stills send never clears a video-only 24h quota park)
+                conn.execute("UPDATE accounts SET quota_out_until = NULL, quota_out_strikes = NULL, "
+                             "quota_out_scope = NULL WHERE account_id = ? "
                              "AND (quota_out_until IS NOT NULL OR quota_out_strikes IS NOT NULL) "
-                             "AND COALESCE(quota_out_until, 0.0) <= ?", (lease["account_id"], ts))
+                             "AND COALESCE(quota_out_until, 0.0) <= ? "
+                             "AND (COALESCE(quota_out_scope, 'all') != 'video' OR ? = 'video')",
+                             (lease["account_id"], ts, str(lease["job_kind"] or "")))
         self._settle_batch(conn, lease["lease_key"], ts, cooldown, note)
 
     def _settle_batch(self, conn: sqlite3.Connection, lease_key: str, ts: float, cooldown: float | None,
@@ -1736,21 +1756,28 @@ class Broker:
             return dict(conn.execute("SELECT * FROM leases WHERE lease_key = ?", (lease_key,)).fetchone())
 
     # ---- provider quota-out ---------------------------------------------------------------------------------------
-    def mark_quota_out(self, account_id: str, *, reason: str = "", now: float | None = None) -> dict[str, Any]:
+    def mark_quota_out(self, account_id: str, *, reason: str = "", scope: str = "all",
+                       now: float | None = None) -> dict[str, Any]:
         """The provider itself reported quota-out (Muse 429 / "account video limit for the last 24 hours reached"): park
         ``account_id`` for a backoff (2 h, doubled per consecutive quota-out, capped at 24 h; the limit is a rolling
-        24 h window). Admission refuses it (``_account_refusal``) until the park ends, every other account keeps being
-        admitted; the first batch admitted after the park is the re-probe: a successful send clears the park and the
-        count (``_close_child``), another quota-out doubles the backoff. Idempotent while parked (a repeated intake of
-        the same job neither extends the park nor counts a second strike). No halt, no quarantine, no lease change: a
-        CAPTCHA or verification block is ``account_warning`` and stays a machine-wide halt."""
+        24 h window). When ``scope == 'video'`` (post-Enter VM 24h video budget exhausted), stills remain eligible so
+        bonus-token keyframe waves are never blocked by video caps. Admission refuses parked job kinds until the park
+        ends; a matching successful send after the park clears the park and strike count."""
         ts = float(time.time() if now is None else now)
+        norm_scope = "video" if str(scope or "").strip().lower() == "video" else "all"
+        if "pre_enter_session_limit" in (reason or "").lower():
+            norm_scope = "all"
         with closing(self._connect()) as conn, self._tx(conn):
-            row = conn.execute("SELECT quota_out_until, quota_out_strikes FROM accounts WHERE account_id = ?",
-                               (account_id,)).fetchone()
+            row = conn.execute(
+                "SELECT quota_out_until, quota_out_strikes, quota_out_scope FROM accounts WHERE account_id = ?",
+                (account_id,),
+            ).fetchone()
             if row is None:
                 raise KeyError(f"unknown account {account_id!r}")
-            until, strikes = float(row["quota_out_until"] or 0.0), int(row["quota_out_strikes"] or 0)
+            until = float(row["quota_out_until"] or 0.0)
+            strikes = int(row["quota_out_strikes"] or 0)
+            prev_scope = str(row["quota_out_scope"] or "all").strip().lower() or "all"
+            eff_scope = prev_scope
             eff_backoff = quota_out_backoff_s(max(1, strikes))
             if until <= ts:   # a new quota-out (the first, or the re-probe failed): back off longer each time
                 strikes += 1
@@ -1772,12 +1799,29 @@ class Broker:
                         rolling_rem = (float(rw[1]) + 86460.0) - ts
                         eff_backoff = min(eff_backoff, max(QUOTA_ROLLING_MIN_RETRY_S, rolling_rem))
                 until = ts + eff_backoff
-                conn.execute("UPDATE accounts SET quota_out_until = ?, quota_out_strikes = ?, updated_at = ? "
-                             "WHERE account_id = ?", (until, strikes, _iso_now(), account_id))
+                eff_scope = norm_scope
+                conn.execute(
+                    "UPDATE accounts SET quota_out_until = ?, quota_out_strikes = ?, quota_out_scope = ?, updated_at = ? "
+                    "WHERE account_id = ?",
+                    (until, strikes, eff_scope, _iso_now(), account_id),
+                )
+            elif prev_scope == "video" and norm_scope == "all":
+                # Upgrade a video-only park to all-modalities if a pre-Enter session banner or stills quota-out lands
+                add_backoff = quota_out_backoff_s(1)
+                if "pre_enter_session_limit" in (reason or "").lower():
+                    add_backoff = min(add_backoff, QUOTA_SESSION_BACKOFF_MAX_S)
+                until = max(until, ts + add_backoff)
+                eff_scope = "all"
+                eff_backoff = max(0.0, until - ts)
+                conn.execute(
+                    "UPDATE accounts SET quota_out_until = ?, quota_out_scope = 'all', updated_at = ? "
+                    "WHERE account_id = ?",
+                    (until, _iso_now(), account_id),
+                )
             else:
                 eff_backoff = max(0.0, until - ts)
         return {"account_id": account_id, "quota_out_until": until, "strikes": strikes,
-                "backoff_s": eff_backoff, "reason": (reason or "").strip()[:200]}
+                "backoff_s": eff_backoff, "scope": eff_scope, "reason": (reason or "").strip()[:200]}
 
     # ---- account warnings -----------------------------------------------------------------------------------------
     def account_warning(self, account_id: str, reason: str, *, kind: str = "ACCOUNT_WARNING",
@@ -1961,7 +2005,9 @@ class Broker:
                 if state == "HELD" and lease is not None:
                     held = lease["note"]
                 elif state == "QUOTA_OUT":
-                    held = f"provider quota-out, parked until {datetime.fromtimestamp(float(acct['quota_out_until'])):%Y-%m-%d %H:%M}"
+                    q_scope = str(acct["quota_out_scope"] or "all").strip().lower() or "all"
+                    s_note = " (video only; stills eligible)" if q_scope == "video" else ""
+                    held = f"provider quota-out{s_note}, parked until {datetime.fromtimestamp(float(acct['quota_out_until'])):%Y-%m-%d %H:%M}"
                 elif state in ("QUARANTINED", "NEEDS_LOGIN", "HALTED"):
                     held = acct["quarantined_reason"] or (self._halt_reason() if state == "HALTED" else "")
                 out.append({"account": acct["account_id"], "label": acct["label"], "provider": acct["provider"],

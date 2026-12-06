@@ -4532,10 +4532,17 @@ def _post_commit(job: dict[str, Any], store: JobStore, broker_db: Path, lane_exi
         post["halt_set"] = True
     if lane_exit_code == LANE_EXIT_QUOTA_OUT and job["account_id"]:
         # Muse itself reported quota-out (not a block): park only this account for a backoff (2 h, growing; the limit is a
-        # rolling 24 h window); no halt. Idempotent while parked, so a retried intake re-marks harmlessly.
+        # rolling 24 h window); no halt. Post-Enter VM video quota-out parks only video, leaving stills eligible.
         q_tag = " (pre_enter_session_limit)" if job["state"] == "NOT_SENT" else ""
-        out = broker_api.quota_out(job["account_id"], f"Muse lane {job['job_dir']} ended with quota-out{q_tag}", db=broker_db)
+        q_scope = "video" if (job["kind"] == "video" and job["state"] != "NOT_SENT") else "all"
+        out = broker_api.quota_out(
+            job["account_id"],
+            f"Muse lane {job['job_dir']} ended with quota-out{q_tag}",
+            scope=q_scope,
+            db=broker_db,
+        )
         post["quota_out_parked"] = bool(out.get("ok"))
+        post["quota_out_scope"] = out.get("scope", q_scope)
         if not out.get("ok"):
             post["quota_out_error"] = f"{out.get('code')}: {str(out.get('reason'))[:160]}"
     pub = (lane or {}).get("halt_publication")

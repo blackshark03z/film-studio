@@ -159,7 +159,7 @@ def rate_shot(decl, provider: str = RULES_MODEL[0], model: str = RULES_MODEL[1])
                 f"a body moves while {decl.tracked.object} must not (film04 SC02_g1 v2 t1/t2)")
         elif body_moves and (phase.motion in ("sit_down", "stand_up") or _POSTURE.search(text)):
             add("POSTURE_CHANGE", "AMBER", phase, "sitting down or standing up changes the whole pose: plan 2 drafts")
-        if len(decl.visible) >= 2 and phase.kind in ("ACTION", "CONSEQUENCE") and \
+        if len(decl.visible) >= 2 and phase.kind in ("ARRIVAL", "ACTION", "CONSEQUENCE", "DEPARTURE") and \
                 (_ACTION_VERBS.search(text) or phase.motion):
             add("TWO_PEOPLE_ACTION", "AMBER", phase, "two people in frame and a body action: plan 2 drafts")
         if phase.kind == "ACTION" and len(findings) == before and phase.motion not in _SUPPORTED_MOTIONS \

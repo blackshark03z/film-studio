@@ -111,13 +111,39 @@ def pair_facts(a: Mapping[str, Any], b: Mapping[str, Any]) -> Dict[str, Any]:
             **({"side_changes": moved} if moved else {}), "cast_changes": presence}
 
 
-# ---- the kept takes ----------------------------------------------------------------------------------------------------
+import threading as _threading
+
+_ROW_SHA_LOCK = _threading.Lock()
+_ROW_SHA_CACHE: Dict[Tuple[str, int, int, bytes], str] = {}
+
+
 def _sha(path: Path) -> str:
+    p = Path(path)
+    st = p.stat()
+    size = st.st_size
+    with open(p, "rb") as fh:
+        head = fh.read(8192)
+        if size > 8192:
+            fh.seek(max(0, size - 8192))
+            tail = fh.read(8192)
+        else:
+            tail = b""
+    sig = hashlib.blake2b(head + tail, digest_size=8).digest()
+    key = (str(p.resolve()), st.st_mtime_ns, size, sig)
+    with _ROW_SHA_LOCK:
+        hit = _ROW_SHA_CACHE.get(key)
+    if hit is not None:
+        return hit
     h = hashlib.sha256()
-    with open(path, "rb") as fh:
+    with open(p, "rb") as fh:
         for chunk in iter(lambda: fh.read(1 << 20), b""):
             h.update(chunk)
-    return h.hexdigest()
+    digest = h.hexdigest()
+    with _ROW_SHA_LOCK:
+        if len(_ROW_SHA_CACHE) >= 2048:
+            _ROW_SHA_CACHE.clear()
+        _ROW_SHA_CACHE[key] = digest
+    return digest
 
 
 def _hashes(ids: Iterable[str], clips: Mapping[str, Path]) -> Tuple[Dict[str, str], List[str]]:

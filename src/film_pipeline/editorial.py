@@ -84,9 +84,32 @@ class MediaProbe:
         return self.fps_num / self.fps_den
 
 
+import hashlib as _hashlib
+import threading as _threading
+
+_EDITORIAL_PROBE_LOCK = _threading.Lock()
+_EDITORIAL_PROBE_CACHE: dict[tuple[str, int, int, bytes], MediaProbe] = {}
+
+
 def probe_media(path: Path) -> MediaProbe:
-    if not path.is_file() or path.stat().st_size <= 0:
+    if not path.is_file():
         raise ValueError("source media missing or empty")
+    st = path.stat()
+    if st.st_size <= 0:
+        raise ValueError("source media missing or empty")
+    with path.open("rb") as fh:
+        head = fh.read(8192)
+        if st.st_size > 8192:
+            fh.seek(max(0, st.st_size - 8192))
+            tail = fh.read(8192)
+        else:
+            tail = b""
+    sig = _hashlib.blake2b(head + tail, digest_size=8).digest()
+    cache_key = (str(path.resolve()), st.st_mtime_ns, st.st_size, sig)
+    with _EDITORIAL_PROBE_LOCK:
+        cached = _EDITORIAL_PROBE_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
     try:
         result = subprocess.run(
             ["ffprobe", "-v", "error", "-show_entries",
@@ -107,9 +130,14 @@ def probe_media(path: Path) -> MediaProbe:
         raise ValueError("invalid media metadata") from exc
     if not math.isfinite(duration) or duration <= 0 or width <= 0 or height <= 0 or fps <= 0:
         raise ValueError("invalid media dimensions, frame rate or duration")
-    return MediaProbe(duration, width, height, fps.numerator, fps.denominator,
-                      video["codec_name"], audio["codec_name"] if audio else None,
-                      audio_duration)
+    res = MediaProbe(duration, width, height, fps.numerator, fps.denominator,
+                     video["codec_name"], audio["codec_name"] if audio else None,
+                     audio_duration)
+    with _EDITORIAL_PROBE_LOCK:
+        if len(_EDITORIAL_PROBE_CACHE) >= 1024:
+            _EDITORIAL_PROBE_CACHE.clear()
+        _EDITORIAL_PROBE_CACHE[cache_key] = res
+    return res
 
 
 @dataclass(frozen=True)
