@@ -1472,6 +1472,17 @@ def exit_code_for(res: Mapping[str, Any]) -> int:
         return EXIT_NO_ACCOUNTS
     if status == "FAILED" and res.get("reason") == QUOTA_OUT_REASON:   # Muse's own quota-out, not a block
         return EXIT_QUOTA_OUT
+    if (
+        status == "INCOMPLETE"
+        and not res.get("halted")
+        and not res.get("halt_publication")
+        and int(res.get("passed_count") or 0) == 0
+    ):
+        kids = [c for c in (res.get("children") or []) if isinstance(c, Mapping)]
+        if kids and not any(c.get("custody") == "RESULT" for c in kids):
+            from .headless_muse_client import HeadlessMuseClient
+            if any(HeadlessMuseClient.is_quota_out_text(str(c.get("reason") or "")) for c in kids):
+                return EXIT_QUOTA_OUT
     return EXIT_INCOMPLETE
 
 

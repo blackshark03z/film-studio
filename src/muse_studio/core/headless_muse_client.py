@@ -1135,16 +1135,72 @@ class HeadlessMuseClient:
         except Exception:
             return False
 
+    EXPLICIT_24H_BUDGET_MARKERS = (
+        "video limit for the last 24 hours",
+        "video_daily_budget_exhausted",
+        "daily video limit",
+        "daily budget exhausted",
+    )
+
     @classmethod
     def matched_quota_marker(cls, text: str) -> Optional[str]:
         """Return the matched ``QUOTA_MARKERS`` entry when ``text`` reports quota-out (None on outage or clean text)."""
         low = (text or "").lower()
+        if "upstream_unavailable" in low:
+            return None
+        for bm in cls.EXPLICIT_24H_BUDGET_MARKERS:
+            if bm in low:
+                return bm
         if any(m in low for m in cls.OUTAGE_MARKERS):
             return None
         for m in cls.QUOTA_MARKERS:
             if m in low:
                 return m
         return None
+
+    async def _wait_for_session_chat_ready(
+        self, page: Page, account_id: Optional[str], max_wait_s: Optional[float] = None
+    ) -> bool:
+        """Wait for the SPA composer (`textarea` + `input[type=file]`) to hydrate after `domcontentloaded`, avoiding
+        false `NEEDS_LOGIN` throws when a proxy load takes >2.0s while exiting early on real login/onboarding walls."""
+        cap = (
+            float(max_wait_s)
+            if max_wait_s is not None
+            else max(2.0, float(os.environ.get("AFP_SESSION_READY_MAX_S") or "18.0"))
+        )
+        t0 = time.monotonic()
+        while True:
+            await self._check_page_errors(page, account_id)
+            if await self._is_chat_ready(page):
+                return True
+            elapsed = time.monotonic() - t0
+            if elapsed >= 4.0:
+                try:
+                    cur_url = str(getattr(page, "url", "") or "").lower()
+                    body_txt = await page.locator("body").inner_text(timeout=2000) or ""
+                    norm_b = normalize_quotes(body_txt)
+                    if any(u in cur_url for u in ("/login", "/signin", "/auth", "facebook.com", "instagram.com")):
+                        return False
+                    if onboarding_state(body_txt) == "pending":
+                        return False
+                    if any(
+                        w in norm_b
+                        for w in (
+                            "log in to continue",
+                            "sign in to continue",
+                            "continue with instagram",
+                            "continue with facebook",
+                            "choose your",
+                            "confirm your birthday",
+                            "enter the 6-digit",
+                        )
+                    ):
+                        return False
+                except Exception:
+                    pass
+            if elapsed >= cap:
+                return False
+            await asyncio.sleep(min(1.5, max(0.2, cap - elapsed)))
 
     @classmethod
     def is_quota_out_text(cls, text: str) -> bool:
@@ -1452,7 +1508,7 @@ class HeadlessMuseClient:
                     await asyncio.sleep(2.0)
                     await self._check_page_errors(page, account_id)
 
-                    if not await self._is_chat_ready(page):
+                    if not await self._wait_for_session_chat_ready(page, account_id):
                         if not self.allow_auto_login:
                             raise NeedsLoginException(
                                 f"NEEDS_LOGIN: session of {account_id} expired and lane mode never logs in")
