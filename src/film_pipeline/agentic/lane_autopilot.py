@@ -4494,8 +4494,16 @@ class Ctx:
                     not any(it["status"] == "PENDING" for it in st["stills"].values()):
                 st["breaker"] = _new_breaker()   # W5: no still is left to probe it; it must not slow the video down
                 self.save()
-            probing = st["breaker"]["open"] or st["quota"]["probe"]
-            s, v = self.pick(single=probing, both=cfg["streaming"])
+            if isinstance(_read_json(self.D / "autopilot_pause.json"), dict):
+                # Dev Package #46: once pause is requested, never pick/start new rounds while waiting
+                # for held jobs or open custody to reconcile — drain held cleanly and then STOP_PAUSED.
+                s, v = [], []
+                if not st["held"]:
+                    self.sleep(cfg["reconcile_settle_s"])
+                    continue
+            else:
+                probing = st["breaker"]["open"] or st["quota"]["probe"]
+                s, v = self.pick(single=probing, both=cfg["streaming"])
             if self._faulted():
                 return
             if not (s or v):
