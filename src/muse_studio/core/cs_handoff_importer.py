@@ -622,6 +622,12 @@ def import_fs_handoff_project(
         ):
             if src_b.get(k_copy) is not None and not shot.get(k_copy):
                 shot[k_copy] = src_b[k_copy]
+        if (
+            not shot.get("is_flashback")
+            and src_b.get("color_mood")
+            and str(shot.get("color_mood") or "").strip().lower() in ("", "cinematic_neutral")
+        ):
+            shot["color_mood"] = src_b["color_mood"]
         if src_b.get("lock_static_camera") is True:
             shot["lock_static_camera"] = True
         if "speaker_in_frame" in src_b and "speaker_in_frame" not in shot:

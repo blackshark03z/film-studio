@@ -13,6 +13,7 @@ Film QA/QC Engine for Muse Studio & AI Filmmaking Pipeline (Preflight + 5-Gate P
    - Gate 5: Faster-Whisper ASR (`base.en` int8) WER <= 15% + exact `trim_in_s` / `trim_out_s`
 """
 
+import copy
 import json
 import math
 import os
@@ -161,10 +162,16 @@ class FilmQCEngine:
 
     _CACHE_LOCK = threading.RLock()
     _MAX_CACHE_ENTRIES = 2048
+    _MAX_VIDEO_FEATURE_CACHE = 128
     _PROBE_CACHE: Dict[Tuple[str, int, int, int], Dict[str, Any]] = {}
     _REF_VISUAL_CACHE: Dict[Tuple[str, int, int], Tuple[np.ndarray, np.ndarray]] = {}
     _PCM16K_CACHE: Dict[Tuple[str, int, int], np.ndarray] = {}
     _DECODE_CACHE: Dict[Tuple[str, int, int], Tuple[bool, str]] = {}
+    _SPATIAL_GRID_CACHE: Dict[Tuple[str, int, int, int], Tuple[List[List[np.ndarray]], List[float], float, float]] = {}
+    _MOTION_CACHE: Dict[Tuple[str, int, int, int, bool, int], Dict[str, Any]] = {}
+    _FLOW_CACHE: Dict[Tuple[str, int, int, float, int], Dict[str, Any]] = {}
+    _HARD_CUTS_CACHE: Dict[Tuple[str, int, int, float, float, int], Dict[str, Any]] = {}
+    _FREEZE_SPANS_CACHE: Dict[Tuple[str, int, int, float, int], List[Dict[str, float]]] = {}
     _CACHE_STATS: Dict[str, int] = {
         "probe_hits": 0,
         "probe_misses": 0,
@@ -174,6 +181,16 @@ class FilmQCEngine:
         "pcm16k_misses": 0,
         "decode_hits": 0,
         "decode_misses": 0,
+        "spatial_grid_hits": 0,
+        "spatial_grid_misses": 0,
+        "motion_hits": 0,
+        "motion_misses": 0,
+        "flow_hits": 0,
+        "flow_misses": 0,
+        "hard_cuts_hits": 0,
+        "hard_cuts_misses": 0,
+        "freeze_spans_hits": 0,
+        "freeze_spans_misses": 0,
     }
     _HAAR_LOCK = threading.Lock()
     _HAAR_CASCADE: Any = None
@@ -181,12 +198,17 @@ class FilmQCEngine:
 
     @classmethod
     def clear_caches(cls) -> None:
-        """Clear in-memory QC probe/visual/PCM/decode/face embedding caches."""
+        """Clear in-memory QC probe/visual/PCM/decode/video-feature/face embedding caches."""
         with cls._CACHE_LOCK:
             cls._PROBE_CACHE.clear()
             cls._REF_VISUAL_CACHE.clear()
             cls._PCM16K_CACHE.clear()
             cls._DECODE_CACHE.clear()
+            cls._SPATIAL_GRID_CACHE.clear()
+            cls._MOTION_CACHE.clear()
+            cls._FLOW_CACHE.clear()
+            cls._HARD_CUTS_CACHE.clear()
+            cls._FREEZE_SPANS_CACHE.clear()
             for k in cls._CACHE_STATS:
                 cls._CACHE_STATS[k] = 0
         try:
@@ -197,7 +219,7 @@ class FilmQCEngine:
 
     @classmethod
     def cache_stats(cls) -> Dict[str, Any]:
-        """Return cache hit/miss counters across probe, visual ref, PCM16k, decode, and face embeddings."""
+        """Return cache hit/miss counters across probe, visual ref, PCM16k, decode, video features, and face embeddings."""
         with cls._CACHE_LOCK:
             out: Dict[str, Any] = {
                 **cls._CACHE_STATS,
@@ -205,6 +227,11 @@ class FilmQCEngine:
                 "ref_visual_cached": len(cls._REF_VISUAL_CACHE),
                 "pcm16k_cached": len(cls._PCM16K_CACHE),
                 "decode_cached": len(cls._DECODE_CACHE),
+                "spatial_grid_cached": len(cls._SPATIAL_GRID_CACHE),
+                "motion_cached": len(cls._MOTION_CACHE),
+                "flow_cached": len(cls._FLOW_CACHE),
+                "hard_cuts_cached": len(cls._HARD_CUTS_CACHE),
+                "freeze_spans_cached": len(cls._FREEZE_SPANS_CACHE),
             }
         try:
             from studio_face import face_identity as _fid
@@ -652,6 +679,15 @@ class FilmQCEngine:
         has_dialogue: bool = False
     ) -> Dict[str, Any]:
         """Gate 2 & Gate 3 (Luma): Giải mã trực tiếp trên RAM ở 4fps đo chuyển động trượt, blackout, flicker & jump-cut."""
+        st_key = FilmQCEngine._stat_cache_key(Path(clip_path))
+        m_key = (*st_key, int(sample_fps), bool(has_dialogue), id(cv2.VideoCapture)) if st_key is not None else None
+        if m_key is not None:
+            with FilmQCEngine._CACHE_LOCK:
+                cached = FilmQCEngine._MOTION_CACHE.get(m_key)
+                if cached is not None:
+                    FilmQCEngine._CACHE_STATS["motion_hits"] += 1
+                    return copy.deepcopy(cached)
+
         cap = cv2.VideoCapture(str(clip_path))
         if not cap.isOpened():
             return {
@@ -781,7 +817,7 @@ class FilmQCEngine:
         core_means = luma_means[edge:len(luma_means) - edge] if len(luma_means) > 2 * edge + 2 else luma_means
         mean_y_limited = round(exposure_mod.full_to_limited(sum(core_means) / len(core_means)), 1) if core_means else None
 
-        return {
+        res_motion = {
             "total_frames_sampled": sampled_count,
             "sample_fps": sample_fps,
             "mean_y_limited": mean_y_limited,
@@ -801,6 +837,64 @@ class FilmQCEngine:
             "black_frames_count": black_frames,
             "hand_spike_time_s": hand_spike_time_s,
         }
+        if m_key is not None:
+            with FilmQCEngine._CACHE_LOCK:
+                FilmQCEngine._CACHE_STATS["motion_misses"] += 1
+                if len(FilmQCEngine._MOTION_CACHE) >= FilmQCEngine._MAX_VIDEO_FEATURE_CACHE:
+                    FilmQCEngine._MOTION_CACHE.pop(next(iter(FilmQCEngine._MOTION_CACHE)))
+                FilmQCEngine._MOTION_CACHE[m_key] = copy.deepcopy(res_motion)
+        return res_motion
+
+    @staticmethod
+    def _extract_spatial_grid(
+        clip_path: Path,
+    ) -> Tuple[List[List[np.ndarray]], List[float], float, float]:
+        """Extract 3x3 HSV histogram grid at 4fps once per unchanged clip file (shared across Gate 3C & _trim_facts)."""
+        st_key = FilmQCEngine._stat_cache_key(Path(clip_path))
+        sg_key = (*st_key, id(cv2.VideoCapture)) if st_key is not None else None
+        if sg_key is not None:
+            with FilmQCEngine._CACHE_LOCK:
+                cached = FilmQCEngine._SPATIAL_GRID_CACHE.get(sg_key)
+                if cached is not None:
+                    FilmQCEngine._CACHE_STATS["spatial_grid_hits"] += 1
+                    return cached
+
+        cap = cv2.VideoCapture(str(clip_path))
+        fps = cap.get(cv2.CAP_PROP_FPS) or 24.0
+        step = max(1, int(round(fps / 4.0)))
+        sample_dt = step / float(fps)
+        hs: List[List[np.ndarray]] = []
+        ts: List[float] = []
+        idx = 0
+        try:
+            while cap.grab():
+                if idx % step == 0:
+                    ok, frame = cap.retrieve()
+                    if not ok or frame is None:
+                        idx += 1
+                        continue
+                    small = cv2.cvtColor(cv2.resize(frame, (160, 90)), cv2.COLOR_BGR2HSV)
+                    cells: List[np.ndarray] = []
+                    for ry in range(3):
+                        for rx in range(3):
+                            patch = small[ry * 30 : (ry + 1) * 30, rx * 53 : (rx + 1) * 53]
+                            h = cv2.calcHist([patch], [0, 1], None, [12, 12], [0, 180, 0, 256])
+                            cv2.normalize(h, h, 0, 1, cv2.NORM_MINMAX)
+                            cells.append(h)
+                    hs.append(cells)
+                    ts.append(round(idx / fps, 2))
+                idx += 1
+        finally:
+            cap.release()
+        clip_dur_s = round(idx / float(fps), 3) if idx > 0 else 0.0
+        out = (hs, ts, clip_dur_s, sample_dt)
+        if sg_key is not None and len(hs) >= 2:
+            with FilmQCEngine._CACHE_LOCK:
+                FilmQCEngine._CACHE_STATS["spatial_grid_misses"] += 1
+                if len(FilmQCEngine._SPATIAL_GRID_CACHE) >= FilmQCEngine._MAX_VIDEO_FEATURE_CACHE:
+                    FilmQCEngine._SPATIAL_GRID_CACHE.pop(next(iter(FilmQCEngine._SPATIAL_GRID_CACHE)))
+                FilmQCEngine._SPATIAL_GRID_CACHE[sg_key] = out
+        return out
 
     @staticmethod
     def analyze_spatial_continuity(
@@ -813,32 +907,7 @@ class FilmQCEngine:
         allow_camera_motion: bool = False,
     ) -> Dict[str, Any]:
         """Kiểm tra tính liên tục bố cục không gian 3x3 HSV và tìm đoạn ổn định sạch (auto-settle trim)."""
-        cap = cv2.VideoCapture(str(clip_path))
-        fps = cap.get(cv2.CAP_PROP_FPS) or 24.0
-        step = max(1, int(round(fps / 4.0)))
-        sample_dt = step / float(fps)
-        hs: List[List[np.ndarray]] = []
-        ts: List[float] = []
-        idx = 0
-        while cap.grab():
-            if idx % step == 0:
-                ok, frame = cap.retrieve()
-                if not ok or frame is None:
-                    idx += 1
-                    continue
-                small = cv2.cvtColor(cv2.resize(frame, (160, 90)), cv2.COLOR_BGR2HSV)
-                cells: List[np.ndarray] = []
-                for ry in range(3):
-                    for rx in range(3):
-                        patch = small[ry * 30 : (ry + 1) * 30, rx * 53 : (rx + 1) * 53]
-                        h = cv2.calcHist([patch], [0, 1], None, [12, 12], [0, 180, 0, 256])
-                        cv2.normalize(h, h, 0, 1, cv2.NORM_MINMAX)
-                        cells.append(h)
-                hs.append(cells)
-                ts.append(round(idx / fps, 2))
-            idx += 1
-        cap.release()
-        clip_dur_s = round(idx / float(fps), 3) if idx > 0 else 0.0
+        hs, ts, clip_dur_s, sample_dt = FilmQCEngine._extract_spatial_grid(clip_path)
 
         if len(hs) < 2:
             return {
@@ -918,6 +987,15 @@ class FilmQCEngine:
     @staticmethod
     def analyze_optical_flow(clip_path: Path, top_frac: float = 0.6) -> Dict[str, Any]:
         """Gate 3 (Optical Flow + PhaseCorrelate): Đo dịch chuyển phông nền tĩnh (2 góc trên) và biên độ đầu."""
+        st_key = FilmQCEngine._stat_cache_key(Path(clip_path))
+        fl_key = (*st_key, round(float(top_frac), 4), id(cv2.VideoCapture)) if st_key is not None else None
+        if fl_key is not None:
+            with FilmQCEngine._CACHE_LOCK:
+                cached = FilmQCEngine._FLOW_CACHE.get(fl_key)
+                if cached is not None:
+                    FilmQCEngine._CACHE_STATS["flow_hits"] += 1
+                    return dict(cached)
+
         cap = cv2.VideoCapture(str(clip_path))
         ok, first = cap.read()
         if not ok or first is None:
@@ -1033,13 +1111,20 @@ class FilmQCEngine:
             if tl_shifts and tr_shifts:
                 drift_px = min(max(tl_shifts), max(tr_shifts))
 
-        return {
+        res_flow = {
             "valid": True,
             "frames": len(cy_arr),
             "camera_drift_px": round(drift_px, 2),
             "nod_range_pct": round(ry, 2),
             "shake_range_pct": round(rx, 2),
         }
+        if fl_key is not None:
+            with FilmQCEngine._CACHE_LOCK:
+                FilmQCEngine._CACHE_STATS["flow_misses"] += 1
+                if len(FilmQCEngine._FLOW_CACHE) >= FilmQCEngine._MAX_VIDEO_FEATURE_CACHE:
+                    FilmQCEngine._FLOW_CACHE.pop(next(iter(FilmQCEngine._FLOW_CACHE)))
+                FilmQCEngine._FLOW_CACHE[fl_key] = dict(res_flow)
+        return res_flow
 
     @staticmethod
     def generate_qc_strip(
@@ -2339,6 +2424,19 @@ class FilmQCEngine:
 
         ``t`` is the timestamp of the first frame AFTER the cut. Both the colour-histogram distance and the pixel
         difference must exceed their thresholds, so fast motion / flicker (large pixel diff, same histogram) is not a cut."""
+        st_key = FilmQCEngine._stat_cache_key(Path(clip_path))
+        hc_key = (
+            (*st_key, float(FilmQCEngine.HARD_CUT_MIN_BHATT), float(FilmQCEngine.HARD_CUT_MIN_GRAY_DIFF), id(cv2.VideoCapture))
+            if st_key is not None
+            else None
+        )
+        if hc_key is not None:
+            with FilmQCEngine._CACHE_LOCK:
+                cached = FilmQCEngine._HARD_CUTS_CACHE.get(hc_key)
+                if cached is not None:
+                    FilmQCEngine._CACHE_STATS["hard_cuts_hits"] += 1
+                    return copy.deepcopy(cached)
+
         cap = cv2.VideoCapture(str(clip_path))
         if not cap.isOpened():
             raise OSError(f"cannot open {clip_path}")
@@ -2363,7 +2461,14 @@ class FilmQCEngine:
                         cuts.append({"t": round(i / fps, 3), "bhatt": round(bh, 3), "gray_diff": round(gd, 1)})
                 prev_h, prev_g = hist, gray
                 i += 1
-            return {"cuts": cuts, "fps": round(fps, 3), "frames": i}
+            res_hc = {"cuts": cuts, "fps": round(fps, 3), "frames": i}
+            if hc_key is not None:
+                with FilmQCEngine._CACHE_LOCK:
+                    FilmQCEngine._CACHE_STATS["hard_cuts_misses"] += 1
+                    if len(FilmQCEngine._HARD_CUTS_CACHE) >= FilmQCEngine._MAX_VIDEO_FEATURE_CACHE:
+                        FilmQCEngine._HARD_CUTS_CACHE.pop(next(iter(FilmQCEngine._HARD_CUTS_CACHE)))
+                    FilmQCEngine._HARD_CUTS_CACHE[hc_key] = copy.deepcopy(res_hc)
+            return res_hc
         finally:
             cap.release()
 
@@ -2558,15 +2663,32 @@ class FilmQCEngine:
     @staticmethod
     def detect_freeze_spans(clip_path: Path, duration: float) -> Optional[List[Dict[str, float]]]:
         """Frozen-picture spans of the whole take (ffmpeg freezedetect, -60 dB, >= 0.5 s); None = not measured."""
+        st_key = FilmQCEngine._stat_cache_key(Path(clip_path))
+        fz_key = (*st_key, round(float(duration), 3), id(subprocess.run)) if st_key is not None else None
+        if fz_key is not None:
+            with FilmQCEngine._CACHE_LOCK:
+                cached = FilmQCEngine._FREEZE_SPANS_CACHE.get(fz_key)
+                if cached is not None:
+                    FilmQCEngine._CACHE_STATS["freeze_spans_hits"] += 1
+                    return copy.deepcopy(cached)
         try:
-            proc = subprocess.run(["ffmpeg", "-v", "info", "-hide_banner", "-i", str(clip_path), "-vf",
-                                   "freezedetect=n=-60dB:d=0.5", "-an", "-f", "null", "-"],
-                                  capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=180)
+            proc = subprocess.run(
+                ["ffmpeg", "-v", "info", "-hide_banner", "-threads", "2", "-i", str(clip_path), "-vf",
+                 "freezedetect=n=-60dB:d=0.5", "-an", "-f", "null", "-"],
+                capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=180,
+            )
         except Exception:
             return None
         if proc.returncode != 0:
             return None
-        return trim_quality_mod.parse_freezedetect(proc.stderr, duration)
+        spans = trim_quality_mod.parse_freezedetect(proc.stderr, duration)
+        if fz_key is not None:
+            with FilmQCEngine._CACHE_LOCK:
+                FilmQCEngine._CACHE_STATS["freeze_spans_misses"] += 1
+                if len(FilmQCEngine._FREEZE_SPANS_CACHE) >= FilmQCEngine._MAX_VIDEO_FEATURE_CACHE:
+                    FilmQCEngine._FREEZE_SPANS_CACHE.pop(next(iter(FilmQCEngine._FREEZE_SPANS_CACHE)))
+                FilmQCEngine._FREEZE_SPANS_CACHE[fz_key] = copy.deepcopy(spans)
+        return spans
 
     @classmethod
     def _trim_facts(cls, clip_path: Path, shot_spec: Dict[str, Any], metrics: Dict[str, Any], *, duration: float,
@@ -3065,14 +3187,21 @@ class FilmQCEngine:
             trim_in = 0.0
             trim_out = min(duration, target_dur)
 
-        # Enforce settled_in_s on pre-speech spatial cuts: either advance trim_in past the jump cut or flag DEFECT_INTERNAL_SCENE_CUT
+        # Enforce settled_in_s on pre-speech spatial cuts (editorial_continuity_v5 dialogue): either advance trim_in past
+        # the pre-speech cut or flag DEFECT_INTERNAL_SCENE_CUT when the jump cut intrudes into spoken words.
         settled_in_raw = spatial_res.get("settled_in_s") if isinstance(spatial_res, dict) else None
-        if isinstance(settled_in_raw, (int, float)) and not isinstance(settled_in_raw, bool) and settled_in_raw > 0:
+        if (
+            editorial_v5_qc
+            and has_dialogue
+            and isinstance(settled_in_raw, (int, float))
+            and not isinstance(settled_in_raw, bool)
+            and settled_in_raw > 0
+        ):
             settled_in = float(settled_in_raw)
             can_trim_past_cut = (
                 staging_kind != "source_action"
                 and not keeps_business
-                and (not has_dialogue or speech_start_s is None or settled_in <= float(speech_start_s) - 0.12)
+                and (speech_start_s is None or settled_in <= float(speech_start_s) + 0.05)
                 and (trim_out - settled_in) >= max(1.5, min_duration_s)
             )
             if can_trim_past_cut:

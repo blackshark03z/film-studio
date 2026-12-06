@@ -86,6 +86,15 @@ LIVE_ACTION_ARCHETYPE_PROFILES: Dict[str, Dict[str, Any]] = {
     },
 }
 
+# Skin-protected per-scene emotional color script (`scene_grade_v1` look family per live-action archetype)
+ARCHETYPE_COLOR_MOODS: Dict[str, str] = {
+    "action_combat_or_chase": "cold_thriller",
+    "tactical_suspense_or_stalking": "cold_thriller",
+    "dialogue_power_confrontation": "chiaroscuro_contrast",
+    "intimate_parting_or_grief": "warm",
+    "dialogue_exchange": "cinematic_neutral",
+}
+
 _ACTION_CHASE_RE = re.compile(
     r"\b(sprint\w*|flee\w*|chase[sd]?|chasing|pursu\w*|run(?:s|ning)?\s+(?:down|across|through|away|past)|"
     r"lunge[sd]?|shove[sd]?|tackle[sd]?|strike[sd]?|punch\w*|kick\w*|fight\w*|grappl\w*|dodge[sd]?|"
@@ -381,6 +390,10 @@ def apply_live_action_cinematography_pass(
         b["live_archetype"] = arch
         b["target_asl_s"] = profile["target_asl_s"]
         b.setdefault("lighting_directive", profile["lighting_default"])
+        if not bool(b.get("is_flashback")):
+            cur_mood = str(b.get("color_mood") or "").strip().lower()
+            if cur_mood in ("", "cinematic_neutral"):
+                b["color_mood"] = ARCHETYPE_COLOR_MOODS.get(arch, "cinematic_neutral")
 
         act = str(b.get("action_summary") or "")
         dlg = str(b.get("dialogue") or "")

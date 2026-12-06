@@ -27,6 +27,7 @@ NEUTRAL = "cinematic_neutral"
 LOOKS: Dict[str, Tuple[float, ...]] = {
     "warm_flashback": (0.04, 0.01, -0.05, 0.04, 0.02, -0.04, 0.03, -0.03, 0.98, 0.88),
     "cold_thriller": (-0.04, -0.01, 0.05, -0.02, 0.00, 0.03, -0.01, 0.02, 1.04, 0.93),
+    "chiaroscuro_contrast": (-0.05, -0.01, 0.06, -0.03, 0.00, 0.03, 0.05, -0.05, 1.06, 0.92),
     "warm": (0.08, 0.03, -0.09, 0.08, 0.03, -0.08, 0.06, -0.06, 1.00, 1.00),
     "cold": (-0.09, -0.02, 0.10, -0.07, 0.00, 0.08, -0.05, 0.06, 1.06, 0.88),
     "green": (-0.05, 0.08, -0.03, -0.05, 0.07, -0.03, -0.03, 0.02, 1.04, 0.88),
@@ -35,6 +36,7 @@ LOOKS: Dict[str, Tuple[float, ...]] = {
 _KEYWORDS: List[Tuple[str, Tuple[str, ...]]] = [   # first family that matches wins
     ("warm_flashback", ("warm_flashback", "flashback")),
     ("cold_thriller", ("cold_thriller",)),
+    ("chiaroscuro_contrast", ("chiaroscuro_contrast", "chiaroscuro", "split_contrast")),
     ("desaturated", ("desatur", "bleak", "drab", "muted", "washed", "faded", "grey", "gray")),
     ("green", ("green", "sickly", "toxic", "teal", "swamp", "fluorescent")),
     ("cold", ("cold", "cool", "blue", "steel", "icy", "winter", "moonlit", "moonlight", "night", "dusk")),
