@@ -1536,7 +1536,8 @@ def _qc_key_shot(shot: Any, _ref: bool = False) -> Any:
     return shot
 
 
-def _qc_cache_key(clip_sha: str, shot: Dict[str, Any], render_fp: str, min_dur: float) -> str:
+def _qc_cache_key(clip_sha: str, shot: Dict[str, Any], render_fp: str, min_dur: float,
+                  *, force_legacy: bool = False) -> str:
     """Everything one `evaluate_generated_clip` result depends on: the engine version, the clip content, the whole shot
     record (every field the gates read) and its render fingerprint (which hashes the first-frame / extra-ref files the
     identity gate compares against), and the minimum duration. The clip's path is not part of it: the engine only
@@ -1546,11 +1547,22 @@ def _qc_cache_key(clip_sha: str, shot: Dict[str, Any], render_fp: str, min_dur: 
         "engine": QC_ENGINE_VERSION, "clip_sha256": clip_sha, "shot": shot,
         "render_fingerprint": render_fp, "min_duration_s": min_dur,
     }
-    if os.environ.get(QC_KEY_CONTENT_ENV, "").strip() == "1":
+    if not force_legacy and os.environ.get(QC_KEY_CONTENT_ENV, "").strip() == "1":
         payload["shot"] = _qc_key_shot(shot)
         payload["key_mode"] = "content_v1"
     blob = json.dumps(payload, sort_keys=True, ensure_ascii=False, default=str).encode("utf-8")
     return hashlib.sha256(blob).hexdigest()
+
+
+def _qc_cache_lookup(cache_in: Dict[str, Dict[str, Any]], clip_sha: str, shot: Dict[str, Any],
+                     render_fp: str, min_dur: float) -> Tuple[str, Optional[Dict[str, Any]]]:
+    """Return `(active_key, cached_entry_or_None)`. Under `STUDIO_QC_KEY_CONTENT_V1=1`, seamlessly falls back
+    to the exact legacy path-mode key so enabling content_v1 mid-film migrates existing entries in O(1)."""
+    key = _qc_cache_key(clip_sha, shot, render_fp, min_dur)
+    hit = cache_in.get(key)
+    if hit is None and os.environ.get(QC_KEY_CONTENT_ENV, "").strip() == "1":
+        hit = cache_in.get(_qc_cache_key(clip_sha, shot, render_fp, min_dur, force_legacy=True))
+    return key, hit
 
 
 def _load_qc_cache(path: Path) -> Dict[str, Dict[str, Any]]:
@@ -1853,8 +1865,8 @@ def _qc_prefetch(args, stats: Dict[str, Any], *, sleep=time.sleep, clock=time.mo
                 sha_cache[k] = _file_sha256(cp)
             if not sha_cache[k]:
                 continue   # unhashable: phase B evaluates it as today
-            key = _qc_cache_key(sha_cache[k], qc_shot, render_fp, min_dur)
-            if key not in cache_in:
+            key, hit_pre = _qc_cache_lookup(cache_in, sha_cache[k], qc_shot, render_fp, min_dur)
+            if hit_pre is None:
                 jobs.setdefault(key, (Path(cp), qc_shot, min_dur, sha_cache[k]))
 
     counts = _qc_sf_counts()
@@ -2128,8 +2140,7 @@ def _qc_audit(args, stats: Optional[Dict[str, Any]] = None,
             if not Path(cp).is_file():
                 continue  # select_best_candidate skips these too
             digest = _sha(cp)
-            key = _qc_cache_key(digest, s, render_fp, min_dur) if digest else None
-            hit = cache_in.get(key) if key else None
+            key, hit = _qc_cache_lookup(cache_in, digest, s, render_fp, min_dur) if digest else (None, None)
             job = None
             if hit is None:
                 job = key or ("unhashed", s["shot_id"], len(items))
