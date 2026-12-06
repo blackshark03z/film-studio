@@ -1655,15 +1655,30 @@ class ScreenplayCompiler:
                 "dissolve" if is_flashback else ("fade_in" if idx == 1 else "cut")
             )
 
+            lighting_directive = (b.get("lighting_directive") or "").strip() or None
+            look_room_grammar = (b.get("look_room_grammar") or "").strip() or None
+            if b.get("lock_static_camera") is True:
+                raw_cam_motion = "static"
+                is_static_motion = True
+                allow_camera_motion = False
+
             cinematography_extras: List[str] = [
                 f"Shot on {lens_clean or resolved_lens_mm}mm cinema lens, {dof_clause}."
             ]
             if camera_angle:
                 cinematography_extras.append(f"Camera angle: {camera_angle}.")
+            if look_room_grammar == "short_sided_tension":
+                cinematography_extras.append(
+                    "Composition: short-sided framing placing subject near the looked-at frame edge with 60%+ negative shadow space behind."
+                )
             if foreground_elem:
                 cinematography_extras.append(f"Foreground depth layer: {foreground_elem.rstrip('.')}.")
-            if lighting_mood:
+            if lighting_mood and lighting_directive and lighting_directive.lower() not in lighting_mood.lower():
+                cinematography_extras.append(f"Lighting: {lighting_mood.rstrip('.')}; {lighting_directive.rstrip('.')}.")
+            elif lighting_mood:
                 cinematography_extras.append(f"Lighting: {lighting_mood.rstrip('.')}.")
+            elif lighting_directive:
+                cinematography_extras.append(f"Lighting: {lighting_directive.rstrip('.')}.")
             cinema_extra_str = " ".join(cinematography_extras)
 
             # Xác định nhu cầu giải phẫu tay
@@ -2258,6 +2273,8 @@ class ScreenplayCompiler:
             b_lv_tag = str(b.get("lip_visibility") or "").strip().lower()
             if b_lv_tag in ("offscreen_speaker", "back_of_speaker", "distant_wide"):
                 ctx_parts.append("lv_" + b_lv_tag[:4])
+            if look_room_grammar == "short_sided_tension":
+                ctx_parts.append("lr_short")
             if b.get("ots_shoulder_cid"):
                 shd_tok = re.sub(r"[^a-z0-9]+", "_", str(b["ots_shoulder_cid"]).lower()).strip("_")[:10]
                 if shd_tok:
@@ -2432,6 +2449,16 @@ class ScreenplayCompiler:
                 shots[-1]["shot_craft"] = str(b["shot_craft"])
             if b.get("camera_craft_v4"):
                 shots[-1]["camera_craft_v4"] = str(b["camera_craft_v4"])
+            if lighting_directive:
+                shots[-1]["lighting_directive"] = lighting_directive
+            if look_room_grammar:
+                shots[-1]["look_room_grammar"] = look_room_grammar
+            if b.get("live_archetype"):
+                shots[-1]["live_archetype"] = str(b["live_archetype"])
+            if b.get("lock_static_camera") is True:
+                shots[-1]["lock_static_camera"] = True
+            if b.get("subpixel_move"):
+                shots[-1]["subpixel_move"] = str(b["subpixel_move"])
             if force_native_cam or "force_native_camera_motion" in b:
                 shots[-1]["force_native_camera_motion"] = bool(force_native_cam)
             if isinstance(b.get("scene_cast"), list):

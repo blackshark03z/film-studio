@@ -23,7 +23,7 @@ _HAND_RE = re.compile(r"\b(?:hands?|fingers?|fingertips?|palms?|wrists?|sleeves?
 _NO_HAND_RE = re.compile(r"\b(?:no|without|not|nobody'?s)\s+(?:\w+\s+){0,2}?(?:hands?|fingers?|fingertips?|palms?)\b", re.I)
 
 _DIM_LIGHT_RE = re.compile(
-    r"\b(?:night|nighttime|dim|dimly|dark|low[- ]key|moonlit?|moonlight|candle(?:light)?|lamplight|dusk|twilight|gloom\w*)\b", re.I)
+    r"\b(?:night|nighttime|dim|dimly|dark|low[- ]key|chiaroscuro|moonlit?|moonlight|candle(?:light)?|lamplight|dusk|twilight|gloom\w*)\b", re.I)
 
 try:
     from . import exposure as exposure_mod
@@ -1038,9 +1038,22 @@ class KeyframeComposer:
                 kf_cinema_notes.append(f"Camera angle: {shot['camera_angle']}.")
             if shot.get("foreground_element"):
                 kf_cinema_notes.append(f"Foreground depth: {shot['foreground_element']}.")
-            if shot.get("lighting_mood"):
-                kf_cinema_notes.append(f"Lighting: {str(shot['lighting_mood']).rstrip('.')}.")
-                if _DIM_LIGHT_RE.search(str(shot["lighting_mood"])) and not state_insert and not is_prop_insert and not empty_scene and not authored_insert:
+            if str(shot.get("look_room_grammar") or "").strip() == "short_sided_tension":
+                kf_cinema_notes.append(
+                    "Short-sided tension composition: position subject near the looked-at frame edge with wide negative shadow space behind."
+                )
+            s_light_mood = str(shot.get("lighting_mood") or "").strip()
+            s_light_dir = str(shot.get("lighting_directive") or "").strip()
+            if state_insert or is_prop_insert or empty_scene or authored_insert:
+                s_light_dir = ""
+            combined_light = (
+                f"{s_light_mood.rstrip('.')}; {s_light_dir.rstrip('.')}"
+                if (s_light_mood and s_light_dir and s_light_dir.lower() not in s_light_mood.lower())
+                else (s_light_mood or s_light_dir)
+            )
+            if combined_light:
+                kf_cinema_notes.append(f"Lighting: {combined_light.rstrip('.')}.")
+                if _DIM_LIGHT_RE.search(combined_light) and not state_insert and not is_prop_insert and not empty_scene and not authored_insert:
                     # L68d: night/dim keyframes came out under-exposed (master mean Y 67); keep faces readable
                     kf_cinema_notes.append("Readable exposure on faces, motivated key light.")
             elif shot.get("is_flashback"):

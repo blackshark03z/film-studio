@@ -106,6 +106,9 @@ DEFAULT_DAILY_VIDEO_CAP: dict[str, float] = {}
 # send clears the park (and the count).
 QUOTA_OUT_BACKOFF_S = 2 * 3600.0
 QUOTA_OUT_BACKOFF_MAX_S = 24 * 3600.0
+QUOTA_SESSION_BACKOFF_MAX_S = 3 * 3600.0
+QUOTA_ROLLING_MIN_RETRY_S = 1800.0
+QUOTA_ROLLING_MIN_SETTLED = 10
 _PROCESS_HOLDER: tuple[int, str] | None = None
 
 
@@ -1748,13 +1751,33 @@ class Broker:
             if row is None:
                 raise KeyError(f"unknown account {account_id!r}")
             until, strikes = float(row["quota_out_until"] or 0.0), int(row["quota_out_strikes"] or 0)
+            eff_backoff = quota_out_backoff_s(max(1, strikes))
             if until <= ts:   # a new quota-out (the first, or the re-probe failed): back off longer each time
                 strikes += 1
-                until = ts + quota_out_backoff_s(strikes)
+                eff_backoff = quota_out_backoff_s(strikes)
+                if "pre_enter_session_limit" in (reason or "").lower():
+                    # Claude 5h chat session banner before Enter: resets within <= 5h, never needs 8h-24h park
+                    eff_backoff = min(eff_backoff, QUOTA_SESSION_BACKOFF_MAX_S)
+                else:
+                    # Rolling 24h video window: if >=10 settled video children exist in the last 24h, cap park at oldest expiry
+                    rw = conn.execute(
+                        "SELECT COUNT(*), MIN(CAST(l.leased_at AS REAL)) "
+                        "FROM leases l JOIN lease_children c "
+                        "ON l.lease_key = c.lease_key AND l.lease_token = c.lease_token "
+                        "WHERE l.account_id = ? AND l.job_kind = 'video' AND c.final = 1 AND c.spent > 0 "
+                        "AND CAST(l.leased_at AS REAL) >= ?",
+                        (account_id, ts - 86400.0),
+                    ).fetchone()
+                    if rw and int(rw[0] or 0) >= QUOTA_ROLLING_MIN_SETTLED and rw[1] is not None:
+                        rolling_rem = (float(rw[1]) + 86460.0) - ts
+                        eff_backoff = min(eff_backoff, max(QUOTA_ROLLING_MIN_RETRY_S, rolling_rem))
+                until = ts + eff_backoff
                 conn.execute("UPDATE accounts SET quota_out_until = ?, quota_out_strikes = ?, updated_at = ? "
                              "WHERE account_id = ?", (until, strikes, _iso_now(), account_id))
+            else:
+                eff_backoff = max(0.0, until - ts)
         return {"account_id": account_id, "quota_out_until": until, "strikes": strikes,
-                "backoff_s": quota_out_backoff_s(strikes), "reason": (reason or "").strip()[:200]}
+                "backoff_s": eff_backoff, "reason": (reason or "").strip()[:200]}
 
     # ---- account warnings -----------------------------------------------------------------------------------------
     def account_warning(self, account_id: str, reason: str, *, kind: str = "ACCOUNT_WARNING",

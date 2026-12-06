@@ -671,7 +671,7 @@ class Ctx:
                  job_children: Optional[Callable[[str], List[Tuple[str, str]]]],
                  free_check: Optional[Callable[[List[str]], List[str]]] = None) -> None:
         self.cfg, self.D, self.st = cfg, Path(run_dir), st
-        self.base = {**base, **FORCED}
+        self.base = {"max_park_s": 300, **base, **FORCED}
         self.film_root, self.muse = Path(base["film_root"]), Path(base["muse_film"])
         self.py = str(base["python"])
         self.run_round, self.muse_cmd, self.lane_cmd = run_round, muse_cmd, lane_cmd

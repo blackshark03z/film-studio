@@ -387,13 +387,32 @@ def build_flow_cinema_prompt(
             _SC.filter_prop_description_for_scale(prop_cont_raw, framing, is_insert=is_ins), subs
         )
 
+    light_dir = _sanitize_outside_quotes(
+        str(shot.get("lighting_directive") or src_b.get("lighting_directive") or shot.get("lighting_mood") or "").strip(),
+        subs,
+    )
+    look_room = str(shot.get("look_room_grammar") or src_b.get("look_room_grammar") or "").strip()
+    travel_bits: list[str] = []
+    if isinstance(blk.get("enter_side"), Mapping):
+        for cid_e, side_e in blk["enter_side"].items():
+            travel_bits.append(f"{id_to_vis.get(str(cid_e), 'the character')} enters frame from screen-{side_e}.")
+    if isinstance(blk.get("exit_side"), Mapping):
+        for cid_x, side_x in blk["exit_side"].items():
+            travel_bits.append(f"{id_to_vis.get(str(cid_x), 'the character')} exits frame toward screen-{side_x}.")
+
     pieces = [cam_lead]
     if loc_desc:
         pieces.append(f"Setting: {loc_desc}.")
+    if light_dir:
+        pieces.append(f"Lighting: {light_dir.rstrip('.')}.")
+    if look_room == "short_sided_tension":
+        pieces.append("Short-sided framing: subject positioned near the looked-at frame edge with negative shadow space behind.")
     if opening_clean and in_frame:
         pieces.append(f"Opening state: {opening_clean.rstrip('.')}.")
     if action_clean:
         pieces.append(action_clean if action_clean.endswith(".") else f"{action_clean}.")
+    if travel_bits:
+        pieces.append("Screen direction: " + " ".join(travel_bits))
     if prop_cont_clean:
         pieces.append(prop_cont_clean if prop_cont_clean.endswith(".") else f"{prop_cont_clean}.")
     if spatial_anchor:
@@ -619,6 +638,15 @@ def build_flow_keyframe_prompt(
         pieces.append(f"Setting: {loc_desc}.")
     if fg:
         pieces.append(f"Foreground depth: {fg}.")
+    light_kf = _sanitize_outside_quotes(
+        str(shot.get("lighting_directive") or shot.get("lighting_mood") or "").strip(),
+        subs,
+    )
+    look_room_kf = str(shot.get("look_room_grammar") or "").strip()
+    if light_kf:
+        pieces.append(f"Lighting: {light_kf.rstrip('.')}.")
+    if look_room_kf == "short_sided_tension":
+        pieces.append("Short-sided tension composition: subject placed near the looked-at frame edge with 60%+ negative shadow space behind.")
     if ots_clause_kf:
         pieces.append(ots_clause_kf)
     if opening_clean_kf and in_frame:

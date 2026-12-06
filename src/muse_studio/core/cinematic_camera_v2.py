@@ -1880,7 +1880,25 @@ def plan_cinematic_coverage(
                 s_side = screen_sides.get(subj, "left")
                 text_probe = f"{act} {dlg} {vo_txt}"
 
-                if is_silent_lips and is_offscreen_vo and idx % 3 == 0:
+                if (
+                    sc_num >= 1
+                    and (loc_i == 0 or loc_changed)
+                    and sc_len >= 2
+                    and not _AUTHORITY_RE.search(text_probe)
+                    and not _VULNERABLE_RE.search(text_probe)
+                    and not _FG_ARCHITECTURAL_RE.search(act)
+                    and not _FRAME_WITHIN_RE.search(act)
+                ):
+                    shot_craft = "establishing_wide_master"
+                    continuity_role = "scene_establish"
+                    framing = "Wide Shot"
+                    lens_mm = 28
+                    angle = (
+                        f"28mm deep-focus wide scene-establishing angle orienting room geography and {_d(subj) if subj else 'subject'} "
+                        f"already mid-task on screen-{s_side}"
+                    )
+                    setup_tag = f"SOLO_ESTABLISH_{subj or loc_str}"
+                elif is_silent_lips and is_offscreen_vo and idx % 3 == 0:
                     shot_craft = "env_pan_to_subject_reveal"
                     framing = "Wide Shot"
                     lens_mm = 35
