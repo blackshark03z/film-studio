@@ -700,13 +700,37 @@ def build_flow_keyframe_prompt(
     if look_room_kf == "short_sided_tension":
         pieces.append("Short-sided tension composition: subject placed near the looked-at frame edge with 60%+ negative shadow space behind.")
     if in_frame and isinstance(blk.get("enter_side"), Mapping) and blk["enter_side"]:
-        ent_kf = [
-            f"{id_to_vis.get(str(ec), 'the arriving subject')} positioned at the screen-{es} entry threshold stepping inward with open room depth ahead"
-            for ec, es in blk["enter_side"].items()
-            if str(ec) in in_frame
-        ]
-        if ent_kf:
-            pieces.append("Threshold entrance T0 staging: " + "; ".join(ent_kf) + ".")
+        loc_probe = f"{loc_id} {shot.get('location_name') or ''} {loc_desc}"
+        is_ext_flow = bool(
+            re.search(
+                r"\b(?:ext\.?|exterior|outside|outdoor|highway|milepost|road\w*|street|forest|woods|ditch|"
+                r"snowbank|field|yard|dock|parking|bridge|river\w*|trail|sidewalk|alley|porch|veranda|stoop|"
+                r"driveway|courtyard|patio|loading[\s_-]*bay|lot)\b",
+                loc_probe,
+                re.I,
+            )
+            and not re.search(
+                r"\b(?:int\.?|interior|indoor|kitchen|dining|diner|cafe|restaurant|classroom|office|bedroom|hallway|courtroom|workshop|warehouse|lobby|floor|room|studio|shop|store)\b",
+                loc_probe,
+                re.I,
+            )
+        )
+        if is_ext_flow:
+            ent_kf = [
+                f"{id_to_vis.get(str(ec), 'the arriving subject')} positioned at the screen-{es} frame edge stepping forward across open exterior depth ahead (no indoor doorway or wooden doorjamb)"
+                for ec, es in blk["enter_side"].items()
+                if str(ec) in in_frame
+            ]
+            if ent_kf:
+                pieces.append("Exterior approach T0 staging: " + "; ".join(ent_kf) + ".")
+        else:
+            ent_kf = [
+                f"{id_to_vis.get(str(ec), 'the arriving subject')} positioned at the screen-{es} entry threshold stepping inward with open room depth ahead"
+                for ec, es in blk["enter_side"].items()
+                if str(ec) in in_frame
+            ]
+            if ent_kf:
+                pieces.append("Threshold entrance T0 staging: " + "; ".join(ent_kf) + ".")
     gaze_kf = _sanitize_outside_quotes(str(shot.get("gaze") or "").strip(), subs)
     if in_frame and gaze_kf and ("screen-left" in gaze_kf.lower() or "screen-right" in gaze_kf.lower()):
         foc_kf = str(shot.get("on_camera_listener") or shot.get("primary_character_id") or in_frame[0]).strip()

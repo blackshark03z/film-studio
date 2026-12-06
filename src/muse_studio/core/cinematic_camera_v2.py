@@ -453,6 +453,13 @@ _CLEAN_WALL_ANCHORS: Tuple[str, ...] = (
     "painted vertical door jamb",
 )
 
+_CLEAN_EXTERIOR_ANCHORS: Tuple[str, ...] = (
+    "dark exterior treeline silhouette",
+    "weathered outdoor timber post",
+    "open exterior horizon depth",
+    "parked utility vehicle flank",
+)
+
 
 def _human_char_label(cid: str, disp_names: Mapping[str, str]) -> str:
     raw = str(cid or "").strip()
@@ -962,20 +969,26 @@ def plan_cinematic_coverage(
             if isinstance(loc_b, Mapping) and loc_b.get("id"):
                 lid = str(loc_b["id"]).strip()
                 bible_loc_blob[lid] = " ".join(
-                    str(loc_b.get(k) or "") for k in ("id", "name", "environment_type", "setting_type", "description")
+                    str(loc_b.get(k) or "")
+                    for k in ("id", "name", "environment_type", "setting_type", "description", "look_verbatim", "visual_dna")
                 )
 
     _EXT_LOC_RE = re.compile(
         r"\b(?:ext\.?|exterior|outside|outdoor|highway|milepost|road\w*|street|forest|woods|ditch|"
-        r"snowbank|field|farmyard|yard|dock|pier|parking|bridge|river\w*|trail|sidewalk|alley)\b",
+        r"snowbank|field|farmyard|yard|dock|pier|parking|bridge|river\w*|trail|sidewalk|alley|"
+        r"porch|veranda|stoop|driveway|courtyard|patio|loading[\s_-]*bay|lot)\b",
         re.I,
     )
-    _INT_LOC_RE = re.compile(r"\b(?:int\.?|interior|indoor|kitchen|dining|classroom|office|bedroom|hallway|courtroom)\b", re.I)
+    _INT_LOC_RE = re.compile(
+        r"\b(?:int\.?|interior|indoor|kitchen|dining|diner|cafe|restaurant|bar|tavern|classroom|office|"
+        r"bedroom|hallway|courtroom|cabin|workshop|garage|warehouse|lobby|vestibule|floor|room|studio|shop|store)\b",
+        re.I,
+    )
 
     def _is_exterior_loc(loc_key: str, beat_obj: Mapping[str, Any]) -> bool:
         blob = f"{loc_key} {beat_obj.get('location_name') or ''} {bible_loc_blob.get(loc_key, '')}"
         if _EXT_LOC_RE.search(blob) and not re.match(r"^\s*int\b", blob, re.I):
-            if not _INT_LOC_RE.search(loc_key):
+            if not _INT_LOC_RE.search(blob):
                 return True
         return False
 
@@ -1227,6 +1240,13 @@ def plan_cinematic_coverage(
             hint_low = str(b.get("framing") or "").strip().lower()
             is_turn = bool(b.get("is_scene_turn"))
             loc_str = str(b.get("location") or b.get("location_name") or sc_id)
+            is_ext_beat = _is_exterior_loc(loc_str, b)
+            margin_anchors = _CLEAN_EXTERIOR_ANCHORS if is_ext_beat else _CLEAN_WALL_ANCHORS
+            margin_kind = "clean environmental margin" if is_ext_beat else "clean architectural edge"
+            ext_fg_frame = (
+                "natural outdoor foreground silhouette (vehicle fender, timber post, tree trunk, or terrain berm) framing foreground depth"
+            )
+            int_fg_frame = "architectural doorway jamb, window mullion, or workshop beam framing foreground depth"
             tod_str = str(b.get("time_of_day") or b.get("lighting_mood") or "DAY")
             loc_changed = (idx == 0) or (global_prev_loc is not None and loc_str != global_prev_loc) or (
                 global_prev_tod is not None and tod_str != global_prev_tod
@@ -1422,7 +1442,9 @@ def plan_cinematic_coverage(
                         native_3d = True
                         motion_kind = "establishing_wide_master"
                         cam_motion_str = f"slow native 3D {lens_mm}mm deep-focus master drift establishing geography and cast positions"
-                    angle = f"{lens_mm}mm deep-focus wide master establishing room geography and cast positions"
+                    angle = (
+                        f"{lens_mm}mm deep-focus wide master establishing {'outdoor terrain' if is_ext_here else 'room'} geography and cast positions"
+                    )
                     for ci_idx, ci in enumerate(in_frame):
                         z_depth[ci] = "mid" if ci_idx == 0 else ("fore" if ci_idx == 1 else "bg")
                     setup_tag = f"MASTER_{loc_str}_{'_'.join(in_frame) or 'OPEN'}"
@@ -1640,7 +1662,9 @@ def plan_cinematic_coverage(
                     z_depth = {c_left: "mid", c_right: "fore"}
                     for extra_c in in_frame[2:]:
                         z_depth[extra_c] = "bg"
-                    angle = f"{lens_mm}mm deep-focus wide master establishing room geography and cast positions"
+                    angle = (
+                        f"{lens_mm}mm deep-focus wide master establishing {'outdoor terrain' if is_ext_beat else 'room'} geography and cast positions"
+                    )
                     setup_tag = f"WIDE_MASTER_OPEN_{loc_str}"
                     prev_was_closeup = False
                 elif leaving_here and not has_on_camera_dlg:
@@ -1761,8 +1785,8 @@ def plan_cinematic_coverage(
                         z_depth = {lst_cid: "mid"}
                         t_side = screen_sides.get(lst_cid, "left")
                         s_side = "right" if t_side == "left" else "left"
-                        wall_anchor_rx = _CLEAN_WALL_ANCHORS[idx % len(_CLEAN_WALL_ANCHORS)]
-                        fg_elem = f"clean architectural edge ({wall_anchor_rx}) closing the off-screen-{s_side} margin"
+                        wall_anchor_rx = margin_anchors[idx % len(margin_anchors)]
+                        fg_elem = f"{margin_kind} ({wall_anchor_rx}) closing the off-screen-{s_side} margin"
                         angle = (
                             f"50mm complementary reaction single on the viewer side of the 180-degree axis framing "
                             f"{_d(lst_cid)} on screen-{t_side} looking toward off-screen {_d(spk_cid)} on screen-{s_side}"
@@ -1785,8 +1809,8 @@ def plan_cinematic_coverage(
                         z_depth = {spk_cid: "mid"}
                         s_side = screen_sides.get(spk_cid, "left")
                         l_side = "right" if s_side == "left" else "left"
-                        wall_anchor_rc = _CLEAN_WALL_ANCHORS[idx % len(_CLEAN_WALL_ANCHORS)]
-                        fg_elem = f"clean architectural edge ({wall_anchor_rc}) closing the off-screen-{l_side} margin"
+                        wall_anchor_rc = margin_anchors[idx % len(margin_anchors)]
+                        fg_elem = f"{margin_kind} ({wall_anchor_rc}) closing the off-screen-{l_side} margin"
                         angle = (
                             f"50mm complementary 40-degree reverse counter-angle on the viewer side of the 180-degree axis "
                             f"framing {_d(spk_cid)} on screen-{s_side} angled toward {_d(lst_cid)} off-screen {l_side}"
@@ -1813,10 +1837,11 @@ def plan_cinematic_coverage(
                     lens_mm = 28 if (idx % 2 == 0) else 35
                     in_frame = [c_left, c_right] if len(beat_cids) >= 2 else [spk_cid]
                     z_depth = {c_left: "mid", c_right: "bg"} if len(in_frame) >= 2 else {spk_cid: "mid"}
-                    fg_elem = "architectural doorway jamb, window mullion, or workshop beam framing foreground depth"
+                    fg_elem = ext_fg_frame if is_ext_beat else int_fg_frame
                     angle = (
-                        f"deep-focus {lens_mm}mm frame-within-a-frame view looking past doorway jamb or "
-                        f"window mullion toward {_d(spk_cid)}"
+                        f"deep-focus {lens_mm}mm frame-within-a-frame view looking past outdoor foreground silhouette toward {_d(spk_cid)}"
+                        if is_ext_beat
+                        else f"deep-focus {lens_mm}mm frame-within-a-frame view looking past doorway jamb or window mullion toward {_d(spk_cid)}"
                     )
                     setup_tag = f"FRAME_{spk_cid}"
                     prev_was_closeup = False
@@ -1891,10 +1916,11 @@ def plan_cinematic_coverage(
                         lens_mm = 28 if (idx % 2 == 0) else 35
                         in_frame = [spk_cid]
                         z_depth = {spk_cid: "mid"}
-                        fg_elem = "architectural doorway jamb, window mullion, or workshop beam framing foreground depth"
+                        fg_elem = ext_fg_frame if is_ext_beat else int_fg_frame
                         angle = (
-                            f"deep-focus {lens_mm}mm frame-within-a-frame view looking past doorway jamb or "
-                            f"window mullion toward {_d(spk_cid)}"
+                            f"deep-focus {lens_mm}mm frame-within-a-frame view looking past outdoor foreground silhouette toward {_d(spk_cid)}"
+                            if is_ext_beat
+                            else f"deep-focus {lens_mm}mm frame-within-a-frame view looking past doorway jamb or window mullion toward {_d(spk_cid)}"
                         )
                         setup_tag = f"FRAME_{spk_cid}"
                     else:
@@ -1903,10 +1929,10 @@ def plan_cinematic_coverage(
                         lens_mm = 50
                         in_frame = [spk_cid]
                         z_depth = {spk_cid: "mid"}
-                        wall_anchor = _CLEAN_WALL_ANCHORS[idx % len(_CLEAN_WALL_ANCHORS)]
+                        wall_anchor = margin_anchors[idx % len(margin_anchors)]
                         s_side = screen_sides.get(spk_cid, "left")
                         off_side = "right" if s_side == "left" else "left"
-                        fg_elem = f"clean architectural edge ({wall_anchor}) closing the off-screen-{off_side} margin"
+                        fg_elem = f"{margin_kind} ({wall_anchor}) closing the off-screen-{off_side} margin"
                         angle = (
                             f"50mm tight three-quarter single on {_d(spk_cid)} at screen-{s_side} "
                             f"backed cleanly against {wall_anchor} on screen-{off_side}"
@@ -1933,8 +1959,8 @@ def plan_cinematic_coverage(
                         z_depth = {spk_cid: "mid"}
                         s_side = screen_sides.get(spk_cid, "left")
                         l_side = "right" if s_side == "left" else "left"
-                        wall_anchor_rc2 = _CLEAN_WALL_ANCHORS[idx % len(_CLEAN_WALL_ANCHORS)]
-                        fg_elem = f"clean architectural edge ({wall_anchor_rc2}) closing the off-screen-{l_side} margin"
+                        wall_anchor_rc2 = margin_anchors[idx % len(margin_anchors)]
+                        fg_elem = f"{margin_kind} ({wall_anchor_rc2}) closing the off-screen-{l_side} margin"
                         angle = (
                             f"50mm complementary 40-degree reverse counter-angle on the viewer side of the 180-degree axis "
                             f"framing {_d(spk_cid)} on screen-{s_side} angled toward {_d(lst_cid)} off-screen {l_side}"
@@ -1948,8 +1974,16 @@ def plan_cinematic_coverage(
                         lens_mm = 28 if (idx % 2 == 0 and use_v4_fg) else 35
                         in_frame = [c_left, c_right]
                         z_depth = {c_left: "mid", c_right: "bg"}
-                        fg_elem = "structural doorway jamb, window mullion, or workshop beam flanking foreground depth"
-                        angle = f"architectural {lens_mm}mm frame-within-a-frame wide composition layering two characters across foreground and background"
+                        fg_elem = (
+                            ext_fg_frame
+                            if is_ext_beat
+                            else "structural doorway jamb, window mullion, or workshop beam flanking foreground depth"
+                        )
+                        angle = (
+                            f"environmental {lens_mm}mm frame-within-a-frame wide composition layering two characters across outdoor foreground and background"
+                            if is_ext_beat
+                            else f"architectural {lens_mm}mm frame-within-a-frame wide composition layering two characters across foreground and background"
+                        )
                         setup_tag = f"FRAME_TWO_{loc_str}"
                     elif _WORKBENCH_RE.search(act) or (slot == 5 and idx % 2 == 0):
                         shot_craft = "workbench_hip_level"
@@ -1957,7 +1991,11 @@ def plan_cinematic_coverage(
                         lens_mm = 35
                         in_frame = [spk_cid]
                         z_depth = {spk_cid: "mid"}
-                        fg_elem = "waist-high workbench surface and foreground tools/equipment"
+                        fg_elem = (
+                            "vehicle tailgate, rig hood, or waist-high outdoor equipment in foreground"
+                            if is_ext_beat
+                            else "waist-high workbench surface and foreground tools/equipment"
+                        )
                         angle = f"workbench hip-level 35mm upward oblique view skimming past tools toward {_d(spk_cid)}"
                         setup_tag = f"WORKBENCH_{spk_cid}"
                     elif has_on_camera_dlg and loc_i >= 2 and spk_cid:
@@ -1966,10 +2004,10 @@ def plan_cinematic_coverage(
                         lens_mm = 50
                         in_frame = [spk_cid]
                         z_depth = {spk_cid: "mid"}
-                        wall_anchor_ms = _CLEAN_WALL_ANCHORS[idx % len(_CLEAN_WALL_ANCHORS)]
+                        wall_anchor_ms = margin_anchors[idx % len(margin_anchors)]
                         s_side = screen_sides.get(spk_cid, "left")
                         off_side = "right" if s_side == "left" else "left"
-                        fg_elem = f"clean architectural edge ({wall_anchor_ms}) closing the off-screen-{off_side} margin"
+                        fg_elem = f"{margin_kind} ({wall_anchor_ms}) closing the off-screen-{off_side} margin"
                         angle = (
                             f"50mm tight three-quarter single on {_d(spk_cid)} at screen-{s_side} "
                             f"backed cleanly against {wall_anchor_ms} on screen-{off_side}"
@@ -2009,7 +2047,7 @@ def plan_cinematic_coverage(
                     framing = "Wide Shot"
                     lens_mm = 28
                     angle = (
-                        f"28mm deep-focus wide scene-establishing angle orienting room geography and {_d(subj) if subj else 'subject'} "
+                        f"28mm deep-focus wide scene-establishing angle orienting {'outdoor terrain' if is_ext_beat else 'room'} geography and {_d(subj) if subj else 'subject'} "
                         f"already mid-task on screen-{s_side}"
                     )
                     setup_tag = f"SOLO_ESTABLISH_{subj or loc_str}"
@@ -2052,21 +2090,33 @@ def plan_cinematic_coverage(
                     camera_craft_v4 = "deep_focus_foreground_frame"
                     framing = "Medium Wide Shot"
                     lens_mm = 28 if (idx % 2 == 0 and use_v4_fg) else 35
-                    fg_elem = "doorway jamb, window mullion, or workshop beam framing foreground depth"
-                    angle = f"deep-focus {lens_mm}mm frame-within-a-frame diagonal angle peering past doorway jamb onto {_d(subj) if subj else 'subject'}"
+                    fg_elem = ext_fg_frame if is_ext_beat else "doorway jamb, window mullion, or workshop beam framing foreground depth"
+                    angle = (
+                        f"deep-focus {lens_mm}mm frame-within-a-frame diagonal angle peering past outdoor foreground silhouette onto {_d(subj) if subj else 'subject'}"
+                        if is_ext_beat
+                        else f"deep-focus {lens_mm}mm frame-within-a-frame diagonal angle peering past doorway jamb onto {_d(subj) if subj else 'subject'}"
+                    )
                     setup_tag = f"FRAME_{subj or loc_str}"
                 elif _WORKBENCH_RE.search(act) or (idx % 2 == 1):
                     shot_craft = "workbench_hip_level"
                     framing = "Medium Wide Shot"
                     lens_mm = 35
-                    fg_elem = "workbench tools, rig surface, or mug in immediate foreground"
+                    fg_elem = (
+                        "vehicle tailgate, rig surface, or outdoor gear in immediate foreground"
+                        if is_ext_beat
+                        else "workbench tools, rig surface, or mug in immediate foreground"
+                    )
                     angle = f"workbench hip-level 35mm upward angle across foreground tools toward {_d(subj) if subj else 'subject'}"
                     setup_tag = f"WORKBENCH_{subj or loc_str}"
                 else:
                     shot_craft = "deep_focus_z_staging"
                     framing = "Wide Shot"
                     lens_mm = 28
-                    angle = f"deep-focus 28mm angled three-quarter workspace view placing {_d(subj) if subj else 'subject'} against room depth"
+                    angle = (
+                        f"deep-focus 28mm angled three-quarter outdoor view placing {_d(subj) if subj else 'subject'} against open exterior depth"
+                        if is_ext_beat
+                        else f"deep-focus 28mm angled three-quarter workspace view placing {_d(subj) if subj else 'subject'} against room depth"
+                    )
                     setup_tag = f"DEEP_SOLO_{subj or loc_str}"
                 prev_was_closeup = False
 
@@ -2246,15 +2296,16 @@ def plan_cinematic_coverage(
                 )
                 target_off = off_frame[0]
                 t_side = screen_sides.get(target_off, "right")
-                wall_anchor_sa = _CLEAN_WALL_ANCHORS[idx % len(_CLEAN_WALL_ANCHORS)]
+                wall_anchor_sa = margin_anchors[idx % len(margin_anchors)]
                 clean_margin_note = ""
                 if len(in_frame) == 1:
                     clean_margin_note = (
-                        f" Clean architectural margin anchor: keep screen-{t_side} border backed solidly by {wall_anchor_sa} "
+                        f" {'Clean environmental margin anchor' if is_ext_beat else 'Clean architectural margin anchor'}: "
+                        f"keep screen-{t_side} border backed solidly by {wall_anchor_sa} "
                         f"with zero stray off-screen hair or shoulder edge intrusion."
                     )
                     if not fg_elem:
-                        fg_elem = f"clean architectural edge ({wall_anchor_sa}) closing screen-{t_side} margin"
+                        fg_elem = f"{margin_kind} ({wall_anchor_sa}) closing screen-{t_side} margin"
                 spatial_anchor = (
                     f"180-degree spatial anchor: {_d(foc)} on screen-{f_side} ({z_depth.get(foc, 'mid')} plane) "
                     f"keeps eyeline angled toward {_d(target_off)} off-screen {t_side}; {off_desc}.{clean_margin_note}"

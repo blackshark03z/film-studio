@@ -1043,14 +1043,33 @@ class KeyframeComposer:
                     "Short-sided tension composition: position subject near the looked-at frame edge with wide negative shadow space behind."
                 )
             if cinema_v2_on and raw_shot_blk is not None and isinstance(raw_shot_blk.get("enter_side"), dict) and raw_shot_blk["enter_side"]:
-                loc_blob = f"{loc_id or ''} {shot.get('location_name') or ''} {(loc_map.get(loc_id) or {}).get('name', '') if loc_id else ''}"
+                loc_obj = (loc_map.get(loc_id) or {}) if loc_id else {}
+                loc_blob = " ".join(
+                    str(x)
+                    for x in (
+                        loc_id or "",
+                        shot.get("location_name") or "",
+                        loc_obj.get("name") or "",
+                        loc_obj.get("environment_type") or "",
+                        loc_obj.get("setting_type") or "",
+                        loc_obj.get("description") or "",
+                        loc_obj.get("look_verbatim") or "",
+                        loc_obj.get("visual_dna") or "",
+                    )
+                )
                 is_ext_kf = bool(
                     re.search(
-                        r"\b(?:ext\.?|exterior|outside|outdoor|highway|milepost|road\w*|street|forest|woods|ditch|snowbank|field|yard|dock|parking|bridge|river\w*|trail)\b",
+                        r"\b(?:ext\.?|exterior|outside|outdoor|highway|milepost|road\w*|street|forest|woods|ditch|"
+                        r"snowbank|field|yard|dock|parking|bridge|river\w*|trail|sidewalk|alley|porch|veranda|stoop|"
+                        r"driveway|courtyard|patio|loading[\s_-]*bay|lot)\b",
                         loc_blob,
                         re.I,
                     )
-                    and not re.search(r"\b(?:int\.?|interior|indoor|kitchen|classroom|office)\b", str(loc_id or ""), re.I)
+                    and not re.search(
+                        r"\b(?:int\.?|interior|indoor|kitchen|dining|diner|cafe|restaurant|classroom|office|bedroom|hallway|courtroom|workshop|warehouse|lobby|floor|room|studio|shop|store)\b",
+                        loc_blob,
+                        re.I,
+                    )
                 )
                 if is_ext_kf:
                     ent_clauses = [
