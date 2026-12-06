@@ -1084,6 +1084,59 @@ class ScreenplayCompiler:
             return False
         return str(location_id) not in {str(x) for x in locs}
 
+    _MICRO_PROP_CLAUSES_RE = re.compile(
+        r"(?:"
+        r",?\s*(?:and\s+|with\s+)?(?:a\s+|an\s+)?(?:faded\s+|tiny\s+|small\s+|fine[- ]print\s+|handwritten\s+|microscopic\s+)?"
+        r"(?:pencil\s+|ink\s+)?(?:label|inscription|serial(?:\s+number)?|lettering|engraving|stamp|fine\s+print)"
+        r"\s+(?:inside|tucked\s+inside|etched\s+into|printed\s+on|stenciled\s+on|written\s+inside)[^.,;]*"
+        r"|\s+stenciled\s+['\"][^'\"]+['\"]"
+        r"|\s+inside\s+the\s+f-hole\b[^.,;]*"
+        r")",
+        re.IGNORECASE,
+    )
+
+    @classmethod
+    def filter_prop_description_for_scale(
+        cls, desc: str, framing: str = "", *, is_insert: bool = False
+    ) -> str:
+        """Strip microscopic/interior prop text on Wide/Medium shots so I2V models never jump-cut to macro inserts."""
+        raw = str(desc or "").strip()
+        if not raw or is_insert:
+            return raw
+        f_low = (framing or "").strip().lower()
+        if any(k in f_low for k in ("close-up", "closeup", "extreme close", "ecu", "macro", "insert")):
+            return raw
+        cleaned = cls._MICRO_PROP_CLAUSES_RE.sub("", raw)
+        cleaned = re.sub(r"\s{2,}", " ", cleaned).strip().rstrip(",")
+        if raw.endswith(".") and not cleaned.endswith("."):
+            cleaned += "."
+        return cleaned
+
+    @staticmethod
+    def sanitize_prop_state_for_single_take(
+        state_note: str, framing: str = "", *, is_insert: bool = False
+    ) -> str:
+        """Convert room-crossing underscore tokens into continuous single-frame physical states to prevent jump cuts."""
+        raw = str(state_note or "").strip()
+        if not raw or is_insert:
+            return raw
+
+        def _humanize_tok(m: re.Match[str]) -> str:
+            tok = m.group(0)
+            if "_" not in tok:
+                return tok
+            words = tok.replace("_", " ").strip()
+            words = re.sub(
+                r"\b(?:carried|walked|taken|moved)\s+(?:out|away|toward|into)\b",
+                "held steadily",
+                words,
+                flags=re.IGNORECASE,
+            )
+            return words
+
+        out = re.sub(r"\b[a-z0-9]+(?:_[a-z0-9]+)+\b", _humanize_tok, raw)
+        return out
+
     @classmethod
     def _match_props(
         cls,
@@ -1095,6 +1148,10 @@ class ScreenplayCompiler:
         location_id: Optional[str] = None,
         match: Optional[Callable[[str, Optional[str], Optional[str]], Tuple[bool, bool]]] = None,
         craft_s2: bool = False,
+        *,
+        framing: str = "",
+        is_insert: bool = False,
+        editorial_v5: bool = False,
     ) -> Tuple[str, str]:
         if not props_ledger:
             return "", "default"
@@ -1161,10 +1218,26 @@ class ScreenplayCompiler:
                 fallback_chapter_slug = slug
 
             state_note = beat_state_note if beat_matched else ch_state_note
-            if state_note:
-                notes.append(f"Prop continuity ({desc}): {_causal.end_sentence(state_note, craft_s2)}")
-            elif desc:
-                notes.append(f"Prop detail: {_causal.end_sentence(desc, craft_s2)}")
+            eff_desc = (
+                cls.filter_prop_description_for_scale(desc, framing, is_insert=is_insert)
+                if editorial_v5
+                else desc
+            )
+            eff_state = (
+                cls.sanitize_prop_state_for_single_take(state_note, framing, is_insert=is_insert)
+                if (editorial_v5 and state_note)
+                else state_note
+            )
+            if eff_state:
+                notes.append(f"Prop continuity ({eff_desc}): {_causal.end_sentence(eff_state, craft_s2)}")
+            elif eff_desc:
+                notes.append(f"Prop detail: {_causal.end_sentence(eff_desc, craft_s2)}")
+
+        if editorial_v5 and notes and not is_insert:
+            notes.append(
+                "Single-scale continuity lock: maintain the exact opening camera distance and room background "
+                "throughout the take with zero mid-shot jump cut or macro zoom-in."
+            )
 
         prop_tag = primary_specific_slug or fallback_chapter_slug or "default"
         return " ".join(notes), prop_tag
@@ -1488,6 +1561,9 @@ class ScreenplayCompiler:
                 location_id=loc_id,
                 match=_causal.window_matcher(bible, cls._match_window_key),
                 craft_s2=craft_s2,
+                framing=framing,
+                is_insert=bool(is_prop_insert or state_insert or face_free_insert or "insert" in framing.lower()),
+                editorial_v5=editorial_v5_on,
             )
             if state_insert or source_action:
                 prop_tag = re.sub(r"[^a-z0-9]+", "_", stage["prop_id"].lower()).strip("_")
@@ -2292,6 +2368,7 @@ class ScreenplayCompiler:
                 **({"ots_shoulder_cid": str(b["ots_shoulder_cid"])} if b.get("ots_shoulder_cid") else {}),
                 **({"speaker_in_frame": bool(b["speaker_in_frame"])} if "speaker_in_frame" in b else {}),
                 **({"speaker_id": str(b["speaker_id"])} if b.get("speaker_id") else {}),
+                **({"pre_action_synthetic": True} if b.get("pre_action_synthetic") is True else {}),
                 "duration_s": shot_duration_s,
                 "target_trim_duration_s": target_trim_s,
                 "framing": framing,

@@ -1158,6 +1158,174 @@ def test_cleanup_one_recognizes_flat_takes_dir_storage(tmp_path: Path) -> None:
     assert freed > 0 and not rz.exists()
 
 
+def test_scale_aware_prop_filter_and_single_scale_lock_muse_and_flow() -> None:
+    cello_desc = (
+        "Carved 1928 European spruce-top cello in warm amber-chestnut oil varnish with a pale diagonal "
+        "maple graft scar along the upper pegbox cheek and faded pencil label inside the f-hole."
+    )
+    loaner_desc = "Dull laminated school loaner cello stenciled 'MCHS #04' with matte beige seam tape."
+
+    # Wide / Medium-Wide strips microscopic interior f-hole/stencil text; Close-up / Insert keeps it verbatim!
+    wide_cello = ScreenplayCompiler.filter_prop_description_for_scale(cello_desc, "Wide Shot")
+    assert "f-hole" not in wide_cello.lower()
+    assert "spruce-top cello" in wide_cello
+    wide_loaner = ScreenplayCompiler.filter_prop_description_for_scale(loaner_desc, "Medium Wide Two-Shot")
+    assert "stenciled" not in wide_loaner.lower()
+
+    cu_cello = ScreenplayCompiler.filter_prop_description_for_scale(cello_desc, "Extreme Close-up")
+    assert "f-hole" in cu_cello.lower()
+
+    state_clean = ScreenplayCompiler.sanitize_prop_state_for_single_take(
+        "at the start of the shot taped_rib_crack_visible; the on-screen action changes it to: carried_out_by_lila"
+    )
+    assert "carried_out_by_lila" not in state_clean
+    assert "held steadily by lila" in state_clean
+
+    # Verify both Muse ScreenplayCompiler and Flow build_flow_cinema_prompt apply scale-aware prop filtering + single-scale lock
+    bible = _sample_bible()
+    bible["props_ledger"] = [
+        {
+            "id": "PROP_CELLO",
+            "name": "1928 Cello",
+            "description": cello_desc,
+            "keywords": ["cello"],
+            "state_tracking": {"CH01": "carried_toward_auditorium_wings"},
+        }
+    ]
+    beats = [
+        {
+            "beat_id": "B01",
+            "scene_id": "S01",
+            "chapter_id": "CH01",
+            "location": "LOC_SHOP",
+            "characters_present": ["CHAR_MARCUS", "CHAR_ELENA"],
+            "speaker_id": "CHAR_MARCUS",
+            "speaker": "Marcus Holt",
+            "audio_mode": "NATIVE_DIALOGUE",
+            "dialogue": "Hold the cello steady right there.",
+            "action_summary": "Marcus stands beside Elena near the cello.",
+        }
+    ]
+    cam_v2.plan_cinematic_coverage(beats, char_names={"CHAR_MARCUS": "Marcus Holt", "CHAR_ELENA": "Elena Vance"})
+    assert beats[0].get("pre_action_synthetic") is True
+    shots = ScreenplayCompiler.compile_shots(bible, beats)["shots"]
+    s0 = shots[0]
+    assert s0.get("pre_action_synthetic") is True
+    assert "f-hole" not in s0["compiled_prompt"].lower()
+    assert "single-scale continuity lock" in s0["compiled_prompt"].lower()
+
+    flow_p = ffb.build_flow_cinema_prompt(
+        {**s0, "prop_continuity": cello_desc}, beat=beats[0], story_bible=bible, duration_s=8
+    )
+    assert "f-hole" not in flow_p.lower()
+    assert "single continuous shot scale" in flow_p.lower()
+
+
+def test_open_three_quarter_keyframe_staging_on_wide_scene_stills(tmp_path: Path) -> None:
+    bible = _sample_bible()
+    proj = tmp_path / "proj"
+    anchors = proj / "assets" / "anchors"
+    setups = proj / "assets" / "setups"
+    _write_png(anchors / "CHAR_MARCUS.png", color=(90, 110, 130))
+    _write_png(anchors / "CHAR_ELENA.png", color=(120, 95, 130))
+    _write_png(anchors / "CHAR_DISPATCH.png", color=(80, 120, 100))
+    _write_png(setups / "LOC_SHOP__master_plate.png", color=(70, 85, 95))
+
+    beats = [
+        {
+            "beat_id": "B01",
+            "scene_id": "S01",
+            "chapter_id": "CH01",
+            "location": "LOC_SHOP",
+            "characters_present": ["CHAR_MARCUS", "CHAR_ELENA"],
+            "speaker_id": "CHAR_MARCUS",
+            "speaker": "Marcus Holt",
+            "audio_mode": "NATIVE_DIALOGUE",
+            "dialogue": "Check the starboard weld seam.",
+            "action_summary": "Marcus and Elena stand beside the workbench.",
+        }
+    ]
+    cam_v2.plan_cinematic_coverage(beats, char_names={"CHAR_MARCUS": "Marcus Holt", "CHAR_ELENA": "Elena Vance"})
+    manifest = ScreenplayCompiler.compile_shots(bible, beats, anchors_dir=anchors)
+    items = KeyframeComposer.plan_missing_scene_keyframes(bible, manifest, proj)
+    assert items
+    assert "open three-quarter facial clarity" in items[0].prompt.lower()
+
+
+def test_qc_cut_on_motion_inertia_shave_and_pre_speech_jump_cut_gate(tmp_path: Path, monkeypatch) -> None:
+    clip = _make_clip(tmp_path / "take.mp4", dur_s=6.0)
+
+    # Case 1: synthetic pre_action + static keyframe inertia (motion_onset_s = 0.25s) + pre-speech jump cut at 1.15s
+    # where speech starts at 1.00s -> cannot safely trim past 1.15s, MUST emit DEFECT_INTERNAL_SCENE_CUT!
+    monkeypatch.setattr(
+        FilmQCEngine,
+        "analyze_temporal_motion_and_freeze",
+        classmethod(lambda cls, *a, **kw: {
+            "total_frames_sampled": 24, "sample_fps": 4, "mean_y_limited": 100.0,
+            "burned_text": {"detected": False}, "avg_motion_energy": 1.8, "max_motion_energy": 3.2,
+            "max_luma_jump": 4.0, "min_hist_corr": 0.9, "min_early_hist_corr": 0.85,
+            "early_transition_cut_s": None, "motion_onset_s": 0.25, "is_frozen": False,
+            "partial_freeze_speech": False, "has_flicker": False, "has_internal_cut": False,
+            "has_black_out": False, "black_frames_count": 0, "hand_spike_time_s": None,
+        }),
+    )
+    monkeypatch.setattr(
+        FilmQCEngine,
+        "verify_native_dialogue",
+        classmethod(lambda cls, *a, **kw: {
+            "passed": True, "wer": 0.0, "transcript": "Hold steady there",
+            "speech_start_s": 1.00, "speech_end_s": 3.20,
+            "words": [{"word": "Hold", "start": 1.0, "end": 1.5}], "warnings": [],
+        }),
+    )
+    monkeypatch.setattr(
+        FilmQCEngine,
+        "analyze_spatial_continuity",
+        staticmethod(lambda *a, **kw: {
+            "has_internal_cut": False, "span_grid_corr": 0.82, "settled_in_s": 1.15, "settled_out_s": None,
+        }),
+    )
+    shot_bad = {
+        "shot_id": "SHOT_001",
+        "dialogue": "Hold steady there.",
+        "audio_mode": "NATIVE_DIALOGUE",
+        "pre_action_s": 0.50,
+        "pre_action_synthetic": True,
+        "shot_role": "dialogue",
+        "world_rules": {"editorial_continuity_v5": True},
+    }
+    res_bad = FilmQCEngine.evaluate_generated_clip(clip, shot_bad)
+    assert any("DEFECT_INTERNAL_SCENE_CUT" in d for d in res_bad["defects"])
+
+    # Case 2: clean spatial continuity + motion_onset_s = 0.25s on silent reaction shot (raw 6.0s, target 5.0s)
+    # -> shaves 0.25s static keyframe inertia while keeping full 5.0s duration!
+    monkeypatch.setattr(
+        FilmQCEngine,
+        "analyze_spatial_continuity",
+        staticmethod(lambda *a, **kw: {
+            "has_internal_cut": False, "span_grid_corr": 0.92, "settled_in_s": None, "settled_out_s": None,
+        }),
+    )
+    monkeypatch.setattr(
+        FilmQCEngine,
+        "detect_stray_speech",
+        classmethod(lambda cls, *a, **kw: {"checked": True, "lexical_words": [], "confident_words": 0, "words": []}),
+    )
+    shot_silent = {
+        "shot_id": "SHOT_002",
+        "dialogue": "",
+        "audio_mode": "SILENT_ACTION",
+        "target_trim_duration_s": 5.0,
+        "shot_role": "reaction_or_action",
+        "world_rules": {"editorial_continuity_v5": True},
+    }
+    res_ok = FilmQCEngine.evaluate_generated_clip(clip, shot_silent)
+    tw = res_ok["metrics"]["trim_window"]
+    assert tw["trim_in_s"] == 0.25
+    assert round(tw["trim_out_s"] - tw["trim_in_s"], 2) == 5.0
+
+
+
 
 
 

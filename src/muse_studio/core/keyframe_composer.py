@@ -1064,6 +1064,11 @@ class KeyframeComposer:
                         "Balanced 35mm-50mm waist-to-chest distance with clear environmental background depth and natural headroom, "
                         "never a tight face close-up."
                     )
+                if not ots_shd_cid and "profile" not in f_low_v2 and ("wide" in f_low_v2 or "two-shot" in f_low_v2 or "two shot" in f_low_v2):
+                    kf_cinema_notes.append(
+                        "Open three-quarter facial clarity: angle visible characters in an open 3/4 turn toward the camera side "
+                        "of the 180-degree axis with upright head posture, unobstructed faces, and clear key light across eyes and cheekbones."
+                    )
             kf_cinema_str = " ".join(kf_cinema_notes)
             anatomy_note = "" if (state_insert or empty_scene or rest_insert or (authored_insert and not insert_hand)) else "Five distinct fingers on visible hands, no extra fingers. "
 

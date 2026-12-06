@@ -1976,9 +1976,9 @@ class MasterAssembler:
         color_by_shot: Dict[str, Tuple[float, float, float, float]] = {}
         color_by_scene: Dict[Tuple[str, ...], List[Tuple[float, float, float, float]]] = {}
         color_workers = min(6, max(1, os.cpu_count() or 2), max(1, len(usable_shots)))
+        uniq_raw = list(dict.fromkeys(str(Path(clip_paths_by_shot[sh["shot_id"]])) for sh in usable_shots))
+        probe_workers = max(1, min(8, os.cpu_count() or 4, len(uniq_raw)))
         if fast_on:
-            uniq_raw = list(dict.fromkeys(str(Path(clip_paths_by_shot[sh["shot_id"]])) for sh in usable_shots))
-            probe_workers = max(1, min(4, len(uniq_raw)))
             if probe_workers > 1:
                 with ThreadPoolExecutor(max_workers=probe_workers) as pool:
                     raw_probe = dict(zip(uniq_raw, pool.map(lambda rp: cls._probe_clip_meta_fast(Path(rp)), uniq_raw)))
@@ -1992,19 +1992,29 @@ class MasterAssembler:
                 dur_by_path=dur_by_path,
                 sha_fn=_memo_sha256,
             )
-        elif color_workers > 1:
-            with ThreadPoolExecutor(max_workers=color_workers) as pool:
-                measured_stats = list(
-                    pool.map(
-                        lambda sh: cls._measure_clip_color_stats(Path(clip_paths_by_shot[sh["shot_id"]])),
-                        usable_shots,
-                    )
-                )
         else:
-            measured_stats = [
-                cls._measure_clip_color_stats(Path(clip_paths_by_shot[sh["shot_id"]]))
-                for sh in usable_shots
-            ]
+            def _probe_legacy_pair(rp: str) -> Tuple[float, bool]:
+                p = Path(rp)
+                return cls._probe_duration(p), cls._probe_has_audio(p)
+
+            if probe_workers > 1:
+                with ThreadPoolExecutor(max_workers=probe_workers) as pool:
+                    raw_probe = dict(zip(uniq_raw, pool.map(_probe_legacy_pair, uniq_raw)))
+            else:
+                raw_probe = {rp: _probe_legacy_pair(rp) for rp in uniq_raw}
+            if color_workers > 1:
+                with ThreadPoolExecutor(max_workers=color_workers) as pool:
+                    measured_stats = list(
+                        pool.map(
+                            lambda sh: cls._measure_clip_color_stats(Path(clip_paths_by_shot[sh["shot_id"]])),
+                            usable_shots,
+                        )
+                    )
+            else:
+                measured_stats = [
+                    cls._measure_clip_color_stats(Path(clip_paths_by_shot[sh["shot_id"]]))
+                    for sh in usable_shots
+                ]
         for s, stats_yrgb in zip(usable_shots, measured_stats):
             sid = s["shot_id"]
             color_by_shot[sid] = stats_yrgb
@@ -2111,7 +2121,7 @@ class MasterAssembler:
         for shot_idx, s in enumerate(usable_shots):
             sid = s["shot_id"]
             raw_clip = Path(clip_paths_by_shot[sid])
-            if fast_on:
+            if str(raw_clip) in raw_probe:
                 raw_dur = max(0.5, raw_probe[str(raw_clip)][0])
             else:
                 raw_dur = max(0.5, cls._probe_duration(raw_clip))
@@ -2254,7 +2264,7 @@ class MasterAssembler:
             dlg_wav = audio_dir / f"dlg_{sid}.wav"
             pre_lap_wav: Optional[Path] = None
             post_lap_wav: Optional[Path] = None
-            has_raw_audio = raw_probe[str(raw_clip)][1] if fast_on else cls._probe_has_audio(raw_clip)
+            has_raw_audio = raw_probe[str(raw_clip)][1] if str(raw_clip) in raw_probe else cls._probe_has_audio(raw_clip)
             lane_vo = tq_on and vo_file is not None
             if lane_vo:
                 # trim_by_quality_v1: the picture keeps its passing window; the VO runs on the narration lane (it may

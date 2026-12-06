@@ -375,6 +375,18 @@ def build_flow_cinema_prompt(
         else:
             audio_clause = "All visible characters keep their mouths completely closed, no speaking."
 
+    prop_cont_raw = str(shot.get("prop_continuity") or src_b.get("prop_continuity") or "").strip()
+    prop_cont_clean = ""
+    if prop_cont_raw:
+        try:
+            from .screenplay_compiler import ScreenplayCompiler as _SC
+        except ImportError:  # pragma: no cover
+            from muse_studio.core.screenplay_compiler import ScreenplayCompiler as _SC
+        is_ins = "insert" in framing.lower() or str(shot.get("cutaway_type") or "") == "prop_insert"
+        prop_cont_clean = _sanitize_outside_quotes(
+            _SC.filter_prop_description_for_scale(prop_cont_raw, framing, is_insert=is_ins), subs
+        )
+
     pieces = [cam_lead]
     if loc_desc:
         pieces.append(f"Setting: {loc_desc}.")
@@ -382,10 +394,13 @@ def build_flow_cinema_prompt(
         pieces.append(f"Opening state: {opening_clean.rstrip('.')}.")
     if action_clean:
         pieces.append(action_clean if action_clean.endswith(".") else f"{action_clean}.")
+    if prop_cont_clean:
+        pieces.append(prop_cont_clean if prop_cont_clean.endswith(".") else f"{prop_cont_clean}.")
     if spatial_anchor:
         pieces.append(spatial_anchor)
     pieces.append(audio_clause)
     pieces.append(
+        "Single continuous shot scale from start to finish with zero mid-shot jump cut or macro zoom-in. "
         f"Ambient sound: {amb_sound}, no background music. Photorealistic 35mm cinema film, natural film grain, zero on-screen text or watermarks."
     )
     return " ".join(p for p in pieces if p).strip()

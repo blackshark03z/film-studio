@@ -716,6 +716,18 @@ class FilmQCEngine:
         min_stable_corr = min(stable_corrs) if stable_corrs else min_early_corr
         early_transition_cut_s = 1.25 if (min_early_corr < 0.72 and min_stable_corr >= 0.55) else None
 
+        # Cut-on-motion: detect initial static I2V keyframe inertia [0.0s .. 0.40s] before organic movement starts
+        motion_onset_s = 0.0
+        if diffs and avg_energy >= 0.40:
+            onset_thresh = max(0.45, min(1.20, avg_energy * 0.35))
+            max_onset_i = min(len(diffs), max(1, int(round(0.40 * sample_fps))))
+            if diffs[0] < onset_thresh:
+                motion_onset_s = round(max_onset_i / float(sample_fps), 2)
+                for k_on in range(max_onset_i):
+                    if diffs[k_on] >= onset_thresh:
+                        motion_onset_s = round(k_on / float(sample_fps), 2)
+                        break
+
         # Kiểm tra đơ trong cửa sổ thoại (0.5s -> 4.5s) nếu clip có thoại
         partial_freeze = False
         if has_dialogue and len(diffs) >= int(4.5 * sample_fps):
@@ -751,6 +763,7 @@ class FilmQCEngine:
             "min_hist_corr": round(min_stable_corr, 3),
             "min_early_hist_corr": round(min_early_corr, 3),
             "early_transition_cut_s": early_transition_cut_s,
+            "motion_onset_s": motion_onset_s,
             "is_frozen": avg_energy < 0.4,
             "partial_freeze_speech": partial_freeze,
             "has_flicker": max_luma_jump > 60.0,
@@ -2947,7 +2960,7 @@ class FilmQCEngine:
         pre_action_s = shot_spec.get("pre_action_s")
         keeps_business = bool(
             has_dialogue and isinstance(pre_action_s, (int, float)) and not isinstance(pre_action_s, bool)
-            and pre_action_s > 0
+            and pre_action_s > 0 and shot_spec.get("pre_action_synthetic") is not True
         )
 
         # Tính toán cửa sổ cắt tối ưu cho hậu kỳ (khử khoảng chết 2 đầu)
@@ -2971,6 +2984,44 @@ class FilmQCEngine:
             target_dur = cls.fallback_trim_target_s(shot_spec, duration)
             trim_in = 0.0
             trim_out = min(duration, target_dur)
+
+        # Enforce settled_in_s on pre-speech spatial cuts: either advance trim_in past the jump cut or flag DEFECT_INTERNAL_SCENE_CUT
+        settled_in_raw = spatial_res.get("settled_in_s") if isinstance(spatial_res, dict) else None
+        if isinstance(settled_in_raw, (int, float)) and not isinstance(settled_in_raw, bool) and settled_in_raw > 0:
+            settled_in = float(settled_in_raw)
+            can_trim_past_cut = (
+                staging_kind != "source_action"
+                and not keeps_business
+                and (not has_dialogue or speech_start_s is None or settled_in <= float(speech_start_s) - 0.12)
+                and (trim_out - settled_in) >= max(1.5, min_duration_s)
+            )
+            if can_trim_past_cut:
+                trim_in = max(trim_in, round(settled_in, 2))
+                trim_out = min(duration, max(trim_in + 1.5, trim_out))
+            elif trim_in < settled_in - 0.05 and not spatial_res.get("has_internal_cut"):
+                spatial_res["has_internal_cut"] = True
+                defects.append(
+                    f"DEFECT_INTERNAL_SCENE_CUT: Phát hiện cắt nhảy bố cục trước thoại tại {settled_in:.2f}s không thể cắt bỏ an toàn."
+                )
+
+        # Cut-on-motion head trim (editorial_continuity_v5): shave static I2V keyframe inertia [0..0.28s] when headroom permits
+        editorial_v5_qc = isinstance(world_rules, dict) and world_rules.get("editorial_continuity_v5") is True
+        onset_val = float(motion_res.get("motion_onset_s") or 0.0) if isinstance(motion_res, dict) else 0.0
+        if (
+            editorial_v5_qc
+            and 0.08 <= onset_val <= 0.35
+            and staging_kind != "source_action"
+            and not keeps_business
+            and str(shot_spec.get("shot_role") or "") != "establishing"
+        ):
+            shave = round(min(onset_val, 0.28), 2)
+            if has_dialogue and speech_start_s is not None and float(speech_start_s) >= 0.55:
+                safe_in = round(min(shave, float(speech_start_s) - 0.22), 2)
+                if safe_in > trim_in and (trim_out - safe_in) >= max(1.5, min_duration_s):
+                    trim_in = safe_in
+            elif not has_dialogue and trim_in == 0.0 and duration >= trim_out + shave:
+                trim_in = shave
+                trim_out = round(min(duration, trim_out + shave), 2)
 
         early_cut_s = motion_res.get("early_transition_cut_s")
         if staging_kind != "source_action" and not keeps_business and early_cut_s is not None and (

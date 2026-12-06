@@ -695,17 +695,20 @@ def _synthesize_safe_opening_state(
     if loc_i == 0:
         if is_tight:
             return "Attention already engaged mid-moment before speaking, natural posture, hands out of frame."
-        return _location_stage_business(loc_str, multi=(len(in_frame) >= 2))
+        base_bus = _location_stage_business(loc_str, multi=(len(in_frame) >= 2))
+        if len(in_frame) >= 2:
+            return base_bus.rstrip(".") + ", torsos angled in an open three-quarter turn toward the camera side of the 180-degree axis with faces unobstructed."
+        return base_bus
 
     # 6) Scene tail (is_last_in_scene): lingering emotional consequence
     if is_last_in_scene or continuity_role == "scene_exit_beat":
         if is_tight:
             return "Holding the emotional weight of the exchange in tense stillness, mouth closed, hands out of frame."
-        return "Holding the quiet aftermath of the exchange across the space as the moment settles, hands still."
+        return "Holding the quiet aftermath of the exchange across the space as the moment settles, faces open to the light, hands still."
 
     # 7) Intra-scene continuity carry (loc_i > 0): carry engaged conversational posture from prior beat
     if len(in_frame) >= 2:
-        return "Continuing the active exchange across the space without breaking eyeline, posture engaged, hands out of frame."
+        return "Continuing the active exchange across the space without breaking eyeline, torsos angled in an open three-quarter turn toward camera with faces unobstructed, hands out of frame."
     return "Continuing the exchange with steady eyeline and engaged upper-body presence, hands out of frame."
 
 
@@ -1436,12 +1439,12 @@ def plan_cinematic_coverage(
                     and authored_in_frame is None
                     and not on_camera_listener_cid
                 )
-                # Target ~30% share across multi-character dialogue turns (1 out of every 3 turns once anchored)
+                # Target ~33-40% share across multi-character dialogue turns once voice-anchored (never consecutive)
                 wants_off_lip = (
                     eligible_off_lip
-                    and sc_dlg_count >= 3
-                    and ((sc_dlg_count % 3 == 0) or (sc_off_lip_count == 0 and sc_dlg_count >= 4))
-                    and ((sc_off_lip_count + 1) / max(1, sc_dlg_count) <= 0.36)
+                    and sc_dlg_count >= 2
+                    and ((sc_dlg_count % 3 == 0) or (sc_off_lip_count == 0 and sc_dlg_count >= 3))
+                    and ((sc_off_lip_count + 1) / max(1, sc_dlg_count) <= 0.40)
                 )
 
                 if loc_i == 0 or loc_changed:
@@ -1500,8 +1503,8 @@ def plan_cinematic_coverage(
                     sc_off_lip_count += 1
                     # Rotate across Listener OTS -> Off-screen Speaker Reaction Single -> Elevated Geography (when concise)
                     can_elevated = (
-                        dlg_words_here <= 12
-                        and (sc_dlg_count - last_elevated_dlg_idx) >= 8
+                        dlg_words_here <= 15
+                        and (sc_dlg_count - last_elevated_dlg_idx) >= 6
                         and "ots" not in hint_low
                         and "over-the-shoulder" not in hint_low
                     )
@@ -1916,6 +1919,7 @@ def plan_cinematic_coverage(
                         else "draws a quiet breath and settles steady focus toward the listener before speaking"
                     )
                     b["pre_action_s"] = 0.50
+                    b["pre_action_synthetic"] = True
 
             # Build spatial anchor text for intra-scene cuts where part of scene_cast is off-frame
             off_frame = [c for c in active_scene_cast if c not in in_frame]

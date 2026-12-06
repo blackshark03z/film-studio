@@ -3707,7 +3707,7 @@ class Ctx:
             if self._job_state(jd) == "ADMITTED" and _producer_done(self.D, jd, LR._pid_alive, _custody_jobs_db(self)):
                 self._lane(self._intake_argv(jd))
             jobp = self.muse / "jobs" / jd
-            rc1, _ = self._lane([self.py, "-m", "muse_studio.pool_runner", "recover-result", str(jobp), "--discover"])
+            rc1, _ = self._lane([self.py, "-m", "muse_studio.pool_runner", "recover-result", str(jobp), "--discover", "--wait-s", "15", "--max-chats", "3"])
             send = self._send_epoch(jobp)
             checked = (_read_json(jobp / "no_result_check.json", {}) or {}).get("checked_epoch")
             aged = bool(send is not None and isinstance(checked, (int, float)) and checked - send >= NO_RESULT_MIN_AGE_S)
@@ -3732,10 +3732,16 @@ class Ctx:
                 self._lane(self._intake_argv(jd))
                 ok, why = self.custody_clear(jd, info)
             for k in keys:
-                st["held"][k]["tries"] += 1
+                prev_tries = int(st["held"][k].get("tries") or 0)
+                st["held"][k]["tries"] = prev_tries + 1
                 st["held"][k]["next_try"] = now + cfg["reconcile_settle_s"]
-                if rc1 == 3 and not aged and send is not None:   # discovery ran before send + 2 h: run it once more after
-                    st["held"][k]["next_try"] = max(st["held"][k]["next_try"], send + NO_RESULT_MIN_AGE_S + 1)
+                if rc1 == 3 and not aged and send is not None:
+                    # Allow one fast early discovery retry at send + 300s (for quota-stopped VM result.zips), then wait until send + 2 h
+                    early_gate = send + 300.0
+                    if prev_tries == 0 and now < early_gate:
+                        st["held"][k]["next_try"] = max(st["held"][k]["next_try"], early_gate)
+                    else:
+                        st["held"][k]["next_try"] = max(st["held"][k]["next_try"], send + NO_RESULT_MIN_AGE_S + 1)
             if ok:
                 self._release_held(jd, keys)
         self.save()
