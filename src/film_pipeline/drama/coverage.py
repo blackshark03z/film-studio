@@ -182,7 +182,7 @@ class CoveragePlanner:
                 shot_size=_SIZE[segment.coverage], subject=segment.subject,
                 foreground=foreground, start_s=start, end_s=end,
                 lines=segment.lines, action=segment.action,
-                axis=axis_record(book, shot_id, visible)))
+                axis=axis_record(book, shot_id, visible, ots_foreground=foreground)))
         return SceneUnit(scene_id=scene.scene_id,
                          duration_s=self.timing.duration_s, shots=shots,
                          axis_book=book)
@@ -191,17 +191,24 @@ class CoveragePlanner:
 
     def _segments(self, scene: ScriptScene, book: AxisBook
                   ) -> list[_Segment]:
-        lines: list[tuple[SpokenLine, str]] = []
+        lines: list[tuple[SpokenLine, str, str]] = []
         opening_action: list[str] = []
+        pending_action: list[str] = []
         for element in scene.elements:
             if element.kind == "dialogue":
+                mid_act = " ".join(pending_action).strip()
+                pending_action.clear()
                 lines.append((SpokenLine(
                     character=element.character, text=element.text,
                     syllables=element.syllables,
                     parenthetical=element.parenthetical,
-                    line_no=element.line_no), element.beat))
-            elif element.kind == "action" and not lines:
-                opening_action.append(element.text)
+                    line_no=element.line_no), element.beat, mid_act))
+            elif element.kind == "action":
+                if not lines:
+                    opening_action.append(element.text)
+                elif element.text.strip():
+                    pending_action.append(element.text.strip())
+        closing_action = " ".join(pending_action).strip()
         master_cov = "ELEVATED_MASTER" if self.timing.elevated_master else "MASTER"
         master = _Segment(master_cov, action=" ".join(opening_action))
         if not lines:
@@ -211,7 +218,7 @@ class CoveragePlanner:
         master.lines.append(lines[0][0])
         previous_speaker = lines[0][0].character
         ots_count = 0
-        for line, beat in lines[1:]:
+        for line, beat, mid_act in lines[1:]:
             same_speaker = line.character == previous_speaker
             # a key beat from the same speaker earns a punch-in single;
             # _fit_count folds it back if the shot budget is exceeded
@@ -220,6 +227,8 @@ class CoveragePlanner:
             if segments[-1].coverage not in ("MASTER", "ELEVATED_MASTER") and same_speaker and \
                     not punch_in:
                 segments[-1].lines.append(line)
+                if mid_act:
+                    segments[-1].action = " ".join(x for x in (segments[-1].action, mid_act) if x)
                 continue
             partner = book.partner(line.character)
             if beat in _SINGLE_BEATS or partner is None:
@@ -234,11 +243,13 @@ class CoveragePlanner:
                     coverage = "OTS"
                     subj = line.character
             segments.append(_Segment(coverage, subject=subj,
-                                     lines=[line], beat=beat))
+                                     lines=[line], action=mid_act, beat=beat))
             previous_speaker = line.character
         listener = book.partner(lines[-1][0].character)
         if listener:
-            segments.append(_Segment("REACTION", subject=listener))
+            segments.append(_Segment("REACTION", subject=listener, action=closing_action))
+        elif closing_action:
+            segments[-1].action = " ".join(x for x in (segments[-1].action, closing_action) if x)
         return segments
 
     def _fit_count(self, segments: list[_Segment]) -> list[_Segment]:
@@ -257,9 +268,11 @@ class CoveragePlanner:
                        + segments[i + 1].weight(self.timing))
             a, b = segments[best], segments[best + 1]
             same = a.subject == b.subject
+            merged_action = " ".join(x for x in (a.action, b.action) if x)
             merged = _Segment(a.coverage if same else "TWO_SHOT",
                               subject=a.subject if same else "",
-                              lines=a.lines + b.lines, beat=a.beat or b.beat)
+                              lines=a.lines + b.lines, action=merged_action,
+                              beat=a.beat or b.beat)
             segments[best:best + 2] = [merged]
         return segments
 

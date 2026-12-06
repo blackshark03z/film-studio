@@ -1653,7 +1653,7 @@ class DeliveryPackager:
                 ]
                 _cam_v2_kit.run_ffmpeg_nvenc_or_x264(
                     tr_prefix + ["-c:v", "h264_nvenc", "-profile:v", "high", "-preset", "p4", "-cq", "19", "-b:v", "0"] + tr_tail,
-                    tr_prefix + ["-c:v", "libx264", "-profile:v", "high", "-preset", "fast", "-crf", "19"] + tr_tail,
+                    tr_prefix + ["-c:v", "libx264", "-profile:v", "high", "-preset", "fast", "-crf", "19", "-threads", "2"] + tr_tail,
                     out_path=tr_seg_i, min_bytes=1, capture_output=False,
                 )
 
@@ -1692,14 +1692,19 @@ class DeliveryPackager:
                 ]
                 _cam_v2_kit.run_ffmpeg_nvenc_or_x264(
                     v_prefix + ["-c:v", "h264_nvenc", "-profile:v", "high", "-preset", "p4", "-cq", "19", "-b:v", "0"] + v_tail,
-                    v_prefix + ["-c:v", "libx264", "-profile:v", "high", "-preset", "fast", "-crf", "19"] + v_tail,
+                    v_prefix + ["-c:v", "libx264", "-profile:v", "high", "-preset", "fast", "-crf", "19", "-threads", "2"] + v_tail,
                     out_path=v_seg_i, min_bytes=1, capture_output=False,
                 )
                 return idx_i, tr_seg_i, v_seg_i
 
             if len(seg_specs) > 1:
-                # Cap concurrency at 2 pairs (at most 2 concurrent NVENC sessions) for deterministic GPU safety
-                with ThreadPoolExecutor(max_workers=min(2, len(seg_specs))) as pool:
+                # Cap concurrency at 1..2 pairs via RAM/CPU governor for deterministic GPU & desktop responsiveness
+                try:
+                    from studio_face.cpu_governor import adaptive_worker_cap as _promo_cap
+                    promo_workers = _promo_cap(min(2, len(seg_specs)), per_worker_mb=450)
+                except Exception:
+                    promo_workers = min(2, len(seg_specs))
+                with ThreadPoolExecutor(max_workers=promo_workers) as pool:
                     rendered_pairs = sorted(pool.map(_render_promo_pair, seg_specs), key=lambda r: r[0])
             else:
                 rendered_pairs = [_render_promo_pair(seg_specs[0])]
