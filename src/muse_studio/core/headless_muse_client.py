@@ -149,7 +149,7 @@ DOWNLOAD_BUTTON_POLL_S = 0.5
 DOWNLOAD_BUTTON_WAIT_S_ENV = "AFP_DOWNLOAD_BUTTON_WAIT_S"
 DOWNLOAD_TIMEOUT_MS = 600000
 DOWNLOAD_TIMEOUT_MS_ENV = "AFP_DOWNLOAD_TIMEOUT_MS"
-DOWNLOAD_START_TIMEOUT_MS = 60000
+DOWNLOAD_START_TIMEOUT_MS = 180000
 DOWNLOAD_START_TIMEOUT_MS_ENV = "AFP_DOWNLOAD_START_TIMEOUT_MS"
 _READONLY_IGNORE_QUOTA = contextvars.ContextVar("_readonly_ignore_quota", default=False)
 _SEND_QUOTA_SCOPE: contextvars.ContextVar[Optional[Dict[str, Any]]] = contextvars.ContextVar(
@@ -251,9 +251,9 @@ def download_timeout_ms(env: Optional[Dict[str, str]] = None) -> int:
     return max(10000, v)
 
 
-def download_start_timeout_ms(env: Optional[Dict[str, str]] = None) -> int:
+def download_start_timeout_ms(env: Optional[Dict[str, str]] = None, *, is_video_zip: bool = False) -> int:
     """Cap in milliseconds for the Download click to emit Playwright's `download` start event before falling back to
-    `fs.raw` RPC (default 30000 ms, floor 5000 ms, capped at `download_timeout_ms`)."""
+    `fs.raw` RPC (default 180000 ms, floor 5000 ms, capped at `download_timeout_ms`)."""
     env = os.environ if env is None else env
     cap = download_timeout_ms(env)
     raw = str(env.get(DOWNLOAD_START_TIMEOUT_MS_ENV, "")).strip()
@@ -263,6 +263,8 @@ def download_start_timeout_ms(env: Optional[Dict[str, str]] = None) -> int:
         v = int(float(raw))
     except ValueError:
         return min(cap, DOWNLOAD_START_TIMEOUT_MS)
+    if is_video_zip and v < 180000:
+        v = 180000
     return min(cap, max(5000, v))
 
 
@@ -1880,16 +1882,12 @@ class HeadlessMuseClient:
                                   honour_halt: bool = False, exact_name: bool = False) -> Path:
         """Open the result attachment card and save its download to `expected_result_zip` (must be a valid ZIP).
 
-        Once `found_card` exists on the page, quota phrases in the assistant's summary text must never abort saving
-        the result ZIP (which holds the custody receipts); challenge/block probes remain active throughout."""
-        q_tok = _READONLY_IGNORE_QUOTA.set(True)
-        try:
-            return await self._download_from_card_inner(
-                page, found_card, expected_result_zip, expected_zip_name,
-                account_id=account_id, honour_halt=honour_halt, exact_name=exact_name,
-            )
-        finally:
-            _READONLY_IGNORE_QUOTA.reset(q_tok)
+        Read-only recovery sessions already set `_READONLY_IGNORE_QUOTA` in `_readonly_session`; live producer sessions
+        keep quota/challenge checks active on download failure (S2-D6)."""
+        return await self._download_from_card_inner(
+            page, found_card, expected_result_zip, expected_zip_name,
+            account_id=account_id, honour_halt=honour_halt, exact_name=exact_name,
+        )
 
     async def _download_from_card_inner(self, page: Page, found_card: Any, expected_result_zip: Path,
                                         expected_zip_name: str, account_id: Optional[str] = None,
@@ -1924,9 +1922,9 @@ class HeadlessMuseClient:
                     f"Thẻ kết quả đổi sau khi cuộn, không còn đúng tên {expected_zip_name}; không tải")
 
         await _halt_gate()
-        # RPC-first: read directly via verified `fs.raw` BEFORE clicking the UI card/Download button so React does not
-        # launch a competing un-cancellable `fs.raw` stream over the same WebSocket on throttled proxies.
-        if os.environ.get("MUSE_RPC_DOWNLOAD_FIRST", "1").strip() != "0":
+        # Optional RPC-first override (default OFF per I2 / S2-D6 contract: native browser Download button runs first
+        # with 180s start timeout, and verified `fs.raw` RPC runs automatically on missing button or download timeout).
+        if os.environ.get("MUSE_RPC_DOWNLOAD_FIRST", "0").strip() == "1":
             if await self._rpc_fallback_download(page, expected_result_zip, expected_zip_name, account_id, _halt_gate):
                 return expected_result_zip
         try:
@@ -1955,8 +1953,9 @@ class HeadlessMuseClient:
 
         await _halt_gate()
         download = None
+        is_vid_zip = expected_zip_name.lower().endswith("_result.zip") and not expected_zip_name.lower().endswith("_kf_result.zip")
         try:
-            async with page.expect_download(timeout=download_start_timeout_ms()) as download_info:
+            async with page.expect_download(timeout=download_start_timeout_ms(is_video_zip=is_vid_zip)) as download_info:
                 await dl_btn.first.click(force=True)
             download = await download_info.value
             if exact_name:

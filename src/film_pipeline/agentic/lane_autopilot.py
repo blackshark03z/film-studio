@@ -410,7 +410,7 @@ def _default_cmd(argv: Sequence[str]) -> Tuple[int, str]:
     """Run a child CLI; UTF-8 stdio (Muse prints Vietnamese text: a cp1252 pipe crashes it, as lane_intake does)."""
     try:
         p = subprocess.run(list(argv), capture_output=True, text=True, encoding="utf-8", errors="replace",
-                           timeout=600, env={**os.environ, "PYTHONIOENCODING": "utf-8", "PYTHONUTF8": "1"})
+                           timeout=900, env={**os.environ, "PYTHONIOENCODING": "utf-8", "PYTHONUTF8": "1"})
     except (OSError, subprocess.SubprocessError) as exc:
         return 127, f"{type(exc).__name__}: {exc}"[:300]
     out = p.stdout or ""

@@ -131,10 +131,7 @@ async def find_batch_session(page: Any, *, batch_id: str, handoff_zip: str, subm
 # base64 slices and dropped. Only this one method, only a `workspace/<file name>` or `workspace/your_files/<file name>` path;
 # never a URL, never a signed link.
 RAW_PATH_RE = re.compile(
-    r"^workspace/(?:[A-Za-z0-9_\-]{1,120}/){0,4}[A-Za-z0-9_\-][A-Za-z0-9_.\-]{0,199}$"
-)
-METAAIVM_RAW_URL_RE = re.compile(
-    r"^https://[a-z0-9\-]+\.metaaivm\.com/media/raw/workspace/(?:[A-Za-z0-9_\-]{1,120}/){0,4}[A-Za-z0-9_\-][A-Za-z0-9_.\-]{0,199}$"
+    r"^workspace/(?:your_files/|goals/[A-Za-z0-9_\-]{1,120}/files/)?[A-Za-z0-9_\-][A-Za-z0-9_.\-]{0,199}$"
 )
 RAW_CHUNK = 512 * 1024
 RAW_MAX_BYTES = 1024 * 1024 * 1024
@@ -166,6 +163,12 @@ _RAW_SLICE_JS = r"""async ([key, start, end]) => {
 _RAW_DROP_JS = r"""([key]) => { try { delete window[key]; } catch (e) {} return true; }"""
 
 
+def compute_fs_raw_open_timeout_ms(expected_size: int, timeout_ms: int = 600000) -> int:
+    """Scale fs.raw open timeout by payload size (96 KB/s floor + 60s container wake-up, min 120s, capped at timeout_ms)."""
+    size_budget_ms = 60000 + int((max(0, int(expected_size)) / (96 * 1024)) * 1000)
+    return min(max(10000, int(timeout_ms)), max(120000, size_budget_ms))
+
+
 async def read_sandbox_file(page: Any, path: str, *, expected_size: int, timeout_ms: int = 600000) -> bytes:
     """The bytes of ``path`` (``workspace/<file name>``, ``workspace/your_files/<file name>``, or
     ``workspace/goals/<slug>/files/<file name>``) in the Muse session sandbox, through ``fs.raw``.
@@ -175,7 +178,7 @@ async def read_sandbox_file(page: Any, path: str, *, expected_size: int, timeout
         raise MuseRpcError("fs.raw: path outside workspace/<file name>")
     if not (isinstance(expected_size, int) and not isinstance(expected_size, bool) and 0 < expected_size <= RAW_MAX_BYTES):
         raise MuseRpcError("fs.raw: expected size out of range")
-    open_timeout_ms = min(int(timeout_ms), 120000)
+    open_timeout_ms = compute_fs_raw_open_timeout_ms(expected_size, timeout_ms)
     last_err: Optional[MuseRpcError] = None
     for attempt in range(FS_RAW_RETRIES):
         key = "__afp_raw_" + secrets.token_hex(8)
@@ -243,26 +246,3 @@ def result_file_entry(history: Any, zip_name: str) -> Optional[Dict[str, Any]]:
     ):
         return None
     return {"path": rel_path, "byte_len": n}
-
-
-def result_file_variant_url(history: Any, zip_name: str) -> str:
-    """Return the exact ``https://<vm>.metaaivm.com/media/raw/workspace/.../<zip_name>`` URL from ``chat.history``
-    for read-only sandbox HTTP liveness probing (404/410/502/503/504 expiry checks), or ``""`` if not uniquely proven."""
-    if result_file_entry(history, zip_name) is None:
-        return ""
-    events = history.get("chat_events") if isinstance(history, dict) else None
-    hits: List[Dict[str, Any]] = []
-    for ev in events if isinstance(events, list) else []:
-        if not isinstance(ev, dict) or ev.get("role") != "assistant" or not isinstance(ev.get("payload"), dict):
-            continue
-        data = ev["payload"].get("data")
-        f = data.get("file") if isinstance(data, dict) else None
-        if isinstance(f, dict) and f.get("label") == zip_name:
-            hits.append(f)
-    if len(hits) != 1:
-        return ""
-    variants = hits[0].get("variants")
-    orig = variants.get("original") if isinstance(variants, dict) else None
-    if isinstance(orig, str) and METAAIVM_RAW_URL_RE.match(orig) and orig.endswith("/" + zip_name):
-        return orig
-    return ""
