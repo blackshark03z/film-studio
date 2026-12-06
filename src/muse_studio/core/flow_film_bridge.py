@@ -286,10 +286,12 @@ def build_flow_cinema_prompt(
                 loc_desc = _sanitize_outside_quotes(raw_loc.split(";")[0].strip().rstrip("."), subs)
                 break
     from muse_studio.core.cinematic_camera_v2 import (
+        has_large_parked_vehicle,
         has_worn_head_or_eye_gear,
         is_exterior_setting,
         reconcile_opening_state_for_carried_prop,
         sanitize_absent_cast_touch,
+        sanitize_carry_then_load_action,
         sanitize_crowd_onlooker_lead_in,
         sanitize_off_frame_accompaniment,
         sanitize_solo_unnamed_bystanders,
@@ -317,6 +319,7 @@ def build_flow_cinema_prompt(
             if isinstance(ch_f, Mapping) and ch_f.get("id"):
                 char_map_flow[str(ch_f["id"]).strip()] = ch_f
     action_sanitized = sanitize_worn_gear_manipulation(action_raw)
+    action_sanitized = sanitize_carry_then_load_action(action_sanitized)
     if in_frame:
         action_sanitized = sanitize_crowd_onlooker_lead_in(action_sanitized, in_frame_count=len(in_frame))
     if in_frame and isinstance(blk.get("enter_side"), Mapping) and any(str(ec) in in_frame for ec in blk["enter_side"]):
@@ -537,6 +540,10 @@ def build_flow_cinema_prompt(
         if has_worn_head_or_eye_gear(gear_probe):
             pieces.append(
                 "Worn eyewear, face shield, or headgear stays firmly in its opening position from start to finish without vanishing or shifting."
+            )
+        if has_large_parked_vehicle(f"{action_raw} {prop_cont_clean}"):
+            pieces.append(
+                "Any parked vehicle in frame stays stationary as one single vehicle in its opening position with zero duplicate vehicles."
             )
     pieces.append(
         "Single continuous shot scale from start to finish with zero mid-shot jump cut or macro zoom-in. "

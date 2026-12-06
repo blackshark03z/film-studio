@@ -1581,7 +1581,9 @@ class ScreenplayCompiler:
             _eff_action_cast = list((blk.get("in_frame") if blk else None) or frame_chars or [])
             if (editorial_v5_on or live_grammar_on or cinema_v2_on) and not source_action and not is_prop_insert:
                 from muse_studio.core.cinematic_camera_v2 import (
+                    has_large_parked_vehicle as _has_veh,
                     sanitize_absent_cast_touch as _san_touch,
+                    sanitize_carry_then_load_action as _san_load,
                     sanitize_crowd_onlooker_lead_in as _san_crowd,
                     sanitize_off_frame_accompaniment as _san_off_acc,
                     sanitize_solo_unnamed_bystanders as _san_byst,
@@ -1589,6 +1591,7 @@ class ScreenplayCompiler:
                     sanitize_worn_gear_manipulation as _san_gear,
                 )
                 action_safe = _san_gear(action_safe)
+                action_safe = _san_load(action_safe)
                 if _eff_action_cast:
                     action_safe = _san_crowd(action_safe, in_frame_count=len(_eff_action_cast))
                 if _eff_action_cast and ((blk or {}).get("enter_side")):
@@ -1729,6 +1732,16 @@ class ScreenplayCompiler:
                 raw_cam_motion = "static"
                 is_static_motion = True
                 allow_camera_motion = False
+            elif (
+                (editorial_v5_on or live_grammar_on or cinema_v2_on)
+                and _eff_action_cast
+                and not bool(b.get("force_native_camera_motion"))
+            ):
+                from muse_studio.core.cinematic_camera_v2 import has_large_parked_vehicle as _has_veh_cam
+                if _has_veh_cam(f"{action_raw} {prop_notes}"):
+                    raw_cam_motion = "static"
+                    is_static_motion = True
+                    allow_camera_motion = False
 
             cinematography_extras: List[str] = [
                 f"Shot on {lens_clean or resolved_lens_mm}mm cinema lens, {dof_clause}."
@@ -2236,11 +2249,19 @@ class ScreenplayCompiler:
                 ):
                     cast_clause = f"{cast_clause} No extra people, hands, or arms entering from off-screen edges.".strip()
                 if (editorial_v5_on or live_grammar_on or cinema_v2_on) and _eff_sil_cast:
-                    from muse_studio.core.cinematic_camera_v2 import has_worn_head_or_eye_gear as _has_gear
+                    from muse_studio.core.cinematic_camera_v2 import (
+                        has_large_parked_vehicle as _has_veh_sil,
+                        has_worn_head_or_eye_gear as _has_gear,
+                    )
                     if _has_gear(f"{char_desc} {wardrobe or ''} {action_raw}"):
                         cast_clause = (
                             f"{cast_clause} Worn eyewear, face shield, or headgear stays firmly in its opening position "
                             "from start to finish without vanishing or shifting."
+                        ).strip()
+                    if _has_veh_sil(f"{action_raw} {prop_notes}"):
+                        cast_clause = (
+                            f"{cast_clause} Any parked vehicle in frame stays stationary as one single vehicle in its opening position "
+                            "with zero duplicate vehicles."
                         ).strip()
                 dur_int = int(shot_duration_s)
                 if allow_camera_motion:

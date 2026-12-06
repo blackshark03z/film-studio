@@ -968,6 +968,37 @@ def sanitize_off_frame_accompaniment(
     return re.sub(r"\s{2,}", " ", out).strip()
 
 
+_CARRY_THEN_LOAD_RE = re.compile(
+    r"(\b(?:carr(?:y|ies|ying)|hold(?:s|ing)|cradl(?:es?|ing))\b[^.;]{3,95}?)"
+    r"\s+and\s+(?:sets?|places?|puts?|loads?|drops?|tucks?|slides?|rests?)\s+(?:it|them)\b[^.;]*",
+    re.I,
+)
+_LARGE_VEHICLE_RE = re.compile(
+    r"\b(?:pickup(?:\s+truck|\s+bed|\s+tailgate)?|dump\s+truck|tow\s+truck|work\s+truck|flatbed|"
+    r"snowplow|tractor|combine|sedan|suv|station\s+wagon|cargo\s+van|box\s+truck)\b",
+    re.I,
+)
+
+
+def sanitize_carry_then_load_action(action_text: str) -> str:
+    """Simplify 2-step `carrying <bag> and sets/loads it inside <pickup bed>` prose into one continuous carry beat.
+
+    Fixes `SHOT_148_CH07` where chaining cross-gravel walking + loading into a pickup bed caused the generator to pan
+    into a hallucinated duplicate pickup truck while dropping one of the two actors from frame.
+    """
+    if not action_text or not _CARRY_THEN_LOAD_RE.search(action_text):
+        return action_text
+    out = _CARRY_THEN_LOAD_RE.sub(r"\1", action_text).strip()
+    if out and out[-1] not in ".!?" and action_text.rstrip()[-1:] in ".!?":
+        out += action_text.rstrip()[-1]
+    return re.sub(r"\s{2,}", " ", out).strip()
+
+
+def has_large_parked_vehicle(text: str) -> bool:
+    """Return True if action/setting mentions a pickup, truck, tractor, or sedan prone to pan-induced duplication."""
+    return bool(text and _LARGE_VEHICLE_RE.search(text))
+
+
 def hip_level_staging_for_location(
     loc_id: str,
     loc_name: str = "",
