@@ -1113,6 +1113,31 @@ class HeadlessMuseClient:
         u_info = dict(acc_cur.get("usage_info") or {})
         plan_name = u_info.get("plan") or "Free plan"
         reset_txt = u_info.get("reset_text") or ""
+        q_low = str(qe or "").lower()
+        is_rolling_24h_video = "video limit for the last 24 hours" in q_low
+        cur_bonus_rem = u_info.get("bonus_remaining_pct")
+        cur_bonus_left = u_info.get("bonus_tokens_left")
+        has_gifted_bonus = (
+            (isinstance(cur_bonus_rem, (int, float)) and not isinstance(cur_bonus_rem, bool) and float(cur_bonus_rem) > 0.0)
+            or (isinstance(cur_bonus_left, (int, float)) and not isinstance(cur_bonus_left, bool) and float(cur_bonus_left) > 0.0)
+        )
+        lane_mode = os.environ.get("STUDIO_LANE_MODE") == "1"
+
+        if is_rolling_24h_video or (lane_mode and has_gifted_bonus):
+            # Rolling 24h video cap or transient 5h session banner in broker-managed lane mode:
+            # NEVER overwrite gifted bonus_remaining_pct with 0%, and keep accounts.json status='READY' so
+            # lease_pool.sqlite3 remains the sole cooldown authority (allowing stills & clean wakeup).
+            if not is_rolling_24h_video:
+                u_info["weekly_used_pct"] = 100.0
+                u_info["weekly_remaining_pct"] = 0.0
+            self.account_manager.update_account(
+                account_id,
+                status="READY" if lane_mode else "COOLDOWN",
+                error_message=str(qe),
+                usage_info=u_info,
+            )
+            return
+
         u_info.update({
             "plan": plan_name,
             "weekly_used_pct": 100.0,

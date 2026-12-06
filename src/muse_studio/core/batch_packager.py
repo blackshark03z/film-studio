@@ -6,10 +6,12 @@ và giải nén đối soát chặt chẽ `batch_result.zip` so với `manifest.
 và tự đóng gói lô retry.
 """
 
+import copy
 import hashlib
 import io
 import json
 import os
+import threading
 import zipfile
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -49,25 +51,61 @@ def _check_handoff_size(zip_name: str, data: bytes) -> None:
         )
 
 
+_PACK_CACHE_LOCK = threading.Lock()
+_MAX_T0_CACHE = 32
+_MAX_REF_CACHE = 64
+_T0_NORM_CACHE: Dict[Tuple[str, int, int, str], Tuple[bytes, Dict[str, Any]]] = {}
+_REF_SHRINK_CACHE: Dict[Tuple[str, int, int, int, int, int], Tuple[bytes, str]] = {}
+
+
+def _stat_key(path: Path) -> Optional[Tuple[str, int, int]]:
+    try:
+        st = path.stat()
+        return os.path.normcase(str(path.resolve())), int(st.st_mtime_ns), int(st.st_size)
+    except OSError:
+        return None
+
+
+def clear_packager_caches() -> None:
+    """Clear in-memory T0 normalization and reference shrink caches."""
+    with _PACK_CACHE_LOCK:
+        _T0_NORM_CACHE.clear()
+        _REF_SHRINK_CACHE.clear()
+
+
 def _shrink_reference(path: Path) -> Tuple[bytes, str]:
     """Return (bytes, suffix) to ship for one keyframe reference: as-is when small, else a <= REF_MAX_SIDE JPEG."""
     path = Path(path)
+    sk = _stat_key(path)
+    rk = (*sk, int(REF_MAX_BYTES), int(REF_MAX_SIDE), int(REF_JPEG_QUALITY)) if sk is not None else None
+    if rk is not None:
+        with _PACK_CACHE_LOCK:
+            cached = _REF_SHRINK_CACHE.get(rk)
+            if cached is not None:
+                return cached
     raw = path.read_bytes()
     suffix = path.suffix or ".png"
     if len(raw) <= REF_MAX_BYTES:
-        return raw, suffix
-    try:
-        with Image.open(io.BytesIO(raw)) as im:
-            im = ImageOps.exif_transpose(im)
-            if im.mode != "RGB":
-                im = im.convert("RGB")
-            im.thumbnail((REF_MAX_SIDE, REF_MAX_SIDE), Image.LANCZOS)
-            buf = io.BytesIO()
-            im.save(buf, "JPEG", quality=REF_JPEG_QUALITY, optimize=True)
-    except Exception:
-        return raw, suffix
-    out = buf.getvalue()
-    return (out, ".jpg") if len(out) < len(raw) else (raw, suffix)
+        res = (raw, suffix)
+    else:
+        try:
+            with Image.open(io.BytesIO(raw)) as im:
+                im = ImageOps.exif_transpose(im)
+                if im.mode != "RGB":
+                    im = im.convert("RGB")
+                im.thumbnail((REF_MAX_SIDE, REF_MAX_SIDE), Image.LANCZOS)
+                buf = io.BytesIO()
+                im.save(buf, "JPEG", quality=REF_JPEG_QUALITY, optimize=True)
+            out = buf.getvalue()
+            res = (out, ".jpg") if len(out) < len(raw) else (raw, suffix)
+        except Exception:
+            res = (raw, suffix)
+    if rk is not None:
+        with _PACK_CACHE_LOCK:
+            if len(_REF_SHRINK_CACHE) >= _MAX_REF_CACHE:
+                _REF_SHRINK_CACHE.pop(next(iter(_REF_SHRINK_CACHE)))
+            _REF_SHRINK_CACHE[rk] = res
+    return res
 
 
 def normalize_first_frame(image_path: Path, aspect_ratio: str) -> Tuple[bytes, Dict[str, Any]]:
@@ -78,6 +116,13 @@ def normalize_first_frame(image_path: Path, aspect_ratio: str) -> Tuple[bytes, D
     byte-for-byte. Other aspects pass through unchanged and are marked unverified.
     """
     image_path = Path(image_path)
+    sk = _stat_key(image_path)
+    tk = (*sk, str(aspect_ratio)) if sk is not None else None
+    if tk is not None:
+        with _PACK_CACHE_LOCK:
+            cached = _T0_NORM_CACHE.get(tk)
+            if cached is not None:
+                return cached[0], copy.deepcopy(cached[1])
     src_bytes = image_path.read_bytes()
     src_sha = compute_sha256(src_bytes)
     target = T0_TARGET_SIZES.get(aspect_ratio)
@@ -145,7 +190,7 @@ def normalize_first_frame(image_path: Path, aspect_ratio: str) -> Tuple[bytes, D
             crop_box = (left, top, left + cw, top + ch)
             out = im.resize((tw, th), Image.Resampling.LANCZOS, box=crop_box)
             buf = io.BytesIO()
-            out.save(buf, format="PNG")
+            out.save(buf, format="PNG", compress_level=9)
             sent_bytes = buf.getvalue()
         record["normalization"] = {
             "status": "NORMALIZED",
@@ -161,6 +206,11 @@ def normalize_first_frame(image_path: Path, aspect_ratio: str) -> Tuple[bytes, D
         "height": th,
         "format": "PNG",
     }
+    if tk is not None:
+        with _PACK_CACHE_LOCK:
+            if len(_T0_NORM_CACHE) >= _MAX_T0_CACHE:
+                _T0_NORM_CACHE.pop(next(iter(_T0_NORM_CACHE)))
+            _T0_NORM_CACHE[tk] = (sent_bytes, copy.deepcopy(record))
     return sent_bytes, record
 
 
@@ -255,7 +305,7 @@ class BatchPackager:
         manifest_entries = []
         zip_buffer = io.BytesIO()
 
-        with zipfile.ZipFile(zip_buffer, "w", zipfile.ZIP_DEFLATED) as zf:
+        with zipfile.ZipFile(zip_buffer, "w", zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
             for idx, shot in enumerate(shots, start=1):
                 slot_id = shot.slot_id or f"shot_{idx:02d}"
                 folder = f"shots/{slot_id}_{shot.shot_id}"
@@ -440,7 +490,7 @@ class BatchPackager:
             raise ValueError("A lane keyframe batch needs a slot_id on every keyframe.")
         entries = []
         zip_buffer = io.BytesIO()
-        with zipfile.ZipFile(zip_buffer, "w", zipfile.ZIP_DEFLATED) as zf:
+        with zipfile.ZipFile(zip_buffer, "w", zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
             for idx, kf in enumerate(keyframes, start=1):
                 slot_id = kf.slot_id or f"kf_{idx:02d}"
                 folder = f"keyframes/{slot_id}" if lane_mode else f"keyframes/{slot_id}_{kf.kf_id}"

@@ -3310,21 +3310,41 @@ class MasterAssembler:
         ]
         if bgm_wav is not None:
             bus_inputs += ["-stream_loop", "-1", "-i", str(bgm_wav)]
-            bus_fc = (
-                f"[0:a]{fmt},{pad},asplit=3[dlg_mix][dlg_out][dlg_sc];"
-                f"[1:a]{fmt},{pad},volume=0.28[room];"
-                f"[2:a]{fmt},{pad},volume=0.65[foley];"
-                f"[3:a]{fmt},{pad},volume=0.35[bgm_raw];"
-                "[bgm_raw][dlg_sc]sidechaincompress=threshold=0.03:ratio=6:attack=25:release=350[bgm_ducked];"
-                "[room][foley][bgm_ducked]amix=inputs=3:duration=longest:normalize=0,asplit=2[me_mix][me_out];"
-            )
+            if editorial_v5_on:
+                bus_fc = (
+                    f"[0:a]{fmt},{pad},asplit=4[dlg_mix][dlg_out][dlg_sc][dlg_sc_f];"
+                    f"[1:a]{fmt},{pad},volume=0.28[room];"
+                    f"[2:a]{fmt},{pad},volume=0.65[foley_raw];"
+                    "[foley_raw][dlg_sc_f]sidechaincompress=threshold=0.035:ratio=3:attack=15:release=220[foley];"
+                    f"[3:a]{fmt},{pad},volume=0.35,equalizer=f=2500:t=q:w=1.2:g=-2.8[bgm_raw];"
+                    "[bgm_raw][dlg_sc]sidechaincompress=threshold=0.03:ratio=6:attack=25:release=350[bgm_ducked];"
+                    "[room][foley][bgm_ducked]amix=inputs=3:duration=longest:normalize=0,asplit=2[me_mix][me_out];"
+                )
+            else:
+                bus_fc = (
+                    f"[0:a]{fmt},{pad},asplit=3[dlg_mix][dlg_out][dlg_sc];"
+                    f"[1:a]{fmt},{pad},volume=0.28[room];"
+                    f"[2:a]{fmt},{pad},volume=0.65[foley];"
+                    f"[3:a]{fmt},{pad},volume=0.35[bgm_raw];"
+                    "[bgm_raw][dlg_sc]sidechaincompress=threshold=0.03:ratio=6:attack=25:release=350[bgm_ducked];"
+                    "[room][foley][bgm_ducked]amix=inputs=3:duration=longest:normalize=0,asplit=2[me_mix][me_out];"
+                )
         else:
-            bus_fc = (
-                f"[0:a]{fmt},{pad},asplit=2[dlg_mix][dlg_out];"
-                f"[1:a]{fmt},{pad},volume=0.28[room];"
-                f"[2:a]{fmt},{pad},volume=0.65[foley];"
-                "[room][foley]amix=inputs=2:duration=longest:normalize=0,asplit=2[me_mix][me_out];"
-            )
+            if editorial_v5_on:
+                bus_fc = (
+                    f"[0:a]{fmt},{pad},asplit=3[dlg_mix][dlg_out][dlg_sc_f];"
+                    f"[1:a]{fmt},{pad},volume=0.28[room];"
+                    f"[2:a]{fmt},{pad},volume=0.65[foley_raw];"
+                    "[foley_raw][dlg_sc_f]sidechaincompress=threshold=0.035:ratio=3:attack=15:release=220[foley];"
+                    "[room][foley]amix=inputs=2:duration=longest:normalize=0,asplit=2[me_mix][me_out];"
+                )
+            else:
+                bus_fc = (
+                    f"[0:a]{fmt},{pad},asplit=2[dlg_mix][dlg_out];"
+                    f"[1:a]{fmt},{pad},volume=0.28[room];"
+                    f"[2:a]{fmt},{pad},volume=0.65[foley];"
+                    "[room][foley]amix=inputs=2:duration=longest:normalize=0,asplit=2[me_mix][me_out];"
+                )
         bus_fc += "[dlg_mix][me_mix]amix=inputs=2:duration=longest:normalize=0[mix_out]"
         subprocess.run(
             [
