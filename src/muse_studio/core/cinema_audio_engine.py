@@ -95,10 +95,18 @@ def _load_audio_48k_stereo(media_path: Path, sr: int = 48000) -> np.ndarray:
             pass
 
     cmd = [
-        "ffmpeg", "-v", "error", "-i", str(media_path),
+        "ffmpeg", "-v", "error", "-threads", "2", "-i", str(media_path),
         "-vn", "-ac", "2", "-ar", str(sr), "-f", "s16le", "-",
     ]
-    res = subprocess.run(cmd, capture_output=True, check=False)
+    low_kw: Dict[str, Any] = {}
+    if getattr(subprocess.run, "__module__", "") == "subprocess":
+        try:
+            from studio_face.cpu_governor import subprocess_low_priority_kwargs
+
+            low_kw = subprocess_low_priority_kwargs()
+        except Exception:
+            low_kw = {}
+    res = subprocess.run(cmd, capture_output=True, check=False, **low_kw)
     if res.returncode != 0 or not res.stdout:
         return np.zeros((sr, 2), dtype=np.float32)
     raw = np.frombuffer(res.stdout, dtype=np.int16).astype(np.float32) / 32768.0
@@ -164,10 +172,18 @@ class VoiceTimbreMatcher:
             except Exception:
                 pass
         cmd = [
-            "ffmpeg", "-v", "error", "-i", str(media_path),
+            "ffmpeg", "-v", "error", "-threads", "2", "-i", str(media_path),
             "-vn", "-ac", "1", "-ar", "16000", "-f", "s16le", "-",
         ]
-        res = subprocess.run(cmd, capture_output=True, check=False)
+        low_kw: Dict[str, Any] = {}
+        if getattr(subprocess.run, "__module__", "") == "subprocess":
+            try:
+                from studio_face.cpu_governor import subprocess_low_priority_kwargs
+
+                low_kw = subprocess_low_priority_kwargs()
+            except Exception:
+                low_kw = {}
+        res = subprocess.run(cmd, capture_output=True, check=False, **low_kw)
         if res.returncode != 0 or not res.stdout:
             return None
         return np.frombuffer(res.stdout, dtype=np.int16).astype(np.float32) / 32768.0
@@ -429,10 +445,12 @@ class CinemaAudioEngine:
         ("cabin", ("jetbridge", "cabin", "galley", "aisle", "aircraft")),
         ("concourse", ("concourse", "terminal", "lobby", "baggage", "diner", "cafe", "restaurant", "cafeteria")),
         ("precinct", ("precinct", "office", "station", "conference", "boardroom", "hq")),
-        ("courtroom", ("court", "courtroom", "courthouse", "hearing", "chamber", "conservatory", "library", "chapel")),
+        ("courtroom", ("court", "courtroom", "courthouse", "hearing", "chamber", "conservatory", "library", "chapel",
+                       "auditorium", "recital", "concert_hall")),
         ("industrial_shop", ("workshop", "weld", "foundry", "garage", "warehouse", "factory", "cooler", "freezer",
-                             "boiler", "shipyard", "forge", "machine_shop", "luthier")),
-        ("weather_storm", ("blizzard", "downpour", "rainstorm", "thunderstorm", "snowstorm")),
+                             "boiler", "shipyard", "forge", "machine_shop", "luthier", "loading_bay", "inspect_bay")),
+        ("weather_storm", ("blizzard", "downpour", "rainstorm", "thunderstorm", "snowstorm", "milepost", "snowbank",
+                           "whiteout")),
         ("exterior", ("ext", "exterior", "tarmac", "runway", "street", "outside", "curb",
                       "yard", "field", "fields", "paddy", "road", "forest", "garden", "porch",
                       "parking", "alley", "highway", "dock", "pier")),
@@ -558,9 +576,14 @@ class CinemaAudioEngine:
             r = signal.sosfilt(sos_rt, w_r)
             target_amp = 0.05
 
-        stereo = np.stack([l, r], axis=1).astype(np.float32)
+        stereo = np.empty((min(n, n_samples), 2), dtype=np.float32)
+        m_len = len(stereo)
+        stereo[:, 0] = np.asarray(l[:m_len], dtype=np.float32)
+        stereo[:, 1] = np.asarray(r[:m_len], dtype=np.float32)
+        del l, r
         mx = float(np.max(np.abs(stereo))) or 1.0
-        return (stereo[:n_samples] / mx) * target_amp
+        stereo *= np.float32(target_amp / mx)
+        return stereo
 
     @classmethod
     def build_scene_ambience_track(
@@ -648,7 +671,9 @@ class CinemaAudioEngine:
                     u = np.linspace(0.0, 1.0, cf_out, dtype=np.float32)
                     env[-cf_out:] *= 0.5 * (1.0 + np.cos(np.pi * u))
 
-            master[i0:i1] += seg_buf * env[:, None]
+            seg_buf *= env[:, None]
+            master[i0:i1] += seg_buf
+            del seg_buf, env
 
         return _write_stereo_wav_48k(output_path, master[:, 0], master[:, 1], sr=sr)
 
@@ -927,11 +952,20 @@ class CinemaAudioEngine:
         txt = " ".join(
             str(shot.get(k) or "") for k in ("action_summary", "dialogue", "narration", "chapter_id")
         ).lower()
-        if any(w in txt for w in ("sentence", "verdict", "applaud", "justice", "touchdown", "resolv", "honor")):
+        if any(w in txt for w in (
+            "sentence", "verdict", "applaud", "justice", "touchdown", "resolv", "honor",
+            "standing ovation", "forgive", "thank you", "recital", "restored", "shakes his hand",
+        )):
             return "emotional_resolution"
-        if any(w in txt for w in ("snatch", "arrest", "yank", "security", "confront", "escalat", "refuse")):
+        if any(w in txt for w in (
+            "snatch", "arrest", "yank", "security", "confront", "escalat", "refuse",
+            "blizzard", "hypotherm", "sabotag", "forged", "rigged", "shatter",
+        )):
             return "escalation"
-        if any(w in txt for w in ("investigat", "audit", "faa", "evidence", "review", "file", "inspect")):
+        if any(w in txt for w in (
+            "investigat", "audit", "faa", "evidence", "review", "file", "inspect",
+            "acid", "etch", "caliper", "micrometer", "ledger", "varnish",
+        )):
             return "investigation"
         if shot.get("is_climax_closeup"):
             return "escalation"
@@ -1074,12 +1108,16 @@ class CinemaAudioEngine:
         # Warm Butterworth low-pass shaping (1650 Hz) for velvety cinema pad timbre
         if n >= 64:
             sos_warm = signal.butter(2, 1650.0, btype="low", fs=sr, output="sos")
-            out_l = signal.sosfilt(sos_warm, out_l).astype(np.float32)
-            out_r = signal.sosfilt(sos_warm, out_r).astype(np.float32)
+            out_l = signal.sosfilt(sos_warm, out_l).astype(np.float32, copy=False)
+            out_r = signal.sosfilt(sos_warm, out_r).astype(np.float32, copy=False)
 
-        stereo = np.stack([out_l, out_r], axis=1)
+        stereo = np.empty((n, 2), dtype=np.float32)
+        stereo[:, 0] = out_l
+        stereo[:, 1] = out_r
+        del out_l, out_r
         mx = float(np.max(np.abs(stereo))) or 1.0
-        return (stereo / mx) * target_amp
+        stereo *= np.float32(target_amp / mx)
+        return stereo
 
     @classmethod
     def build_dynamic_score_track(
@@ -1152,7 +1190,9 @@ class CinemaAudioEngine:
                 u = np.linspace(0.0, 1.0, fade_out_len, dtype=np.float32)
                 env[-fade_out_len:] *= 0.5 * (1.0 + np.cos(np.pi * u))
 
-            master[i0:i1] += seg_buf * env[:, None]
+            seg_buf *= env[:, None]
+            master[i0:i1] += seg_buf
+            del seg_buf, env
 
         return _write_stereo_wav_48k(output_path, master[:, 0], master[:, 1], sr=sr)
 
