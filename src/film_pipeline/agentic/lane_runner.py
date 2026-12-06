@@ -3224,6 +3224,12 @@ def run_plan(plan_path: Path, *, runner: Runner = default_runner,
     """Exit 0 all DONE, 1 some wave not DONE or a Muse step still owed (code QC_DEFERRED / MUSE_STEP_FAILED, the jobs are
     listed under ``qc_deferred`` / ``qc_drain_issues``), 2 bad plan, 4 stopped by a halt."""
     try:
+        from studio_face.cpu_governor import apply_worker_governor
+
+        apply_worker_governor()
+    except Exception:
+        pass
+    try:
         raw = json.loads(Path(plan_path).read_text(encoding="utf-8"))
         plan = load_plan(raw)
     except (OSError, ValueError) as exc:   # PlanError is a ValueError

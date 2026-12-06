@@ -4026,6 +4026,12 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: Optional[List[str]] = None) -> int:
+    try:
+        from studio_face.cpu_governor import apply_worker_governor
+
+        apply_worker_governor()
+    except Exception:
+        pass
     parser = build_parser()
     args = parser.parse_args(argv)
     if args.command == "run-pool" and _runtime_bootstrap.lane_mode():

@@ -201,6 +201,12 @@ class AnimaticBuilder:
         fps: int = 12,
     ) -> Dict[str, Any]:
         """Build a 1280x720 animatic preview MP4 and sidecar SRT from `shots_manifest.json`."""
+        try:
+            from studio_face.cpu_governor import apply_worker_governor
+
+            apply_worker_governor(set_cv2=True)
+        except Exception:
+            pass
         project_dir = Path(project_dir)
         manifest_path = project_dir / "shots_manifest.json"
         if not manifest_path.exists():

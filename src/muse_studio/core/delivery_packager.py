@@ -1549,8 +1549,15 @@ class DeliveryPackager:
                         break
         else:
             unique_paths = list(dict.fromkeys(Path(c_raw) for _s_m, c_raw in pairs))
+            try:
+                from studio_face.cpu_governor import adaptive_worker_cap, apply_worker_governor
+
+                apply_worker_governor(set_cv2=True)
+                _dp_p_workers = adaptive_worker_cap(min(6, len(unique_paths)), per_worker_mb=120, reserve_mb=1500)
+            except Exception:
+                _dp_p_workers = min(6, len(unique_paths))
             if len(unique_paths) > 4:
-                with ThreadPoolExecutor(max_workers=min(6, len(unique_paths))) as p_pool:
+                with ThreadPoolExecutor(max_workers=_dp_p_workers) as p_pool:
                     for p_u, p_info in zip(unique_paths, p_pool.map(cls._probe_video_info, unique_paths)):
                         probe_memo[p_u] = p_info
             valid_indexed: List[Tuple[int, Dict[str, Any], Path, float, int, Optional[Tuple[float, float]]]] = []
@@ -1810,6 +1817,12 @@ class DeliveryPackager:
             finally:
                 for leftover in (trailer_tmp, shorts_tmp, poster_tmp):
                     leftover.unlink(missing_ok=True)
+                try:
+                    from studio_face.cpu_governor import trim_process_working_set
+
+                    trim_process_working_set()
+                except Exception:
+                    pass
 
         return {
             "kit_dir": str(kit_dir),

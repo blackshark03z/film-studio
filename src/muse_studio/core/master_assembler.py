@@ -1983,11 +1983,23 @@ class MasterAssembler:
 
         # 1. Đo (Y, R, G, B) theo từng cảnh (chapter_id + location) để cân bằng DI Color Match (song song đa luồng)
         raw_probe: Dict[str, Tuple[float, bool]] = {}
+        try:
+            from studio_face.cpu_governor import adaptive_worker_cap, apply_worker_governor, system_memory_status, trim_process_working_set
+
+            apply_worker_governor(set_cv2=True)
+            _gov_cap = adaptive_worker_cap
+            _gov_mem = system_memory_status
+            _gov_trim = trim_process_working_set
+        except Exception:
+            _gov_cap = lambda n, **_kw: n  # noqa: E731
+            _gov_mem = lambda: {"avail_mb": 8192}  # noqa: E731
+            _gov_trim = lambda: False  # noqa: E731
+
         color_by_shot: Dict[str, Tuple[float, float, float, float]] = {}
         color_by_scene: Dict[Tuple[str, ...], List[Tuple[float, float, float, float]]] = {}
-        color_workers = min(6, max(1, os.cpu_count() or 2), max(1, len(usable_shots)))
+        color_workers = _gov_cap(min(6, max(1, os.cpu_count() or 2), max(1, len(usable_shots))), per_worker_mb=200, reserve_mb=1800)
         uniq_raw = list(dict.fromkeys(str(Path(clip_paths_by_shot[sh["shot_id"]])) for sh in usable_shots))
-        probe_workers = max(1, min(8, os.cpu_count() or 4, len(uniq_raw)))
+        probe_workers = _gov_cap(max(1, min(8, os.cpu_count() or 4, len(uniq_raw))), per_worker_mb=120, reserve_mb=1500)
         if fast_on:
             if probe_workers > 1:
                 with ThreadPoolExecutor(max_workers=probe_workers) as pool:
@@ -3224,8 +3236,11 @@ class MasterAssembler:
             if stale_score.exists():
                 stale_score.unlink()  # a score left by an earlier run must not be picked up by the delivery
 
+        _gov_trim()
         if fast_on:
-            with ThreadPoolExecutor(max_workers=3) as audio_pool:
+            _avail_audio_mb = int((_gov_mem() or {}).get("avail_mb") or 8192)
+            _audio_workers = 1 if _avail_audio_mb < 4200 else (2 if _avail_audio_mb < 6500 else 3)
+            with ThreadPoolExecutor(max_workers=_audio_workers) as audio_pool:
                 fut_room = (
                     audio_pool.submit(
                         CinemaAudioEngine.build_scene_ambience_track,
@@ -3295,6 +3310,7 @@ class MasterAssembler:
         music_info = {**music_info, "policy": music_mode, "track": str(bgm_wav) if bgm_wav else None}
         _log.info("music: %s -> %s", music_mode, bgm_wav or "no score track")
 
+        _gov_trim()
         _stage_marks.append(("audio_prep", time.perf_counter()))
         # 4b. One bus graph feeds the master AND the stems: dialogue bus, M&E bus (room + foley + ducked score),
         # mix = dialogue + M&E. Same gains, same ducking; written as float WAV so dialogue + M&E null-sums to the mix.
@@ -3724,4 +3740,5 @@ class MasterAssembler:
         except (ValueError, OSError) as exc:
             report["qc_warnings"].append(f"delivered_srt_not_written:{exc}")
             _log.warning("delivered SRT not written: %s", exc)
+        _gov_trim()
         return report

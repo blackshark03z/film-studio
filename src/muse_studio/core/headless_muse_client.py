@@ -1041,6 +1041,29 @@ class HeadlessMuseClient:
         for aid in set(self._warm_sessions).difference(keep_account_ids):
             await self._evict_warm_session(aid)
 
+    async def _trim_warm_sessions_for_ram(self, current_account_id: str) -> None:
+        """Bound warm Chromium pool size and evict idle sessions immediately when free physical RAM gets tight."""
+        try:
+            max_warm = max(0, int(os.environ.get("MUSE_MAX_WARM_BROWSERS", "2")))
+        except ValueError:
+            max_warm = 2
+        try:
+            from studio_face.cpu_governor import system_memory_status
+
+            mem = system_memory_status()
+            if int(mem.get("avail_mb") or 8192) < 2400 or int(mem.get("load_pct") or 0) >= 86:
+                max_warm = min(max_warm, 1)
+            if int(mem.get("avail_mb") or 8192) < 1600 or int(mem.get("load_pct") or 0) >= 92:
+                max_warm = 0
+        except Exception:
+            pass
+        stale_closed = [aid for aid, (_, _, pg) in list(self._warm_sessions.items()) if pg is None or pg.is_closed()]
+        for aid in stale_closed:
+            await self._evict_warm_session(aid)
+        while len(self._warm_sessions) > max_warm:
+            victim = next((aid for aid in self._warm_sessions if aid != current_account_id), next(iter(self._warm_sessions)))
+            await self._evict_warm_session(victim)
+
     @classmethod
     def _get_lock(cls, account_id: str) -> asyncio.Lock:
         lock = cls._profile_locks.get(account_id)
@@ -1471,6 +1494,12 @@ class HeadlessMuseClient:
                         "--no-first-run",
                         "--no-default-browser-check",
                         "--disable-blink-features=AutomationControlled",
+                        "--renderer-process-limit=2",
+                        "--js-flags=--max-old-space-size=512",
+                        "--disable-dev-shm-usage",
+                        "--disable-background-networking",
+                        "--disable-backgrounding-occluded-windows",
+                        "--mute-audio",
                         *AccountManager.chromium_disk_cache_args(profile_dir),
                     ],
                 }
@@ -1651,7 +1680,9 @@ class HeadlessMuseClient:
                     pass
                 if self._keep_warm and context is not None and page is not None and not page.is_closed():
                     self._warm_sessions[account_id] = (pw, context, page)
-                    keep_alive_on_exit = True
+                    await self._trim_warm_sessions_for_ram(account_id)
+                    if account_id in self._warm_sessions:
+                        keep_alive_on_exit = True
                 return expected_result_zip
 
             except QuotaExceededException as qe:

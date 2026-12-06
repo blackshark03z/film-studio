@@ -84,3 +84,93 @@ def apply_worker_governor(*, max_threads: int = 2, below_normal: bool = True, se
             "below_normal_applied": prio_changed,
         }
         return dict(_LAST_REPORT)
+
+
+def system_memory_status() -> Dict[str, int]:
+    """Return ``{"total_mb", "avail_mb", "load_pct"}`` using zero external dependencies."""
+    if os.name == "nt":
+        try:
+            import ctypes
+            from ctypes import wintypes
+
+            class _MEMORYSTATUSEX(ctypes.Structure):
+                _fields_ = [
+                    ("dwLength", wintypes.DWORD),
+                    ("dwMemoryLoad", wintypes.DWORD),
+                    ("ullTotalPhys", ctypes.c_ulonglong),
+                    ("ullAvailPhys", ctypes.c_ulonglong),
+                    ("ullTotalPageFile", ctypes.c_ulonglong),
+                    ("ullAvailPageFile", ctypes.c_ulonglong),
+                    ("ullTotalVirtual", ctypes.c_ulonglong),
+                    ("ullAvailVirtual", ctypes.c_ulonglong),
+                    ("ullAvailExtendedVirtual", ctypes.c_ulonglong),
+                ]
+
+            stat = _MEMORYSTATUSEX()
+            stat.dwLength = ctypes.sizeof(_MEMORYSTATUSEX)
+            if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(stat)):
+                return {
+                    "total_mb": int(stat.ullTotalPhys // (1024 * 1024)),
+                    "avail_mb": int(stat.ullAvailPhys // (1024 * 1024)),
+                    "load_pct": int(stat.dwMemoryLoad),
+                }
+        except Exception:
+            pass
+    else:
+        try:
+            info: Dict[str, int] = {}
+            with open("/proc/meminfo", "r", encoding="utf-8") as fh:
+                for line in fh:
+                    parts = line.split(":")
+                    if len(parts) == 2:
+                        val_kb = int(parts[1].strip().split()[0])
+                        info[parts[0].strip()] = val_kb // 1024
+            tot = info.get("MemTotal", 0)
+            av = info.get("MemAvailable", info.get("MemFree", 0))
+            if tot > 0:
+                return {"total_mb": tot, "avail_mb": av, "load_pct": int(round(100.0 * (tot - av) / tot))}
+        except Exception:
+            pass
+    return {"total_mb": 16384, "avail_mb": 8192, "load_pct": 50}
+
+
+def adaptive_worker_cap(
+    desired: int,
+    *,
+    per_worker_mb: int = 450,
+    reserve_mb: int = 2048,
+    half_cpu: bool = True,
+) -> int:
+    """Cap concurrent worker count using live available physical RAM and desktop CPU headroom."""
+    req = max(1, int(desired))
+    env_max = os.environ.get("MUSE_MAX_WORKERS", "").strip()
+    if env_max:
+        try:
+            req = min(req, max(1, int(env_max)))
+        except ValueError:
+            pass
+    if half_cpu:
+        ncpu = max(2, os.cpu_count() or 4)
+        req = min(req, max(2, ncpu // 2))
+    mem = system_memory_status()
+    avail = int(mem.get("avail_mb") or 8192)
+    headroom = max(0, avail - max(512, int(reserve_mb)))
+    ram_slots = max(1, headroom // max(64, int(per_worker_mb)))
+    return max(1, min(req, ram_slots))
+
+
+def trim_process_working_set() -> bool:
+    """Run Python GC and ask the OS to reclaim unused working-set pages immediately after heavy RAM phases."""
+    import gc
+
+    gc.collect()
+    if os.name == "nt":
+        try:
+            import ctypes
+
+            kernel32 = ctypes.windll.kernel32
+            handle = kernel32.GetCurrentProcess()
+            return bool(kernel32.SetProcessWorkingSetSize(handle, ctypes.c_size_t(-1), ctypes.c_size_t(-1)))
+        except Exception:
+            return False
+    return True

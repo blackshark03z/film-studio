@@ -462,6 +462,12 @@ def measure_ebur128(path: Path, *, timeout_s: float = 300.0) -> dict:
 
 
 def _run(*args: str, timeout_s: float = 600.0) -> subprocess.CompletedProcess:
+    try:
+        from studio_face.cpu_governor import apply_worker_governor
+
+        apply_worker_governor()
+    except Exception:
+        pass
     return subprocess.run(["ffmpeg", "-v", "error", "-nostats", "-y", *args],
                           capture_output=True, text=True, check=True, timeout=timeout_s)
 
