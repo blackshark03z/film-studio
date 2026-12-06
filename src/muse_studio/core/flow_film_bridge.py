@@ -1410,9 +1410,27 @@ def prepare_bridge_jobs(
         if not legacy_prompt_file.is_file() or legacy_prompt_file != prompt_file:
             legacy_prompt_file.write_text(prompt_text, encoding="utf-8")
 
+        if bool(shot.get("still_prop_insert_v1")) and keyframe.is_file() and not attempt_mp4.is_file():
+            from . import cinematic_camera_v2 as _cam_v2_ins
+            ins_dur = float(shot.get("target_trim_duration_s") or 1.8)
+            ins_move = str(shot.get("post_camera_motion") or "push_in")
+            rendered_ins = _cam_v2_ins.render_still_prop_insert_clip(
+                keyframe, attempt_mp4, duration_s=max(1.0, min(3.2, ins_dur)), move=ins_move
+            )
+            if rendered_ins is not None and rendered_ins.is_file():
+                shutil.copyfile(rendered_ins, clip_mp4)
+                skipped.append({
+                    "shot_id": sid,
+                    "reason": "STILL_PROP_INSERT_0CR",
+                    "video_path": str(clip_mp4),
+                })
+                meta_by_id[sid] = common_meta
+                continue
+
         effective_item_lane = lane_key
         if lane_key == "hybrid_saver":
-            is_closeup = "close-up" in str(shot.get("framing") or "").lower()
+            f_low = str(shot.get("framing") or "").strip().lower()
+            is_tight_closeup = f_low in ("close-up", "closeup", "extreme close-up", "ecu", "cu")
             had_prior_reject = status_now in ("QC_REJECTED", "FAILED")
             if not had_prior_reject and discovered:
                 for _, tp, _ in discovered:
@@ -1424,7 +1442,7 @@ def prepare_bridge_jobs(
                                 break
                         except (OSError, ValueError):
                             pass
-            if is_closeup or had_prior_reject:
+            if is_tight_closeup or had_prior_reject:
                 effective_item_lane = "paid_omni"
 
         item = FlowQueueItem(

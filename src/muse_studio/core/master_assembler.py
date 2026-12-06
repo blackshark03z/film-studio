@@ -157,20 +157,24 @@ class MasterAssembler:
         "fade", "fade_in", "fadein", "fade_from_black", "fade_to_black", "fade_out", "fadeout",
         "fade_through_black", "dip_to_black",
     })
+    DIP_BLACK_FAST_WORDS = frozenset({"dip_black_fast", "fast_dip", "hard_dip_black"})
+    DIP_BLACK_FAST_S = 0.10
     DISSOLVE_WORDS = frozenset({"dissolve", "cross_dissolve", "crossdissolve", "crossfade", "cross_fade", "xfade"})
     # Default length of a real cross-dissolve; clamped to 40% of the shorter neighbouring clip.
     DISSOLVE_S = 0.5
 
     @classmethod
     def transition_kind(cls, raw: Any) -> str:
-        """Maps a manifest ``transition_in`` / ``transition_out`` value to ``cut`` | ``fade`` | ``dissolve``.
+        """Maps a manifest ``transition_in`` / ``transition_out`` value to ``cut`` | ``fade`` | ``dip_black_fast`` | ``dissolve``.
 
-        ``fade`` (and ``fade_in`` / ``fade_out`` / dip to black) goes through black; ``dissolve`` is a real
-        cross-dissolve between the two adjacent clips; anything else is a hard cut.
+        ``fade`` (and ``fade_in`` / ``fade_out`` / dip to black) goes through black; ``dip_black_fast`` is a crisp
+        2-3 frame (`0.10s`) dip to/from black on chapter leaps; ``dissolve`` is a real cross-dissolve; anything else is ``cut``.
         """
         key = re.sub(r"[\s\-]+", "_", str(raw or "").strip().lower())
         if key in cls.DISSOLVE_WORDS:
             return "dissolve"
+        if key in cls.DIP_BLACK_FAST_WORDS:
+            return "dip_black_fast"
         if key in cls.FADE_WORDS:
             return "fade"
         return "cut"
@@ -196,7 +200,9 @@ class MasterAssembler:
         """
         if cls._is_dissolve_boundary(prev_shot, shot):
             return False
-        if cls.transition_kind(shot.get("transition_in")) in ("fade", "dissolve"):
+        if cls.transition_kind(shot.get("transition_in")) in ("fade", "dip_black_fast", "dissolve"):
+            return True
+        if prev_shot is not None and cls.transition_kind(prev_shot.get("transition_out")) == "dip_black_fast":
             return True
         if shot.get("is_flashback"):
             return prev_shot is None or not bool(prev_shot.get("is_flashback"))
@@ -981,6 +987,8 @@ class MasterAssembler:
         exposure_floor_y: Optional[float] = None,
         exposure_offset_y: float = 0.0,
         scene_grade: bool = False,
+        fade_in_max_s: float = 0.45,
+        fade_out_max_s: float = 0.35,
     ) -> str:
         """Tạo chuỗi filter DI Color Match + Mood LUT/Parametric Grade + 35mm Film Grain.
 
@@ -1040,16 +1048,16 @@ class MasterAssembler:
             post.append("noise=c0s=3:c0f=t+u")
         post.append("fps=24")
         if add_fade_in and add_fade_out and clip_dur > 0.08:
-            fi_d = min(0.45, max(0.04, clip_dur * 0.42))
-            fo_d = min(0.35, max(0.04, clip_dur * 0.42))
+            fi_d = min(float(fade_in_max_s), max(0.04, clip_dur * 0.42))
+            fo_d = min(float(fade_out_max_s), max(0.04, clip_dur * 0.42))
             fo_st = max(fi_d, clip_dur - fo_d - 0.02)
             post.append(f"fade=t=in:st=0:d={fi_d:.2f}")
             post.append(f"fade=t=out:st={fo_st:.2f}:d={fo_d:.2f}")
         elif add_fade_in and clip_dur > 0.04:
-            fi_d = min(0.45, max(0.04, clip_dur * 0.45))
+            fi_d = min(float(fade_in_max_s), max(0.04, clip_dur * 0.45))
             post.append(f"fade=t=in:st=0:d={fi_d:.2f}")
         elif add_fade_out and clip_dur > 0.04:
-            fo_d = min(0.35, max(0.04, clip_dur * 0.45))
+            fo_d = min(float(fade_out_max_s), max(0.04, clip_dur * 0.45))
             fo_st = max(0.02, clip_dur - fo_d - 0.02)
             post.append(f"fade=t=out:st={fo_st:.2f}:d={fo_d:.2f}")
         look = scene_grade_mod.look_for(mood) if scene_grade else None
@@ -1927,6 +1935,8 @@ class MasterAssembler:
         tq_on = trim_quality_mod.enabled(story_bible)   # trim_by_quality_v1: default OFF
         cam_stab_on = wr_cfg.get("camera_stabilize_v1") is True   # default OFF
         cinema_v2_on = wr_cfg.get("cinematic_camera_v2") is True   # default OFF
+        editorial_v5_on = wr_cfg.get("editorial_continuity_v5") is True   # default OFF
+        suppress_char_tags = editorial_v5_on and (wr_cfg.get("allow_character_tags_v5") is not True)
         text_only_tag_on = wr_cfg.get("name_tag_text_only_v1") is True   # default OFF
         fast_on = wr_cfg.get("assemble_fast_v1") is True   # assemble_fast_v1 (speed WP S1): default OFF
         nvenc_on = False
@@ -2190,18 +2200,23 @@ class MasterAssembler:
             prev_shot = usable_shots[shot_idx - 1] if shot_idx > 0 else None
             next_shot = usable_shots[shot_idx + 1] if (shot_idx + 1 < len(usable_shots)) else None
             add_fade_in = cls._wants_fade_in(s, prev_shot)
+            in_kind = cls.transition_kind(s.get("transition_in"))
+            prev_out_kind = cls.transition_kind(prev_shot.get("transition_out")) if prev_shot is not None else "cut"
             out_kind = cls.transition_kind(s.get("transition_out"))
             add_fade_out = (not cls._is_dissolve_boundary(s, next_shot)) and bool(
-                out_kind == "fade"
+                out_kind in ("fade", "dip_black_fast")
                 or (out_kind == "dissolve" and next_shot is None)
                 or (
                     next_shot is not None
                     and (
                         bool(next_shot.get("is_flashback")) != bool(s.get("is_flashback"))
-                        or cls.transition_kind(next_shot.get("transition_in")) == "fade"
+                        or cls.transition_kind(next_shot.get("transition_in")) in ("fade", "dip_black_fast")
                     )
                 )
             )
+            fi_max_s = cls.DIP_BLACK_FAST_S if (in_kind == "dip_black_fast" or prev_out_kind == "dip_black_fast") else 0.45
+            next_in_kind = cls.transition_kind(next_shot.get("transition_in")) if next_shot is not None else "cut"
+            fo_max_s = cls.DIP_BLACK_FAST_S if (out_kind == "dip_black_fast" or next_in_kind == "dip_black_fast") else 0.35
             di_tail_vf = cls._build_di_grade_vf(
                 color_by_shot[sid],
                 med_yrgb,
@@ -2212,6 +2227,8 @@ class MasterAssembler:
                 clip_dur=clip_dur,
                 exposure_floor_y=floor_y,
                 scene_grade=scene_grade_on,
+                fade_in_max_s=fi_max_s,
+                fade_out_max_s=fo_max_s,
             )
             base_vf = cls._build_virtual_camera_vf(s_vc, clip_dur=clip_dur, di_tail_vf=di_tail_vf, stabilize=cam_stab_on)
 
@@ -2229,7 +2246,8 @@ class MasterAssembler:
             tag_png: Optional[Path] = None
             primary_cid = s.get("primary_character_id")
             if (
-                primary_cid and primary_cid not in tagged_characters and clip_dur >= 3.2
+                not suppress_char_tags
+                and primary_cid and primary_cid not in tagged_characters and clip_dur >= 3.2
                 and (tag_t1 - tag_t0) >= 1.5 and char_map.get(primary_cid)
                 and cls.character_tag_allowed(s, char_map[primary_cid], story_bible)
             ):
@@ -2331,7 +2349,12 @@ class MasterAssembler:
                                 pre_lap_wav = cand_pre
                     rem_tail = raw_dur - (trim_in + raw_audio_in_dur)
                     if rem_tail >= 0.12:
-                        post_d = min(jl_speech_mod.MAX_LAG_S if jl_speech_on else 0.26, rem_tail)
+                        max_post_extract = (
+                            jl_speech_mod.MAX_SILENT_BRIDGE_LAG_S
+                            if (jl_speech_on and editorial_v5_on)
+                            else (jl_speech_mod.MAX_LAG_S if jl_speech_on else 0.26)
+                        )
+                        post_d = min(max_post_extract, rem_tail)
                         cand_post = audio_dir / f"post_{sid}.wav"
                         post_cmd = [
                             "ffmpeg", "-y",
@@ -2617,7 +2640,8 @@ class MasterAssembler:
             except Exception:
                 cam_cv2_ver = ""
 
-            def _prep_cam_v2_job(job: Dict[str, Any]) -> Optional[Path]:
+            def _prep_cam_v2_job(idx_and_job: Tuple[int, Dict[str, Any]]) -> Optional[Path]:
+                jb_idx, job = idx_and_job
                 sh = job["shot"]
                 s_id = str(job["shot_id"])
                 rc_path = Path(job["raw_clip"])
@@ -2629,6 +2653,25 @@ class MasterAssembler:
                 native_3d_sh = isinstance(icm_sh, dict) and icm_sh.get("native_3d") is True
                 do_stab = _cam_v2_mod.should_stabilize_raw(q_ent, sh)
                 move_name = _cam_v2_mod.canonical_move(sh.get("post_camera_motion"))
+                if (
+                    editorial_v5_on
+                    and move_name == "static"
+                    and not native_3d_sh
+                    and not bool(sh.get("allow_camera_motion"))
+                    and not bool(sh.get("lock_static_camera"))
+                ):
+                    out_d_est = r_read / max(1.0, sf_v)
+                    f_low_sh = str(sh.get("framing") or "").strip().lower()
+                    in_frm_sh = (sh.get("blocking") or {}).get("in_frame") or []
+                    if (
+                        out_d_est >= 5.8
+                        and f_low_sh in ("wide shot", "medium wide shot")
+                        and len(in_frm_sh) <= 2
+                        and str(sh.get("shot_role") or "") != "establishing"
+                    ):
+                        move_name = "axial_cut_in"
+                    else:
+                        move_name = _cam_v2_mod.assign_motivated_subpixel_move(sh, idx=jb_idx)
                 do_subpx = (not bool(sh.get("allow_camera_motion"))) and (not native_3d_sh) and (move_name != "static")
                 if not do_stab and not do_subpx:
                     return None
@@ -2752,11 +2795,12 @@ class MasterAssembler:
                                 pass
 
             v2_workers = max(1, min((os.cpu_count() or 4) // 2, 6, len(norm_jobs)))
-            if v2_workers > 1 and len(norm_jobs) > 1:
+            indexed_jobs = list(enumerate(norm_jobs))
+            if v2_workers > 1 and len(indexed_jobs) > 1:
                 with ThreadPoolExecutor(max_workers=v2_workers) as pool:
-                    v2_results = list(pool.map(_prep_cam_v2_job, norm_jobs))
+                    v2_results = list(pool.map(_prep_cam_v2_job, indexed_jobs))
             else:
-                v2_results = [_prep_cam_v2_job(jb) for jb in norm_jobs]
+                v2_results = [_prep_cam_v2_job(ij) for ij in indexed_jobs]
 
             for job, p_clip in zip(norm_jobs, v2_results):
                 if p_clip is None or not p_clip.is_file():
@@ -2941,10 +2985,10 @@ class MasterAssembler:
         foley_log: Dict[str, List[str]] = {}
         if gap_g6_on:
             jl_laps = jl_speech_mod.laps_for_boundaries(
-                norm_jobs, max_lap_s=None if jl_speech_on else jl_speech_mod.LEGACY_LAP_S,
+                norm_jobs, max_lap_s=None if jl_speech_on else jl_speech_mod.LEGACY_LAP_S, editorial_v5=editorial_v5_on,
             )
         else:
-            jl_laps = jl_speech_mod.laps_for_boundaries(norm_jobs) if jl_speech_on else []
+            jl_laps = jl_speech_mod.laps_for_boundaries(norm_jobs, editorial_v5=editorial_v5_on) if jl_speech_on else []
 
         foley_prefetched: Dict[int, Tuple[List[Tuple[float, str]], str]] = {}
         if foley_action_on and norm_jobs:
@@ -3199,6 +3243,11 @@ class MasterAssembler:
             stale_score = audio_dir / "dynamic_score.wav"
             if stale_score.exists():
                 stale_score.unlink()  # a score left by an earlier run must not be picked up by the delivery
+        if editorial_v5_on and bgm_wav is not None and bgm_wav.exists():
+            drop_wins = CinemaAudioEngine.detect_punchline_drop_windows(shot_timeline, usable_shots)
+            if drop_wins:
+                shaped_bgm = audio_dir / "dynamic_score_punchline_shaped.wav"
+                bgm_wav = CinemaAudioEngine.apply_punchline_silence_drops(bgm_wav, drop_wins, shaped_bgm)
         music_info = {**music_info, "policy": music_mode, "track": str(bgm_wav) if bgm_wav else None}
         _log.info("music: %s -> %s", music_mode, bgm_wav or "no score track")
 

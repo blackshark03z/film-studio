@@ -1325,6 +1325,254 @@ def test_qc_cut_on_motion_inertia_shave_and_pre_speech_jump_cut_gate(tmp_path: P
     assert round(tw["trim_out_s"] - tw["trim_in_s"], 2) == 5.0
 
 
+def test_competitor_5_4m_subpixel_camera_motion_ratio_axial_cut_in_and_in_media_res() -> None:
+    beats: List[Dict[str, Any]] = [
+        {
+            "beat_id": f"B{i:02d}",
+            "scene_id": "S01",
+            "chapter_id": "CH01",
+            "location": "LOC_SHOP",
+            "characters_present": ["CHAR_MARCUS", "CHAR_ELENA"],
+            "speaker_id": "CHAR_MARCUS" if i % 2 == 1 else "CHAR_ELENA",
+            "speaker": "Marcus Holt" if i % 2 == 1 else "Elena Vance",
+            "addressee": "CHAR_ELENA" if i % 2 == 1 else "CHAR_MARCUS",
+            "audio_mode": "NATIVE_DIALOGUE",
+            "dialogue": (
+                "Drop that wrench." if i == 1
+                else ("You owe $22,000 by midnight." if i in (3, 4, 5) else f"Steady line number {i} across the room.")
+            ),
+            "action_summary": "Marcus confronts Elena at the door." if i == 1 else "Elena listens quietly beside the timber post.",
+            "in_media_res_hook": True if i == 1 else False,
+            "dramatic_intensity": 3 if i == 1 else 2,
+        }
+        for i in range(1, 13)
+    ]
+    cam_v2.plan_cinematic_coverage(beats, char_names={"CHAR_MARCUS": "Marcus Holt", "CHAR_ELENA": "Elena Vance"})
+
+    # 1) In-media-res Hook opener skips forced 24mm Wide Shot and 4-word punchline gets 4s veo_lite!
+    assert beats[0]["framing"] != "Wide Shot"
+    assert beats[0]["duration_s"] == 4 and beats[0]["flow_model_hint"] == "veo_lite"
+
+    # 2) Dialogue containing "$22,000" unlocked off-lip listener reaction!
+    assert any(
+        b["lip_visibility"] in ("back_of_speaker", "offscreen_speaker") and "$22,000" in b["dialogue"]
+        for b in beats
+    )
+
+    # 3) ~65-85% of non-native_3d shots have motivated sub-pixel camera motion (not 95% static!)
+    non_native = [b for b in beats if not (b.get("intentional_camera_motion") or {}).get("native_3d")]
+    moving = [b for b in non_native if b.get("post_camera_motion") != "static"]
+    assert 0.55 <= (len(moving) / max(1, len(non_native))) <= 0.90
+
+    # 4) Axial cut-in window punches in cleanly at u >= 0.5
+    _, cy_a, ww_a, _ = cam_v2.compute_subpixel_view_window("axial_cut_in", 0.25)
+    _, cy_b, ww_b, _ = cam_v2.compute_subpixel_view_window("axial_cut_in", 0.55)
+    assert ww_b < ww_a * 0.88
+    assert cy_b < cy_a
+
+
+def test_zero_credit_still_prop_insert_and_flow_mcu_lane_routing(tmp_path: Path) -> None:
+    import cv2
+    import numpy as np
+    from muse_studio.core import flow_film_bridge as ffb
+
+    kf_dir = tmp_path / "KEYFRAMES"
+    kf_dir.mkdir(parents=True, exist_ok=True)
+    img = np.full((720, 1280, 3), 120, dtype=np.uint8)
+    cv2.putText(img, "ORDER OF RELEASE", (240, 360), cv2.FONT_HERSHEY_SIMPLEX, 2.0, (245, 245, 245), 3)
+    for sid in ("SHOT_INS", "SHOT_MCU", "SHOT_CU"):
+        cv2.imwrite(str(kf_dir / f"{sid}.png"), img)
+
+    bible = _sample_bible()
+    (tmp_path / "story_bible.json").write_text(json.dumps(bible), encoding="utf-8")
+    manifest = {
+        "shots": [
+            {
+                "shot_id": "SHOT_INS",
+                "scene_id": "S01",
+                "chapter_id": "CH01",
+                "location": "LOC_SHOP",
+                "characters_present": [],
+                "audio_mode": "SILENT_ACTION",
+                "dialogue": "",
+                "action_summary": "Close insert of the stamped release form on oak timber.",
+                "compiled_prompt": "Macro 85mm close-up insert of the stamped release form resting on oak timber.",
+                "framing": "Extreme Close-up",
+                "shot_craft": "macro_prop_insert",
+                "still_prop_insert_v1": True,
+                "target_trim_duration_s": 1.6,
+                "duration_s": 4,
+            },
+            {
+                "shot_id": "SHOT_MCU",
+                "scene_id": "S01",
+                "chapter_id": "CH01",
+                "location": "LOC_SHOP",
+                "characters_present": ["CHAR_MARCUS"],
+                "speaker_id": "CHAR_MARCUS",
+                "speaker": "Marcus Holt",
+                "audio_mode": "NATIVE_DIALOGUE",
+                "dialogue": "Read the bottom line.",
+                "action_summary": "Marcus points quietly.",
+                "compiled_prompt": "Medium close-up of Marcus Holt beside the oak workbench.",
+                "framing": "Medium Close-up",
+                "duration_s": 6,
+            },
+            {
+                "shot_id": "SHOT_CU",
+                "scene_id": "S01",
+                "chapter_id": "CH01",
+                "location": "LOC_SHOP",
+                "characters_present": ["CHAR_MARCUS"],
+                "speaker_id": "CHAR_MARCUS",
+                "speaker": "Marcus Holt",
+                "audio_mode": "NATIVE_DIALOGUE",
+                "dialogue": "That seal is mine.",
+                "action_summary": "Marcus holds his gaze.",
+                "compiled_prompt": "Close-up of Marcus Holt holding steady eye contact.",
+                "framing": "Close-up",
+                "duration_s": 6,
+            },
+        ]
+    }
+    (tmp_path / "shots_manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+
+    plan = ffb.prepare_bridge_jobs(tmp_path, lane="hybrid_saver")
+    skipped_by_id = {row["shot_id"]: row for row in plan["skipped"]}
+    assert "SHOT_INS" in skipped_by_id
+    assert skipped_by_id["SHOT_INS"]["reason"] == "STILL_PROP_INSERT_0CR"
+    assert Path(skipped_by_id["SHOT_INS"]["video_path"]).is_file()
+
+    by_job = {it.job_id: it for it in plan["items"]}
+    assert by_job["SHOT_MCU"].lane == "hybrid_saver"
+    assert by_job["SHOT_CU"].lane == "paid_omni"
+
+
+def test_editorial_v5_tight_speech_trim_silent_bridge_lcut_and_dip_black_fast(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from muse_studio.core import jl_speech as jl_mod
+    from muse_studio.core.master_assembler import MasterAssembler
+
+    clip = _make_clip(tmp_path / "dlg_v5.mp4", dur_s=6.0)
+    monkeypatch.setattr(
+        FilmQCEngine,
+        "analyze_temporal_motion_and_freeze",
+        classmethod(lambda cls, *a, **kw: {
+            "total_frames_sampled": 24, "sample_fps": 4, "mean_y_limited": 92.0,
+            "burned_text": {"detected": False}, "avg_motion_energy": 1.8, "max_motion_energy": 3.0,
+            "max_luma_jump": 3.0, "min_hist_corr": 0.92, "min_early_hist_corr": 0.90,
+            "early_transition_cut_s": None, "motion_onset_s": 0.02, "is_frozen": False,
+            "partial_freeze_speech": False, "has_flicker": False, "has_internal_cut": False,
+            "has_black_out": False, "black_frames_count": 0, "hand_spike_time_s": None,
+        }),
+    )
+    monkeypatch.setattr(
+        FilmQCEngine,
+        "analyze_spatial_continuity",
+        staticmethod(lambda *a, **kw: {"has_internal_cut": False, "span_grid_corr": 0.94, "settled_in_s": None, "settled_out_s": None}),
+    )
+    monkeypatch.setattr(
+        FilmQCEngine,
+        "verify_native_dialogue",
+        classmethod(lambda cls, *a, **kw: {
+            "passed": True, "wer": 0.0, "transcript": "Check this",
+            "speech_start_s": 1.00, "speech_end_s": 3.50,
+            "words": [{"word": "Check", "start": 1.00, "end": 1.40}, {"word": "this", "start": 3.10, "end": 3.50}],
+            "warnings": [],
+        }),
+    )
+
+    res = FilmQCEngine.evaluate_generated_clip(
+        clip,
+        {
+            "shot_id": "S_DLG",
+            "dialogue": "Check this.",
+            "audio_mode": "NATIVE_DIALOGUE",
+            "shot_role": "dialogue",
+            "world_rules": {"editorial_continuity_v5": True},
+        },
+    )
+    tw = res["metrics"]["trim_window"]
+    assert tw["trim_in_s"] == 0.86   # 1.00 - 0.14 (tighter than legacy 0.75)
+    assert tw["trim_out_s"] == 3.78  # 3.50 + 0.28 (tighter than legacy 4.10)
+
+    # Prop insert silent micro-cut defaults to <= 2.2s under editorial_continuity_v5
+    monkeypatch.setattr(
+        FilmQCEngine,
+        "detect_stray_speech",
+        classmethod(lambda cls, *a, **kw: {"checked": True, "lexical_words": [], "confident_words": 0, "words": []}),
+    )
+    res_ins = FilmQCEngine.evaluate_generated_clip(
+        clip,
+        {
+            "shot_id": "S_INS",
+            "dialogue": "",
+            "audio_mode": "SILENT_ACTION",
+            "shot_craft": "macro_prop_insert",
+            "framing": "Extreme Close-up",
+            "shot_role": "insert",
+            "world_rules": {"editorial_continuity_v5": True},
+        },
+    )
+    assert res_ins["metrics"]["trim_window"]["trim_out_s"] == 2.2
+
+    # J/L-cut editorial_v5: off-lip pre-lap = 0.38s and silent-bridge post-lap up to 0.85s..1.25s
+    laps = jl_mod.laps_for_boundaries(
+        [
+            {
+                "trim_in": 0.50,
+                "clip_dur": 2.50,
+                "raw_dur": 6.00,
+                "words": [{"start": 0.65, "end": 2.85}],
+                "shot": {"dialogue": "Watch the clock.", "lip_visibility": "on_camera"},
+            },
+            {
+                "trim_in": 0.0,
+                "clip_dur": 1.80,
+                "raw_dur": 4.00,
+                "words": [],
+                "shot": {"dialogue": "", "shot_craft": "macro_prop_insert"},
+            },
+            {
+                "trim_in": 0.60,
+                "clip_dur": 3.00,
+                "raw_dur": 6.00,
+                "words": [{"start": 0.75, "end": 3.30}],
+                "shot": {"dialogue": "Time is up.", "lip_visibility": "offscreen_speaker"},
+            },
+        ],
+        editorial_v5=True,
+    )
+    assert laps[0]["post_lap_max_s"] > 0.60
+    assert laps[2]["pre_lap_max_s"] >= 0.35
+    assert MasterAssembler.transition_kind("dip_black_fast") == "dip_black_fast"
+
+
+def test_punchline_silence_drops_and_sub_bass_escalation_contrast(tmp_path: Path) -> None:
+    from muse_studio.core.cinema_audio_engine import CinemaAudioEngine, _load_audio_48k_stereo
+
+    sr = 48000
+    esc = CinemaAudioEngine._synthesize_score_segment("escalation", sr * 2, sr=sr)
+    ten = CinemaAudioEngine._synthesize_score_segment("tension", sr * 2, sr=sr)
+    assert float((esc ** 2).mean()) > float((ten ** 2).mean()) * 2.0
+
+    bgm_in = tmp_path / "bgm_raw.wav"
+    CinemaAudioEngine.build_dynamic_score_track([(0.0, 8.0, "escalation")], bgm_in, total_duration_s=8.0, sr=sr)
+    wins = CinemaAudioEngine.detect_punchline_drop_windows(
+        [{"start_s": 3.0, "duration_s": 2.4}],
+        [{"dialogue": "You forged my signature.", "is_scene_turn": True, "dramatic_intensity": 4}],
+    )
+    assert len(wins) == 1
+    bgm_out = tmp_path / "bgm_shaped.wav"
+    CinemaAudioEngine.apply_punchline_silence_drops(bgm_in, wins, bgm_out, sr=sr)
+    raw_pcm = _load_audio_48k_stereo(bgm_in, sr=sr)
+    shp_pcm = _load_audio_48k_stereo(bgm_out, sr=sr)
+    mid_idx = int(3.4 * sr)
+    assert float((shp_pcm[mid_idx : mid_idx + 4000] ** 2).mean()) < float((raw_pcm[mid_idx : mid_idx + 4000] ** 2).mean()) * 0.05
+
+
+
 
 
 

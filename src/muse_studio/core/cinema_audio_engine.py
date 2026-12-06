@@ -14,7 +14,7 @@ import shlex
 import subprocess
 import wave
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple, Union
 
 import numpy as np
 
@@ -832,20 +832,20 @@ class CinemaAudioEngine:
             "tension": (
                 [(73.42, 110.00, 146.83, 174.61), (58.27, 116.54, 146.83, 196.00),
                  (98.00, 146.83, 174.61, 220.00), (55.00, 110.00, 146.83, 164.81)],
-                1.0,
-                0.22,
+                0.85,
+                0.15,
             ),
             "investigation": (
                 [(110.00, 164.81, 220.00, 246.94), (87.31, 130.81, 174.61, 220.00),
                  (73.42, 110.00, 174.61, 261.63), (82.41, 123.47, 164.81, 220.00)],
-                1.5,
-                0.20,
+                1.35,
+                0.14,
             ),
             "escalation": (
                 [(65.41, 98.00, 130.81, 155.56), (103.83, 155.56, 207.65, 261.63),
                  (87.31, 130.81, 174.61, 207.65), (98.00, 146.83, 196.00, 246.94)],
-                1.85,
-                0.25,
+                1.95,
+                0.28,
             ),
             "warm_flashback": (
                 [(87.31, 130.81, 174.61, 220.00), (82.41, 130.81, 196.00, 261.63),
@@ -884,8 +884,9 @@ class CinemaAudioEngine:
             seg_r = np.zeros(ln, dtype=np.float32)
             weights = (0.44, 0.28, 0.18, 0.10)
             for n_idx, (w_note, f_hz) in enumerate(zip(weights, notes)):
-                # Analog cello/synth-pad harmonic stack (sub-octave root + warm 2nd & 3rd harmonics + stereo chorus detune)
-                sub_oct = 0.24 * np.sin(2 * np.pi * (f_hz * 0.5) * tt) if n_idx == 0 else 0.0
+                # Analog cello/synth-pad harmonic stack (deep <120Hz sub-bass surge on escalation vs sparse chamber pad)
+                sub_gain = 0.62 if mood == "escalation" else (0.10 if mood in ("tension", "investigation") else 0.24)
+                sub_oct = sub_gain * np.sin(2 * np.pi * (f_hz * 0.5) * tt) if n_idx == 0 else 0.0
                 seg_l += w_note * (
                     sub_oct
                     + np.sin(2 * np.pi * f_hz * tt)
@@ -998,6 +999,85 @@ class CinemaAudioEngine:
             master[i0:i1] += seg_buf * env[:, None]
 
         return _write_stereo_wav_48k(output_path, master[:, 0], master[:, 1], sr=sr)
+
+    _PUNCHLINE_RE = re.compile(
+        r"\b(?:refuse|forged|rigged|lied|never|don['\u2019]?t\s+need|not\s+for\s+sale|my\s+name|your\s+signature|"
+        r"look\s+at\s+the|twenty[\s\-]+two|acid[\s\-]+etch|twenty\s+below|arrest|fired|over)\b",
+        re.IGNORECASE,
+    )
+
+    @classmethod
+    def detect_punchline_drop_windows(
+        cls,
+        shot_timeline: Sequence[Mapping[str, Any]],
+        usable_shots: Sequence[Mapping[str, Any]],
+    ) -> List[Tuple[float, float]]:
+        """Identify dramatic reveal/ultimatum punchlines where BGM drops sharply (-22 dB) so the voice lands bare."""
+        windows: List[Tuple[float, float]] = []
+        last_drop_end = -10.0
+        for tl, s in zip(shot_timeline, usable_shots):
+            dlg = str(s.get("dialogue") or "").strip()
+            if not dlg:
+                continue
+            st_s = float(tl.get("start_s") or 0.0)
+            dur_s = float(tl.get("duration_s") or 0.0)
+            if dur_s < 1.2 or (st_s - last_drop_end) < 12.0:
+                continue
+            raw_int = s.get("dramatic_intensity")
+            try:
+                int_v = float(raw_int) if raw_int is not None and not isinstance(raw_int, bool) else 2.0
+            except (TypeError, ValueError):
+                int_v = 2.0
+            high_turn = (
+                bool(s.get("is_scene_turn") or s.get("is_climax_closeup") or s.get("score_drop"))
+                or int_v >= 4.0
+                or (0.0 < int_v <= 1.0 and int_v >= 0.78)
+                or (len(dlg.split()) <= 10 and bool(cls._PUNCHLINE_RE.search(dlg)))
+            )
+            if not high_turn:
+                continue
+            w0 = max(0.0, round(st_s - 0.12, 3))
+            w1 = round(st_s + min(1.35, max(0.75, dur_s * 0.62)), 3)
+            if w1 - w0 >= 0.50:
+                windows.append((w0, w1))
+                last_drop_end = w1
+        return windows
+
+    @classmethod
+    def apply_punchline_silence_drops(
+        cls,
+        bgm_wav: Path,
+        drop_windows: Sequence[Tuple[float, float]],
+        output_wav: Path,
+        *,
+        floor_gain: float = 0.08,
+        sr: int = 48000,
+    ) -> Path:
+        """Carve crisp 120ms cosine BGM silence drops (-22 dB) before/during punchline reveals (stem null-sum safe)."""
+        src_buf = _load_audio_48k_stereo(Path(bgm_wav), sr=sr).copy()
+        n = len(src_buf)
+        if n <= 0 or not drop_windows:
+            return _write_stereo_wav_48k(output_wav, src_buf[:, 0], src_buf[:, 1], sr=sr)
+        env = np.ones(n, dtype=np.float32)
+        ramp = max(8, int(round(0.12 * sr)))
+        fg = float(max(0.0, min(1.0, floor_gain)))
+        for w0, w1 in drop_windows:
+            i0 = max(0, min(n, int(round(float(w0) * sr))))
+            i1 = max(i0, min(n, int(round(float(w1) * sr))))
+            if i1 - i0 < ramp:
+                continue
+            seg_env = np.full(i1 - i0, fg, dtype=np.float32)
+            r_in = min(ramp, (i1 - i0) // 2)
+            r_out = min(ramp, (i1 - i0) // 2)
+            if r_in > 1:
+                u = np.linspace(0.0, 1.0, r_in, dtype=np.float32)
+                seg_env[:r_in] = 1.0 - (1.0 - fg) * (0.5 * (1.0 - np.cos(np.pi * u)))
+            if r_out > 1:
+                u = np.linspace(0.0, 1.0, r_out, dtype=np.float32)
+                seg_env[-r_out:] = fg + (1.0 - fg) * (0.5 * (1.0 - np.cos(np.pi * u)))
+            env[i0:i1] = np.minimum(env[i0:i1], seg_env)
+        shaped = src_buf * env[:, None]
+        return _write_stereo_wav_48k(output_wav, shaped[:, 0], shaped[:, 1], sr=sr)
 
     @classmethod
     def build_dialogue_stem_with_jl_cuts(

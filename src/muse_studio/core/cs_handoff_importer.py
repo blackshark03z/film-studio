@@ -419,15 +419,16 @@ def import_fs_handoff_project(
                 axis[cid] = "left" if (len(axis) % 2 == 0) else "right"
         marks = {cid: {"side": axis[cid], "depth": "mid"} for cid in present}
 
-        # Smooth cross-dissolve on chapter/day transitions or narration bridges
+        # Crisp 2-3 frame Dip-to-Black on major chapter/day leaps; cross-dissolve only on VO bridges
         transition_out = "cut"
         if is_last_in_scene and next_b is not None:
-            if (
+            if audio_mode in ("HYBRID_VO", "NATIVE_OFFSCREEN_VO"):
+                transition_out = "dissolve"
+            elif (
                 str(next_b.get("chapter_id")) != str(b.get("chapter_id"))
                 or next_b.get("story_day") != b.get("story_day")
-                or audio_mode in ("HYBRID_VO", "NATIVE_OFFSCREEN_VO")
             ):
-                transition_out = "dissolve"
+                transition_out = "dip_black_fast"
 
         act_text = _restage_figurative_red_action(str(b.get("action_summary") or "").strip())
         pre_act_text = _restage_figurative_red_action(str(b.get("pre_action") or "").strip())
@@ -435,7 +436,12 @@ def import_fs_handoff_project(
         if audio_mode in ("SILENT_ACTION", "HYBRID_VO") and _PROCESS_KEYWORDS_RE.search(act_text):
             speed_factor = 1.35
 
-        scene_card = _format_scene_card(sc_obj, prev_scene_map.get(sc_id)) if is_first_in_scene else None
+        # Keep Scene 0 Hook (0:00) clean in-media-res (no opening text box clutter); emit card only on later jumps
+        scene_card = (
+            _format_scene_card(sc_obj, prev_scene_map.get(sc_id))
+            if (is_first_in_scene and prev_scene_map.get(sc_id) is not None)
+            else None
+        )
 
         beat_entry: Dict[str, Any] = {
             "beat_id": bid,

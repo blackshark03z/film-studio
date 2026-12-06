@@ -23,6 +23,8 @@ MAX_LAG_S = 0.60        # longest L lag (voice after its picture)
 SPEECH_PAD_S = 0.06     # room around a speech onset / tail inside the lap
 NEIGHBOUR_GUARD_S = 0.05  # clear air kept between a lap and the neighbour's own speech
 MIN_LAP_S = 0.02        # a bound this small means "no lap"
+MAX_SILENT_BRIDGE_LAG_S = 1.25   # L-cut audio bridge over silent reaction / prop cutaway (editorial_continuity_v5)
+EDITORIAL_OFFLIP_LEAD_S = 0.38   # J-cut pre-lap onto off-lip / OTS listener shots (editorial_continuity_v5)
 
 
 def enabled(bible: Optional[Mapping[str, Any]]) -> bool:
@@ -114,7 +116,7 @@ def placed_vo_words(trim_in: float, offset_s: float, duration_s: float) -> List[
 
 
 def laps_for_boundaries(
-    jobs: List[Dict[str, Any]], *, max_lap_s: Optional[float] = None,
+    jobs: List[Dict[str, Any]], *, max_lap_s: Optional[float] = None, editorial_v5: bool = False,
 ) -> List[Dict[str, float]]:
     """Per job {"pre_lap_max_s", "post_lap_max_s"} from each job's ``words`` / ``trim_in`` / ``clip_dur`` /
     ``raw_dur``; a job without raw audio words still gets the bounded legacy lap."""
@@ -125,11 +127,45 @@ def laps_for_boundaries(
         nxt = jobs[i + 1] if i + 1 < len(jobs) else None
         ptf = prev_tail_free_s(prev["words"], float(prev["trim_in"]), float(prev["clip_dur"])) if prev else None
         nhf = next_head_free_s(nxt["words"], float(nxt["trim_in"]), float(nxt["clip_dur"])) if nxt else None
+
+        eff_max_lead = MAX_LEAD_S if max_lap_s is None else max_lap_s
+        eff_max_lag = MAX_LAG_S if max_lap_s is None else max_lap_s
+        sh_cur = j.get("shot") if isinstance(j.get("shot"), Mapping) else {}
+        sh_nxt = nxt.get("shot") if (nxt and isinstance(nxt.get("shot"), Mapping)) else {}
+        if editorial_v5 and max_lap_s is None:
+            lip_vis = str(sh_cur.get("lip_visibility") or "").strip().lower()
+            if lip_vis in ("offscreen_speaker", "back_of_speaker", "distant_wide"):
+                eff_max_lead = max(eff_max_lead, EDITORIAL_OFFLIP_LEAD_S)
+            nxt_silent = bool(
+                nxt is not None
+                and not (nxt.get("words") or [])
+                and not str(sh_nxt.get("dialogue") or "").strip()
+            )
+            if nxt_silent and nhf is not None and nhf >= 0.80:
+                eff_max_lag = MAX_SILENT_BRIDGE_LAG_S
+
+        pre_val = lead_s(j["words"], trim_in, prev_tail_free_s=ptf, max_lead_s=eff_max_lead)
+        if editorial_v5 and max_lap_s is None and pre_val <= LEGACY_LAP_S:
+            lip_vis = str(sh_cur.get("lip_visibility") or "").strip().lower()
+            if lip_vis in ("offscreen_speaker", "back_of_speaker", "distant_wide") and trim_in >= EDITORIAL_OFFLIP_LEAD_S:
+                cand_pre = min(EDITORIAL_OFFLIP_LEAD_S, trim_in)
+                if ptf is not None:
+                    cand_pre = min(cand_pre, float(ptf) - NEIGHBOUR_GUARD_S)
+                if cand_pre >= MIN_LAP_S:
+                    pre_val = round(cand_pre, 3)
+
+        post_val = lag_s(j["words"], trim_in + win, float(j["raw_dur"]), next_head_free_s=nhf, max_lag_s=eff_max_lag)
+        if editorial_v5 and max_lap_s is None and eff_max_lag > MAX_LAG_S and post_val <= LEGACY_LAP_S:
+            avail_tail = max(0.0, float(j["raw_dur"]) - (trim_in + win))
+            cand_post = min(0.85, eff_max_lag, avail_tail)
+            if nhf is not None:
+                cand_post = min(cand_post, float(nhf) - NEIGHBOUR_GUARD_S)
+            if cand_post > post_val and cand_post >= MIN_LAP_S:
+                post_val = round(cand_post, 3)
+
         out.append({
-            "pre_lap_max_s": lead_s(j["words"], trim_in, prev_tail_free_s=ptf,
-                                    max_lead_s=MAX_LEAD_S if max_lap_s is None else max_lap_s),
-            "post_lap_max_s": lag_s(j["words"], trim_in + win, float(j["raw_dur"]), next_head_free_s=nhf,
-                                    max_lag_s=MAX_LAG_S if max_lap_s is None else max_lap_s),
+            "pre_lap_max_s": pre_val,
+            "post_lap_max_s": post_val,
         })
     # Two neighbours may both extend speech into a short silent shot; leave clear air between them.
     for i, j in enumerate(jobs):

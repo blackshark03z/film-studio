@@ -2963,7 +2963,9 @@ class FilmQCEngine:
             and pre_action_s > 0 and shot_spec.get("pre_action_synthetic") is not True
         )
 
-        # Tính toán cửa sổ cắt tối ưu cho hậu kỳ (khử khoảng chết 2 đầu)
+        editorial_v5_qc = isinstance(world_rules, dict) and world_rules.get("editorial_continuity_v5") is True
+
+        # Tính toán cửa sổ cắt tối ưu cho hậu kỳ (khử khoảng chết 2 đầu; siết nhịp Anchor + Micro-Cut ở v5)
         if staging_kind == "source_action":
             # The whole clip, except for a short use cut from a 10 s request (`short_use`, set by the compiler only when the
             # project opted in to the 10 s request): its authored hold (target_trim 5 s) is the used window, so the
@@ -2973,15 +2975,31 @@ class FilmQCEngine:
             trim_in = 0.0
             trim_out = hold if shot_spec.get("short_use") and hold is not None and duration > hold + 0.5 else duration
         elif has_dialogue and speech_end_s is not None:
-            trim_in = max(0.0, round((speech_start_s or 0.0) - 0.25, 2))
+            head_pad = 0.14 if editorial_v5_qc else 0.25
+            is_anchor_finale = bool(
+                shot_spec.get("is_climax_closeup")
+                or shot_spec.get("is_scene_turn")
+                or str(shot_spec.get("transition_out") or "cut").strip().lower() not in ("", "cut")
+            )
+            tail_pad = (0.55 if is_anchor_finale else 0.28) if editorial_v5_qc else 0.60
+            trim_in = max(0.0, round((speech_start_s or 0.0) - head_pad, 2))
             if keeps_business:
                 trim_in = 0.0   # business before the line: the kept window opens with the business (pre-speech window)
-            trim_out = min(duration, round(speech_end_s + 0.60, 2))
+            trim_out = min(duration, round(speech_end_s + tail_pad, 2))
             if defensive_trim_out_s is not None:
                 trim_out = min(trim_out, defensive_trim_out_s)
             trim_out = max(trim_in + 1.5, trim_out)
         else:
             target_dur = cls.fallback_trim_target_s(shot_spec, duration)
+            if (
+                editorial_v5_qc
+                and shot_spec.get("target_trim_duration_s") is None
+                and str(shot_spec.get("shot_role") or "") != "establishing"
+            ):
+                craft_low = str(shot_spec.get("shot_craft") or "").strip().lower()
+                frm_low = str(shot_spec.get("framing") or "").strip().lower()
+                if craft_low in ("macro_prop_insert", "overhead_90_tabletop", "pillow_atmospheric_cutaway") or "insert" in frm_low:
+                    target_dur = min(target_dur, 2.2)
             trim_in = 0.0
             trim_out = min(duration, target_dur)
 

@@ -970,7 +970,7 @@ class ScreenplayCompiler:
                     return "tilt_up"
                 if explicit_post in ("tilt_down", "pedestal_down"):
                     return "tilt_down"
-                if explicit_post in ("dolly_pan_right", "dolly_pan_left"):
+                if explicit_post in ("dolly_pan_right", "dolly_pan_left", "axial_cut_in"):
                     return explicit_post
             return "static"
 

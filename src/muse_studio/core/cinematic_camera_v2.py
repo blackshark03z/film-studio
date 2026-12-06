@@ -41,7 +41,7 @@ import numpy as np
 from studio_face.cpu_governor import apply_worker_governor, subprocess_low_priority_kwargs
 
 FLAG = "cinematic_camera_v2"
-MAX_CLOSEUP_RATIO = 0.12
+MAX_CLOSEUP_RATIO = 0.22
 
 NVENC_SLOT_FILENAMES: Tuple[str, ...] = (
     "filmstudio_nvenc_slot_0.lock",
@@ -497,7 +497,52 @@ def canonical_move(raw_move: Optional[str]) -> str:
         return "dolly_pan_right"
     if m == "dolly_pan_left":
         return "dolly_pan_left"
+    if m in ("axial_cut_in", "axial_punch_in"):
+        return "axial_cut_in"
     return "static"
+
+
+def assign_motivated_subpixel_move(beat_or_shot: Mapping[str, Any], *, idx: int = 0) -> str:
+    """Assign smooth sub-pixel virtual camera motion (~75% moving, ~25% static) matching 5.4M-view pacing."""
+    if bool(beat_or_shot.get("lock_static_camera")):
+        return "static"
+    craft = str(beat_or_shot.get("shot_craft") or "").strip().lower()
+    framing = str(beat_or_shot.get("framing") or "").strip().lower()
+    role = str(beat_or_shot.get("continuity_role") or beat_or_shot.get("shot_role") or "").strip().lower()
+    raw_int = beat_or_shot.get("dramatic_intensity")
+    try:
+        intensity_val = float(raw_int) if raw_int is not None and not isinstance(raw_int, bool) else 2.0
+    except (TypeError, ValueError):
+        intensity_val = 2.0
+    high_tension = (intensity_val >= 4.0) or (0.0 < intensity_val <= 1.0 and intensity_val >= 0.72) or bool(
+        beat_or_shot.get("is_climax_closeup") or beat_or_shot.get("is_scene_turn")
+    )
+
+    if craft in ("macro_prop_insert", "overhead_90_tabletop", "prop_tilt_up_to_face_reveal") or "insert" in framing:
+        return "push_in" if (idx % 3 != 2) else "pan_right"
+    if high_tension or "close-up" in framing or craft in (
+        "offscreen_speaker_reaction",
+        "low_angle_authority",
+        "low_angle_dominance",
+        "dolly_push_in_realization",
+    ):
+        return "push_in"
+    if craft in (
+        "high_angle_vulnerability",
+        "high_angle_isolation",
+        "elevated_dialogue_geography",
+        "establishing_wide_master",
+        "pull_back_isolation_wide",
+    ) or role == "scene_establish":
+        return "pull_out" if (idx % 2 == 0) else ("pan_right" if (idx % 4 == 1) else "pan_left")
+    if "wide" in framing or "two-shot" in framing or "two shot" in framing:
+        cycle = ("pan_left", "pan_right", "push_in", "static")
+        return cycle[idx % 4]
+    if "over-the-shoulder" in framing or "ots" in framing or craft in ("dirty_ots_axis_pair", "ots_listener_reaction"):
+        return "push_in" if (idx % 2 == 1) else "static"
+    # Medium Shot / single reaction / counter-angle: ~67% subtle push_in or lateral drift, ~33% locked anchor
+    med_cycle = ("push_in", "static", "pan_right" if (idx % 2 == 0) else "pan_left")
+    return med_cycle[idx % 3]
 
 
 def should_stabilize_raw(qc_entry: Optional[Mapping[str, Any]], shot: Optional[Mapping[str, Any]] = None) -> bool:
@@ -761,16 +806,28 @@ def assign_flow_duration_and_model(beats: List[Dict[str, Any]]) -> None:
         act_words = len(re.findall(r"\S+", str(b.get("action_summary") or "")))
 
         if words > 0:
-            needed_s = (words / 2.30) + pauses_s + pre_action_s + 1.25
+            eff_pre_s = 0.25 if (bool(b.get("pre_action_synthetic")) and words <= 4) else pre_action_s
+            concise_micro = (
+                words <= 4
+                and eff_pre_s <= 0.30
+                and pauses_s <= 0.25
+                and mode != "NATIVE_OFFSCREEN_VO"
+            )
+            pad_s = 0.70 if concise_micro else 1.25
+            rate_wps = 2.40 if concise_micro else 2.30
+            needed_s = (words / rate_wps) + pauses_s + eff_pre_s + pad_s
             b["needed_duration_s"] = round(needed_s, 3)
             if needed_s > 7.2:
                 b["duration_s"] = min(15, max(9, int(math.ceil(needed_s))))
                 b["flow_model_hint"] = "omni_flash"
             else:
-                # Arrival bridges / pan-or-tilt reveals / short dialogue (<= 7.2s): discrete 6s or 8s veo_lite
+                # Arrival bridges / pan-or-tilt reveals / short dialogue (<= 7.2s): discrete 4s/6s/8s veo_lite
                 if mode == "NATIVE_OFFSCREEN_VO" and needed_s > 7.2:
                     b["duration_s"] = min(15, max(9, int(math.ceil(needed_s))))
                     b["flow_model_hint"] = "omni_flash"
+                elif concise_micro and needed_s <= 3.6:
+                    b["duration_s"] = 4
+                    b["flow_model_hint"] = "veo_lite"
                 else:
                     b["duration_s"] = 6 if needed_s <= 6.0 else 8
                     b["flow_model_hint"] = "veo_lite"
@@ -1433,7 +1490,7 @@ def plan_cinematic_coverage(
                     and not loc_changed
                     and not is_turn
                     and not is_explicit_high_intensity
-                    and not re.search(r"\d", dlg)
+                    and not (slot == 3 and (_AUTHORITY_RE.search(text_probe) or _VULNERABLE_RE.search(text_probe)))
                     and not _STANDOFF_RE.search(text_probe)
                     and not _FG_ARCHITECTURAL_RE.search(act)
                     and authored_in_frame is None
@@ -1442,12 +1499,19 @@ def plan_cinematic_coverage(
                 # Target ~33-40% share across multi-character dialogue turns once voice-anchored (never consecutive)
                 wants_off_lip = (
                     eligible_off_lip
-                    and sc_dlg_count >= 2
-                    and ((sc_dlg_count % 3 == 0) or (sc_off_lip_count == 0 and sc_dlg_count >= 3))
+                    and sc_dlg_count >= 3
+                    and ((sc_dlg_count % 3 == 0) or (sc_off_lip_count == 0 and sc_dlg_count >= 5))
                     and ((sc_off_lip_count + 1) / max(1, sc_dlg_count) <= 0.40)
                 )
 
-                if loc_i == 0 or loc_changed:
+                in_media_res_opener = (
+                    sc_num == 0
+                    and loc_i == 0
+                    and has_on_camera_dlg
+                    and (bool(b.get("in_media_res_hook")) or intensity >= 4)
+                )
+
+                if (loc_i == 0 or loc_changed) and not in_media_res_opener:
                     # Scene opened with dialogue or location transition: deep-focus wide master establishing geography & cast
                     shot_craft = "establishing_wide_master"
                     continuity_role = "scene_establish"
@@ -1504,6 +1568,7 @@ def plan_cinematic_coverage(
                     # Rotate across Listener OTS -> Off-screen Speaker Reaction Single -> Elevated Geography (when concise)
                     can_elevated = (
                         dlg_words_here <= 15
+                        and not re.search(r"\d", dlg)
                         and (sc_dlg_count - last_elevated_dlg_idx) >= 6
                         and "ots" not in hint_low
                         and "over-the-shoulder" not in hint_low
@@ -1776,6 +1841,21 @@ def plan_cinematic_coverage(
                         fg_elem = "waist-high workbench surface and foreground tools/equipment"
                         angle = f"workbench hip-level 35mm upward oblique view skimming past tools toward {_d(spk_cid)}"
                         setup_tag = f"WORKBENCH_{spk_cid}"
+                    elif has_on_camera_dlg and loc_i >= 2 and spk_cid:
+                        shot_craft = "tight_single_clean_wall_anchor"
+                        framing = "Medium Shot"
+                        lens_mm = 50
+                        in_frame = [spk_cid]
+                        z_depth = {spk_cid: "mid"}
+                        wall_anchor_ms = _CLEAN_WALL_ANCHORS[idx % len(_CLEAN_WALL_ANCHORS)]
+                        s_side = screen_sides.get(spk_cid, "left")
+                        off_side = "right" if s_side == "left" else "left"
+                        fg_elem = f"clean architectural edge ({wall_anchor_ms}) closing the off-screen-{off_side} margin"
+                        angle = (
+                            f"50mm tight three-quarter single on {_d(spk_cid)} at screen-{s_side} "
+                            f"backed cleanly against {wall_anchor_ms} on screen-{off_side}"
+                        )
+                        setup_tag = f"CLEAN_WALL_{spk_cid}_{idx % len(_CLEAN_WALL_ANCHORS)}"
                     else:
                         shot_craft = "deep_focus_z_staging"
                         framing = "Wide Shot"
@@ -2034,6 +2114,8 @@ def plan_cinematic_coverage(
             else:
                 b["force_native_camera_motion"] = False
                 b["camera_motion"] = "static"
+                if post_move == "static" and not bool(b.get("lock_static_camera")):
+                    post_move = assign_motivated_subpixel_move(b, idx=idx)
                 b["post_camera_motion"] = post_move
                 if post_move != "static":
                     b["allow_post_zoom"] = True
@@ -2193,6 +2275,19 @@ def compute_subpixel_view_window(
         cx = cx0 + max_dx * 0.5 - max_dx * u
         return cx, cy0, win_w, win_h
 
+    if m == "axial_cut_in":
+        if u < 0.5:
+            u_a = u * 2.0
+            zoom = 1.00 + 0.030 * u_a
+            win_w = (canvas_w * 0.988) / zoom
+            win_h = win_w * (out_h / out_w)
+            return cx0, cy0, win_w, win_h
+        u_b = (u - 0.5) * 2.0
+        zoom = 1.185 + 0.035 * u_b
+        win_w = (canvas_w * 0.988) / zoom
+        win_h = win_w * (out_h / out_w)
+        return cx0, canvas_h * 0.465, win_w, win_h
+
     return cx0, cy0, float(canvas_w), float(canvas_h)
 
 
@@ -2328,5 +2423,118 @@ def render_subpixel_virtual_camera(
         enc_rc, written = _run_warp_pipe(False)
 
     if enc_rc == 0 and written > 0 and out_clip.is_file() and out_clip.stat().st_size > 4096:
+        return out_clip
+    return None
+
+
+def render_still_prop_insert_clip(
+    still_png: Path,
+    out_clip: Path,
+    *,
+    duration_s: float = 1.8,
+    move: str = "push_in",
+    target_fps: int = 24,
+    out_w: int = 1920,
+    out_h: int = 1080,
+) -> Optional[Path]:
+    """Render a 0-credit crisp `1920x1080 @ 24fps` sub-pixel prop insert clip directly from a high-res keyframe PNG.
+
+    Preserves 100% razor-sharp diegetic document/watch/ledger text without I2V melting or AI video credit cost.
+    """
+    still_path = Path(still_png)
+    if not still_path.is_file():
+        return None
+    img = cv2.imread(str(still_path), cv2.IMREAD_COLOR)
+    if img is None or img.size == 0:
+        return None
+
+    apply_worker_governor(set_cv2=True)
+    low_kw = subprocess_low_priority_kwargs()
+    canvas_w, canvas_h = 2160, 1215
+    ih, iw = img.shape[:2]
+    scale = max(canvas_w / max(1, iw), canvas_h / max(1, ih))
+    rw = max(canvas_w, int(math.ceil(iw * scale)))
+    rh = max(canvas_h, int(math.ceil(ih * scale)))
+    resized = cv2.resize(img, (rw, rh), interpolation=cv2.INTER_LANCZOS4)
+    x0 = max(0, (rw - canvas_w) // 2)
+    y0 = max(0, (rh - canvas_h) // 2)
+    canvas = np.ascontiguousarray(resized[y0 : y0 + canvas_h, x0 : x0 + canvas_w])
+
+    canon = canonical_move(move)
+    if canon == "static":
+        canon = "push_in"
+    n_frames = max(12, int(round(max(0.8, float(duration_s)) * target_fps)))
+    out_clip = Path(out_clip)
+    out_clip.parent.mkdir(parents=True, exist_ok=True)
+
+    def _encode_still_frames(use_nv: bool) -> Tuple[int, int]:
+        enc_cmd = [
+            "ffmpeg",
+            "-y",
+            "-v",
+            "error",
+            "-f",
+            "rawvideo",
+            "-pix_fmt",
+            "bgr24",
+            "-s",
+            f"{out_w}x{out_h}",
+            "-r",
+            str(target_fps),
+            "-i",
+            "-",
+            "-an",
+            *mezzanine_video_encode_args(use_nvenc=use_nv),
+            str(out_clip),
+        ]
+        enc_proc = subprocess.Popen(
+            enc_cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, **low_kw
+        )
+        written = 0
+        denom = max(1, n_frames - 1)
+        try:
+            assert enc_proc.stdin is not None
+            for fi in range(n_frames):
+                u = 0.5 - 0.5 * math.cos(math.pi * fi / denom)
+                cx, cy, win_w, win_h = compute_subpixel_view_window(
+                    canon, u, canvas_w=canvas_w, canvas_h=canvas_h, out_w=out_w, out_h=out_h
+                )
+                sx = win_w / float(out_w)
+                sy = win_h / float(out_h)
+                tx = cx - win_w * 0.5
+                ty = cy - win_h * 0.5
+                m_inv = np.array([[sx, 0.0, tx], [0.0, sy, ty]], dtype=np.float32)
+                warped = cv2.warpAffine(
+                    canvas,
+                    m_inv,
+                    (out_w, out_h),
+                    flags=cv2.INTER_CUBIC | cv2.WARP_INVERSE_MAP,
+                    borderMode=cv2.BORDER_REFLECT_101,
+                )
+                try:
+                    enc_proc.stdin.write(warped.tobytes())
+                except OSError:
+                    break
+                written += 1
+        finally:
+            if enc_proc.stdin is not None:
+                try:
+                    enc_proc.stdin.close()
+                except OSError:
+                    pass
+            rc_e = enc_proc.wait()
+        return rc_e, written
+
+    can_nv = nvenc_available() and out_w >= 256 and out_h >= 144
+    got_nv = can_nv and NVENC_SESSION_SEM.acquire(blocking=False)
+    try:
+        rc_s, wr_s = _encode_still_frames(got_nv)
+    finally:
+        if got_nv:
+            NVENC_SESSION_SEM.release()
+    if got_nv and (rc_s != 0 or wr_s == 0 or not out_clip.is_file() or out_clip.stat().st_size <= 4096):
+        rc_s, wr_s = _encode_still_frames(False)
+
+    if rc_s == 0 and wr_s > 0 and out_clip.is_file() and out_clip.stat().st_size > 4096:
         return out_clip
     return None

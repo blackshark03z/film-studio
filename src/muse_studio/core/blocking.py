@@ -623,6 +623,10 @@ def shot_blocking(state: Mapping[str, Any], beat: Mapping[str, Any], *, framing:
         out["z_depth"] = {str(k): str(v) for k, v in bk_in["z_depth"].items()}
     if isinstance(bk_in.get("screen_positions"), Mapping):
         out["screen_positions"] = {str(k): str(v) for k, v in bk_in["screen_positions"].items()}
+    for k_ev in ("enters", "exits"):
+        ev_vals = bk_in.get(k_ev)
+        if isinstance(ev_vals, Sequence) and not isinstance(ev_vals, (str, bytes)) and ev_vals:
+            out[k_ev] = [str(c) for c in ev_vals if str(c)]
     if has_explicit_in_frame or isinstance(beat.get("scene_cast"), Sequence):
         out["scene_cast"] = list(present)
     return out
