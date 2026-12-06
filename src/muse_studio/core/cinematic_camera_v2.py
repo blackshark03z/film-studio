@@ -387,11 +387,14 @@ _ATMOSPHERIC_RE = re.compile(
     re.I,
 )
 _ARRIVAL_ENTER_RE = re.compile(
-    r"\b(enters?|walks?\s+in|steps?\s+(?:in|inside|through)|pulls?\s+in|arrives?|opens?\s+the\s+door|comes?\s+in)\b",
+    r"\b(enters?|walks?\s+(?:in|into|inside|through)|steps?\s+(?:in|into|inside|through)|"
+    r"strides?\s+(?:in|into|inside|through)|pulls?\s+(?:in|into|up)|arrives?|opens?\s+the\s+door|"
+    r"comes?\s+(?:in|into|inside))\b",
     re.I,
 )
 _EXIT_LEAVE_RE = re.compile(
-    r"\b(exits?|walks?\s+out|steps?\s+out|leaves?\s+(?:the\s+room|frame)|drives?\s+off|pulls?\s+away)\b",
+    r"\b(exits?|walks?\s+(?:out|away)|steps?\s+out|heads?\s+out|"
+    r"leaves?\s+(?:the\s+(?:room|office|kitchen|shop|bay|house|hall|building)|frame)|drives?\s+off|pulls?\s+away)\b",
     re.I,
 )
 
@@ -688,6 +691,7 @@ def _synthesize_safe_opening_state(
     lip_visibility: str,
     framing: str,
     disp_names: Mapping[str, str],
+    relocated: bool = False,
 ) -> str:
     """Synthesize a non-mannequin, continuity-aware ``opening_state`` free of RED and kf_staging conflicts."""
     if shot_craft in FACELESS_CRAFTS or not in_frame:
@@ -739,10 +743,20 @@ def _synthesize_safe_opening_state(
             "shoulders settled, hands out of frame."
         )
 
-    # 5) Scene head (loc_i == 0): diegetic stage business already underway (never wax-statue mannequin pose)
+    # 5) Scene head (loc_i == 0): diegetic stage business or cross-scene relocation arrival (never wax-statue mannequin pose)
     if loc_i == 0:
         if is_tight:
             return "Attention already engaged mid-moment before speaking, natural posture, hands out of frame."
+        if relocated:
+            if len(in_frame) >= 2:
+                return (
+                    "Newly gathered in the space as the scene opens, settling into position with torsos angled in an open "
+                    "three-quarter turn toward the camera side of the 180-degree axis and faces unobstructed, hands out of frame."
+                )
+            return (
+                "Newly arrived in the space and settling into position at the start of the scene, posture carrying subtle "
+                "forward momentum before engaging, hands out of frame."
+            )
         base_bus = _location_stage_business(loc_str, multi=(len(in_frame) >= 2))
         if len(in_frame) >= 2:
             return base_bus.rstrip(".") + ", torsos angled in an open three-quarter turn toward the camera side of the 180-degree axis with faces unobstructed."
@@ -968,6 +982,9 @@ def plan_cinematic_coverage(
 
     global_prev_loc: Optional[str] = None
     global_prev_tod: Optional[str] = None
+    prev_scene_loc: Optional[str] = None
+    prev_scene_cast: set[str] = set()
+    prev_scene_last_beat: Optional[Dict[str, Any]] = None
 
     for sc_num, (sc_start, sc_end, sc_id) in enumerate(scenes):
         sc_beats = beats[sc_start:sc_end]
@@ -1044,13 +1061,29 @@ def plan_cinematic_coverage(
 
         explicit_enter_0 = set(enter_at.get(0, []))
         beat0_cids = _beat_cids(sc_beats[0]) if sc_beats else []
+        cur_scene_loc = str(sc_beats[0].get("location") or sc_beats[0].get("location_name") or sc_id) if sc_beats else sc_id
+        scene_relocated = bool(
+            sc_num >= 1
+            and sc_beats
+            and prev_scene_loc
+            and cur_scene_loc != prev_scene_loc
+            and any(c in prev_scene_cast for c in beat0_cids)
+            and not bool(sc_beats[0].get("is_flashback"))
+        )
+        if scene_relocated:
+            prev_loc_tok = re.sub(r"[^a-z0-9]+", "_", prev_scene_loc.lower()).strip("_") or "prev_loc"
+            cur_loc_tok = re.sub(r"[^a-z0-9]+", "_", cur_scene_loc.lower()).strip("_") or "next_loc"
+            sc_beats[0].setdefault("continuity_link_in", f"relocated_from_{prev_loc_tok}")
+            if prev_scene_last_beat is not None:
+                prev_scene_last_beat.setdefault("continuity_link_out", f"bridge_to_{cur_loc_tok}")
+
         initial_scene_cast = [
             c
             for c in dict.fromkeys([*beat0_authored_sc, *beat0_cids])
             if c and c not in explicit_enter_0
         ]
 
-        # Detect implicit mid-scene arrivals (loc_i >= 1) and evidenced departures
+        # Detect implicit mid-scene arrivals (loc_i >= 1), solo Scene 2+ threshold arrivals, and evidenced departures
         known_in_scene: set[str] = set(initial_scene_cast) | set(enter_at.get(0, []))
         for loc_i, sb in enumerate(sc_beats):
             act_s = str(sb.get("action_summary") or "").strip()
@@ -1064,10 +1097,12 @@ def plan_cinematic_coverage(
             present_candidates = list(dict.fromkeys([*cids_here, *asc_here]))
 
             if loc_i == 0 and _ARRIVAL_ENTER_RE.search(act_s) and not enter_at.get(0):
-                named_in0 = _named_actor_in_text(act_s, cids_here, disp_names)
-                if named_in0 and len(cids_here) >= 2:
+                named_in0 = _named_actor_in_text(act_s, cids_here, disp_names) or (
+                    cids_here[0] if sc_num >= 1 and len(cids_here) == 1 else None
+                )
+                if named_in0 and (len(cids_here) >= 2 or sc_num >= 1):
                     enter_at.setdefault(0, []).append(named_in0)
-                    if named_in0 in initial_scene_cast and len(initial_scene_cast) > 1:
+                    if named_in0 in initial_scene_cast and (len(cids_here) >= 2 or sc_num >= 1):
                         initial_scene_cast.remove(named_in0)
                     known_in_scene.add(named_in0)
             elif loc_i >= 1:
@@ -1598,15 +1633,15 @@ def plan_cinematic_coverage(
                     prev_was_closeup = False
                 elif wants_off_lip:
                     sc_off_lip_count += 1
-                    # Rotate across Listener OTS -> Off-screen Speaker Reaction Single -> Elevated Geography (when concise)
+                    # Rotate across Listener OTS -> Off-screen Speaker Reaction Single -> Elevated Geography across scenes
                     can_elevated = (
                         dlg_words_here <= 15
                         and not re.search(r"\d", dlg)
-                        and (sc_dlg_count - last_elevated_dlg_idx) >= 6
+                        and (sc_dlg_count - last_elevated_dlg_idx) >= 4
                         and "ots" not in hint_low
                         and "over-the-shoulder" not in hint_low
                     )
-                    off_choice = sc_off_lip_count % 3
+                    off_choice = (sc_off_lip_count + sc_num) % 3
                     if off_choice == 0 and can_elevated:
                         last_elevated_dlg_idx = sc_dlg_count
                         shot_craft = "elevated_dialogue_geography"
@@ -2094,6 +2129,7 @@ def plan_cinematic_coverage(
                     lip_visibility=lip_visibility,
                     framing=framing,
                     disp_names=disp_names,
+                    relocated=(loc_i == 0 and scene_relocated),
                 )
                 if synth_open:
                     b["opening_state"] = synth_open
@@ -2293,6 +2329,11 @@ def plan_cinematic_coverage(
                             nxt_tri["opening_state"] = cur_op.replace(
                                 "of the exchange", f"of seeing the {prop_lbl}"
                             )
+
+        if sc_beats:
+            prev_scene_loc = cur_scene_loc
+            prev_scene_cast = set(all_scene_cids)
+            prev_scene_last_beat = sc_beats[-1]
 
     if bible is not None:
         from . import live_action_grammar as _lag

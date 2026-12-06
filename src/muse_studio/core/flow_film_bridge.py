@@ -421,6 +421,14 @@ def build_flow_cinema_prompt(
         pieces.append(action_clean if action_clean.endswith(".") else f"{action_clean}.")
     if travel_bits:
         pieces.append("Screen direction: " + " ".join(travel_bits))
+    link_out_fl = str(shot.get("continuity_link_out") or src_b.get("continuity_link_out") or "").strip()
+    if link_out_fl.startswith("eyeline_to_") and in_frame:
+        prop_lbl_fl = _sanitize_outside_quotes(link_out_fl[len("eyeline_to_") :].replace("_", " ").strip() or "object", subs)
+        pieces.append(
+            f"Edit lead-out: near the end of the shot, eyes shift naturally toward the {prop_lbl_fl} off-frame to motivate the next insert cut."
+        )
+    elif link_out_fl.startswith("bridge_to_") and not dlg_text and not vo_text:
+        pieces.append("Scene bridge tail: hold final beat with settled transitional poise before the location cut.")
     if prop_cont_clean:
         pieces.append(prop_cont_clean if prop_cont_clean.endswith(".") else f"{prop_cont_clean}.")
     if spatial_anchor:

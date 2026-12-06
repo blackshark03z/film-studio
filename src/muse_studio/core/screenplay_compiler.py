@@ -1679,6 +1679,17 @@ class ScreenplayCompiler:
                 cinematography_extras.append(f"Lighting: {lighting_mood.rstrip('.')}.")
             elif lighting_directive:
                 cinematography_extras.append(f"Lighting: {lighting_directive.rstrip('.')}.")
+            if cinematic_cam_on:
+                link_out_sc = str(b.get("continuity_link_out") or "").strip()
+                if link_out_sc.startswith("eyeline_to_"):
+                    prop_lbl_sc = link_out_sc[len("eyeline_to_") :].replace("_", " ").strip() or "object"
+                    cinematography_extras.append(
+                        f"Edit lead-out: near the end of the shot, eyes shift naturally toward the {prop_lbl_sc} off-frame to motivate the next insert cut."
+                    )
+                elif link_out_sc.startswith("bridge_to_") and not spoken_check:
+                    cinematography_extras.append(
+                        "Scene bridge tail: hold final beat with settled transitional poise before the location cut."
+                    )
             cinema_extra_str = " ".join(cinematography_extras)
 
             # Xác định nhu cầu giải phẫu tay
