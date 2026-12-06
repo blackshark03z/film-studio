@@ -124,6 +124,11 @@ def check_shots(shots: Sequence[Dict[str, Any]], bible: Dict[str, Any], project_
             continue
         # T2: off-face by design -> advisory: measured when a still exists, but only a large off-identity lead face
         # (a wrong person, not a small / turned one) is a finding; never "unmeasured"
+        if slead == str(shot.get("ots_shoulder_cid") or "").strip():
+            summary["unverified_by_design"].append(sid)
+            summary["rows"].append({"shot_id": sid, "status": UNVERIFIED_BY_DESIGN,
+                                    "reason": "ots_foreground_back_of_shoulder"})
+            continue
         ctx = fi.build_context(shot, chars, anchors_dir, lead=lead, ref_pack_v2=pack_v2, lead_counts=counts)
         if slead in (ctx.get("unverified_by_design") or {}):
             # opening_state puts this face back-to-camera / down / cut by the frame edge: recorded, never PASS or WEAK
@@ -131,7 +136,10 @@ def check_shots(shots: Sequence[Dict[str, Any]], bible: Dict[str, Any], project_
             summary["rows"].append({"shot_id": sid, "status": UNVERIFIED_BY_DESIGN,
                                     "reason": ctx["unverified_by_design"][slead]})
             continue
-        advisory = not framing_gate.lead_face_required(shot, beats.get(str(shot.get("beat_id"))))
+        lip_mode = str(shot.get("dialogue_lip_mode") or "").strip().lower()
+        lip_vis = str(shot.get("lip_visibility") or "").strip().lower()
+        off_lip_distant = lip_mode == "elevated_spatial_geography" or lip_vis == "distant_wide"
+        advisory = off_lip_distant or not framing_gate.lead_face_required(shot, beats.get(str(shot.get("beat_id"))))
         if advisory:
             summary["not_required"].append(sid)
         ff = str(shot.get("first_frame_path") or "")

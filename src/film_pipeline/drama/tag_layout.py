@@ -128,6 +128,50 @@ def _named_faces(frame, refs: dict[str, list[float]]
     return {who: boxes[i] for who, i in names.items()}, boxes
 
 
+def _frames_at_sorted(clip: Path, times: list[float], fallback_fn: Callable[[Path, float], object]) -> list:
+    """Decode sorted timestamps from ``clip`` in a single forward ``VideoCapture`` pass."""
+    if not times:
+        return []
+    if getattr(fallback_fn, "__name__", "") != "frame_at" or not getattr(fallback_fn, "__module__", "").endswith(".autoqc"):
+        return [fallback_fn(clip, at) for at in times]
+    import cv2
+    cap = cv2.VideoCapture(str(clip))
+    if not cap.isOpened():
+        cap.release()
+        return [fallback_fn(clip, at) for at in times]
+    try:
+        fps = cap.get(cv2.CAP_PROP_FPS) or 24.0
+        n_total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
+        targets = [
+            min(max(0, int(round(at * fps))), max(0, n_total - 1)) if n_total > 0 else max(0, int(round(at * fps)))
+            for at in times
+        ]
+        results = [None] * len(times)
+        cur = 0
+        last_frame = None
+        last_idx = -1
+        if targets[0] > 0:
+            cap.set(cv2.CAP_PROP_POS_FRAMES, targets[0])
+            cur = targets[0]
+        for out_i, tgt in enumerate(targets):
+            if tgt == last_idx and last_frame is not None:
+                results[out_i] = last_frame
+                continue
+            while cur < tgt and cap.grab():
+                cur += 1
+            ok, frm = cap.read()
+            if ok and frm is not None:
+                last_frame = frm
+                last_idx = cur
+                cur += 1
+                results[out_i] = frm
+            else:
+                results[out_i] = fallback_fn(clip, times[out_i])
+        return results
+    finally:
+        cap.release()
+
+
 def auto_place(tags: list[IdentityTag], intros: list[CharacterIntro],
                clips: dict[str, Path], refs: dict[str, list[float]],
                samples: int = 5) -> tuple[list[IdentityTag], list[RuleIssue]]:
@@ -142,12 +186,17 @@ def auto_place(tags: list[IdentityTag], intros: list[CharacterIntro],
             out.append(t)
             continue
         span = t.end_s - t.start_s
-        times = [t.start_s + span * k / (samples - 1)
-                 for k in range(samples)]
+        n_samp = max(2, int(samples))
+        times = [t.start_s + span * k / (n_samp - 1) for k in range(n_samp)]
+        mid_t = (t.start_s + t.end_s) / 2
+        need_extra_mid = (n_samp % 2 == 0)
+        query_times = sorted(times + ([mid_t] if need_extra_mid else []))
+        decoded = _frames_at_sorted(clips[t.generation_id], query_times, frame_at)
+        by_time = {round(qt, 6): frm for qt, frm in zip(query_times, decoded)}
         seen, faces = [], []
         for at in times:
-            named, boxes = _named_faces(frame_at(clips[t.generation_id], at),
-                                        refs)
+            frm = by_time[round(at, 6)]
+            named, boxes = _named_faces(frm, refs)
             faces += boxes
             if t.character in named:
                 seen.append(named[t.character])
@@ -160,7 +209,7 @@ def auto_place(tags: list[IdentityTag], intros: list[CharacterIntro],
             continue
         target = seen[len(seen) // 2]
         intro = by_char[t.character]
-        mid = frame_at(clips[t.generation_id], (t.start_s + t.end_s) / 2)
+        mid = by_time[round(mid_t, 6)] if round(mid_t, 6) in by_time else decoded[len(decoded) // 2]
         slot = place_tag(target, faces,
                          identity_tag_size(intro.label, intro.relation),
                          glare_of(mid))
@@ -223,9 +272,10 @@ def tag_preview_sheet(tags: list[IdentityTag], intros: list[CharacterIntro],
         png = identity_tag_png(out.parent / f".tag_preview_{k}.png",
                                intro.label, intro.relation, t.anchor_x,
                                t.anchor_y)
-        tiles.append(Image.alpha_composite(bg, Image.open(png))
-                     .convert("RGB").resize((W // 2, H // 2)))
-        png.unlink()
+        with Image.open(png) as ov_img:
+            comp = Image.alpha_composite(bg, ov_img.copy())
+        tiles.append(comp.convert("RGB").resize((W // 2, H // 2)))
+        png.unlink(missing_ok=True)
     rows = (len(tiles) + 1) // 2
     sheet = Image.new("RGB", (W, rows * H // 2))
     for k, tile in enumerate(tiles):

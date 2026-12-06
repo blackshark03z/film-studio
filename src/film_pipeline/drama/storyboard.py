@@ -19,6 +19,7 @@ from __future__ import annotations
 import hashlib
 import json
 from datetime import datetime, timezone
+from functools import lru_cache
 from pathlib import Path
 from typing import Literal
 
@@ -147,6 +148,7 @@ _SIZE_SCALE = {"WIDE": 0.42, "MEDIUM": 0.62, "MEDIUM_CLOSE": 0.85,
                "CLOSE": 1.15}
 
 
+@lru_cache(maxsize=8)
 def _font(size: int):
     from PIL import ImageFont
     for name in ("arial.ttf", "segoeui.ttf", "DejaVuSans.ttf",
@@ -178,10 +180,18 @@ def render_schematic_frame(unit: SceneUnit, shot: CoverageShot,
     # so his singles were blank boards; draw them at frame centre
     visible += [(c, "CENTER") for c in shot.axis.eyelines
                 if c not in shot.axis.visible]
+    is_ots = shot.coverage in ("OTS", "OTS_LISTENER")
+    if shot.coverage == "ELEVATED_MASTER":
+        # Subtle top-down room perspective trapezoid for elevated high-angle spatial geography
+        draw.polygon(
+            [(int(width * 0.14), int(height * 0.18)), (int(width * 0.86), int(height * 0.18)),
+             (int(width * 0.94), int(height * 0.84)), (int(width * 0.06), int(height * 0.84))],
+            outline=(195, 192, 184),
+        )
     for character, side in visible:
         is_subject = character == shot.subject or not shot.subject
-        # OTS: the foreground shoulder sits large at the frame edge
-        if shot.coverage == "OTS" and character == shot.foreground:
+        # OTS / OTS_LISTENER: the foreground shoulder sits large at the frame edge
+        if is_ots and character == shot.foreground:
             cx = int(width * (0.08 if side == "LEFT" else 0.92))
             body_head = int(head * 1.6)
             fill = (120, 120, 120)
@@ -192,7 +202,7 @@ def render_schematic_frame(unit: SceneUnit, shot: CoverageShot,
                 cx = int(width * (0.42 if side == "LEFT" else 0.58))
             else:
                 cx = int(width * (0.30 if side == "LEFT" else 0.70))
-                if shot.coverage == "OTS":
+                if is_ots:
                     cx = int(width * (0.62 if side == "RIGHT" else 0.38))
             body_head = head
             fill = (60, 90, 140) if is_subject else (150, 150, 150)
