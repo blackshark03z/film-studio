@@ -340,16 +340,17 @@ def build_flow_cinema_prompt(
         spk_vis = id_to_vis.get(spk_id, "the speaker")
         addr_vis = id_to_vis.get(addr_id, "")
         lst_vis = id_to_vis.get(listener_id, addr_vis or "the listener")
+        pre_lead = f"[0-{pre_act_s:g}s] Before speaking: {pre_act_clean.rstrip('.')}. " if (pre_act_clean and pre_act_s > 0) else ""
         if lip_vis == "offscreen_speaker":
             audio_clause = (
-                f'Off-screen voice of {spk_vis} speaks clearly in natural American English: "{dlg_text}". '
+                f'{pre_lead}Off-screen voice of {spk_vis} speaks clearly in natural American English: "{dlg_text}". '
                 f"In frame, {lst_vis} listens and reacts silently with mouth completely closed and zero lip movement; "
                 f"the speaker remains completely off screen. "
                 f"Strictly no subtitles, no closed captions, and no burned-in text on screen."
             )
         elif lip_vis == "back_of_speaker":
             audio_clause = (
-                f"Over the foreground back shoulder of {spk_vis} (seen strictly from behind with face and mouth unseen), "
+                f"{pre_lead}Over the foreground back shoulder of {spk_vis} (seen strictly from behind with face and mouth unseen), "
                 f'{spk_vis} speaks clearly in natural American English: "{dlg_text}", while the camera holds sharp focus '
                 f"on {lst_vis} listening and reacting silently with mouth completely closed. "
                 f"Strictly no subtitles, no closed captions, and no burned-in text on screen."
@@ -357,13 +358,12 @@ def build_flow_cinema_prompt(
         elif lip_vis == "distant_wide":
             toward = f" across the space toward {addr_vis}" if addr_vis and addr_id != spk_id else ""
             audio_clause = (
-                f'From an elevated wide architectural vantage, {spk_vis} speaks clearly in natural American English{toward}: "{dlg_text}", '
+                f'{pre_lead}From an elevated wide architectural vantage, {spk_vis} speaks clearly in natural American English{toward}: "{dlg_text}", '
                 f"while any listener holds grounded posture with mouth closed. "
                 f"Strictly no subtitles, no closed captions, and no burned-in text on screen."
             )
         else:
             toward = f" toward {addr_vis}" if addr_vis and addr_id != spk_id else ""
-            pre_lead = f"[0-{pre_act_s:g}s] Before speaking: {pre_act_clean.rstrip('.')}. " if (pre_act_clean and pre_act_s > 0) else ""
             audio_clause = (
                 f'{pre_lead}{spk_vis.capitalize()} speaks clearly in natural American English{toward}: "{dlg_text}". '
                 f"Only the speaker moves their lips; any listener keeps their mouth closed. "

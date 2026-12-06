@@ -267,13 +267,29 @@ def resolve_speaker_label(
         or str(item.get("speaker_tag") or "").strip().upper() == "ON PHONE"
     )
 
+    primary_cid = str(item.get("primary_character_id") or "").strip()
+    speaker_cid = str(item.get("speaker_id") or "").strip() or _match_char_id(speaker, char_map)
+    lip_vis = str(item.get("lip_visibility") or "").strip().lower()
+    ots_shd_cid = str(item.get("ots_shoulder_cid") or "").strip()
+    on_cam_lst = str(item.get("on_camera_listener") or "").strip()
+    # Editorial & Continuity v5 off-lip dialogue coverage: when the speaker is seen strictly from behind
+    # (`back_of_speaker` OTS favoring listener), off-screen (`offscreen_speaker`), or in a wide elevated
+    # geography shot (`distant_wide`) where lips cannot be read, the speaker is NOT the framed talking face
+    # even if `speaker_in_frame=True` (e.g. blurred foreground shoulder in `in_frame`).
+    off_lip_unframed = bool(
+        lip_vis in ("back_of_speaker", "offscreen_speaker", "distant_wide")
+        or (ots_shd_cid and speaker_cid and ots_shd_cid == speaker_cid)
+        or (on_cam_lst and speaker_cid and on_cam_lst != speaker_cid)
+    )
+
     explicitly_framed = False
-    # Explicit visibility flags take precedence over heuristic fields.
+    # Explicit visibility flags take precedence over heuristic fields unless off-lip coverage hides the speaker's mouth.
     if (
         item.get("speaker_offscreen") is True
         or item.get("offscreen") is True
         or item.get("speaker_in_frame") is False
         or item.get("is_framed_speaker") is False
+        or off_lip_unframed
     ):
         unframed = True
     elif (
@@ -286,8 +302,6 @@ def resolve_speaker_label(
         explicitly_framed = True
     else:
         unframed = False
-        primary_cid = str(item.get("primary_character_id") or "").strip()
-        speaker_cid = str(item.get("speaker_id") or "").strip() or _match_char_id(speaker, char_map)
         has_voice_cid = "voice_character_id" in item and item.get("voice_character_id") is not None
         voice_cid = str(item.get("voice_character_id") or "").strip()
 

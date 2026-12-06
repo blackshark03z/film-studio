@@ -9,6 +9,7 @@ Pure helpers only: nothing here touches project state, a provider or a browser.
 
 from __future__ import annotations
 
+import hashlib
 import re
 import subprocess
 from pathlib import Path
@@ -122,11 +123,37 @@ def predict_post_match_mean_full(y_clip_full: float, brightness_shift: float) ->
 
 # ---------- measurement ----------
 
-def _luma_from_ffmpeg(path: Path, ss: Optional[float], t: Optional[float], fps: int = 4) -> Optional[float]:
+_MEAN_LUMA_CACHE: Dict[Tuple[str, int, int, str, float], float] = {}
+_MEAN_LUMA_CACHE_MAX = 1024
+
+
+def _file_head_tail_sig(path: Path, size: int) -> str:
+    h = hashlib.blake2b(digest_size=8)
+    with path.open("rb") as fh:
+        h.update(fh.read(4096))
+        if size > 4096:
+            fh.seek(max(0, size - 4096))
+            h.update(fh.read(4096))
+    return h.hexdigest()
+
+
+def _luma_from_ffmpeg(
+    path: Path,
+    ss: Optional[float],
+    t: Optional[float],
+    fps: int = 4,
+    *,
+    fast: bool = False,
+) -> Optional[float]:
     cmd = ["ffmpeg", "-v", "error"]
+    if fast:
+        cmd += ["-threads", "2"]
     if ss is not None and t is not None:
         cmd += ["-ss", f"{ss:.3f}", "-t", f"{t:.3f}"]
-    cmd += ["-i", str(path), "-vf", f"fps={fps},signalstats,metadata=mode=print:file=-", "-f", "null", "-"]
+    cmd += ["-i", str(path)]
+    if fast:
+        cmd += ["-an"]
+    cmd += ["-vf", f"fps={fps},signalstats,metadata=mode=print:file=-", "-f", "null", "-"]
     try:
         out = subprocess.run(cmd, capture_output=True, text=True, timeout=300).stdout
     except (OSError, subprocess.SubprocessError):
@@ -146,15 +173,39 @@ def _probe_duration(path: Path) -> float:
         return 0.0
 
 
-def mean_luma_limited(path: Path | str, edge_skip_s: float = 0.5) -> Optional[float]:
+def mean_luma_limited(
+    path: Path | str,
+    edge_skip_s: float = 0.5,
+    known_dur: Optional[float] = None,
+    fast: bool = False,
+) -> Optional[float]:
     """Mean limited-range Y of an image (PIL) or a video (ffmpeg signalstats @4 fps, fades at the ends skipped).
 
     Reusable by the keyframe review. Returns None when the media cannot be read.
+    When ``fast=True`` (``assemble_fast_v1``), skips ``ffprobe`` when ``known_dur`` is positive, runs ffmpeg with
+    ``-threads 2 -an``, and memoizes results by file stat + head/tail signature; ``fast=False`` preserves exact
+    legacy subprocess calls for golden equivalence.
     """
     p = Path(path)
     if not p.exists():
         return None
-    if p.suffix.lower() in _IMAGE_SUFFIXES:
+    cache_key: Optional[Tuple[str, int, int, str, float]] = None
+    is_img = p.suffix.lower() in _IMAGE_SUFFIXES
+    if is_img or fast:
+        try:
+            st = p.stat()
+            cache_key = (
+                str(p.resolve()),
+                int(st.st_size),
+                int(st.st_mtime_ns),
+                _file_head_tail_sig(p, int(st.st_size)),
+                round(float(edge_skip_s), 3),
+            )
+            if cache_key in _MEAN_LUMA_CACHE:
+                return _MEAN_LUMA_CACHE[cache_key]
+        except OSError:
+            cache_key = None
+    if is_img:
         try:
             from PIL import Image
 
@@ -165,13 +216,25 @@ def mean_luma_limited(path: Path | str, edge_skip_s: float = 0.5) -> Optional[fl
         n = sum(hist)
         if not n:
             return None
-        return round(full_to_limited(sum(i * c for i, c in enumerate(hist)) / n), 1)
-    dur = _probe_duration(p)
+        res_val = round(full_to_limited(sum(i * c for i, c in enumerate(hist)) / n), 1)
+        if cache_key is not None:
+            if len(_MEAN_LUMA_CACHE) >= _MEAN_LUMA_CACHE_MAX:
+                _MEAN_LUMA_CACHE.clear()
+            _MEAN_LUMA_CACHE[cache_key] = res_val
+        return res_val
+    dur = float(known_dur) if (fast and known_dur is not None and float(known_dur) > 0.0) else _probe_duration(p)
     if dur > 2 * edge_skip_s + 0.8:
-        y = _luma_from_ffmpeg(p, edge_skip_s, dur - 2 * edge_skip_s)
+        y = _luma_from_ffmpeg(p, edge_skip_s, dur - 2 * edge_skip_s, fast=fast)
     else:
-        y = _luma_from_ffmpeg(p, None, None)
-    return None if y is None else round(y, 1)
+        y = _luma_from_ffmpeg(p, None, None, fast=fast)
+    if y is None:
+        return None
+    res_v = round(y, 1)
+    if cache_key is not None:
+        if len(_MEAN_LUMA_CACHE) >= _MEAN_LUMA_CACHE_MAX:
+            _MEAN_LUMA_CACHE.clear()
+        _MEAN_LUMA_CACHE[cache_key] = res_v
+    return res_v
 
 
 def exposure_warning(

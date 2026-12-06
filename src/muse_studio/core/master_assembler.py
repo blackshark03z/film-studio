@@ -895,7 +895,7 @@ class MasterAssembler:
                         job["cmd_norm"], job["base_vf"] = plan
                         relift = True
                 _encode(job)
-                y = exposure_mod.mean_luma_limited(norm_out)
+                y = exposure_mod.mean_luma_limited(norm_out, 0.5, job["clip_dur"], True)
                 if not relift and not skipped and y is not None and y < job["floor_y"] - tol:
                     plan = cls._fast_relift_plan(job, y, scene_grade_on)
                     if plan == "swap_failed":
@@ -905,7 +905,7 @@ class MasterAssembler:
                         relift = True
                         how = "fallback"
                         _encode(job)
-                        y = exposure_mod.mean_luma_limited(norm_out)
+                        y = exposure_mod.mean_luma_limited(norm_out, 0.5, job["clip_dur"], True)
                 rec = {"cmd": [str(a) for a in job["cmd_norm"]], "vf": job["base_vf"], "y": y, "y_probe": y_probe,
                        "relift": relift, "skipped": skipped, "how": how}
             if not isinstance(rec.get("dur"), (int, float)) or not isinstance(rec.get("black"), bool):
@@ -3505,11 +3505,13 @@ class MasterAssembler:
         dialogue_stem_wav: Optional[Path] = None
         me_stem_wav: Optional[Path] = None
         stem_check: Dict[str, Any] = {}
+        fast_loudness_measured: Optional[Dict[str, Any]] = None
         if export_stems:
             if fast_on:
                 (dialogue_stem_wav, dialogue_stem_m4a), (me_stem_wav, me_stem_m4a) = fast_stem_results
-                # the four null checks are independent audio-only reads: run them together
-                with ThreadPoolExecutor(max_workers=4) as pool:
+                # the four null checks + final master EBU R128 read are independent audio-only reads: run all 5 together
+                with ThreadPoolExecutor(max_workers=5) as pool:
+                    ebur_fut = pool.submit(cls.measure_ebur128, output_mp4, True)
                     jobs = {
                         "stem_null_residual_db": pool.submit(
                             cls._null_residual_db, mix_bus, [dlg_bus, me_bus], 0.0, True),
@@ -3521,6 +3523,7 @@ class MasterAssembler:
                             cls._null_residual_db, output_mp4, [dialogue_stem_m4a, me_stem_m4a], 0.0, True),
                     }
                     stem_check = {k: f.result() for k, f in jobs.items()}
+                    fast_loudness_measured = ebur_fut.result()
             else:
                 dialogue_stem_wav, dialogue_stem_m4a = _write_stem_with(loud, dlg_bus, "dialogue_stem")
                 me_stem_wav, me_stem_m4a = _write_stem_with(loud, me_bus, "me_stem")
@@ -3545,7 +3548,11 @@ class MasterAssembler:
 
         _stage_marks.append(("stems_qc", time.perf_counter()))
         loudness_target_dict = {"integrated_lufs": target_lufs, "true_peak_dbfs": target_tp}
-        loudness = cls.measure_ebur128(output_mp4, audio_only=True) if fast_on else cls.measure_ebur128(output_mp4)
+        loudness = (
+            fast_loudness_measured
+            if fast_loudness_measured is not None
+            else (cls.measure_ebur128(output_mp4, audio_only=True) if fast_on else cls.measure_ebur128(output_mp4))
+        )
         loudness_ok = cls.loudness_verdict(loudness, target_lufs=target_lufs, true_peak_max_dbfs=target_tp)
         if loudness_ok is False:
             qc_warnings.append(
