@@ -3652,6 +3652,8 @@ class Ctx:
             argv += ["--jobs-db", self.cfg["jobs_db"]]
         if self.cfg["broker_db"]:
             argv += ["--broker-db", self.cfg["broker_db"]]
+        if "--qc-scope" not in flags:
+            argv += ["--qc-scope", "wave"]
         return argv + list(flags)
 
     def _lane(self, argv: List[str]) -> Tuple[int, str]:
@@ -3870,6 +3872,15 @@ class Ctx:
                 self._lane(self._intake_argv(jd))
             jobp = self.muse / "jobs" / jd
             rc1, _ = self._lane([self.py, "-m", "muse_studio.pool_runner", "recover-result", str(jobp), "--discover", "--wait-s", "15", "--max-chats", "3"])
+            if rc1 == 0:
+                lr_doc = _read_json(jobp / "lane_result.json")
+                if (
+                    isinstance(lr_doc, dict)
+                    and lr_doc.get("status") not in (None, "OK")
+                    and "late_recovery" not in lr_doc
+                    and "reclassified" not in lr_doc
+                ):
+                    self._lane([self.py, "-m", "muse_studio.pool_runner", "reclassify", str(jobp)])
             send = self._send_epoch(jobp)
             checked = (_read_json(jobp / "no_result_check.json", {}) or {}).get("checked_epoch")
             aged = bool(send is not None and isinstance(checked, (int, float)) and checked - send >= NO_RESULT_MIN_AGE_S)
