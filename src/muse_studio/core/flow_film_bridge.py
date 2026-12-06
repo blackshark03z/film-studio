@@ -663,6 +663,14 @@ def build_flow_keyframe_prompt(
         pieces.append(f"Lighting: {light_kf.rstrip('.')}.")
     if look_room_kf == "short_sided_tension":
         pieces.append("Short-sided tension composition: subject placed near the looked-at frame edge with 60%+ negative shadow space behind.")
+    if in_frame and isinstance(blk.get("enter_side"), Mapping) and blk["enter_side"]:
+        ent_kf = [
+            f"{id_to_vis.get(str(ec), 'the arriving subject')} positioned at the screen-{es} entry threshold stepping inward with open room depth ahead"
+            for ec, es in blk["enter_side"].items()
+            if str(ec) in in_frame
+        ]
+        if ent_kf:
+            pieces.append("Threshold entrance T0 staging: " + "; ".join(ent_kf) + ".")
     gaze_kf = _sanitize_outside_quotes(str(shot.get("gaze") or "").strip(), subs)
     if in_frame and gaze_kf and ("screen-left" in gaze_kf.lower() or "screen-right" in gaze_kf.lower()):
         foc_kf = str(shot.get("on_camera_listener") or shot.get("primary_character_id") or in_frame[0]).strip()

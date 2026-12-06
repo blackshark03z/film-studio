@@ -1042,6 +1042,14 @@ class KeyframeComposer:
                 kf_cinema_notes.append(
                     "Short-sided tension composition: position subject near the looked-at frame edge with wide negative shadow space behind."
                 )
+            if cinema_v2_on and raw_shot_blk is not None and isinstance(raw_shot_blk.get("enter_side"), dict) and raw_shot_blk["enter_side"]:
+                ent_clauses = [
+                    f"{(char_map.get(str(ecid)) or {}).get('name') or str(ecid)} positioned at the screen-{eside} entry threshold stepping inward with open room depth ahead"
+                    for ecid, eside in raw_shot_blk["enter_side"].items()
+                    if str(ecid) in chars_for_still
+                ]
+                if ent_clauses:
+                    kf_cinema_notes.append("Threshold entrance T0 staging: " + "; ".join(ent_clauses) + ".")
             s_light_mood = str(shot.get("lighting_mood") or "").strip()
             s_light_dir = str(shot.get("lighting_directive") or "").strip()
             if state_insert or is_prop_insert or empty_scene or authored_insert:
@@ -1132,7 +1140,8 @@ class KeyframeComposer:
         image_paths: List[Path],
         output_path: Path,
         cols: int = 4,
-        thumb_size: Tuple[int, int] = (480, 270)
+        thumb_size: Tuple[int, int] = (480, 270),
+        max_side: Optional[int] = None,
     ) -> Optional[Path]:
         """Ghép lưới ảnh Contact Sheet kèm nhãn để Agent duyệt trực quan bằng `read_file`."""
         valid = [Path(p) for p in image_paths if Path(p).exists()]
@@ -1165,9 +1174,12 @@ class KeyframeComposer:
             label = img_p.stem[:52]
             draw.text((x + 8, y + th + 8), label, fill=(235, 240, 248), font=font)
 
+        if max_side is not None and max_side > 0 and max(sheet.size) > max_side:
+            sheet.thumbnail((int(max_side), int(max_side)), Image.Resampling.LANCZOS)
+
         output_path = Path(output_path)
         output_path.parent.mkdir(parents=True, exist_ok=True)
-        sheet.save(output_path, quality=92)
+        sheet.save(output_path, quality=92, optimize=True)
         return output_path
 
     @staticmethod

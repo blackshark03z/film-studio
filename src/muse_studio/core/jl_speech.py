@@ -23,8 +23,23 @@ MAX_LAG_S = 0.60        # longest L lag (voice after its picture)
 SPEECH_PAD_S = 0.06     # room around a speech onset / tail inside the lap
 NEIGHBOUR_GUARD_S = 0.05  # clear air kept between a lap and the neighbour's own speech
 MIN_LAP_S = 0.02        # a bound this small means "no lap"
-MAX_SILENT_BRIDGE_LAG_S = 1.25   # L-cut audio bridge over silent reaction / prop cutaway (editorial_continuity_v5)
+MAX_SILENT_BRIDGE_LAG_S = 1.25   # L-cut audio bridge over intra-scene silent reaction / prop cutaway (editorial_continuity_v5)
 EDITORIAL_OFFLIP_LEAD_S = 0.38   # J-cut pre-lap onto off-lip / OTS listener shots (editorial_continuity_v5)
+CROSS_SCENE_TAIL_MAX_S = 0.08    # Tight anti-click L-cut cap across hard location/scene cuts (prevents old room-tone bleed)
+
+
+def _crosses_scene_boundary(sh_a: Mapping[str, Any], sh_b: Mapping[str, Any]) -> bool:
+    """True when two adjacent shots belong to explicitly different locations, scenes, chapters, or flashback timelines."""
+    if not sh_a or not sh_b:
+        return False
+    if ("is_flashback" in sh_a or "is_flashback" in sh_b) and bool(sh_a.get("is_flashback")) != bool(sh_b.get("is_flashback")):
+        return True
+    for k in ("location", "scene_id", "chapter_id"):
+        va = str(sh_a.get(k) or "").strip()
+        vb = str(sh_b.get(k) or "").strip()
+        if va and vb and va != vb:
+            return True
+    return False
 
 
 def enabled(bible: Optional[Mapping[str, Any]]) -> bool:
@@ -132,12 +147,14 @@ def laps_for_boundaries(
         eff_max_lag = MAX_LAG_S if max_lap_s is None else max_lap_s
         sh_cur = j.get("shot") if isinstance(j.get("shot"), Mapping) else {}
         sh_nxt = nxt.get("shot") if (nxt and isinstance(nxt.get("shot"), Mapping)) else {}
+        crosses_next = _crosses_scene_boundary(sh_cur, sh_nxt)
         if editorial_v5 and max_lap_s is None:
             lip_vis = str(sh_cur.get("lip_visibility") or "").strip().lower()
             if lip_vis in ("offscreen_speaker", "back_of_speaker", "distant_wide"):
                 eff_max_lead = max(eff_max_lead, EDITORIAL_OFFLIP_LEAD_S)
             nxt_silent = bool(
                 nxt is not None
+                and not crosses_next
                 and not (nxt.get("words") or [])
                 and not str(sh_nxt.get("dialogue") or "").strip()
             )
@@ -155,13 +172,17 @@ def laps_for_boundaries(
                     pre_val = round(cand_pre, 3)
 
         post_val = lag_s(j["words"], trim_in + win, float(j["raw_dur"]), next_head_free_s=nhf, max_lag_s=eff_max_lag)
-        if editorial_v5 and max_lap_s is None and eff_max_lag > MAX_LAG_S and post_val <= LEGACY_LAP_S:
-            avail_tail = max(0.0, float(j["raw_dur"]) - (trim_in + win))
-            cand_post = min(0.85, eff_max_lag, avail_tail)
-            if nhf is not None:
-                cand_post = min(cand_post, float(nhf) - NEIGHBOUR_GUARD_S)
-            if cand_post > post_val and cand_post >= MIN_LAP_S:
-                post_val = round(cand_post, 3)
+        if editorial_v5 and max_lap_s is None:
+            has_crossing_word = any(a < (trim_in + win) < b for a, b in _spans(j["words"]))
+            if crosses_next and not has_crossing_word:
+                post_val = min(post_val, CROSS_SCENE_TAIL_MAX_S)
+            elif eff_max_lag > MAX_LAG_S and post_val <= LEGACY_LAP_S:
+                avail_tail = max(0.0, float(j["raw_dur"]) - (trim_in + win))
+                cand_post = min(0.85, eff_max_lag, avail_tail)
+                if nhf is not None:
+                    cand_post = min(cand_post, float(nhf) - NEIGHBOUR_GUARD_S)
+                if cand_post > post_val and cand_post >= MIN_LAP_S:
+                    post_val = round(cand_post, 3)
 
         out.append({
             "pre_lap_max_s": pre_val,
