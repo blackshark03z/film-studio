@@ -3757,5 +3757,60 @@ class MasterAssembler:
         except (ValueError, OSError) as exc:
             report["qc_warnings"].append(f"delivered_srt_not_written:{exc}")
             _log.warning("delivered SRT not written: %s", exc)
+        if str(os.environ.get("STUDIO_PRUNE_ASSEMBLE_SCRATCH") or "").strip().lower() in ("1", "true", "yes", "on"):
+            report["scratch_prune"] = cls.prune_assemble_scratch(output_mp4, work_dir=work_dir)
         _gov_trim()
         return report
+
+    @classmethod
+    def prune_assemble_scratch(
+        cls,
+        output_mp4: Path,
+        *,
+        work_dir: Optional[Path] = None,
+        remove_norm_clips: bool = False,
+    ) -> Dict[str, Any]:
+        """Reclaim multi-GiB transient assembly intermediates (`concat_video.mp4`, float buses, per-shot temp WAVs)
+        after `final_master_1080p.mp4` and `master_lock.json` are finalized, keeping `normalized_clips/*.mp4` intact by default.
+        """
+        output_mp4 = Path(output_mp4)
+        wdir = Path(work_dir) if work_dir is not None else (output_mp4.parent / f"_build_{output_mp4.stem}")
+        if not wdir.is_dir():
+            return {"freed_bytes": 0, "removed_files": 0}
+
+        freed = 0
+        removed = 0
+
+        def _unlink(p: Path) -> None:
+            nonlocal freed, removed
+            try:
+                if p.is_file() or p.is_symlink():
+                    sz = p.stat().st_size if not p.is_symlink() else 0
+                    p.unlink()
+                    freed += sz
+                    removed += 1
+            except OSError:
+                pass
+
+        _unlink(wdir / "concat_video.mp4")
+        bus_d = wdir / "audio" / "buses"
+        if bus_d.is_dir():
+            for fp in list(bus_d.glob("*.wav")):
+                _unlink(fp)
+        aud_d = wdir / "audio"
+        if aud_d.is_dir():
+            for pat in ("dlg_*.wav", "pre_*.wav", "post_*.wav", "vo_lane_*.wav", "dialogue_stem.wav"):
+                for fp in list(aud_d.glob(pat)):
+                    _unlink(fp)
+        norm_d = wdir / "normalized_clips"
+        if norm_d.is_dir():
+            for sub_name in ("_dissolve", "_cam_v2"):
+                sub_d = norm_d / sub_name
+                if sub_d.is_dir():
+                    for fp in list(sub_d.rglob("*")):
+                        if fp.is_file():
+                            _unlink(fp)
+            if remove_norm_clips:
+                for fp in list(norm_d.glob("norm_*.mp4*")):
+                    _unlink(fp)
+        return {"freed_bytes": freed, "freed_mib": round(freed / (1024 * 1024), 2), "removed_files": removed}

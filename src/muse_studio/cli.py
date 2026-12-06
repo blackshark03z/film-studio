@@ -3377,7 +3377,10 @@ def _assemble(args) -> int:
                 gate_fail = True
                 res["success"] = False
                 res["error"] = "STORY_FACT_MISSING"
-    sync_project_to_web_ui(pdir)
+    if getattr(args, "prune_scratch", False):
+        res["scratch_prune"] = MasterAssembler.prune_assemble_scratch(out_mp4)
+    if not getattr(args, "no_ui_sync", False):
+        sync_project_to_web_ui(pdir)
     print(json.dumps(res, indent=2, ensure_ascii=False))
     return 1 if gate_fail else 0
 
@@ -3920,6 +3923,10 @@ def build_parser() -> argparse.ArgumentParser:
                             "(a fingerprint that MISMATCHES the current design is always refused)")
     p_asm.add_argument("--allow-missing", action="store_true",
                        help="Assemble even if some manifest shots have no usable clip (default: fail and list them)")
+    p_asm.add_argument("--no-ui-sync", action="store_true",
+                       help="Skip syncing project media to Web UI data directory after assembly")
+    p_asm.add_argument("--prune-scratch", action="store_true",
+                       help="Reclaim multi-GiB intermediate concat/bus/per-shot WAV scratch files after master lock")
     p_asm.set_defaults(func=cmd_assemble)
 
     p_aw = sub.add_parser("assemble-prewarm", help="assemble_prewarm_v1 (SO6): normalise the settled colour scenes into "
