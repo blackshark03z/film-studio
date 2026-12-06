@@ -86,3 +86,47 @@ def test_reconcile_held_runs_reclassify_when_lane_result_misclassified(tmp_path:
     assert "recover-result" in w.lane_calls[0]
     assert "reclassify" in w.lane_calls[1]
     assert "--reconcile-late-result" in w.lane_calls[2]
+
+
+def test_reconcile_held_skips_reclassify_when_late_result_already_recorded(tmp_path: Path) -> None:
+    """When recover-result downloads a late zip (e.g. 429 FAILED_TERMINAL VM receipt), it writes
+    `late_result` (not `late_recovery`) into `lane_result.json`. `reconcile_held` must NOT run
+    `reclassify` on top of `late_result`, or `AFP_EVIDENCE_CONFLICT` would reject reconciliation.
+    """
+    w = World(tmp_path, stills=(), video=("V1",), needs={})
+    w.video_script["V1"] = ["LANE_CUSTODY_AMBIGUOUS"]
+    cleared = {"n": 0}
+
+    def custody(jd, info):
+        cleared["n"] += 1
+        return (cleared["n"] > 1, "")
+
+    w.custody = custody
+
+    def lane_cmd(argv):
+        w.lane_calls.append(list(argv))
+        if "recover-result" in argv:
+            jobp = Path(argv[argv.index("recover-result") + 1])
+            jobp.mkdir(parents=True, exist_ok=True)
+            (jobp / "lane_result.json").write_text(
+                json.dumps(
+                    {
+                        "status": "FAILED",
+                        "reason": "QUOTAEXCEEDEDEXCEPTION",
+                        "late_result": {"at": "2026-12-07T00:00:00Z", "result_zip": "b_result.zip"},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            return 0, "{}"
+        if "intake" in argv:
+            w.report["failed_or_missing"] = []
+            w.report["passed_clips"]["V1"] = "v1.mp4"
+            (w.muse / "qc_audit_report.json").write_text(json.dumps(w.report), encoding="utf-8")
+            return 0, "{}"
+        return 0, "{}"
+
+    out, code = w.go(lane_cmd=lane_cmd)
+    assert not out["held"]
+    assert all("reclassify" not in c for c in w.lane_calls)
+

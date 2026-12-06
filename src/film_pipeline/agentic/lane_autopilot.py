@@ -3877,6 +3877,7 @@ class Ctx:
                 if (
                     isinstance(lr_doc, dict)
                     and lr_doc.get("status") not in (None, "OK")
+                    and "late_result" not in lr_doc
                     and "late_recovery" not in lr_doc
                     and "reclassified" not in lr_doc
                 ):
