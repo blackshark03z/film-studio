@@ -1,9 +1,11 @@
 """In-memory image shrinking so a set of reference images fits Muse's 8 MiB attachment limit. Never writes to disk."""
+import hashlib
 import io
 import mimetypes
+import threading
 from dataclasses import dataclass
 from pathlib import PurePath
-from typing import List, Sequence, Tuple
+from typing import Dict, List, Sequence, Tuple
 
 MAX_TOTAL_BYTES = 8 * 1024 * 1024
 _BUDGET_FACTOR = 0.92
@@ -12,6 +14,9 @@ _START_EDGE = 2048
 _EDGE_STEP = 0.85
 _MIN_EDGE = 512
 _FINAL_EDGE = 320
+_SHRINK_LOCK = threading.Lock()
+_MAX_SHRINK_CACHE = 128
+_SHRINK_CACHE: Dict[Tuple[str, int, bytes, int], "Attachment"] = {}
 
 
 @dataclass(frozen=True)
@@ -67,6 +72,12 @@ def _has_alpha(img) -> bool:
 def _shrink_one(name: str, data: bytes, budget: int) -> Attachment:
     from PIL import Image, ImageOps
 
+    ckey = (name, len(data), hashlib.blake2b(data, digest_size=12).digest(), int(budget))
+    with _SHRINK_LOCK:
+        hit = _SHRINK_CACHE.get(ckey)
+        if hit is not None:
+            return hit
+
     try:
         with Image.open(io.BytesIO(data)) as opened:
             opened.load()
@@ -89,12 +100,40 @@ def _shrink_one(name: str, data: bytes, budget: int) -> Attachment:
         if alpha:
             png = _encode_png(resized.convert("RGBA") if resized.mode != "RGBA" else resized)
             if len(png) <= budget:
-                return Attachment(f"{stem}.png", "image/png", png, True)
+                res = Attachment(f"{stem}.png", "image/png", png, True)
+                with _SHRINK_LOCK:
+                    if len(_SHRINK_CACHE) >= _MAX_SHRINK_CACHE:
+                        _SHRINK_CACHE.pop(next(iter(_SHRINK_CACHE)))
+                    _SHRINK_CACHE[ckey] = res
+                return res
         flat = _flatten(resized)
-        for quality in _JPEG_QUALITIES:
+        jpg90 = _encode_jpeg(flat, _JPEG_QUALITIES[0])
+        if len(jpg90) <= budget:
+            res = Attachment(f"{stem}.jpg", "image/jpeg", jpg90, True)
+            with _SHRINK_LOCK:
+                if len(_SHRINK_CACHE) >= _MAX_SHRINK_CACHE:
+                    _SHRINK_CACHE.pop(next(iter(_SHRINK_CACHE)))
+                _SHRINK_CACHE[ckey] = res
+            return res
+        # Fast bound check at lowest JPEG quality before spending CPU on intermediate qualities 82/74:
+        jpg_low = _encode_jpeg(flat, _JPEG_QUALITIES[-1])
+        if len(jpg_low) > budget:
+            continue
+        for quality in _JPEG_QUALITIES[1:-1]:
             jpg = _encode_jpeg(flat, quality)
             if len(jpg) <= budget:
-                return Attachment(f"{stem}.jpg", "image/jpeg", jpg, True)
+                res = Attachment(f"{stem}.jpg", "image/jpeg", jpg, True)
+                with _SHRINK_LOCK:
+                    if len(_SHRINK_CACHE) >= _MAX_SHRINK_CACHE:
+                        _SHRINK_CACHE.pop(next(iter(_SHRINK_CACHE)))
+                    _SHRINK_CACHE[ckey] = res
+                return res
+        res = Attachment(f"{stem}.jpg", "image/jpeg", jpg_low, True)
+        with _SHRINK_LOCK:
+            if len(_SHRINK_CACHE) >= _MAX_SHRINK_CACHE:
+                _SHRINK_CACHE.pop(next(iter(_SHRINK_CACHE)))
+            _SHRINK_CACHE[ckey] = res
+        return res
     raise ValueError(f"Image '{name}' cannot be shrunk to {budget} bytes")
 
 

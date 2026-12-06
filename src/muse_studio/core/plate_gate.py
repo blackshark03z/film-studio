@@ -27,6 +27,7 @@ import argparse
 import hashlib
 import json
 import os
+import threading
 from pathlib import Path
 from typing import Any
 
@@ -46,7 +47,9 @@ MIRROR_MARGIN = 0.15
 # KF-to-plate: verdict only when own and other differ by at least this much.
 KF_MARGIN = 0.05
 
-_CACHE: dict[tuple[str, float, str], Any] = {}
+_CACHE_LOCK = threading.Lock()
+_MAX_PLATE_CACHE = 256
+_CACHE: dict[tuple[str, int, int, str], np.ndarray] = {}
 
 
 def _load(img: Any) -> Image.Image:
@@ -76,34 +79,41 @@ def _crops(im: Image.Image) -> list[np.ndarray]:
     return out
 
 
-def _crops_cached(img: Any, tag: str) -> list[np.ndarray]:
+def _crops_cached(img: Any, tag: str) -> np.ndarray:
+    key: tuple[str, int, int, str] | None = None
     if isinstance(img, (str, os.PathLike)):
-        p = str(img)
-        key = (p, os.path.getmtime(p), tag)
-        hit = _CACHE.get(key)
-        if hit is not None:
-            return hit
+        p = Path(img)
+        try:
+            st = p.stat()
+            key = (os.path.normcase(str(p.resolve())), int(st.st_mtime_ns), int(st.st_size), tag)
+        except OSError:
+            key = None
+        if key is not None:
+            with _CACHE_LOCK:
+                hit = _CACHE.get(key)
+                if hit is not None:
+                    return hit
     im = _load(img)
     if tag == "flip":
         im = im.transpose(Image.FLIP_LEFT_RIGHT)
-    res = _crops(im)
-    if isinstance(img, (str, os.PathLike)):
-        _CACHE[key] = res
-    return res
+    res_mat = np.asarray(_crops(im), dtype=np.float64)
+    if key is not None:
+        with _CACHE_LOCK:
+            if len(_CACHE) >= _MAX_PLATE_CACHE:
+                _CACHE.pop(next(iter(_CACHE)))
+            _CACHE[key] = res_mat
+    return res_mat
 
 
 def similarity(a: Any, b: Any, *, flip_b: bool = False) -> float:
-    """Best structure correlation of ``a`` vs ``b`` over small reframings."""
+    """Best structure correlation of ``a`` vs ``b`` over small reframings (vectorized BLAS matrix dot)."""
     ca = _crops_cached(a, "plain")
     cb = _crops_cached(b, "flip" if flip_b else "plain")
     full_a, full_b = ca[0], cb[0]
-    n = full_a.size
-    best = -1.0
-    for v in cb:
-        best = max(best, float(full_a @ v) / n)
-    for v in ca:
-        best = max(best, float(v @ full_b) / n)
-    return best
+    n = float(full_a.size)
+    best_ab = float(np.max(cb @ full_a)) / n
+    best_ba = float(np.max(ca @ full_b)) / n
+    return max(best_ab, best_ba)
 
 
 def mirror_check(master: Any, reverse: Any) -> dict[str, Any]:

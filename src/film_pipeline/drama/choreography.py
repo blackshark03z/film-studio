@@ -21,11 +21,11 @@ TOLERANCE = 1e-3
 
 
 class Phase(ContractModel):
-    kind: Literal["SETUP", "ACTION", "CONSEQUENCE", "REACTION", "HOLD"]
+    kind: Literal["ARRIVAL", "SETUP", "ACTION", "CONSEQUENCE", "REACTION", "DEPARTURE", "HOLD"]
     start_s: float
     end_s: float
     description: str
-    motion: str = ""      # MOTION_LIBRARY key: the motion this ACTION phase performs (timing is checked)
+    motion: str = ""      # MOTION_LIBRARY key: the motion this ACTION/ARRIVAL/DEPARTURE phase performs (timing is checked)
     stops_at: str = ""    # id of a set object where a mid-travel motion stops
 
 
@@ -85,9 +85,10 @@ class GenerationChoreography(ContractModel):
                     f"trailing hold {last.end_s - last.start_s:g}s > "
                     f"{max_hold_s:g}s")
         actions = [p for p in phases if p.kind == "ACTION"]
+        kinetic = [p for p in phases if p.kind in ("ACTION", "ARRIVAL", "DEPARTURE")]
         if not actions:
             add("CHOREOGRAPHY", "BLOCK", "no ACTION phase")
-        for phase in actions:
+        for phase in kinetic:
             if not phase.motion:
                 continue
             spec = MOTION_LIBRARY.get(phase.motion)
