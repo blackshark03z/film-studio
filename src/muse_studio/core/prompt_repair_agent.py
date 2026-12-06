@@ -19,6 +19,11 @@ class PromptRepairAgent:
         r"\b(?:pause|sighs?|sighing|breath|beat|whispers?|whispering|coughs?|chuckles?|laughs?|clears?\s+throat|hesitates?|hesitating)\b",
         re.IGNORECASE,
     )
+    CARRY_HOLD_PAT = re.compile(
+        r"\b(?:hug(?:s|ged|ging)?|clutch(?:es|ed|ing)?|carr(?:y|ies|ied|ying)|cradl(?:es?|ed|ing)|"
+        r"wraps?\s+arms|arms\s+(?:crossed|folded|around))\b",
+        re.IGNORECASE,
+    )
 
     @classmethod
     def clean_spoken_dialogue(cls, dialogue: str) -> str:
@@ -64,23 +69,45 @@ class PromptRepairAgent:
         applied_fixes: List[str] = []
         directed_prop = (updated.get("staging") or {}).get("kind") in ("state_insert", "source_action")
 
-        # 1. Lỗi dị tật bàn tay / ngón tay -> Đổi sang Chest-up Medium Close-up và giấu tay dưới khung hình
-        if not directed_prop and ("HAND_MUTATION" in blob or "HAND_SPIKE" in blob or "FINGER" in blob):
-            old_framing = updated.get("framing") or "Medium Shot"
-            new_framing = "Medium Close-up, chest-up framing"
-            updated["framing"] = new_framing
-            updated["action_summary"] = "Character remains composed from the chest up; hands stay below frame."
-            if old_framing in prompt:
-                prompt = prompt.replace(old_framing, new_framing, 1)
-            prompt = re.sub(
-                r"Both hands clearly visible with five distinct fingers each[^.]*\.",
-                "Hands remain completely below frame and out of frame.",
-                prompt,
-                flags=re.IGNORECASE,
+        has_carried_item = bool(
+            str(updated.get("prop_state_carried") or "").strip()
+            or cls.CARRY_HOLD_PAT.search(
+                f"{updated.get('action_summary') or ''} {updated.get('prop_continuity') or ''} {updated.get('opening_state') or ''}"
             )
-            if "out of frame" not in prompt.lower() and "below frame" not in prompt.lower():
-                prompt = f"{prompt.rstrip()} Hands remain completely below frame and out of frame."
-            applied_fixes.append("HIDE_HANDS_CHEST_UP")
+        )
+
+        # 1. Lỗi dị tật bàn tay / ngón tay -> Nếu nhân vật đang ôm/cầm vật thể thì khóa tay nắm cố định (tránh biến mất đạo cụ),
+        #    ngược lại đổi sang Chest-up Medium Close-up và giấu tay dưới khung hình.
+        if not directed_prop and ("HAND_MUTATION" in blob or "HAND_SPIKE" in blob or "FINGER" in blob):
+            if has_carried_item:
+                prompt = re.sub(
+                    r"Both hands clearly visible with five distinct fingers each[^.]*\.",
+                    "Hands maintain a steady stationary closed hold on the carried item with zero individual finger articulation.",
+                    prompt,
+                    flags=re.IGNORECASE,
+                )
+                if "steady stationary closed hold" not in prompt.lower():
+                    prompt = (
+                        f"{prompt.rstrip()} Hands maintain a steady stationary closed hold on the carried item "
+                        f"from start to finish with zero individual finger articulation or abrupt arm drops."
+                    )
+                applied_fixes.append("LOCK_STEADY_CARRY_GRIP")
+            else:
+                old_framing = updated.get("framing") or "Medium Shot"
+                new_framing = "Medium Close-up, chest-up framing"
+                updated["framing"] = new_framing
+                updated["action_summary"] = "Character remains composed from the chest up; hands stay below frame."
+                if old_framing in prompt:
+                    prompt = prompt.replace(old_framing, new_framing, 1)
+                prompt = re.sub(
+                    r"Both hands clearly visible with five distinct fingers each[^.]*\.",
+                    "Hands remain completely below frame and out of frame.",
+                    prompt,
+                    flags=re.IGNORECASE,
+                )
+                if "out of frame" not in prompt.lower() and "below frame" not in prompt.lower():
+                    prompt = f"{prompt.rstrip()} Hands remain completely below frame and out of frame."
+                applied_fixes.append("HIDE_HANDS_CHEST_UP")
 
         # 2. Lỗi ASR / Đọc nhầm chỉ dẫn sân khấu / Câm tiếng / Nói bụng -> Tước ngoặc & ép khẩu hình + âm lượng rõ chữ
         if not directed_prop and (
@@ -97,10 +124,13 @@ class PromptRepairAgent:
                 updated["dialogue"] = clean_dlg
             prompt = cls._clean_prompt_stage_leaks(prompt)
             raw_lip_vis = str(updated.get("lip_visibility") or "").strip().lower()
+            spk_cid = str(updated.get("speaker_id") or "").strip()
+            ots_cid = str(updated.get("ots_shoulder_cid") or "").strip()
             is_off_lip_coverage = (
                 "voice_character_id" in updated
                 or updated.get("speaker_in_frame") is False
                 or bool(updated.get("on_camera_listener"))
+                or (bool(ots_cid) and bool(spk_cid) and ots_cid == spk_cid)
                 or raw_lip_vis in ("offscreen_speaker", "back_of_speaker", "distant_wide")
             )
             if is_off_lip_coverage:
@@ -116,8 +146,13 @@ class PromptRepairAgent:
                 )
             applied_fixes.append("CLARIFY_ASR_LIPSYNC")
 
-        # 2B. Lỗi lệch nhân dạng / bối cảnh so với ảnh gốc -> Siết neo vào Image 1
-        if not directed_prop and "VISUAL_IDENTITY_DRIFT" in blob:
+        # 2B. Lỗi lệch nhân dạng / bối cảnh so với ảnh gốc -> Siết neo vào Image 1 (kèm khóa tĩnh chân máy nếu Wide)
+        if not directed_prop and ("VISUAL_IDENTITY_DRIFT" in blob or "IDENTITY_DRIFT" in blob):
+            if "wide" in str(updated.get("framing") or "").lower():
+                updated["allow_camera_motion"] = False
+                if isinstance(updated.get("intentional_camera_motion"), dict):
+                    updated["intentional_camera_motion"]["native_3d"] = False
+                    updated["intentional_camera_motion"]["kind"] = "static"
             if "exact facial structure and wardrobe from image 1" not in prompt.lower():
                 prompt = (
                     f"{prompt.rstrip()} Strictly preserve the exact facial structure and wardrobe from Image 1 "

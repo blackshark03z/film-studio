@@ -33,7 +33,7 @@ def test_sdh_offlip_ots_listener_and_elevated_emit_speaker_label():
         "primary_character_id": "CHAR_BO",
         "on_camera_listener": "CHAR_BO",
         "ots_shoulder_cid": "CHAR_ANNA",
-        "lip_visibility": "back_of_speaker",
+        "lip_visibility": "offscreen_speaker",
         "speaker_in_frame": True,
         "blocking": {"in_frame": ["CHAR_BO", "CHAR_ANNA"]},
         "dialogue": "Check the weld seam again before signing.",

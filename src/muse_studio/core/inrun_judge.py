@@ -26,10 +26,15 @@ import hashlib
 import json
 import os
 import re
+import threading
 import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
+
+_JUDGE_SHA_LOCK = threading.Lock()
+_MAX_JUDGE_SHA_CACHE = 512
+_JUDGE_SHA_CACHE: Dict[Tuple[str, int, int, bytes], str] = {}
 
 FLAG = "inrun_judge_v1"
 NEEDS_FLAG = "inrun_handoff_v1"
@@ -141,11 +146,38 @@ def codex_model() -> str:
 
 # ---- small helpers ---------------------------------------------------------------------------------------------------
 def sha256_file(path: Path) -> str:
+    p = Path(path)
+    skey: Optional[Tuple[str, int, int, bytes]] = None
+    try:
+        st = p.stat()
+        size = int(st.st_size)
+        with open(p, "rb") as fh:
+            head = fh.read(8192)
+            if size > 8192:
+                fh.seek(max(0, size - 8192))
+                tail = fh.read(8192)
+            else:
+                tail = b""
+        sig = hashlib.blake2b(head + tail, digest_size=12).digest()
+        skey = (os.path.normcase(str(p.resolve())), int(st.st_mtime_ns), size, sig)
+    except OSError:
+        skey = None
+    if skey is not None:
+        with _JUDGE_SHA_LOCK:
+            hit = _JUDGE_SHA_CACHE.get(skey)
+            if hit is not None:
+                return hit
     h = hashlib.sha256()
-    with open(path, "rb") as f:
+    with open(p, "rb") as f:
         for chunk in iter(lambda: f.read(1 << 20), b""):
             h.update(chunk)
-    return h.hexdigest()
+    digest = h.hexdigest()
+    if skey is not None:
+        with _JUDGE_SHA_LOCK:
+            if len(_JUDGE_SHA_CACHE) >= _MAX_JUDGE_SHA_CACHE:
+                _JUDGE_SHA_CACHE.pop(next(iter(_JUDGE_SHA_CACHE)))
+            _JUDGE_SHA_CACHE[skey] = digest
+    return digest
 
 
 def _num(v: Any) -> Optional[float]:
@@ -213,23 +245,38 @@ def spoken_line(script: str) -> str:
 
 # ---- images ----------------------------------------------------------------------------------------------------------
 def frames_at(clip: Path, times: Sequence[float]):
-    """``[(t, PIL RGB image or None)]`` for each time (seconds) of ``clip``."""
+    """``[(t, PIL RGB image or None)]`` for each time (seconds) of ``clip``.
+
+    Uses one forward ``cap.grab()`` pass across unique sorted frame indices so H.264 GOPs are never decoded multiple times.
+    """
+    if not times:
+        return []
     import cv2
     from PIL import Image
     cap = cv2.VideoCapture(str(clip))
-    out = []
+    if not cap.isOpened():
+        return [(float(t), None) for t in times]
     try:
         fps = cap.get(cv2.CAP_PROP_FPS) or 24.0
         n = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
-        for t in times:
-            idx = max(0, min(int(round(float(t) * fps)), max(0, n - 1)))
-            cap.set(cv2.CAP_PROP_POS_FRAMES, idx)
-            ok, frame = cap.read()
-            out.append((float(t), Image.fromarray(cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)) if ok and frame is not None
-                        else None))
+        req_indices = [max(0, min(int(round(float(t) * fps)), max(0, n - 1))) for t in times]
+        uniq_sorted = sorted(set(req_indices))
+        decoded_by_idx: Dict[int, Any] = {}
+        first_idx = uniq_sorted[0]
+        last_idx = uniq_sorted[-1]
+        if first_idx > 0:
+            cap.set(cv2.CAP_PROP_POS_FRAMES, first_idx)
+        wanted = set(uniq_sorted)
+        cur = first_idx
+        while cur <= last_idx and cap.grab():
+            if cur in wanted:
+                ok, frame = cap.retrieve()
+                if ok and frame is not None:
+                    decoded_by_idx[cur] = Image.fromarray(cv2.cvtColor(frame, cv2.COLOR_BGR2RGB))
+            cur += 1
+        return [(float(t), decoded_by_idx.get(idx)) for t, idx in zip(times, req_indices)]
     finally:
         cap.release()
-    return out
 
 
 def window_times(trim: Sequence[float], n: int = WINDOW_FRAMES) -> List[float]:

@@ -20,7 +20,12 @@ import os
 import re
 import subprocess
 import tempfile
+import threading
 from pathlib import Path
+
+_DUR_CACHE_LOCK = threading.Lock()
+_MAX_DUR_CACHE = 512
+_DURATION_CACHE: dict[tuple[str, int, int], float] = {}
 
 from pydantic import Field
 
@@ -119,16 +124,35 @@ def merge_cues(cues_abs: list[tuple[float, float, str]]
 
 
 def probe_video_duration(path: Path, *, timeout_s: float = 120.0) -> float:
+    p = Path(path)
+    ckey: tuple[str, int, int] | None = None
+    try:
+        st = p.stat()
+        ckey = (os.path.normcase(str(p.resolve())), int(st.st_mtime_ns), int(st.st_size))
+    except OSError:
+        ckey = None
+    if ckey is not None:
+        with _DUR_CACHE_LOCK:
+            hit = _DURATION_CACHE.get(ckey)
+            if hit is not None:
+                return hit
     out = subprocess.run(
         ["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries",
-         "stream=duration", "-of", "csv=p=0", str(path)],
+         "stream=duration", "-of", "csv=p=0", str(p)],
         capture_output=True, text=True, check=True, timeout=timeout_s)
     value = out.stdout.strip()
     if value and value != "N/A":
-        return float(value)
-    out = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=duration",
-                          "-of", "csv=p=0", str(path)], capture_output=True, text=True, check=True, timeout=timeout_s)
-    return float(out.stdout.strip())
+        dur = float(value)
+    else:
+        out = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=duration",
+                              "-of", "csv=p=0", str(p)], capture_output=True, text=True, check=True, timeout=timeout_s)
+        dur = float(out.stdout.strip())
+    if ckey is not None and dur > 0.0:
+        with _DUR_CACHE_LOCK:
+            if len(_DURATION_CACHE) >= _MAX_DUR_CACHE:
+                _DURATION_CACHE.pop(next(iter(_DURATION_CACHE)))
+            _DURATION_CACHE[ckey] = dur
+    return dur
 
 
 def cue_offsets(clips: list[Path], lead_s: float) -> dict[str, float]:
@@ -152,16 +176,30 @@ def absolute_cues(cues: list[SubtitleCue], offsets: dict[str, float]
 def title_card(path: Path, lines: list[tuple[str, int]],
                fonts: Fonts = DEFAULT_FONTS) -> Path:
     """Centered black card; ``lines`` are (text, size), bold above 40 px.
-    Used for both the title card and the end card."""
+    Used for both the title card and the end card. Lines exceeding ``SUBTITLE_MAX_W``
+    wrap cleanly instead of clipping off the 1280x720 edges."""
     from PIL import Image, ImageDraw, ImageFont
     img = Image.new("RGB", (W, H), "black")
     d = ImageDraw.Draw(img)
-    y = H // 2 - sum(s for _, s in lines) // 2 - 10 * (len(lines) - 1)
+    rendered_rows: list[tuple[str, Any, int]] = []
     for text, size in lines:
-        f = ImageFont.truetype(fonts[1] if size > 40 else fonts[0], size)
-        w = d.textlength(text, font=f)
-        d.text(((W - w) / 2, y), text, font=f, fill="white")
-        y += size + 20
+        cur_sz = size
+        f = ImageFont.truetype(fonts[1] if cur_sz > 40 else fonts[0], cur_sz)
+        if d.textlength(text, font=f) <= SUBTITLE_MAX_W:
+            rendered_rows.append((text, f, cur_sz))
+        else:
+            sub_lines = _wrap_subtitle_lines(text, d, f, max_w=SUBTITLE_MAX_W)
+            while any(d.textlength(sl, font=f) > SUBTITLE_MAX_W for sl in sub_lines) and cur_sz > 24:
+                cur_sz -= 2
+                f = ImageFont.truetype(fonts[1] if cur_sz > 40 else fonts[0], cur_sz)
+                sub_lines = _wrap_subtitle_lines(text, d, f, max_w=SUBTITLE_MAX_W)
+            for sl in sub_lines:
+                rendered_rows.append((sl, f, cur_sz))
+    y = H // 2 - sum(sz for _, _, sz in rendered_rows) // 2 - 10 * max(0, len(rendered_rows) - 1)
+    for r_txt, r_fnt, r_sz in rendered_rows:
+        w = d.textlength(r_txt, font=r_fnt)
+        d.text(((W - w) / 2, y), r_txt, font=r_fnt, fill="white")
+        y += r_sz + 20
     path.parent.mkdir(parents=True, exist_ok=True)
     img.save(path)
     return path
@@ -325,8 +363,12 @@ def assemble(clips: list[Path], out: Path, *, cues: list[SubtitleCue],
     clip-relative, matched to clips by stem). Audio is edge-faded per clip
     but not loudness-normalised."""
     lead_s = 0.0 if _body_only else title_s
-    offs = cue_offsets(clips, lead_s)
     durs = [probe_video_duration(c) for c in clips]
+    offs: dict[str, float] = {}
+    t_cur = lead_s
+    for c, d_val in zip(clips, durs):
+        offs[c.stem] = t_cur
+        t_cur += d_val
     body_end = lead_s + sum(durs)
     abs_cues = absolute_cues(cues, offs)
     abs_ovs = [(offs[o.generation_id] + o.start_s,

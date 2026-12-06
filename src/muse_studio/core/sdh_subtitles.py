@@ -272,14 +272,22 @@ def resolve_speaker_label(
     lip_vis = str(item.get("lip_visibility") or "").strip().lower()
     ots_shd_cid = str(item.get("ots_shoulder_cid") or "").strip()
     on_cam_lst = str(item.get("on_camera_listener") or "").strip()
-    # Editorial & Continuity v5 off-lip dialogue coverage: when the speaker is seen strictly from behind
-    # (`back_of_speaker` OTS favoring listener), off-screen (`offscreen_speaker`), or in a wide elevated
-    # geography shot (`distant_wide`) where lips cannot be read, the speaker is NOT the framed talking face
-    # even if `speaker_in_frame=True` (e.g. blurred foreground shoulder in `in_frame`).
+    # Editorial & Continuity v5 off-lip dialogue coverage:
+    # - `offscreen_speaker` (including Dirty OTS listener reaction where only blurred shoulder edge is near frame)
+    #   and `distant_wide` (2-person wide/elevated geography where lips cannot identify which person speaks) ALWAYS
+    #   emit `[SPEAKER]` even when `speaker_in_frame=True`.
+    # - `back_of_speaker` / `ots_shoulder_cid` / `on_camera_listener` emit `[SPEAKER]` whenever `speaker_in_frame` is
+    #   not explicitly True (preserving the v5 contract where an explicitly in-frame `back_of_speaker` OTS stays `""`).
     off_lip_unframed = bool(
-        lip_vis in ("back_of_speaker", "offscreen_speaker", "distant_wide")
-        or (ots_shd_cid and speaker_cid and ots_shd_cid == speaker_cid)
-        or (on_cam_lst and speaker_cid and on_cam_lst != speaker_cid)
+        lip_vis in ("offscreen_speaker", "distant_wide")
+        or (
+            item.get("speaker_in_frame") is not True
+            and (
+                lip_vis == "back_of_speaker"
+                or (ots_shd_cid and speaker_cid and ots_shd_cid == speaker_cid)
+                or (on_cam_lst and speaker_cid and on_cam_lst != speaker_cid)
+            )
+        )
     )
 
     explicitly_framed = False
