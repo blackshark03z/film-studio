@@ -590,8 +590,8 @@ def cosine(a: list[float], b: list[float]) -> float:
     return sum(x * y for x, y in zip(a, b)) / (na * nb) if na and nb else 0.0
 
 
-def real_frames(clip: Path, step_s: float = STEP_S) -> list[tuple[float, Any]]:
-    """``(t, BGR frame)`` every ``step_s`` seconds (frame centres) of ``clip``."""
+def _iter_real_frames(clip: Path, step_s: float = STEP_S):
+    """Stream ``(t, BGR frame)`` every ``step_s`` seconds of ``clip`` without buffering all frames in RAM."""
     import cv2
     cap = cv2.VideoCapture(str(clip))
     if not cap.isOpened():
@@ -600,39 +600,44 @@ def real_frames(clip: Path, step_s: float = STEP_S) -> list[tuple[float, Any]]:
         fps = cap.get(cv2.CAP_PROP_FPS) or 24.0
         total = cap.get(cv2.CAP_PROP_FRAME_COUNT)
         dur = total / fps
-        out, k = [], 0
-        from studio_face import seq_frames
-        if seq_frames.enabled():   # seq_decode_v1: one forward decode, same frames as the seek loop below
-            want, k = [], 0
-            while True:
-                t = round(k * step_s + step_s / 2, 3)
-                if t >= dur:
-                    break
-                want.append((t, int(t * fps)))
-                k += 1
-            got = seq_frames.frames_at(cap, [i for _, i in want], fps)
-            if all(i in got for _, i in want):
-                seen: set[int] = set()
-                for t, i in want:
-                    out.append((t, got[i] if i not in seen else got[i].copy()))
-                    seen.add(i)
-                return out
-            # a sample did not decode forward (corrupt packet, short stream): the seek loop decides, as without the flag
-            cap.release()
-            cap = cv2.VideoCapture(str(clip))
-            k = 0
+        plan, k = [], 0
         while True:
             t = round(k * step_s + step_s / 2, 3)
             if t >= dur:
                 break
-            cap.set(cv2.CAP_PROP_POS_FRAMES, int(t * fps))
+            plan.append((t, int(t * fps)))
+            k += 1
+        done = 0
+        from studio_face import seq_frames
+        if seq_frames.enabled() and plan:
+            indices = [i for _, i in plan]
+            if all(a <= b for a, b in zip(indices, indices[1:])):
+                stream = seq_frames.iter_at(cap, indices, fps)
+                for n, (t, _i) in enumerate(plan):
+                    got = next(stream, None)
+                    if got is None:
+                        break
+                    yield (t, got[1])
+                    done = n + 1
+                if done == len(plan):
+                    return
+                cap.release()
+                cap = cv2.VideoCapture(str(clip))
+        for t, idx in plan[done:]:
+            cap.set(cv2.CAP_PROP_POS_FRAMES, idx)
             ok, frame = cap.read()
             if ok:
-                out.append((t, frame))
-            k += 1
-        return out
+                yield (t, frame)
     finally:
         cap.release()
+
+
+def real_frames(clip: Path, step_s: float = STEP_S) -> list[tuple[float, Any]]:
+    """``(t, BGR frame)`` every ``step_s`` seconds (frame centres) of ``clip``."""
+    return list(_iter_real_frames(clip, step_s))
+
+
+_DEFAULT_REAL_FRAMES = real_frames
 
 
 def real_faces(frame: Any) -> list[dict[str, Any]]:
@@ -879,7 +884,11 @@ def analyse_clip(clip: Path, refs: dict[str, list[list[float]]], kf_faces: list[
     ``quality_out`` (identity_v1), when given, gets ``[t, score, hr, sharpness, yaw, index of the winning reference]``
     per character for every sample with a face, plus (``still_refs``) the best cosine to the character's signed stills
     (confidence only: stills never name a face nor score the track)."""
-    frames = (frames_fn or real_frames)(clip, step_s)
+    frames = (
+        _iter_real_frames(clip, step_s)
+        if (frames_fn is None and real_frames is _DEFAULT_REAL_FRAMES)
+        else (frames_fn or real_frames)(clip, step_s)
+    )
     detect = faces_fn or real_faces
     kf_by = _assign(kf_faces, refs, profile_refs) if kf_faces else {}
     tracks: dict[str, list[Sample]] = {cid: [] for cid in refs}

@@ -130,8 +130,8 @@ def chars_from_ctx(shot: dict[str, Any], ctx: dict[str, Any] | None) -> list[dic
 
 
 # ------------------------------------------------------------------------------------------------ measurement
-def real_frames(clip: Path, start_s: float, end_s: float, fps: float = FPS) -> list[tuple[float, Any]]:
-    """``(t, BGR frame)`` at about ``fps`` between ``start_s`` and ``end_s`` (sequential read: exact frames)."""
+def _iter_real_frames(clip: Path, start_s: float, end_s: float, fps: float = FPS):
+    """Stream ``(t, BGR frame)`` at about ``fps`` between ``start_s`` and ``end_s`` using ``cap.grab()`` on skipped frames."""
     import cv2
     cap = cv2.VideoCapture(str(clip))
     if not cap.isOpened():
@@ -141,20 +141,29 @@ def real_frames(clip: Path, start_s: float, end_s: float, fps: float = FPS) -> l
         step = max(1, round(src_fps / fps))
         first = max(0, int(start_s * src_fps))
         cap.set(cv2.CAP_PROP_POS_FRAMES, first)
-        out, idx = [], first
+        idx = first
         while True:
-            ok, frame = cap.read()
-            if not ok:
-                break
             t = idx / src_fps
             if t > end_s:
                 break
+            if not cap.grab():
+                break
             if (idx - first) % step == 0:
-                out.append((round(t, 3), frame))
+                ok, frame = cap.retrieve()
+                if not ok:
+                    break
+                yield (round(t, 3), frame)
             idx += 1
-        return out
     finally:
         cap.release()
+
+
+def real_frames(clip: Path, start_s: float, end_s: float, fps: float = FPS) -> list[tuple[float, Any]]:
+    """``(t, BGR frame)`` at about ``fps`` between ``start_s`` and ``end_s`` (sequential read: exact frames)."""
+    return list(_iter_real_frames(clip, start_s, end_s, fps))
+
+
+_DEFAULT_REAL_FRAMES = real_frames
 
 
 def real_faces(frame: Any) -> list[dict[str, Any]]:
@@ -226,12 +235,18 @@ def measure_mouths(clip: Path, refs: dict[str, list[list[float]]], start_s: floa
                    faces_fn: Callable[[Any], list[dict[str, Any]]] | None = None) -> dict[str, dict[str, Any]]:
     """Per character ``{"activity": median pair activity or None, "pairs": n, "seen": samples with the face,
     "samples": n}`` over ``start_s``..``end_s``. A pair is two consecutive samples that both show the character."""
-    frames = (frames_fn or real_frames)(clip, start_s, end_s, fps)
+    frame_iter = (
+        _iter_real_frames(clip, start_s, end_s, fps)
+        if (frames_fn is None and real_frames is _DEFAULT_REAL_FRAMES)
+        else (frames_fn or real_frames)(clip, start_s, end_s, fps)
+    )
     detect = faces_fn or real_faces
     prev: dict[str, Any] = {}
     acts: dict[str, list[tuple[float, float]]] = {cid: [] for cid in refs}
     seen = dict.fromkeys(refs, 0)
-    for _t, frame in frames:
+    n_samples = 0
+    for _t, frame in frame_iter:
+        n_samples += 1
         got = name_faces(detect(frame), refs)
         for cid in refs:
             g = got.get(cid)
@@ -243,7 +258,7 @@ def measure_mouths(clip: Path, refs: dict[str, list[list[float]]], start_s: floa
                 acts[cid].append(pair_change(prev[cid], g["crop"]))
             prev[cid] = g["crop"]
     return {cid: {"activity": activity(v), "pairs": len(v), "seen": seen[cid],
-                  "samples": len(frames)} for cid, v in acts.items()}
+                  "samples": n_samples} for cid, v in acts.items()}
 
 
 # ------------------------------------------------------------------------------------------------ verdict

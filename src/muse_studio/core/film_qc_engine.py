@@ -1285,11 +1285,27 @@ class FilmQCEngine:
                 min(total_frames - 1, int(total_frames * 0.50)),
                 min(total_frames - 1, max(0, int(total_frames * 0.85))),
             })[:3]
-            for f_idx in indices:
-                cap.set(cv2.CAP_PROP_POS_FRAMES, f_idx)
-                ok, frm = cap.read()
-                if ok and frm is not None:
-                    sampled_bgr.append(frm)
+            used_seq = False
+            try:
+                from studio_face import seq_frames as _sf
+                if _sf.enabled():
+                    fps_g4 = float(cap.get(cv2.CAP_PROP_FPS) or 24.0)
+                    got_seq = _sf.frames_at(cap, indices, fps_g4)
+                    if all(idx_g in got_seq for idx_g in indices):
+                        sampled_bgr = [got_seq[idx_g] for idx_g in indices if got_seq[idx_g] is not None]
+                        used_seq = len(sampled_bgr) == len(indices)
+                    if not used_seq:
+                        cap.release()
+                        cap = cv2.VideoCapture(str(clip_path))
+            except Exception:
+                used_seq = False
+            if not used_seq:
+                sampled_bgr = []
+                for f_idx in indices:
+                    cap.set(cv2.CAP_PROP_POS_FRAMES, f_idx)
+                    ok, frm = cap.read()
+                    if ok and frm is not None:
+                        sampled_bgr.append(frm)
 
         if not sampled_bgr:
             # Zero-buffer two-pass grab when container header omits CAP_PROP_FRAME_COUNT (avoids 1.5 GB RAM spike)

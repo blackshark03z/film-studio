@@ -83,11 +83,11 @@ def read_clip(clip: Path, fps: float = FPS) -> Tuple[List[float], List[Any]]:
         src = cap.get(cv2.CAP_PROP_FPS) or 24.0
         step = max(1, int(round(src / fps)))
         i = 0
-        while True:
-            ok, f = cap.read()
-            if not ok:
-                break
+        while cap.grab():
             if i % step == 0:
+                ok, f = cap.retrieve()
+                if not ok:
+                    break
                 times.append(i / src)
                 frames.append(cv2.resize(f, SIZE, interpolation=cv2.INTER_AREA))
             i += 1

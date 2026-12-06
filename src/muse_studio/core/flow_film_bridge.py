@@ -431,6 +431,21 @@ def build_flow_cinema_prompt(
         pieces.append("Scene bridge tail: hold final beat with settled transitional poise before the location cut.")
     if prop_cont_clean:
         pieces.append(prop_cont_clean if prop_cont_clean.endswith(".") else f"{prop_cont_clean}.")
+    prop_gone_vid = str(shot.get("prop_state_carried") or src_b.get("prop_state_carried") or "").strip()
+    if prop_gone_vid:
+        prop_gone_vid_clean = _sanitize_outside_quotes(re.sub(r"'[^']*'|\"[^\"]*\"", "plain unlettered", prop_gone_vid), subs)
+        if prop_gone_vid_clean:
+            pieces.append(prop_gone_vid_clean if prop_gone_vid_clean.endswith(".") else f"{prop_gone_vid_clean}.")
+    if in_frame and re.search(
+        r"\b(?:hug(?:s|ged|ging)?|clutch(?:es|ed|ing)?|carr(?:y|ies|ied|ying)|cradl(?:es?|ed|ing)|"
+        r"clasp(?:s|ed|ing)?|grasps?|grasped|grasping|wraps?\s+arms|arms\s+(?:crossed|folded|around))\b",
+        f"{action_clean} {prop_cont_clean} {opening_clean}",
+        re.I,
+    ):
+        pieces.append(
+            "Arms and hands maintain steady continuous hold on carried items and layered garments from start to finish, "
+            "with zero abrupt arm drops or vanishing props."
+        )
     if spatial_anchor:
         pieces.append(spatial_anchor)
     pieces.append(audio_clause)
