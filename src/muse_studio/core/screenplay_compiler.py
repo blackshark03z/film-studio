@@ -1251,6 +1251,10 @@ class ScreenplayCompiler:
                 if (editorial_v5 and state_note)
                 else state_note
             )
+            if (editorial_v5 or bible is not None) and eff_desc and eff_state:
+                from muse_studio.core.cinematic_camera_v2 import sanitize_carried_prop_description as _san_carried_desc
+
+                eff_desc = _san_carried_desc(eff_desc, eff_state)
             if eff_state:
                 notes.append(f"Prop continuity ({eff_desc}): {_causal.end_sentence(eff_state, craft_s2)}")
             elif eff_desc:
@@ -1588,10 +1592,18 @@ class ScreenplayCompiler:
                     sanitize_off_frame_accompaniment as _san_off_acc,
                     sanitize_pedestrian_ghost_vehicle_departure as _san_ghost_veh,
                     sanitize_phantom_tailgate_lean as _san_tailgate,
+                    sanitize_semicolon_secondary_clause as _san_semi,
                     sanitize_solo_unnamed_bystanders as _san_byst,
                     sanitize_t0_arrival_action as _san_arr_t0,
                     sanitize_trailing_before_walk_clause as _san_bwalk,
                     sanitize_worn_gear_manipulation as _san_gear,
+                )
+                _off_cast = list((blk.get("off_frame") if blk else None) or [])
+                action_safe = _san_semi(
+                    action_safe,
+                    off_frame_ids=_off_cast,
+                    char_map=char_map,
+                    has_exit=bool((blk or {}).get("exit_side")),
                 )
                 action_safe = _san_gear(action_safe)
                 action_safe = _san_load(action_safe)
@@ -1601,10 +1613,10 @@ class ScreenplayCompiler:
                     action_safe = _san_ghost_veh(action_safe, in_frame_ids=_eff_action_cast, char_map=char_map)
                 if _eff_action_cast:
                     action_safe = _san_crowd(action_safe, in_frame_count=len(_eff_action_cast))
-                if _eff_action_cast and ((blk or {}).get("enter_side")):
-                    if any(str(ec) in _eff_action_cast for ec in ((blk or {}).get("enter_side") or {})):
-                        action_safe = _san_arr_t0(action_safe)
-                _off_cast = list((blk.get("off_frame") if blk else None) or [])
+                if _eff_action_cast and all(
+                    str(ec) in _eff_action_cast for ec in ((blk or {}).get("enter_side") or {})
+                ):
+                    action_safe = _san_arr_t0(action_safe)
                 if _off_cast:
                     action_safe = _san_off_acc(
                         action_safe,
@@ -2394,8 +2406,16 @@ class ScreenplayCompiler:
 
             if blk and (blk.get("exit_side") or blk.get("enter_side")):
                 # blocking_v1 (WP-K): who leaves / comes in, and by which screen side (travel kept across the cut)
-                walk = [f"{(char_map.get(c) or {}).get('name') or c} enters the frame from screen-{s}."
-                        for c, s in (blk.get("enter_side") or {}).items()]   # in before out, as the beat plays
+                _t0_in_frame_set = set(str(x) for x in (blk.get("in_frame") or []))
+                _use_t0_step = bool(editorial_v5_on or live_grammar_on or cinema_v2_on)
+                walk = [
+                    (
+                        f"{(char_map.get(c) or {}).get('name') or c} steps forward steadily from near screen-{s}."
+                        if (_use_t0_step and str(c) in _t0_in_frame_set)
+                        else f"{(char_map.get(c) or {}).get('name') or c} enters the frame from screen-{s}."
+                    )
+                    for c, s in (blk.get("enter_side") or {}).items()
+                ]   # in before out, as the beat plays
                 walk += [f"{(char_map.get(c) or {}).get('name') or c} exits the frame toward screen-{s}."
                          for c, s in (blk.get("exit_side") or {}).items()]
                 direction_text = "Screen direction: " + " ".join(walk)

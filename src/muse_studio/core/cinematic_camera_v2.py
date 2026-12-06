@@ -733,6 +733,14 @@ def sanitize_t0_arrival_action(action_text: str) -> str:
         flags=re.I,
     )
     out = re.sub(
+        r"\b(?:strides?|walks?|steps?|hurries|comes?|moves?)\s+(?:into|onto)\s+"
+        r"((?:the\s+)?(?:open\s+)?(?:[a-z0-9\-]+\s+){0,3}"
+        r"(?:doorway|bay|threshold|entry(?:\s+door|\s+threshold)?|archway|pass-through))\b",
+        r"stands at \1",
+        out,
+        flags=re.I,
+    )
+    out = re.sub(
         r"\barrives?\b(\s+[a-z\-]+)?(\s+behind\s+[^.,;]+?)?\s+(?:inside|at|in|by|near)\s+(?:the\s+)?"
         r"(?:doorway|entry(?:\s+door|\s+threshold)?|threshold|pass-through|hallway|foyer)\b",
         lambda m: f"stands{m.group(1) or ' quietly'}{m.group(2) or ''} inside the room",
@@ -778,6 +786,28 @@ _WORN_GEAR_MANIP_RE = re.compile(
     re.I,
 )
 _WORN_GEAR_PRESENT_RE = re.compile(rf"\b{_WORN_GEAR_NOUN_RE}\b", re.I)
+_CARRIED_OR_RESTING_GEAR_RE = re.compile(
+    rf"\b(?:carr(?:y|ies|ied|ying)|hold(?:s|ing)|held|tuck(?:s|ed|ing)|cradl(?:e|es|ed|ing)|"
+    rf"clutch(?:es|ed|ing)|pick(?:s|ed|ing)\s+up|set(?:s|ting)\s+down|"
+    rf"rest(?:s|ed|ing)\s+(?:on|beside|atop|against|next\s+to))\b"
+    rf"[^.;]{{0,95}}?\b{_WORN_GEAR_NOUN_RE}\b",
+    re.I,
+)
+_CARRIED_PROP_STATE_RE = re.compile(
+    r"(?:^|[_\s\-])(?:carr(?:y|ied|ies|ying)|held|holding|in[_\s\-]?hand|under[_\s\-]?arm|tucked)(?:$|[_\s\-])",
+    re.I,
+)
+_RESTING_TAIL_IN_DESC_RE = re.compile(
+    r"\s+\b(?:resting|sitting|lying|perched|laid|placed)\s+"
+    r"(?:on|beside|atop|against|inside|next\s+to|across|by)\s+[^.;,]+",
+    re.I,
+)
+_SEMICOLON_EXIT_CLAUSE_RE = re.compile(
+    r"\b(?:walks?|hurries|strides?|steps?|ducks?|slips?|heads?|turns?\s+and\s+walks?)\b"
+    r"[^.;]*?\b(?:back\s+inside|out\s+of\s+(?:the\s+)?(?:room|yard|bay|hall|shop|building)|"
+    r"down\s+the\s+hall|away)\b",
+    re.I,
+)
 
 _CROSS_PERSON_HAND_TOUCH_RE = re.compile(
     r"\b(?:rests?|places?|lays?|sets?|puts?)\s+(?:his|her|their|a)\s+(?:[a-z\-]+\s+){0,3}hands?\b"
@@ -789,8 +819,76 @@ _CROSS_PERSON_HAND_TOUCH_RE = re.compile(
 
 
 def has_worn_head_or_eye_gear(text: str) -> bool:
-    """Return True if wardrobe/look/action mentions transparent or structured head/eye PPE prone to I2V morphing."""
-    return bool(text and _WORN_GEAR_PRESENT_RE.search(text))
+    """Return True if wardrobe/look/action mentions worn head/eye PPE prone to I2V morphing.
+
+    Strips carried/held/bench-resting headgear phrases first (`SHOT_139_CH06`: `"Micah carries his scuffed
+    matte-black spare auto-darkening welding helmet"`) so carried helmets never trigger a worn-headgear clause.
+    """
+    if not text:
+        return False
+    cleaned = _CARRIED_OR_RESTING_GEAR_RE.sub(" ", text)
+    return bool(_WORN_GEAR_PRESENT_RE.search(cleaned))
+
+
+def sanitize_carried_prop_description(desc: str, state_note: str = "") -> str:
+    """Strip static surface-resting tails (`resting beside ...`) from prop descriptions when state is carried/held.
+
+    Fixes `SHOT_139_CH06` where `Prop continuity (... welding helmet ... resting beside clean gray leather welding
+    gauntlets.): carried_down_aisle_by_micah` caused I2V to spawn extra helmets resting on background benches.
+    """
+    if not desc or not state_note or not _CARRIED_PROP_STATE_RE.search(state_note):
+        return desc
+    had_period = desc.rstrip().endswith(".")
+    out = _RESTING_TAIL_IN_DESC_RE.sub("", desc).strip()
+    if had_period and out and not out.endswith("."):
+        out += "."
+    return re.sub(r"\s{2,}", " ", out).strip()
+
+
+def sanitize_semicolon_secondary_clause(
+    action_text: str,
+    *,
+    off_frame_ids: Sequence[str] = (),
+    char_map: Optional[Mapping[str, Mapping[str, Any]]] = None,
+    has_exit: bool = False,
+) -> str:
+    """Strip semicolon-appended secondary clauses driven by `off_frame` cast or unscheduled exits (`SHOT_070_CH03`).
+
+    Example: `"Spencer steps into the open roll-up freight doorway calling sharply across the yard; Colton gives Micah
+    one brief uneasy glance and walks swiftly back inside."` -> keeps only Spencer's single continuous beat so the
+    generator does not jump-cut at frame 3 to cover Colton's reaction/exit.
+    """
+    if not action_text or ";" not in action_text:
+        return action_text
+    head, sep, tail = action_text.partition(";")
+    if not sep or not head.strip() or not tail.strip():
+        return action_text
+    off_names: List[str] = []
+    for cid in off_frame_ids or ():
+        cobj = (char_map or {}).get(str(cid)) or {}
+        raw_nm = str(cobj.get("name") or "").strip()
+        if raw_nm:
+            off_names.append(raw_nm)
+            first_tok = raw_nm.split()[0].strip()
+            if len(first_tok) >= 3:
+                off_names.append(first_tok)
+        slug_nm = re.sub(r"^char_", "", str(cid).strip(), flags=re.I).replace("_", " ").strip()
+        if len(slug_nm) >= 3:
+            off_names.append(slug_nm)
+    drop_tail = False
+    for nm in off_names:
+        if re.search(rf"\b{re.escape(nm)}\b", tail, flags=re.I):
+            drop_tail = True
+            break
+    if not drop_tail and not has_exit and _SEMICOLON_EXIT_CLAUSE_RE.search(tail):
+        drop_tail = True
+    if not drop_tail:
+        return action_text
+    out = head.strip()
+    term = action_text.rstrip()[-1:] if action_text.rstrip()[-1:] in ".!?" else "."
+    if out and out[-1] not in ".!?":
+        out += term
+    return re.sub(r"\s{2,}", " ", out).strip()
 
 
 def sanitize_worn_gear_manipulation(action_text: str) -> str:

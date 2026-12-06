@@ -296,6 +296,7 @@ def build_flow_cinema_prompt(
         sanitize_off_frame_accompaniment,
         sanitize_pedestrian_ghost_vehicle_departure,
         sanitize_phantom_tailgate_lean,
+        sanitize_semicolon_secondary_clause,
         sanitize_solo_unnamed_bystanders,
         sanitize_t0_arrival_action,
         sanitize_trailing_before_walk_clause,
@@ -321,7 +322,14 @@ def build_flow_cinema_prompt(
         for ch_f in story_bible.get("characters") or []:
             if isinstance(ch_f, Mapping) and ch_f.get("id"):
                 char_map_flow[str(ch_f["id"]).strip()] = ch_f
-    action_sanitized = sanitize_worn_gear_manipulation(action_raw)
+    off_frame = list(blk.get("off_frame") or [])
+    action_sanitized = sanitize_semicolon_secondary_clause(
+        action_raw,
+        off_frame_ids=off_frame,
+        char_map=char_map_flow,
+        has_exit=bool(blk.get("exit_side")),
+    )
+    action_sanitized = sanitize_worn_gear_manipulation(action_sanitized)
     action_sanitized = sanitize_carry_then_load_action(action_sanitized)
     action_sanitized = sanitize_phantom_tailgate_lean(action_sanitized)
     action_sanitized = sanitize_trailing_before_walk_clause(
@@ -333,9 +341,9 @@ def build_flow_cinema_prompt(
         )
     if in_frame:
         action_sanitized = sanitize_crowd_onlooker_lead_in(action_sanitized, in_frame_count=len(in_frame))
-    if in_frame and isinstance(blk.get("enter_side"), Mapping) and any(str(ec) in in_frame for ec in blk["enter_side"]):
+    _enter_map = blk.get("enter_side") if isinstance(blk.get("enter_side"), Mapping) else {}
+    if in_frame and all(str(ec) in in_frame for ec in _enter_map):
         action_sanitized = sanitize_t0_arrival_action(action_sanitized)
-    off_frame = list(blk.get("off_frame") or [])
     if off_frame:
         action_sanitized = sanitize_off_frame_accompaniment(
             action_sanitized,
