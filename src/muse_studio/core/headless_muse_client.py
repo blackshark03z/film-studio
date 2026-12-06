@@ -152,6 +152,81 @@ DOWNLOAD_TIMEOUT_MS_ENV = "AFP_DOWNLOAD_TIMEOUT_MS"
 DOWNLOAD_START_TIMEOUT_MS = 60000
 DOWNLOAD_START_TIMEOUT_MS_ENV = "AFP_DOWNLOAD_START_TIMEOUT_MS"
 _READONLY_IGNORE_QUOTA = contextvars.ContextVar("_readonly_ignore_quota", default=False)
+_SEND_QUOTA_SCOPE: contextvars.ContextVar[Optional[Dict[str, Any]]] = contextvars.ContextVar(
+    "_send_quota_scope", default=None
+)
+
+# Extracts ONLY active live UI quota surfaces (composer wrapper, alerts, dialogs, toasts) plus text appearing after
+# the submitted batch anchor, excluding historical chat scrollback and old right-hand Activity panel rows.
+_LIVE_QUOTA_SURFACE_JS = r"""
+(args) => {
+  try {
+    if (!document || !document.body) return null;
+    const anchor = String((args && args.anchor) || '').toLowerCase();
+    const handoff = String((args && args.handoff) || '').toLowerCase();
+    const ta = document.querySelector('textarea[placeholder*="Message" i], textarea');
+    const hasComposer = !!ta;
+    const chromeParts = [];
+    if (ta) {
+      let box = ta.closest('form');
+      if (!box) {
+        const p1 = ta.parentElement;
+        const p2 = p1 && p1.parentElement;
+        box = (p2 && p2.tagName !== 'MAIN' && p2.tagName !== 'BODY' && (p2.innerText || '').length <= 1200) ? p2 : p1;
+      }
+      if (box && box.tagName !== 'MAIN' && box.tagName !== 'BODY') {
+        const cloneText = (box.innerText || '');
+        const taVal = (ta.value || '');
+        const cleaned = taVal ? cloneText.split(taVal).join(' ') : cloneText;
+        if (cleaned.length <= 1500) chromeParts.push(cleaned);
+        const prev = box.previousElementSibling;
+        if (prev && prev.scrollHeight <= (prev.clientHeight || 0) + 20) {
+          const pt = (prev.innerText || '').trim();
+          if (pt && pt.length <= 500 && !prev.querySelector('[role="button"][aria-expanded]')) {
+            chromeParts.push(pt);
+          }
+        }
+      }
+    }
+    const alertSel = '[role="alert"], [role="status"], [data-sonner-toast], [class*="toast" i], [class*="banner" i]';
+    for (const el of Array.from(document.querySelectorAll(alertSel))) {
+      if (el.closest('h3') || el.hasAttribute('data-afp-activity')) continue;
+      const t = (el.innerText || '').trim();
+      if (t) chromeParts.push(t.slice(0, 1500));
+    }
+    for (const dlg of Array.from(document.querySelectorAll('[role="dialog"]'))) {
+      if (dlg.getAttribute('data-state') === 'closed') continue;
+      const dt = (dlg.innerText || '').trim();
+      if (dt) chromeParts.push(dt.slice(0, 2000));
+    }
+    const bodyText = document.body.innerText || '';
+    const mainText = ((document.querySelector('main') || document.body).innerText || '');
+    const mainLow = mainText.toLowerCase();
+    let postAnchor = '';
+    let cutIdx = -1;
+    if (handoff) {
+      const hi = mainLow.lastIndexOf(handoff);
+      if (hi >= 0) cutIdx = Math.max(cutIdx, hi + handoff.length);
+    }
+    if (anchor && anchor.length >= 6) {
+      const ai = mainLow.lastIndexOf(anchor);
+      if (ai >= 0) cutIdx = Math.max(cutIdx, ai + anchor.length);
+    }
+    if (cutIdx >= 0 && cutIdx < mainText.length) {
+      postAnchor = mainText.slice(cutIdx);
+    }
+    return {
+      has_composer: hasComposer,
+      anchor_found: cutIdx >= 0,
+      chrome: chromeParts.join('\n'),
+      body: bodyText,
+      post_anchor: postAnchor,
+    };
+  } catch (e) {
+    return null;
+  }
+}
+"""
 
 
 def download_button_wait_seconds(env: Optional[Dict[str, str]] = None) -> float:
@@ -1061,12 +1136,20 @@ class HeadlessMuseClient:
             return False
 
     @classmethod
-    def is_quota_out_text(cls, text: str) -> bool:
-        """True when ``text`` is Muse itself reporting quota-out; False for an outage (``OUTAGE_MARKERS``)."""
+    def matched_quota_marker(cls, text: str) -> Optional[str]:
+        """Return the matched ``QUOTA_MARKERS`` entry when ``text`` reports quota-out (None on outage or clean text)."""
         low = (text or "").lower()
         if any(m in low for m in cls.OUTAGE_MARKERS):
-            return False
-        return any(m in low for m in cls.QUOTA_MARKERS)
+            return None
+        for m in cls.QUOTA_MARKERS:
+            if m in low:
+                return m
+        return None
+
+    @classmethod
+    def is_quota_out_text(cls, text: str) -> bool:
+        """True when ``text`` is Muse itself reporting quota-out; False for an outage (``OUTAGE_MARKERS``)."""
+        return cls.matched_quota_marker(text) is not None
 
     @classmethod
     async def _check_page_errors(cls, page: Page, account_id: Optional[str] = None,
@@ -1080,12 +1163,45 @@ class HeadlessMuseClient:
         reason = challenge_reason(probe)
         if reason:
             raise trip_block(reason, account_id, batch_id)
+        if _READONLY_IGNORE_QUOTA.get():
+            return
+        scope = _SEND_QUOTA_SCOPE.get()
+        surface = None
+        if scope is not None and hasattr(page, "evaluate"):
+            try:
+                surface = await page.evaluate(
+                    _LIVE_QUOTA_SURFACE_JS,
+                    {"anchor": scope.get("anchor") or "", "handoff": scope.get("handoff_name") or ""},
+                )
+            except Exception:
+                surface = None
+        if isinstance(surface, dict):
+            if not scope.get("submitted"):
+                # Pre-Enter: ignore historical chat turns & old Activity rows; check live UI chrome (or top body wall if no composer).
+                check_txt = str(surface.get("chrome") or "") if surface.get("has_composer") else str(surface.get("body") or "")[:4000]
+            else:
+                # Post-Enter: check live UI chrome + new chat text after this batch's anchor.
+                # Before the user turn mounts in <main> (`not anchor_found`), also scan brand-new DOM lines since Enter.
+                parts = [str(surface.get("chrome") or ""), str(surface.get("post_anchor") or "")]
+                pre_lines = scope.get("pre_enter_lines")
+                if not surface.get("anchor_found") and isinstance(pre_lines, set):
+                    relay_lines = scope.get("relay_lines") or set()
+                    for raw_ln in str(surface.get("body") or "").splitlines():
+                        ln = raw_ln.strip().lower()
+                        if ln and ln not in pre_lines and ln not in relay_lines:
+                            parts.append(ln)
+                check_txt = "\n".join(p for p in parts if p)
+            marker = cls.matched_quota_marker(check_txt)
+            if marker:
+                raise QuotaExceededException(f"Tài khoản Muse đã hết quota / credits ({marker}).")
+            return
         try:
             body = (await page.locator("body").inner_text(timeout=2000) or "").lower()
         except Exception:
             return
-        if not _READONLY_IGNORE_QUOTA.get() and cls.is_quota_out_text(body):
-            raise QuotaExceededException("Tài khoản Muse đã hết quota / credits.")
+        marker = cls.matched_quota_marker(body)
+        if marker:
+            raise QuotaExceededException(f"Tài khoản Muse đã hết quota / credits ({marker}).")
 
     @staticmethod
     async def _start_fresh_chat(page: Page, muse_url: str) -> None:
@@ -1276,6 +1392,16 @@ class HeadlessMuseClient:
                 session_next = time.time() + SESSION_CAPTURE_EVERY_S
                 await self._capture_session_id(page, receipt, expected_result_zip)
 
+            _h_name_low = Path(handoff_zip).name.lower()
+            _b_anchor = re.sub(r"_(?:kf_)?handoff$", "", Path(handoff_zip).stem, flags=re.I).lower()
+            _q_scope: Dict[str, Any] = {
+                "submitted": False,
+                "anchor": _b_anchor,
+                "handoff_name": _h_name_low,
+                "pre_enter_lines": None,
+                "relay_lines": {ln.strip().lower() for ln in str(relay_message or "").splitlines() if ln.strip()},
+            }
+            _q_scope_tok = _SEND_QUOTA_SCOPE.set(_q_scope)
             try:
                 launch_args: Dict[str, Any] = {
                     "user_data_dir": str(profile_dir),
@@ -1395,10 +1521,16 @@ class HeadlessMuseClient:
                 await self._check_page_errors(page, account_id)
                 # The one pre-Enter gate: page challenge, machine-wide halt, lease. Nothing awaits between its
                 # synchronous checks and the keystroke.
+                try:
+                    _pre_body = await page.locator("body").inner_text(timeout=2000) or ""
+                    _q_scope["pre_enter_lines"] = {ln.strip().lower() for ln in _pre_body.splitlines() if ln.strip()}
+                except Exception:
+                    _q_scope["pre_enter_lines"] = None
                 await pre_submit_gate(page, account_id, lease_guard)
                 # From here on the batch may be rendering on Muse (and spending credits): any later failure is
                 # tagged `submitted` so the pool reconciles instead of resending.
                 submitted = True
+                _q_scope["submitted"] = True
                 receipt["submitted_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
                 receipt["submitted_epoch"] = time.time()
                 await page.keyboard.press("Enter")
@@ -1481,6 +1613,7 @@ class HeadlessMuseClient:
                         pass
                 raise
             finally:
+                _SEND_QUOTA_SCOPE.reset(_q_scope_tok)
                 ph.end("ERROR")   # only an exception leaves a phase open
                 if not keep_alive_on_exit:
                     self._warm_sessions.pop(account_id, None)
