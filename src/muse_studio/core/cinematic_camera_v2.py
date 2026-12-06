@@ -953,10 +953,31 @@ def plan_cinematic_coverage(
         return _human_char_label(cid, disp_names)
 
     bible_axis_gaze: Dict[str, str] = {}
+    bible_loc_blob: Dict[str, str] = {}
     if isinstance(bible, Mapping):
         for ch_b in bible.get("characters") or []:
             if isinstance(ch_b, Mapping) and ch_b.get("id") and ch_b.get("axis_gaze"):
                 bible_axis_gaze[str(ch_b["id"]).strip()] = str(ch_b["axis_gaze"]).strip()
+        for loc_b in bible.get("locations") or []:
+            if isinstance(loc_b, Mapping) and loc_b.get("id"):
+                lid = str(loc_b["id"]).strip()
+                bible_loc_blob[lid] = " ".join(
+                    str(loc_b.get(k) or "") for k in ("id", "name", "environment_type", "setting_type", "description")
+                )
+
+    _EXT_LOC_RE = re.compile(
+        r"\b(?:ext\.?|exterior|outside|outdoor|highway|milepost|road\w*|street|forest|woods|ditch|"
+        r"snowbank|field|farmyard|yard|dock|pier|parking|bridge|river\w*|trail|sidewalk|alley)\b",
+        re.I,
+    )
+    _INT_LOC_RE = re.compile(r"\b(?:int\.?|interior|indoor|kitchen|dining|classroom|office|bedroom|hallway|courtroom)\b", re.I)
+
+    def _is_exterior_loc(loc_key: str, beat_obj: Mapping[str, Any]) -> bool:
+        blob = f"{loc_key} {beat_obj.get('location_name') or ''} {bible_loc_blob.get(loc_key, '')}"
+        if _EXT_LOC_RE.search(blob) and not re.match(r"^\s*int\b", blob, re.I):
+            if not _INT_LOC_RE.search(loc_key):
+                return True
+        return False
 
     max_closeups = max(1, int(math.floor(n_total * MAX_CLOSEUP_RATIO)))
     used_closeups = 0
@@ -1303,7 +1324,7 @@ def plan_cinematic_coverage(
                 lens_mm = 35
                 native_3d = True
                 motion_kind = "arrival_eyeline_bridge"
-                cam_motion_str = "smooth 3D 35mm architectural pan across the entry threshold orienting eyelines toward cast"
+                is_ext_here = _is_exterior_loc(loc_str, b)
                 arr_c = arriving_here[0]
                 target_cast = next((c for c in active_scene_cast if c != arr_c), "")
                 eyeline_clause = (
@@ -1311,11 +1332,20 @@ def plan_cinematic_coverage(
                     if target_cast
                     else ""
                 )
-                angle = (
-                    f"35mm medium-wide entry threshold angle capturing {_d(arr_c)} entering from "
-                    f"screen-{screen_sides.get(arr_c, 'left')}{eyeline_clause}"
-                )
-                fg_elem = "entry threshold jamb anchoring depth between doorway and existing interior cast"
+                if is_ext_here:
+                    cam_motion_str = "smooth 3D 35mm environmental pan across the outdoor approach orienting eyelines toward cast"
+                    angle = (
+                        f"35mm medium-wide exterior approach angle capturing {_d(arr_c)} arriving from "
+                        f"screen-{screen_sides.get(arr_c, 'left')}{eyeline_clause}"
+                    )
+                    fg_elem = "natural environmental foreground depth framing the outdoor approach without indoor doorway frames"
+                else:
+                    cam_motion_str = "smooth 3D 35mm architectural pan across the entry threshold orienting eyelines toward cast"
+                    angle = (
+                        f"35mm medium-wide entry threshold angle capturing {_d(arr_c)} entering from "
+                        f"screen-{screen_sides.get(arr_c, 'left')}{eyeline_clause}"
+                    )
+                    fg_elem = "entry threshold jamb anchoring depth between doorway and existing interior cast"
                 in_frame = list(dict.fromkeys([arr_c, *[c for c in active_scene_cast if c != arr_c]]))[:3]
                 for ci in in_frame:
                     z_depth[ci] = "bg" if ci == arr_c else "mid"
@@ -1325,6 +1355,7 @@ def plan_cinematic_coverage(
 
             # 3) Scene opener (`loc_i == 0`) or location/time shift without urgent lip dialogue
             elif (loc_i == 0 or loc_changed) and is_silent_lips:
+                is_ext_here = _is_exterior_loc(loc_str, b)
                 if len(beat_cids) == 0 or n_scene == 0 or (sc_num == 0 and not is_offscreen_vo):
                     shot_craft = "architectural_establishing"
                     continuity_role = "scene_establish"
@@ -1340,7 +1371,11 @@ def plan_cinematic_coverage(
                         if (idx % 2 == 0)
                         else "24mm low-slung wide architectural exterior/room geometry sweep"
                     )
-                    fg_elem = "architectural foreground threshold or structural bay frame"
+                    fg_elem = (
+                        "natural terrain or environmental foreground framing open exterior depth"
+                        if is_ext_here
+                        else "architectural foreground threshold or structural bay frame"
+                    )
                     setup_tag = f"ESTABLISH_{loc_str}"
                 elif sc_num % 2 == 1:
                     shot_craft = "env_pan_to_subject_reveal"

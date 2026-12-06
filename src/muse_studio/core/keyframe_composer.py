@@ -1043,13 +1043,31 @@ class KeyframeComposer:
                     "Short-sided tension composition: position subject near the looked-at frame edge with wide negative shadow space behind."
                 )
             if cinema_v2_on and raw_shot_blk is not None and isinstance(raw_shot_blk.get("enter_side"), dict) and raw_shot_blk["enter_side"]:
-                ent_clauses = [
-                    f"{(char_map.get(str(ecid)) or {}).get('name') or str(ecid)} positioned at the screen-{eside} entry threshold stepping inward with open room depth ahead"
-                    for ecid, eside in raw_shot_blk["enter_side"].items()
-                    if str(ecid) in chars_for_still
-                ]
-                if ent_clauses:
-                    kf_cinema_notes.append("Threshold entrance T0 staging: " + "; ".join(ent_clauses) + ".")
+                loc_blob = f"{loc_id or ''} {shot.get('location_name') or ''} {(loc_map.get(loc_id) or {}).get('name', '') if loc_id else ''}"
+                is_ext_kf = bool(
+                    re.search(
+                        r"\b(?:ext\.?|exterior|outside|outdoor|highway|milepost|road\w*|street|forest|woods|ditch|snowbank|field|yard|dock|parking|bridge|river\w*|trail)\b",
+                        loc_blob,
+                        re.I,
+                    )
+                    and not re.search(r"\b(?:int\.?|interior|indoor|kitchen|classroom|office)\b", str(loc_id or ""), re.I)
+                )
+                if is_ext_kf:
+                    ent_clauses = [
+                        f"{(char_map.get(str(ecid)) or {}).get('name') or str(ecid)} positioned at the screen-{eside} frame edge stepping forward across open exterior depth ahead (no indoor doorway or wooden doorjamb)"
+                        for ecid, eside in raw_shot_blk["enter_side"].items()
+                        if str(ecid) in chars_for_still
+                    ]
+                    if ent_clauses:
+                        kf_cinema_notes.append("Exterior approach T0 staging: " + "; ".join(ent_clauses) + ".")
+                else:
+                    ent_clauses = [
+                        f"{(char_map.get(str(ecid)) or {}).get('name') or str(ecid)} positioned at the screen-{eside} entry threshold stepping inward with open room depth ahead"
+                        for ecid, eside in raw_shot_blk["enter_side"].items()
+                        if str(ecid) in chars_for_still
+                    ]
+                    if ent_clauses:
+                        kf_cinema_notes.append("Threshold entrance T0 staging: " + "; ".join(ent_clauses) + ".")
             s_light_mood = str(shot.get("lighting_mood") or "").strip()
             s_light_dir = str(shot.get("lighting_directive") or "").strip()
             if state_insert or is_prop_insert or empty_scene or authored_insert:
