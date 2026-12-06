@@ -44,21 +44,35 @@ def _write_stereo_wav_48k(
     samples_r: Optional[np.ndarray] = None,
     sr: int = 48000,
 ) -> Path:
-    if samples_r is None:
-        samples_r = samples_l
-    stereo = np.stack([samples_l, samples_r], axis=1)
-    peak = float(np.max(np.abs(stereo))) if stereo.size else 0.0
-    if peak > 0.98:
-        stereo = stereo * (0.98 / peak)
-    stereo = np.clip(stereo, -0.98, 0.98)
-    pcm = (stereo * 32767.0).astype(np.int16)
+    l_arr = np.asarray(samples_l, dtype=np.float32).reshape(-1)
+    r_arr = l_arr if samples_r is None else np.asarray(samples_r, dtype=np.float32).reshape(-1)
+    n = min(len(l_arr), len(r_arr))
+    l_arr = l_arr[:n]
+    r_arr = r_arr[:n]
+    peak_l = float(np.max(np.abs(l_arr))) if n else 0.0
+    peak_r = peak_l if r_arr is l_arr else (float(np.max(np.abs(r_arr))) if n else 0.0)
+    peak = max(peak_l, peak_r)
+    scale = (0.98 / peak) if peak > 0.98 else 1.0
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
+    chunk_frames = 1_048_576
     with wave.open(str(path), "wb") as wf:
         wf.setnchannels(2)
         wf.setsampwidth(2)
         wf.setframerate(sr)
-        wf.writeframes(pcm.tobytes())
+        if n == 0:
+            wf.writeframes(b"")
+        else:
+            for i0 in range(0, n, chunk_frames):
+                i1 = min(n, i0 + chunk_frames)
+                blk = np.empty((i1 - i0, 2), dtype=np.float32)
+                blk[:, 0] = l_arr[i0:i1]
+                blk[:, 1] = r_arr[i0:i1]
+                if scale != 1.0:
+                    blk *= scale
+                np.clip(blk, -0.98, 0.98, out=blk)
+                blk *= 32767.0
+                wf.writeframes(blk.astype(np.int16).tobytes())
     return path
 
 
@@ -123,13 +137,32 @@ class VoiceTimbreMatcher:
 
     BAND_EDGES = np.geomspace(80.0, 7500.0, 17)
     BAND_CENTERS = np.sqrt(BAND_EDGES[:-1] * BAND_EDGES[1:])
+    _VOICE_PROFILE_CACHE: Dict[Tuple[str, int, int], Optional[np.ndarray]] = {}
+    _VOICE_PROFILE_CACHE_MAX = 512
 
-    @classmethod
-    def extract_voice_profile(cls, media_path: Path) -> Optional[np.ndarray]:
-        media_path = Path(media_path)
-        if not media_path.exists():
-            return None
-
+    @staticmethod
+    def _load_mono_16k_fast(media_path: Path) -> Optional[np.ndarray]:
+        """Fast pure-Python 16kHz mono loader for PCM `.wav` files; falls back to ffmpeg for other containers."""
+        if media_path.suffix.lower() == ".wav":
+            try:
+                with wave.open(str(media_path), "rb") as wf:
+                    ch = wf.getnchannels()
+                    sw = wf.getsampwidth()
+                    fs = wf.getframerate()
+                    n = wf.getnframes()
+                    if sw == 2 and ch >= 1 and fs > 0 and n > 0:
+                        raw = np.frombuffer(wf.readframes(n), dtype=np.int16).astype(np.float32) / 32768.0
+                        mono_in = raw.reshape(-1, ch).mean(axis=1).astype(np.float32) if ch > 1 else raw
+                        if fs == 16000:
+                            return mono_in
+                        if fs == 48000:
+                            return signal.resample_poly(mono_in, 1, 3).astype(np.float32)
+                        g = math.gcd(16000, int(fs))
+                        up, down = 16000 // g, int(fs) // g
+                        if down <= 1024:
+                            return signal.resample_poly(mono_in, up, down).astype(np.float32)
+            except Exception:
+                pass
         cmd = [
             "ffmpeg", "-v", "error", "-i", str(media_path),
             "-vn", "-ac", "1", "-ar", "16000", "-f", "s16le", "-",
@@ -137,36 +170,55 @@ class VoiceTimbreMatcher:
         res = subprocess.run(cmd, capture_output=True, check=False)
         if res.returncode != 0 or not res.stdout:
             return None
+        return np.frombuffer(res.stdout, dtype=np.int16).astype(np.float32) / 32768.0
 
-        mono = np.frombuffer(res.stdout, dtype=np.int16).astype(np.float32) / 32768.0
-        if len(mono) < 800:
+    @classmethod
+    def extract_voice_profile(cls, media_path: Path) -> Optional[np.ndarray]:
+        media_path = Path(media_path)
+        if not media_path.exists():
             return None
+
+        cache_key: Optional[Tuple[str, int, int]] = None
+        try:
+            st = media_path.stat()
+            cache_key = (str(media_path.resolve()), int(st.st_size), int(st.st_mtime_ns))
+            if cache_key in cls._VOICE_PROFILE_CACHE:
+                cached = cls._VOICE_PROFILE_CACHE[cache_key]
+                return None if cached is None else cached.copy()
+        except OSError:
+            cache_key = None
+
+        def _store(val: Optional[np.ndarray]) -> Optional[np.ndarray]:
+            if cache_key is not None:
+                if len(cls._VOICE_PROFILE_CACHE) >= cls._VOICE_PROFILE_CACHE_MAX:
+                    cls._VOICE_PROFILE_CACHE.clear()
+                cls._VOICE_PROFILE_CACHE[cache_key] = None if val is None else val.copy()
+            return val
+
+        mono = cls._load_mono_16k_fast(media_path)
+        if mono is None or len(mono) < 800:
+            return _store(None)
 
         peak = float(np.max(np.abs(mono)))
         if peak < 1e-3:
-            return None
+            return _store(None)
 
-        # Active speech frame selection (25ms frames @ 16kHz = 400 samples, hop = 200)
+        # Active speech frame selection (25ms frames @ 16kHz = 400 samples, hop = 200), vectorized
         win = 400
         hop = 200
-        frames: List[np.ndarray] = []
-        rms_vals: List[float] = []
-        for idx in range(0, len(mono) - win + 1, hop):
-            seg = mono[idx : idx + win]
-            frames.append(seg)
-            rms_vals.append(float(np.sqrt(np.mean(seg * seg))))
-
-        if not frames:
-            return None
-
-        rms_arr = np.asarray(rms_vals, dtype=np.float32)
+        if len(mono) < win:
+            return _store(None)
+        windows = np.lib.stride_tricks.sliding_window_view(mono, win)[::hop]
+        if len(windows) == 0:
+            return _store(None)
+        rms_arr = np.sqrt(np.mean(windows * windows, axis=1, dtype=np.float32))
         max_rms = float(np.max(rms_arr))
         if max_rms < 1e-3:
-            return None
+            return _store(None)
 
         thresh = max(1e-3, max_rms * 0.18)
-        active_chunks = [frames[i] for i in range(len(frames)) if rms_arr[i] >= thresh]
-        active = np.concatenate(active_chunks) if active_chunks else mono
+        active_mask = rms_arr >= thresh
+        active = windows[active_mask].reshape(-1) if np.any(active_mask) else mono
         if len(active) < 512:
             active = mono
 
@@ -186,10 +238,10 @@ class VoiceTimbreMatcher:
 
         env_db = 10.0 * np.log10(np.maximum(band_powers, 1e-12))
         if float(np.ptp(env_db)) < 1e-3:
-            return None
+            return _store(None)
 
         norm_env = (env_db - float(np.mean(env_db))).astype(np.float32)
-        return norm_env
+        return _store(norm_env)
 
     @classmethod
     def apply_voice_timbre_match(
@@ -375,13 +427,41 @@ class CinemaAudioEngine:
     _ARCHETYPE_KEYWORDS: List[Tuple[str, Tuple[str, ...]]] = [
         ("cockpit", ("cockpit", "flight_deck", "flightdeck")),
         ("cabin", ("jetbridge", "cabin", "galley", "aisle", "aircraft")),
-        ("concourse", ("concourse", "terminal", "lobby", "baggage")),
+        ("concourse", ("concourse", "terminal", "lobby", "baggage", "diner", "cafe", "restaurant", "cafeteria")),
         ("precinct", ("precinct", "office", "station", "conference", "boardroom", "hq")),
-        ("courtroom", ("court", "courtroom", "courthouse", "hearing", "chamber")),
+        ("courtroom", ("court", "courtroom", "courthouse", "hearing", "chamber", "conservatory", "library", "chapel")),
+        ("industrial_shop", ("workshop", "weld", "foundry", "garage", "warehouse", "factory", "cooler", "freezer",
+                             "boiler", "shipyard", "forge", "machine_shop", "luthier")),
+        ("weather_storm", ("blizzard", "downpour", "rainstorm", "thunderstorm", "snowstorm")),
         ("exterior", ("ext", "exterior", "tarmac", "runway", "street", "outside", "curb",
-                      "yard", "field", "fields", "paddy", "road", "forest", "garden", "porch")),
+                      "yard", "field", "fields", "paddy", "road", "forest", "garden", "porch",
+                      "parking", "alley", "highway", "dock", "pier")),
         ("home", ("home", "house", "living", "kitchen", "bedroom", "apartment")),
     ]
+
+    _AMBIENCE_HINT_PATTERNS: List[Tuple[re.Pattern[str], str]] = [
+        (re.compile(r"\b(?:rain|downpour|drizzle|thunder\w*|blizzard|howling\s+wind|storm|gale)\b", re.I), "weather_storm"),
+        (re.compile(r"\b(?:transformer|compressor|generator|furnace|ventilation|hvac|lathe|machinery|welding|freezer)\b", re.I), "industrial_shop"),
+        (re.compile(r"\b(?:traffic|crickets|cicadas|wind\s+through|birds|harbor|waves|gulls)\b", re.I), "exterior"),
+        (re.compile(r"\b(?:espresso|cutlery|plates|diner|murmur|chatter)\b", re.I), "concourse"),
+    ]
+
+    @classmethod
+    def _classify_ambience_hint(cls, ambient_text: str) -> str:
+        raw = str(ambient_text or "").strip()
+        if not raw:
+            return "room_tone"
+        try:
+            from .sdh_subtitles import _strip_negated_sound_text
+        except ImportError:  # pragma: no cover
+            from core.sdh_subtitles import _strip_negated_sound_text
+        cleaned = _strip_negated_sound_text(raw)
+        if not cleaned:
+            return "room_tone"
+        for pat, arch in cls._AMBIENCE_HINT_PATTERNS:
+            if pat.search(cleaned):
+                return arch
+        return "room_tone"
 
     @classmethod
     def _classify_location_archetype(cls, loc_id: str) -> str:
@@ -407,6 +487,9 @@ class CinemaAudioEngine:
     @classmethod
     def _synthesize_ambience_segment(cls, archetype: str, n_samples: int, sr: int = 48000, seed: int = 42) -> np.ndarray:
         """Synthesizes stereo (N, 2) acoustically distinct room-tone bed via Butterworth shaping."""
+        if n_samples > 24 * sr:
+            tile = cls._synthesize_ambience_segment(archetype, 16 * sr, sr=sr, seed=seed)
+            return _loop_or_trim_stereo(tile, n_samples, fade_edge=min(4800, max(256, sr // 10)))
         n = max(1024, n_samples)
         rng = np.random.default_rng(seed)
         w_l = rng.normal(0.0, 1.0, n).astype(np.float32)
@@ -438,6 +521,21 @@ class CinemaAudioEngine:
             l = 0.75 * signal.sosfilt(sos_room, w_l) + 0.18 * signal.sosfilt(sos_vent, w_l) + hum
             r = 0.75 * signal.sosfilt(sos_room, w_r) + 0.18 * signal.sosfilt(sos_vent, w_r) + hum
             target_amp = 0.09
+        elif archetype == "industrial_shop":
+            sos_mach = signal.butter(3, [75.0, 520.0], btype="band", fs=sr, output="sos")
+            sos_air = signal.butter(2, [650.0, 1900.0], btype="band", fs=sr, output="sos")
+            hum = 0.022 * np.sin(2 * np.pi * 60.0 * t) + 0.018 * np.sin(2 * np.pi * 120.0 * t + 0.25)
+            l = 0.76 * signal.sosfilt(sos_mach, w_l) + 0.19 * signal.sosfilt(sos_air, w_l) + hum
+            r = 0.76 * signal.sosfilt(sos_mach, w_r) + 0.19 * signal.sosfilt(sos_air, w_r) + hum
+            target_amp = 0.088
+        elif archetype == "weather_storm":
+            sos_wash = signal.butter(2, [220.0, 3800.0], btype="band", fs=sr, output="sos")
+            sos_low = signal.butter(3, [85.0, 280.0], btype="band", fs=sr, output="sos")
+            gust_l = 0.72 + 0.28 * np.sin(2 * np.pi * 0.14 * t + 0.2)
+            gust_r = 0.72 + 0.28 * np.cos(2 * np.pi * 0.11 * t + 0.5)
+            l = (0.68 * signal.sosfilt(sos_wash, w_l) + 0.32 * signal.sosfilt(sos_low, w_l)) * gust_l
+            r = (0.68 * signal.sosfilt(sos_wash, w_r) + 0.32 * signal.sosfilt(sos_low, w_r)) * gust_r
+            target_amp = 0.115
         elif archetype == "courtroom":
             sos_wood = signal.butter(4, [65.0, 250.0], btype="band", fs=sr, output="sos")
             l = signal.sosfilt(sos_wood, w_l)
@@ -474,6 +572,7 @@ class CinemaAudioEngine:
         crossfade_s: float = 0.5,
         pre_lap_s: float = 0.0,
         sr: int = 48000,
+        location_ambience: Optional[Mapping[str, str]] = None,
     ) -> Path:
         """
         Builds continuous location-specific stereo ambience track with 0.5s cosine crossfades
@@ -533,6 +632,8 @@ class CinemaAudioEngine:
                 seg_buf = _loop_or_trim_stereo(raw_bed, seg_len)
             else:
                 arch = cls._classify_location_archetype(loc_str)
+                if arch == "room_tone" and location_ambience and loc_str in location_ambience:
+                    arch = cls._classify_ambience_hint(str(location_ambience.get(loc_str) or ""))
                 seg_buf = cls._synthesize_ambience_segment(arch, seg_len, sr=sr, seed=42 + idx * 7)
 
             env = np.ones(seg_len, dtype=np.float32)
@@ -1113,26 +1214,42 @@ class CinemaAudioEngine:
         n = len(src_buf)
         if n <= 0 or not drop_windows:
             return _write_stereo_wav_48k(output_wav, src_buf[:, 0], src_buf[:, 1], sr=sr)
-        env = np.ones(n, dtype=np.float32)
         ramp = max(8, int(round(0.12 * sr)))
         fg = float(max(0.0, min(1.0, floor_gain)))
+        spans: List[Tuple[int, int]] = []
         for w0, w1 in drop_windows:
             i0 = max(0, min(n, int(round(float(w0) * sr))))
             i1 = max(i0, min(n, int(round(float(w1) * sr))))
-            if i1 - i0 < ramp:
-                continue
-            seg_env = np.full(i1 - i0, fg, dtype=np.float32)
-            r_in = min(ramp, (i1 - i0) // 2)
-            r_out = min(ramp, (i1 - i0) // 2)
-            if r_in > 1:
-                u = np.linspace(0.0, 1.0, r_in, dtype=np.float32)
-                seg_env[:r_in] = 1.0 - (1.0 - fg) * (0.5 * (1.0 - np.cos(np.pi * u)))
-            if r_out > 1:
-                u = np.linspace(0.0, 1.0, r_out, dtype=np.float32)
-                seg_env[-r_out:] = fg + (1.0 - fg) * (0.5 * (1.0 - np.cos(np.pi * u)))
-            env[i0:i1] = np.minimum(env[i0:i1], seg_env)
-        shaped = src_buf * env[:, None]
-        return _write_stereo_wav_48k(output_wav, shaped[:, 0], shaped[:, 1], sr=sr)
+            if i1 - i0 >= ramp:
+                spans.append((i0, i1))
+        if not spans:
+            return _write_stereo_wav_48k(output_wav, src_buf[:, 0], src_buf[:, 1], sr=sr)
+        spans.sort()
+        clusters: List[Tuple[int, int, List[Tuple[int, int]]]] = []
+        for i0, i1 in spans:
+            if clusters and i0 < clusters[-1][1]:
+                c0, c1, members = clusters[-1]
+                members.append((i0, i1))
+                clusters[-1] = (c0, max(c1, i1), members)
+            else:
+                clusters.append((i0, i1, [(i0, i1)]))
+        for c0, c1, members in clusters:
+            c_env = np.ones(c1 - c0, dtype=np.float32)
+            for i0, i1 in members:
+                seg_env = np.full(i1 - i0, fg, dtype=np.float32)
+                r_in = min(ramp, (i1 - i0) // 2)
+                r_out = min(ramp, (i1 - i0) // 2)
+                if r_in > 1:
+                    u = np.linspace(0.0, 1.0, r_in, dtype=np.float32)
+                    seg_env[:r_in] = 1.0 - (1.0 - fg) * (0.5 * (1.0 - np.cos(np.pi * u)))
+                if r_out > 1:
+                    u = np.linspace(0.0, 1.0, r_out, dtype=np.float32)
+                    seg_env[-r_out:] = fg + (1.0 - fg) * (0.5 * (1.0 - np.cos(np.pi * u)))
+                rel0 = i0 - c0
+                rel1 = i1 - c0
+                c_env[rel0:rel1] = np.minimum(c_env[rel0:rel1], seg_env)
+            src_buf[c0:c1] *= c_env[:, None]
+        return _write_stereo_wav_48k(output_wav, src_buf[:, 0], src_buf[:, 1], sr=sr)
 
     @classmethod
     def build_dialogue_stem_with_jl_cuts(

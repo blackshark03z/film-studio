@@ -3234,6 +3234,7 @@ class MasterAssembler:
                         total_duration_s=total_dur + 0.5,
                         assets_audio_dir=assets_audio_dir,
                         pre_lap_s=amb_pre_lap_s,
+                        **({"location_ambience": loc_ambience_map} if editorial_v5_on and loc_ambience_map else {}),
                     )
                     if need_synth_room
                     else None
@@ -3270,6 +3271,7 @@ class MasterAssembler:
                     total_duration_s=total_dur + 0.5,
                     assets_audio_dir=assets_audio_dir,
                     pre_lap_s=amb_pre_lap_s,
+                    **({"location_ambience": loc_ambience_map} if editorial_v5_on and loc_ambience_map else {}),
                 )
             CinemaAudioEngine.build_foley_track(
                 total_dur + 0.5,
