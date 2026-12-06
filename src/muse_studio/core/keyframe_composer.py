@@ -899,8 +899,12 @@ class KeyframeComposer:
             scene_context = f"Scene context: {shot.get('action_summary', '')}"
             # causal_state_v1: the still is the frame before the action (state_in), never the action's result
             causal_context = shot.get("kf_context") if causal_on and "kf_context" in shot else None
-            if scope_this_still and causal_context is not None:
-                causal_context = still_scope.context(causal_context, bible, shot)
+            if causal_context is not None:
+                causal_context = (
+                    still_scope.context(causal_context, bible, shot)
+                    if scope_this_still
+                    else still_scope.strip_absent_cast_garments(causal_context, bible, shot)
+                )
             if causal_context is not None:
                 scene_context = causal_context
                 # an opening state that names the prop replaces its starting state; the insert must still name it

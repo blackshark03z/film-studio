@@ -63,8 +63,18 @@ def _segments(context: str, bible: Mapping[str, Any]):
     body, sep, after = body.partition(". Scene context:")
     suffix = " Scene context:" + after if sep else ""
     body = body.removesuffix(".")
-    labels = {cs.entity_label(str(p["id"]), bible): str(p["id"])
-              for p in bible.get("props_ledger") or [] if p.get("id")}
+    labels: dict[str, str] = {}
+    for p in bible.get("props_ledger") or []:
+        if p.get("id"):
+            pid_s = str(p["id"])
+            for cand in (
+                cs.entity_label(pid_s, bible),
+                str(p.get("name") or "").strip(),
+                str(p.get("description") or "").strip(),
+            ):
+                if cand:
+                    labels[cand] = pid_s
+                    labels[cand.rstrip(".")] = pid_s
     patterns = [re.escape(label) for label in labels]
     patterns += [re.escape(cs.entity_label(str(c["id"]), bible)) + r"(?: \([^;:]+\))?"
                  for c in bible.get("characters") or [] if c.get("id")]
@@ -89,6 +99,69 @@ _OFF_SET_RE = re.compile(
 _IN_FRAME_RE = re.compile(
     r"\b(?:visible|in (?:frame|shot|view)|on[- ]screen|screen[- ](?:left|right|centre|center)|"
     r"frame[- ](?:left|right|edge)|foreground|background)\b", re.I)
+_WORN_GARMENT_RE = re.compile(
+    r"\b(?:parka|jacket|coat|apron|vest|uniform|hoodie|sweater|cardigan|flannel|shirt|blouse|dress|"
+    r"beanie|cap|hat|helmet|gloves|boots)\b", re.I)
+_GARMENT_LOOSE_ON_SET_RE = re.compile(
+    r"\b(?:folded|hanging|on (?:the )?(?:hook|peg|rack|table|counter|chair|seat|bench|floor)|"
+    r"draped over|laid on|resting on)\b", re.I)
+_GARMENT_STOPWORDS = frozenset({
+    "with", "from", "over", "under", "worn", "dark", "light", "heavy", "thick", "faded", "stained",
+    "salt", "snow", "dusted", "winter", "work", "sleeves", "collar", "pocket", "pockets", "striped",
+    "stripes", "patch", "stitched", "zipped", "unzipped", "buttoned",
+})
+
+
+def garment_belongs_only_to_absent_cast(
+    bible: Mapping[str, Any],
+    shot: Mapping[str, Any],
+    prop: Mapping[str, Any],
+    state: str = "",
+) -> bool:
+    """True when ``prop`` is a worn garment matching absent character wardrobe(s) and NONE of the visible characters."""
+    if exempt(shot):
+        return False
+    if any(_named(str(shot.get(key) or ""), prop, bible) for key in ("opening_state", "action_summary")):
+        return False
+    p_blob = f"{prop.get('name') or ''} {prop.get('description') or ''} {prop.get('look_verbatim') or ''}".strip()
+    if not _WORN_GARMENT_RE.search(p_blob):
+        return False
+    if state and _GARMENT_LOOSE_ON_SET_RE.search(state):
+        return False
+
+    blk = shot.get("blocking") if isinstance(shot.get("blocking"), Mapping) else {}
+    in_frame = list(blk.get("in_frame") or shot.get("characters_present") or [])
+    if not in_frame:
+        return False
+
+    owner_cid = str(prop.get("owner_character_id") or prop.get("owner") or "").strip()
+    if owner_cid:
+        return owner_cid not in in_frame
+
+    prop_tokens = {
+        w.lower()
+        for w in re.findall(r"[A-Za-z0-9]+", p_blob)
+        if len(w) >= 4 and w.lower() not in _GARMENT_STOPWORDS
+    }
+    garment_nouns = {m.group(0).lower() for m in _WORN_GARMENT_RE.finditer(p_blob)}
+    if not prop_tokens or not garment_nouns:
+        return False
+
+    matched_owners: set[str] = set()
+    for ch in bible.get("characters") or []:
+        if not isinstance(ch, Mapping) or not ch.get("id"):
+            continue
+        cid = str(ch["id"]).strip()
+        c_blob = " ".join(
+            str(ch.get(k) or "") for k in ("look_verbatim", "wardrobe", "default_wardrobe", "description")
+        )
+        if cid in in_frame and shot.get("wardrobe_resolved"):
+            c_blob += " " + str(shot.get("wardrobe_resolved"))
+        c_tokens = {w.lower() for w in re.findall(r"[A-Za-z0-9]+", c_blob) if len(w) >= 4}
+        if (garment_nouns & c_tokens) and len(prop_tokens & c_tokens) >= 2:
+            matched_owners.add(cid)
+
+    return bool(matched_owners) and matched_owners.isdisjoint(in_frame)
 
 
 def _char_names(char: Mapping[str, Any]) -> list:
@@ -137,8 +210,11 @@ def prop_in_scope(bible: Mapping[str, Any], shot: Mapping[str, Any], prop: Mappi
     state puts it off the set (parked outside, driving away) or in the hands of a character who is not present."""
     if any(_named(str(shot.get(key) or ""), prop, bible) for key in ("opening_state", "action_summary")):
         return True
+    if garment_belongs_only_to_absent_cast(bible, shot, prop, state):
+        return False
     pid = str(prop.get("id") or "")
-    present = shot.get("characters_present") or []
+    blk = shot.get("blocking") if isinstance(shot.get("blocking"), Mapping) else {}
+    present = list(blk.get("in_frame") or shot.get("characters_present") or [])
     if cs.prop_holder_enabled(bible):
         holder = cs.holder_value((shot.get("state_in") or {}).get(cs.holder_state_key(pid)))
         if holder and holder != cs.NOBODY:  # "none" = nobody holds it; its place is decided by the state below
@@ -164,5 +240,24 @@ def context(text: str, bible: Mapping[str, Any], shot: Mapping[str, Any]) -> str
     props = {str(p["id"]): p for p in bible.get("props_ledger") or [] if p.get("id")}
     kept = [segment for pid, segment in parts
             if pid is None or prop_in_scope(bible, shot, props[pid], segment.partition(": ")[2])]
+    sentence = START + "; ".join(kept) + "." if kept else ""
+    return before + sentence + (suffix if sentence else suffix.lstrip())
+
+
+def strip_absent_cast_garments(text: str, bible: Mapping[str, Any], shot: Mapping[str, Any]) -> str:
+    """Always strip worn garments belonging exclusively to absent cast from ``Starting state`` in character stills."""
+    if not text or START not in text or exempt(shot):
+        return text
+    before, parts, suffix = _segments(text, bible)
+    if not parts:
+        return text
+    props = {str(p["id"]): p for p in bible.get("props_ledger") or [] if p.get("id")}
+    kept = [
+        segment
+        for pid, segment in parts
+        if pid is None or not garment_belongs_only_to_absent_cast(bible, shot, props[pid], segment.partition(": ")[2])
+    ]
+    if len(kept) == len(parts):
+        return text
     sentence = START + "; ".join(kept) + "." if kept else ""
     return before + sentence + (suffix if sentence else suffix.lstrip())

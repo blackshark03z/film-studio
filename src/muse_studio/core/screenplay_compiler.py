@@ -1417,6 +1417,7 @@ class ScreenplayCompiler:
                 from core import preprod_carry as _carry
         editorial_v5_on = (bible.get("world_rules") or {}).get("editorial_continuity_v5") is True
         live_grammar_on = (bible.get("world_rules") or {}).get("live_action_grammar_v1") is True
+        cinema_v2_on = (bible.get("world_rules") or {}).get("cinematic_camera_v2") is True
         sdh_on = (bible.get("world_rules") or {}).get("sdh_v1") is True   # default OFF
         if sdh_on:
             try:
@@ -1833,14 +1834,25 @@ class ScreenplayCompiler:
                     shot_audio_mode = "NATIVE_DIALOGUE"
                     voiceover_text = None
                 else:
+                    avoid_wide_lip_zoom = (editorial_v5_on or live_grammar_on or cinema_v2_on) and ("wide" in framing.lower())
+                    lip_cue_pre = (
+                        "holding the exact opening wide camera distance"
+                        if avoid_wide_lip_zoom
+                        else "clear view of lips by the end of this window"
+                    )
+                    lip_cue_short = (
+                        "holding the exact opening wide camera distance"
+                        if avoid_wide_lip_zoom
+                        else "clear view of lips"
+                    )
                     if pre_s:
                         pre_window = (
                             f"[0-{speech_start:g}s] Before the line, no words yet: {pre_text} Mouth closed, natural breath, "
-                            f"clear view of lips by the end of this window, {locked_gaze}. "
+                            f"{lip_cue_pre}, {locked_gaze}. "
                         )
                     else:
                         pre_window = (
-                            f"[0-0.5s] Subtle pre-speech listening reaction and natural breath, clear view of lips, {locked_gaze}. "
+                            f"[0-0.5s] Subtle pre-speech listening reaction and natural breath, {lip_cue_short}, {locked_gaze}. "
                         )
                     shot_audio_mode = "NATIVE_DIALOGUE"
                     voiceover_text = None
