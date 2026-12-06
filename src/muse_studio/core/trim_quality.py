@@ -323,12 +323,15 @@ def write_sheet(clip: Path, out_path: Path, facts: Mapping[str, Any], *, step_s:
 
     dur = float(facts.get("duration_s") or 0.0)
     tile_w = max_w // cols
-    with tempfile.TemporaryDirectory() as tmp:
-        pattern = str(Path(tmp) / "f_%04d.png")
-        subprocess.run([ffmpeg, "-v", "error", "-y", "-i", str(clip), "-vf",
-                        f"fps={1.0 / step_s:g},scale={tile_w}:-2", pattern],
+    out_path = Path(out_path)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    # Keep temporary decoded frames on the output drive (`out_path.parent`) instead of `C:\Users\...\Temp`
+    with tempfile.TemporaryDirectory(dir=str(out_path.parent), prefix=".tq_sheet_") as tmp:
+        pattern = str(Path(tmp) / "f_%04d.jpg")
+        subprocess.run([ffmpeg, "-v", "error", "-y", "-threads", "2", "-i", str(clip), "-an", "-vf",
+                        f"fps={1.0 / step_s:g},scale={tile_w}:-2", "-q:v", "3", pattern],
                        check=True, capture_output=True, timeout=180)
-        frames = sorted(Path(tmp).glob("f_*.png"))
+        frames = sorted(Path(tmp).glob("f_*.jpg"))
         if not frames:
             raise ValueError(f"no frames decoded from {clip}")
         with Image.open(frames[0]) as first:   # closed before the temp dir is removed (Windows file lock)

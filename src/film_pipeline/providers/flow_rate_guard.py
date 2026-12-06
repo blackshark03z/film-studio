@@ -941,14 +941,46 @@ def _uploaded_frames_path(endpoint: str, state_dir: Path | None = None) -> Path:
     return _state_dir(state_dir) / f"{_endpoint_slug(endpoint)}.uploaded_frames.json"
 
 
+_FLOW_SHA256_CACHE: dict[tuple[str, int, int, str], str] = {}
+_FLOW_SHA256_CACHE_MAX = 1024
+
+
+def _flow_head_tail_sig(p: Path, size: int) -> str:
+    b = hashlib.blake2b(digest_size=8)
+    with p.open("rb") as fh:
+        b.update(fh.read(4096))
+        if size > 4096:
+            fh.seek(max(0, size - 4096))
+            b.update(fh.read(4096))
+    return b.hexdigest()
+
+
 def _sha256_file_bytes(file_path: Path | str | None) -> str:
     if file_path is None or str(file_path).strip() == "":
         return ""
+    p = Path(file_path)
+    ck: tuple[str, int, int, str] | None = None
     try:
-        data = Path(file_path).read_bytes()
+        st = p.stat()
+        ck = (
+            os.path.normcase(os.path.abspath(p)),
+            int(st.st_size),
+            int(st.st_mtime_ns),
+            _flow_head_tail_sig(p, int(st.st_size)),
+        )
+        if ck in _FLOW_SHA256_CACHE:
+            return _FLOW_SHA256_CACHE[ck]
+        h = hashlib.sha256()
+        with p.open("rb") as fh:
+            for chunk in iter(lambda: fh.read(1 << 20), b""):
+                h.update(chunk)
+        digest = h.hexdigest()
+        if len(_FLOW_SHA256_CACHE) >= _FLOW_SHA256_CACHE_MAX:
+            _FLOW_SHA256_CACHE.clear()
+        _FLOW_SHA256_CACHE[ck] = digest
+        return digest
     except OSError:
         return ""
-    return hashlib.sha256(data).hexdigest()
 
 
 def _normalize_frame_token(token: str | None) -> str:

@@ -1843,12 +1843,15 @@ class ScreenplayCompiler:
                 if blk:  # blocking_v1: the solo lock only for one person in frame; the others listen, mouth closed
                     cast_clause = cls._inframe_cast_clause(cast_clause, blk, primary_cid, char_map, spoken=True,
                                                        action_text=f"{action_safe} {opening_state}")
-                    if b.get("shot_craft") == "tight_single_clean_wall_anchor" or (
-                        len(blk.get("in_frame") or []) == 1
-                        and len(blk.get("off_frame") or []) >= 1
-                        and (
-                            "clean architectural" in str(blk.get("spatial_anchor") or "").lower()
-                            or "clean architectural" in str(b.get("foreground_element") or "").lower()
+                    if not blk.get("edge") and (
+                        b.get("shot_craft") == "tight_single_clean_wall_anchor"
+                        or (
+                            len(blk.get("in_frame") or []) == 1
+                            and len(blk.get("off_frame") or []) >= 1
+                            and (
+                                "clean architectural" in str(blk.get("spatial_anchor") or "").lower()
+                                or "clean architectural" in str(b.get("foreground_element") or "").lower()
+                            )
                         )
                     ):
                         cast_clause = (
@@ -2102,12 +2105,15 @@ class ScreenplayCompiler:
                 if blk:  # blocking_v1: the solo lock only for one person in frame; the others listen, mouth closed
                     cast_clause = cls._inframe_cast_clause(cast_clause, blk, primary_cid, char_map,
                                                        action_text=f"{action_safe} {opening_state}")
-                    if b.get("shot_craft") == "tight_single_clean_wall_anchor" or (
-                        len(blk.get("in_frame") or []) == 1
-                        and len(blk.get("off_frame") or []) >= 1
-                        and (
-                            "clean architectural" in str(blk.get("spatial_anchor") or "").lower()
-                            or "clean architectural" in str(b.get("foreground_element") or "").lower()
+                    if not blk.get("edge") and (
+                        b.get("shot_craft") == "tight_single_clean_wall_anchor"
+                        or (
+                            len(blk.get("in_frame") or []) == 1
+                            and len(blk.get("off_frame") or []) >= 1
+                            and (
+                                "clean architectural" in str(blk.get("spatial_anchor") or "").lower()
+                                or "clean architectural" in str(b.get("foreground_element") or "").lower()
+                            )
                         )
                     ):
                         cast_clause = (
