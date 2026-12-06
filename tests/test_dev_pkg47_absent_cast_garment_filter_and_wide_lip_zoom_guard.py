@@ -145,3 +145,41 @@ def test_wide_shots_under_cinema_v2_avoid_clear_view_of_lips_zoom_trigger() -> N
     assert "clear view of lips" not in compiled[0]["compiled_prompt"].lower()
     assert "holding the exact opening wide camera distance" in compiled[0]["compiled_prompt"].lower()
     assert "clear view of lips" in compiled[1]["compiled_prompt"].lower()
+
+
+def test_video_compiler_strips_absent_cast_worn_garment_from_prop_continuity() -> None:
+    """Dev Package #52: when Craig's solo dialogue mentions 'road parka', Chloe's worn orange
+    `PLOW 47` parka (`collar_zipped_high_in_booth`) must NOT be injected into Craig's solo video
+    prompt as `Prop continuity (...)`, which caused a phantom Chloe to materialize in Booth 6.
+    """
+    bible = _e8_style_bible(cinema_v2=True)
+    bible["props_ledger"][0]["state_tracking"] = {"CH01": "collar_zipped_high_in_booth"}
+    beats = [
+        {
+            "beat_id": "B011",
+            "chapter_id": "CH01",
+            "location": "LOC_DINER_FLOOR",
+            "framing": "Medium Wide Shot",
+            "characters_present": ["CHAR_CRAIG"],
+            "primary_character_id": "CHAR_CRAIG",
+            "speaker": "CHAR_CRAIG",
+            "dialogue": "Ordering supper, kid, or hiding out? Where'd you get a road parka?",
+            "action_summary": "Craig leans by the counter speaking gruffly.",
+            "duration_s": 8,
+        },
+        {
+            "beat_id": "B012",
+            "chapter_id": "CH01",
+            "location": "LOC_DINER_FLOOR",
+            "framing": "Medium Wide Shot",
+            "characters_present": ["CHAR_CHLOE"],
+            "primary_character_id": "CHAR_CHLOE",
+            "action_summary": "Chloe sits quietly in the corner booth.",
+            "duration_s": 6,
+        },
+    ]
+    shots = ScreenplayCompiler.compile_shots(bible, beats, strict_bible=False)["shots"]
+    assert "orange winter parka" not in shots[0]["compiled_prompt"].lower()
+    assert "plow 47" not in shots[0]["compiled_prompt"].lower()
+    assert "orange winter parka" in shots[1]["compiled_prompt"].lower()
+

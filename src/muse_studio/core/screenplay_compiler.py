@@ -1163,6 +1163,8 @@ class ScreenplayCompiler:
         framing: str = "",
         is_insert: bool = False,
         editorial_v5: bool = False,
+        bible: Optional[Mapping[str, Any]] = None,
+        in_frame_cast: Optional[Sequence[str]] = None,
     ) -> Tuple[str, str]:
         if not props_ledger:
             return "", "default"
@@ -1218,6 +1220,17 @@ class ScreenplayCompiler:
 
             if not (text_matched or beat_matched or ch_matched):
                 continue
+            state_note = beat_state_note if beat_matched else ch_state_note
+            if bible is not None and in_frame_cast is not None:
+                from muse_studio.core import still_scope as _still_scope
+
+                if _still_scope.garment_belongs_only_to_absent_cast(
+                    bible,
+                    {"characters_present": list(in_frame_cast)},
+                    prop,
+                    state_note,
+                ):
+                    continue
             if matched_out is not None and raw_id:
                 matched_out.append(raw_id)
 
@@ -1228,7 +1241,6 @@ class ScreenplayCompiler:
             elif ch_matched and fallback_chapter_slug is None:
                 fallback_chapter_slug = slug
 
-            state_note = beat_state_note if beat_matched else ch_state_note
             eff_desc = (
                 cls.filter_prop_description_for_scale(desc, framing, is_insert=is_insert)
                 if editorial_v5
@@ -1578,6 +1590,12 @@ class ScreenplayCompiler:
                 framing=framing,
                 is_insert=bool(is_prop_insert or state_insert or face_free_insert or "insert" in framing.lower()),
                 editorial_v5=editorial_v5_on,
+                bible=bible if (editorial_v5_on or live_grammar_on or cinema_v2_on) else None,
+                in_frame_cast=(
+                    list((blk.get("in_frame") if blk else None) or frame_chars or [])
+                    if (editorial_v5_on or live_grammar_on or cinema_v2_on)
+                    else None
+                ),
             )
             if state_insert or source_action:
                 prop_tag = re.sub(r"[^a-z0-9]+", "_", stage["prop_id"].lower()).strip("_")
