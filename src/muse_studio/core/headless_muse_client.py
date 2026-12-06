@@ -1016,6 +1016,7 @@ class HeadlessMuseClient:
         (`_start_fresh_chat` lands in the main thread, whose history always loads), so refusing is the safe default."""
         cap_s = thread_load_max_seconds()
         t0 = time.monotonic()
+        reload_attempted = False
         while True:
             await self._check_page_errors(page, account_id)
             try:
@@ -1026,6 +1027,22 @@ class HeadlessMuseClient:
             if thread_loaded(body_txt):
                 receipt["thread_wait_s"] = round(elapsed, 2)
                 return
+            # Single mid-wait SPA hydration recovery: when a real >=20s load cap is active and the page is stuck on a
+            # blank/loading SPA shell (`body_chars <= 80`) past 35s (or 40% of `cap_s`), reload once before timing out.
+            if (
+                cap_s >= 20.0
+                and not reload_attempted
+                and elapsed >= min(35.0, cap_s * 0.40)
+                and len(body_txt.strip()) <= 80
+                and hasattr(page, "reload")
+            ):
+                reload_attempted = True
+                receipt["thread_reload_attempted"] = True
+                try:
+                    await page.reload(wait_until="domcontentloaded", timeout=30000)
+                except Exception:
+                    pass
+                continue
             if elapsed >= cap_s:
                 receipt["thread_wait_s"] = round(elapsed, 2)
                 receipt["thread_wait_timeout"] = True

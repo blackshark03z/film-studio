@@ -1368,9 +1368,25 @@ def plan_cinematic_coverage(
                     lens_mm = 28 if (sc_num % 4 == 2) else 24
                     in_frame = list(active_scene_cast[:3]) if active_scene_cast else list(beat_cids[:3])
                     lead_face_required = len(in_frame) > 0
-                    native_3d = True
-                    motion_kind = "establishing_wide_master"
-                    cam_motion_str = f"slow native 3D {lens_mm}mm deep-focus master drift establishing geography and cast positions"
+                    walking_subject = bool(
+                        in_frame
+                        and re.search(
+                            r"\b(?:stumbles?|stumbling|walks?|walking|strides?|striding|trudges?|trudging|"
+                            r"hurr(?:y|ies|ying)|runs?|running|crosses|crossing|marches|marching)\b",
+                            act,
+                            re.I,
+                        )
+                    )
+                    if walking_subject:
+                        # Subject locomotion already carries frame motion: lock 24/28mm tripod so forward 3D drift
+                        # never pushes into a distant wide-shot face (`IDENTITY_DRIFT`).
+                        native_3d = False
+                        motion_kind = "static"
+                        cam_motion_str = ""
+                    else:
+                        native_3d = True
+                        motion_kind = "establishing_wide_master"
+                        cam_motion_str = f"slow native 3D {lens_mm}mm deep-focus master drift establishing geography and cast positions"
                     angle = f"{lens_mm}mm deep-focus wide master establishing room geography and cast positions"
                     for ci_idx, ci in enumerate(in_frame):
                         z_depth[ci] = "mid" if ci_idx == 0 else ("fore" if ci_idx == 1 else "bg")

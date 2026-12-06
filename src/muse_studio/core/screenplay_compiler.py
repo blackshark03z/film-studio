@@ -86,6 +86,15 @@ class ScreenplayCompiler:
         re.I,
     )
     HAND_GUARD = "Both hands clearly visible with five distinct fingers each, no extra fingers, no fused digits."
+    _CARRY_CLUTCH_RE = re.compile(
+        r"\b(?:hug(?:s|ged|ging)?|clutch(?:es|ed|ing)?|carr(?:y|ies|ied|ying)|cradl(?:es?|ed|ing)|"
+        r"clasp(?:s|ed|ing)?|grasps?|grasped|grasping|wraps?\s+arms|arms\s+(?:crossed|folded|around))\b",
+        re.I,
+    )
+    CARRY_PROP_GUARD = (
+        "Arms and hands maintain steady continuous hold on carried items and layered garments "
+        "from start to finish, with zero abrupt arm drops or vanishing props."
+    )
 
     LEGACY_PROP_SYNONYMS = {
         "badge": ("badge", "credential", "card"),
@@ -1406,6 +1415,8 @@ class ScreenplayCompiler:
                 from . import preprod_carry as _carry
             except ImportError:  # pragma: no cover - legacy flat import path
                 from core import preprod_carry as _carry
+        editorial_v5_on = (bible.get("world_rules") or {}).get("editorial_continuity_v5") is True
+        live_grammar_on = (bible.get("world_rules") or {}).get("live_action_grammar_v1") is True
         sdh_on = (bible.get("world_rules") or {}).get("sdh_v1") is True   # default OFF
         if sdh_on:
             try:
@@ -1727,7 +1738,12 @@ class ScreenplayCompiler:
                 combined_for_hands += f" {pre_text.lower()}"
             # Word-start match: "hands"/"holding" count, a name like "Chandler" does not.
             needs_hand_guard = any(re.search(rf"\b{k}", combined_for_hands) for k in cls.HAND_KEYWORDS)
-            hand_clause = cls.HAND_GUARD if needs_hand_guard else "Hands stay naturally out of frame or relaxed at sides."
+            if needs_hand_guard:
+                hand_clause = cls.HAND_GUARD
+            elif (editorial_v5_on or live_grammar_on) and cls._CARRY_CLUTCH_RE.search(combined_for_hands):
+                hand_clause = cls.CARRY_PROP_GUARD
+            else:
+                hand_clause = "Hands stay naturally out of frame or relaxed at sides."
             if opening_hands_hidden and not needs_hand_guard:
                 hand_clause = "Hands stay hidden exactly as in the opening state."
             if listener_reaction and not needs_hand_guard:
