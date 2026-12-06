@@ -30,6 +30,7 @@ class ContinuityState(ContractModel):
     location: str = ""     # LocationLook.look_id
     blocking: dict[str, ActorPose] = Field(default_factory=dict)  # NORA: mark + posture (interaction contract)
     entry_motion: dict[str, str] = Field(default_factory=dict)    # MARA: "steps in through the shop doorway"
+    exit_motion: dict[str, str] = Field(default_factory=dict)     # MARA: "turns and steps out into the corridor"
 
     @model_serializer(mode="wrap")
     def _omit_empty_blocking(self, handler: Any) -> dict[str, Any]:
@@ -38,10 +39,26 @@ class ContinuityState(ContractModel):
             data.pop("blocking", None)
         if not self.entry_motion:
             data.pop("entry_motion", None)
+        if not self.exit_motion:
+            data.pop("exit_motion", None)
         return data
 
     def as_dict(self) -> dict:
         return self.model_dump()
+
+    def describe_entry(self) -> str:
+        """Arrival motion sentence for start_frame mode ("" if empty)."""
+        parts = [f"{who} {how}" for who, how in self.entry_motion.items() if who and how]
+        if not parts:
+            return ""
+        return "Arrival motion: " + "; ".join(parts) + "."
+
+    def describe_exit(self) -> str:
+        """Departure motion sentence for scene/generation end ("" if empty)."""
+        parts = [f"{who} {how}" for who, how in self.exit_motion.items() if who and how]
+        if not parts:
+            return ""
+        return "Departure motion: " + "; ".join(parts) + "."
 
     def describe(self) -> str:
         """Prompt sentence for the start of a generation ("" if empty)."""

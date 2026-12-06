@@ -122,7 +122,8 @@ def compile_scene_prompt(unit: SceneUnit, *,
                          placement: str = "",
                          out_of_frame: list[str] | None = None,
                          silent_line: bool = False,
-                         interperson_no_touch: bool = False
+                         interperson_no_touch: bool = False,
+                         include_shot_actions: bool = False,
                          ) -> ScenePromptPlan:
     """style="start_frame": the image carries looks and set, the prompt describes motion only (P13-04).
     `handles` adds names of characters who are not in `characters` (out of frame) to the name->handle map.
@@ -142,8 +143,9 @@ def compile_scene_prompt(unit: SceneUnit, *,
         cast.append(f"{brief.name}{ref}: {brief.appearance_text}{where}.")
     shots = []
     for index, shot in enumerate(unit.shots, start=1):
+        act_clause = f" ({shot.action.strip().rstrip('.')})" if (include_shot_actions and shot.action.strip()) else ""
         shots.append(f"Shot {index} ({shot.start_s:g}-{shot.end_s:g}s): "
-                     f"{shot.describe(book)}.")
+                     f"{shot.describe(book)}{act_clause}.")
     voices = {b.name: b.voice for b in characters if b.voice}
     name_to_handle = {**(handles or {}), **{b.name: b.handle for b in characters if b.handle}}
     dialogue = []
@@ -218,17 +220,26 @@ def compile_scene_prompt(unit: SceneUnit, *,
                 for p in prohibitions
             )
         continuity = " ".join(t for t in (
-            end_state.describe_change(start_state or ContinuityState()),
-            end_state.describe_static(start_state or ContinuityState())) if t) if end_state else ""
+            start_state.describe_entry() if start_state else "",
+            end_state.describe_change(start_state or ContinuityState()) if end_state else "",
+            end_state.describe_static(start_state or ContinuityState()) if end_state else "",
+            end_state.describe_exit() if end_state else "",
+        ) if t)
         dialogue_text = " ".join(dialogue)
         sound_text = ("Sound design: " + "; ".join(sound) + ".") if sound else ""
     else:
         continuity = " ".join(t for t in (
             start_state.describe() if start_state else "",
-            end_state.describe_change(start_state or ContinuityState())
-            if end_state else "") if t)
-        dialogue_text = (f"{dialogue_language} dialogue, lip-synced: "
-                         + " ".join(dialogue)) if dialogue else ""
+            end_state.describe_change(start_state or ContinuityState()) if end_state else "",
+            end_state.describe_exit() if end_state else "",
+        ) if t)
+        has_offlip = any(s.coverage == "OTS_LISTENER" and s.lines for s in unit.shots)
+        dlg_hdr = (
+            f"{dialogue_language} dialogue (spoken clearly; off-lip on OTS listener shots): "
+            if has_offlip
+            else f"{dialogue_language} dialogue, lip-synced: "
+        )
+        dialogue_text = (dlg_hdr + " ".join(dialogue)) if dialogue else ""
         sound_text = ("Sound: " + "; ".join(sound) + ".") if sound else ""
     if silent_line and not dialogue_text:
         dialogue_text = NO_ONE_SPEAKS
