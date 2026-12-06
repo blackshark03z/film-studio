@@ -885,6 +885,57 @@ def reconcile_opening_state_for_carried_prop(opening_state: str, action_text: st
     return _OPENING_HANDS_IDLE_RE.sub(", hands holding the carried item steadily", opening_state)
 
 
+_HONORIFIC_OPT_RE = (
+    r"(?:(?:Judge|Inspector|Professor|Director|Captain|Officer|Doctor|Dr\.?|Coach|Dean|Chief|Mr\.?|Mrs\.?|Ms\.?)\s+)?"
+)
+
+
+def sanitize_off_frame_accompaniment(
+    action_text: str,
+    *,
+    off_frame_ids: Sequence[str],
+    in_frame_ids: Sequence[str] = (),
+    char_map: Optional[Mapping[str, Mapping[str, Any]]] = None,
+) -> str:
+    """Strip `beside / alongside / next to <OffFrameCharacter>` phrases when cast_cap puts that character off-frame.
+
+    Fixes `SHOT_006_CH01` where `CHAR_SHARON` was moved to `blocking.off_frame` (`cast_cap=3`), yet `action_summary`
+    kept `"strides briskly down the concrete aisle beside Judge Sharon Takahashi"`, causing the video model (lacking
+    Sharon's portrait ref) to hallucinate an uncast fourth woman entering from the left frame edge.
+    """
+    if not action_text or not off_frame_ids or not isinstance(char_map, Mapping):
+        return action_text
+
+    in_tokens: set[str] = set()
+    for cid in in_frame_ids or ():
+        cinfo = char_map.get(str(cid).strip()) or {}
+        nm = str(cinfo.get("name") or "").strip()
+        for tok in re.findall(r"[A-Za-z]{3,}", nm):
+            in_tokens.add(tok.lower())
+
+    name_alts: list[str] = []
+    for ocid in off_frame_ids:
+        oinfo = char_map.get(str(ocid).strip()) or {}
+        raw_nm = str(oinfo.get("name") or "").strip()
+        if not raw_nm:
+            continue
+        name_alts.append(re.escape(raw_nm))
+        parts = [p for p in re.findall(r"[A-Za-z\-]{3,}", raw_nm) if p.lower() not in in_tokens]
+        for p in parts:
+            name_alts.append(re.escape(p))
+
+    if not name_alts:
+        return action_text
+    # Longest names first so "Sharon Takahashi" matches as one span before "Sharon"
+    uniq_alts = sorted(set(name_alts), key=len, reverse=True)
+    pat = re.compile(
+        rf"\s+\b(?:beside|alongside|next\s+to)\s+{_HONORIFIC_OPT_RE}(?:{'|'.join(uniq_alts)})\b",
+        re.I,
+    )
+    out = pat.sub("", action_text)
+    return re.sub(r"\s{2,}", " ", out).strip()
+
+
 def hip_level_staging_for_location(
     loc_id: str,
     loc_name: str = "",
