@@ -732,7 +732,39 @@ def sanitize_t0_arrival_action(action_text: str) -> str:
         action_text,
         flags=re.I,
     )
+    out = re.sub(
+        r"\barrives?\b(\s+[a-z\-]+)?(\s+behind\s+[^.,;]+?)?\s+(?:inside|at|in|by|near)\s+(?:the\s+)?"
+        r"(?:doorway|entry(?:\s+door|\s+threshold)?|threshold|pass-through|hallway|foyer)\b",
+        lambda m: f"stands{m.group(1) or ' quietly'}{m.group(2) or ''} inside the room",
+        out,
+        flags=re.I,
+    )
     return re.sub(r"\s{2,}", " ", out).strip()
+
+
+_CROWD_ONLOOKER_LEAD_RE = re.compile(
+    r"^(?:Outside|Along|Behind|Beyond|Across)\s+[^,]{3,75},\s*"
+    r"(?:a\s+dozen\s+|dozens\s+of\s+|several\s+|every\s+|crowds?\s+of\s+|rows?\s+of\s+)?"
+    r"(?:[a-z\-]+\s+){0,2}"
+    r"(?:students?|spectators?|onlookers?|bystanders?|teens?|teenagers?|crowd|apprentices?)\s+"
+    r"(?:watch(?:es|ing)?|stare[sd]?|look(?:s|ing)?\s+on|gather(?:s|ing)?)\s+as\s+",
+    re.I,
+)
+
+
+def sanitize_crowd_onlooker_lead_in(action_text: str, *, in_frame_count: int) -> str:
+    """Strip leading crowd-onlooker clauses (`Outside the panes, a dozen trade students watch as ...`)
+    on bounded `<=3`-person shots (`SHOT_082_CH04`) so the generator never clones teen cast faces onto background crowds.
+    """
+    if not action_text or not (1 <= int(in_frame_count) <= 3):
+        return action_text
+    m = _CROWD_ONLOOKER_LEAD_RE.match(action_text.strip())
+    if not m:
+        return action_text
+    rem = action_text.strip()[m.end() :].strip()
+    if not rem:
+        return action_text
+    return rem[0].upper() + rem[1:]
 
 
 _WORN_GEAR_NOUN_RE = (

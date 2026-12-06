@@ -1582,11 +1582,18 @@ class ScreenplayCompiler:
             if (editorial_v5_on or live_grammar_on or cinema_v2_on) and not source_action and not is_prop_insert:
                 from muse_studio.core.cinematic_camera_v2 import (
                     sanitize_absent_cast_touch as _san_touch,
+                    sanitize_crowd_onlooker_lead_in as _san_crowd,
                     sanitize_off_frame_accompaniment as _san_off_acc,
                     sanitize_solo_unnamed_bystanders as _san_byst,
+                    sanitize_t0_arrival_action as _san_arr_t0,
                     sanitize_worn_gear_manipulation as _san_gear,
                 )
                 action_safe = _san_gear(action_safe)
+                if _eff_action_cast:
+                    action_safe = _san_crowd(action_safe, in_frame_count=len(_eff_action_cast))
+                if _eff_action_cast and ((blk or {}).get("enter_side")):
+                    if any(str(ec) in _eff_action_cast for ec in ((blk or {}).get("enter_side") or {})):
+                        action_safe = _san_arr_t0(action_safe)
                 _off_cast = list((blk.get("off_frame") if blk else None) or [])
                 if _off_cast:
                     action_safe = _san_off_acc(

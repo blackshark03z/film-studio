@@ -290,8 +290,10 @@ def build_flow_cinema_prompt(
         is_exterior_setting,
         reconcile_opening_state_for_carried_prop,
         sanitize_absent_cast_touch,
+        sanitize_crowd_onlooker_lead_in,
         sanitize_off_frame_accompaniment,
         sanitize_solo_unnamed_bystanders,
+        sanitize_t0_arrival_action,
         sanitize_worn_gear_manipulation,
     )
 
@@ -315,6 +317,10 @@ def build_flow_cinema_prompt(
             if isinstance(ch_f, Mapping) and ch_f.get("id"):
                 char_map_flow[str(ch_f["id"]).strip()] = ch_f
     action_sanitized = sanitize_worn_gear_manipulation(action_raw)
+    if in_frame:
+        action_sanitized = sanitize_crowd_onlooker_lead_in(action_sanitized, in_frame_count=len(in_frame))
+    if in_frame and isinstance(blk.get("enter_side"), Mapping) and any(str(ec) in in_frame for ec in blk["enter_side"]):
+        action_sanitized = sanitize_t0_arrival_action(action_sanitized)
     off_frame = list(blk.get("off_frame") or [])
     if off_frame:
         action_sanitized = sanitize_off_frame_accompaniment(
