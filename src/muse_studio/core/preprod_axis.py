@@ -382,15 +382,29 @@ def beat_axis_findings(beat: Dict[str, Any], bible: Dict[str, Any]) -> List[str]
         out.extend(text_axis_findings(str(beat.get(field) or ""), rows, present, field))
     spk_raw = str(beat.get("speaker") or "")
     spk = by_name.get(spk_raw) or (spk_raw if spk_raw in by_id else None)
-    subject = spk or (present[0] if len(present) == 1 else None)
-    row = by_id.get(subject or "")
+    ots_shd = str(beat.get("ots_shoulder_cid") or "").strip()
+    prim_cid = str(beat.get("primary_character_id") or "").strip()
+    if ots_shd and prim_cid in by_id and prim_cid != ots_shd:
+        # Dirty OTS coverage (e.g. listener reaction over speaker's shoulder): `gaze` belongs to the facing subject!
+        gaze_subject = prim_cid
+    else:
+        gaze_subject = spk or (present[0] if len(present) == 1 else None)
+    row = by_id.get(gaze_subject or "")
     if row:
         gside = side_of(beat.get("gaze"))
         if gside and gside != row["axis"]:
             out.append(f"gaze: {row['name']} ({row['id']}) gaze '{str(beat.get('gaze'))[:80]}' is {gside} but the "
                        f"bible axis is {row['axis']}")
+    spk_row = by_id.get(spk or "")
+    if spk_row and not (ots_shd and ots_shd == spk):
         lside = side_of(beat.get("listener_side"))
-        if lside and beat.get("listener_anchor") in ("OFF_FRAME", "OTS_FOREGROUND") and spk and lside != row["axis"]:
-            out.append(f"listener_side: {row['name']} ({row['id']}) speaks toward {row['axis']} but the listener is "
+        if lside and beat.get("listener_anchor") in ("OFF_FRAME", "OTS_FOREGROUND") and lside != spk_row["axis"]:
+            out.append(f"listener_side: {spk_row['name']} ({spk_row['id']}) speaks toward {spk_row['axis']} but the listener is "
                        f"placed {lside}")
+    if ots_shd and ots_shd in by_id:
+        shd_side = side_of(beat.get("ots_shoulder_side"))
+        if shd_side and shd_side != by_id[ots_shd]["stands"]:
+            shd_row = by_id[ots_shd]
+            out.append(f"ots_shoulder_side: {shd_row['name']} ({ots_shd}) foreground shoulder is {shd_side} but the "
+                       f"bible puts them {shd_row['stands']}")
     return out

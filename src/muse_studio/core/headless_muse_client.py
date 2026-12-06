@@ -1236,9 +1236,13 @@ class HeadlessMuseClient:
                 # Pre-Enter: ignore historical chat turns & old Activity rows; check live UI chrome (or top body wall if no composer).
                 check_txt = str(surface.get("chrome") or "") if surface.get("has_composer") else str(surface.get("body") or "")[:4000]
             else:
-                # Post-Enter: check live UI chrome + new chat text after this batch's anchor.
-                # Before the user turn mounts in <main> (`not anchor_found`), also scan brand-new DOM lines since Enter.
-                parts = [str(surface.get("chrome") or ""), str(surface.get("post_anchor") or "")]
+                # Post-Enter: check live UI chrome (alerts/toasts/dialogs/composer banner).
+                # While the VM is streaming (`anchor_found` and turn not idle), do NOT abort on `post_anchor`
+                # assistant prose because Claude often writes "daily video limit reached" seconds BEFORE
+                # attaching `{batch_id}_result.zip` (`shot_XX_receipt.json` proves 0-spent cleanly).
+                parts = [str(surface.get("chrome") or "")]
+                if not scope.get("defer_post_anchor_quota"):
+                    parts.append(str(surface.get("post_anchor") or ""))
                 pre_lines = scope.get("pre_enter_lines")
                 if not surface.get("anchor_found") and isinstance(pre_lines, set):
                     relay_lines = scope.get("relay_lines") or set()
@@ -1596,22 +1600,33 @@ class HeadlessMuseClient:
                 ph.begin("render_wait")
                 start_t = time.time()
                 found_card = None
-                while time.time() - start_t < timeout_seconds:
-                    _note_chat_url()
-                    await self._check_page_errors(page, account_id)
-                    await _note_session_id()
-                    if "user_attachment_card" not in receipt:
-                        if await self._has_user_attachment_card(page, receipt["handoff_zip"]):
-                            receipt["user_attachment_card"] = True
-                            write_dispatch_receipt(expected_result_zip.parent, receipt)
-                        elif time.time() - start_t >= USER_ATTACH_CARD_WINDOW_S:
-                            receipt["user_attachment_card"] = False
-                            write_dispatch_receipt(expected_result_zip.parent, receipt)
-                    card = await self._find_attachment_card(page, expected_zip_name)
-                    if card is not None:
-                        found_card = card
-                        break
-                    await asyncio.sleep(2.5)
+                _q_scope["defer_post_anchor_quota"] = True
+                try:
+                    while time.time() - start_t < timeout_seconds:
+                        _note_chat_url()
+                        await self._check_page_errors(page, account_id)
+                        card = await self._find_attachment_card(page, expected_zip_name)
+                        if card is not None:
+                            found_card = card
+                            break
+                        await _note_session_id()
+                        if "user_attachment_card" not in receipt:
+                            if await self._has_user_attachment_card(page, receipt["handoff_zip"]):
+                                receipt["user_attachment_card"] = True
+                                write_dispatch_receipt(expected_result_zip.parent, receipt)
+                            elif time.time() - start_t >= USER_ATTACH_CARD_WINDOW_S:
+                                receipt["user_attachment_card"] = False
+                                write_dispatch_receipt(expected_result_zip.parent, receipt)
+                        if time.time() - start_t >= 15.0 and await self._is_chat_ready(page):
+                            # Assistant turn finished idle without attaching result.zip: check post-anchor reply for quota refusal
+                            _q_scope["defer_post_anchor_quota"] = False
+                            try:
+                                await self._check_page_errors(page, account_id)
+                            finally:
+                                _q_scope["defer_post_anchor_quota"] = True
+                        await asyncio.sleep(2.5)
+                finally:
+                    _q_scope["defer_post_anchor_quota"] = False
 
                 _note_chat_url()
                 if found_card is None:
@@ -1834,12 +1849,20 @@ class HeadlessMuseClient:
                                   honour_halt: bool = False, exact_name: bool = False) -> Path:
         """Open the result attachment card and save its download to `expected_result_zip` (must be a valid ZIP).
 
-        A challenge that appears once the card is open (or that makes the download fail) trips the machine-wide halt
-        (BlockedException), never a plain GenerationFailedException. With `honour_halt` (late-result discovery) a
-        machine-wide halt and a challenge page are checked right before each click. With `exact_name` (late-result recovery) the card is
-        pinned to its DOM node before scrolling and its exact file name is checked again right before the click, so
-        a virtualised list that remounts another batch's card at the same index can never be opened and saved under
-        this batch's name; a download whose own file name names another result zip is refused too."""
+        Once `found_card` exists on the page, quota phrases in the assistant's summary text must never abort saving
+        the result ZIP (which holds the custody receipts); challenge/block probes remain active throughout."""
+        q_tok = _READONLY_IGNORE_QUOTA.set(True)
+        try:
+            return await self._download_from_card_inner(
+                page, found_card, expected_result_zip, expected_zip_name,
+                account_id=account_id, honour_halt=honour_halt, exact_name=exact_name,
+            )
+        finally:
+            _READONLY_IGNORE_QUOTA.reset(q_tok)
+
+    async def _download_from_card_inner(self, page: Page, found_card: Any, expected_result_zip: Path,
+                                        expected_zip_name: str, account_id: Optional[str] = None,
+                                        honour_halt: bool = False, exact_name: bool = False) -> Path:
         async def _halt_gate() -> None:
             if honour_halt:
                 raise_if_halted(account_id)

@@ -202,6 +202,32 @@ def preflight_scene(*, scene: ScriptScene, unit: SceneUnit,
                              f"scene at generation {generation_index}")
         for problem in occupancy.problems():
             add("OCCUPANCY", problem)
+        entering_now = {
+            ev.character
+            for ev in occupancy.events
+            if ev.kind == "ENTER" and ev.generation_index == generation_index and ev.character in in_frame
+        }
+        if entering_now and choreography is not None:
+            entry_map = (
+                start_state.entry_motion
+                if isinstance(start_state, ContinuityState)
+                else (start_state.get("entry_motion") or {})
+                if isinstance(start_state, dict)
+                else {}
+            )
+            has_arrival_phase = any(
+                p.kind == "ARRIVAL"
+                or p.motion == "walk_across_room"
+                or any(w in p.description.lower() for w in ("enter", "step", "walk", "approach", "arrive"))
+                for p in choreography.phases
+            )
+            for who in sorted(entering_now):
+                if not has_arrival_phase and not (isinstance(entry_map, dict) and entry_map.get(who)):
+                    add(
+                        "UNMOTIVATED_ARRIVAL",
+                        f"{who} enters at generation {generation_index} with no ARRIVAL choreography or entry_motion",
+                        "WARN",
+                    )
     if choreography is not None:
         for issue in choreography.problems(unit.duration_s):
             add(issue.check, issue.detail, issue.severity)
