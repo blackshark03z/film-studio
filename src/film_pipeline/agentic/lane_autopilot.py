@@ -3470,9 +3470,56 @@ class Ctx:
                 return True
         return False
 
+    def _canonical_media_index(
+        self, extra_roots: Sequence[Path] = ()
+    ) -> Dict[str, Set[Tuple[str, int, int]]]:
+        """Map sha256 -> {(norm_path, st_dev, st_ino)} across canonical non-job storage (takes, verified_clips, assets)."""
+        cache = getattr(self, "_cleanup_hash_cache", None)
+        if cache is None:
+            cache = {}
+            self._cleanup_hash_cache = cache
+        out: Dict[str, Set[Tuple[str, int, int]]] = {}
+        roots: List[Tuple[Path, Path]] = []
+        film_root = getattr(self, "film_root", None)
+        muse_root = getattr(self, "muse", None)
+        if film_root is not None:
+            for r in extra_roots:
+                if r is not None:
+                    roots.append((r, film_root))
+            roots.append((film_root / "takes", film_root))
+        if muse_root is not None:
+            roots.append((muse_root / "verified_clips", muse_root))
+            roots.append((muse_root / "assets", muse_root))
+        seen: Set[str] = set()
+        for base, anchor_root in roots:
+            if not base.is_dir() or self._junction_in(base, anchor_root):
+                continue
+            for f in base.rglob("*"):
+                if not f.is_file() or not f.name.lower().endswith(MEDIA_EXT):
+                    continue
+                norm_p = os.path.normcase(os.path.abspath(str(f)))
+                if norm_p in seen or self._junction_in(f, anchor_root):
+                    continue
+                seen.add(norm_p)
+                try:
+                    st = f.stat()
+                except OSError:
+                    continue
+                ckey = (norm_p, st.st_size, getattr(st, "st_mtime_ns", int(st.st_mtime * 1e9)))
+                digest = cache.get(ckey)
+                if digest is None:
+                    try:
+                        digest = _sha256(f)
+                    except OSError:
+                        continue
+                    cache[ckey] = digest
+                out.setdefault(digest, set()).add((norm_p, st.st_dev, st.st_ino))
+        return out
+
     def cleanup_registered(self) -> int:
-        """Delete the handoff / result zips of jobs whose takes are all registered (never rmtree, never through a
-        junction, a result zip only when every media member is already stored elsewhere). Returns the freed bytes."""
+        """Delete the handoff / result zips and unlinked duplicate verified media of jobs whose takes are all registered
+        (never rmtree, never through a junction, a result zip or duplicate media file only when every media payload is
+        already stored at a canonical non-job location). Returns the freed bytes."""
         attempts, why = self._ledger_attempts()
         if why or not attempts:
             return 0
@@ -3480,7 +3527,7 @@ class Ctx:
         for a in attempts:
             by_wave.setdefault(str(a.get("wave_id") or ""), []).append(a)
         takes_root = self.film_root / "takes"
-        flat_shas: Optional[Set[str]] = None
+        base_store: Optional[Dict[str, Set[Tuple[str, int, int]]]] = None
         freed = 0
         for jd, info in list(self.st["jobs"].items()):
             wid = info.get("wave")
@@ -3489,15 +3536,47 @@ class Ctx:
                     a.get("status") == "RESOLVED" and a.get("reason") == "RESULT_RECEIVED" for a in rows):
                 continue
             jdir, tdir = self.muse / "jobs" / jd, takes_root / "jobs" / jd
-            zips = sorted(jdir.glob("BATCHES_V2/*/*_handoff.zip")) + sorted(jdir.glob("BATCHES_V2/*/*_result.zip"))
-            if zips and flat_shas is None:
-                flat_shas = {_sha256(f) for f in takes_root.glob("*") if f.is_file()} if takes_root.is_dir() else set()
-            for z in zips:
-                freed += self._cleanup_one(z, jdir, tdir, stored_shas=flat_shas)
+            bdirs = sorted(p for p in jdir.glob("BATCHES_V2/*") if p.is_dir())
+            top_bdir = self.muse / "BATCHES_V2" / jd
+            if top_bdir.is_dir():
+                bdirs.append(top_bdir)
+            candidates: List[Path] = []
+            for bd in bdirs:
+                candidates.extend(sorted(bd.glob("*handoff.zip")))
+                candidates.extend(sorted(bd.glob("*result.zip")))
+                for sub in ("verified_clips", "verified_keyframes"):
+                    candidates.extend(
+                        mf for mf in sorted((bd / sub).glob("*"))
+                        if mf.is_file() and mf.name.lower().endswith(MEDIA_EXT)
+                    )
+            if not candidates:
+                continue
+            if base_store is None:
+                base_store = self._canonical_media_index()
+            store = base_store
+            if tdir.is_dir():
+                extra = self._canonical_media_index((tdir,))
+                if extra:
+                    store = {k: set(v) for k, v in base_store.items()}
+                    for k, v in extra.items():
+                        store.setdefault(k, set()).update(v)
+            for z in candidates:
+                freed += self._cleanup_one(z, jdir, tdir, store=store)
         return freed
 
-    def _cleanup_one(self, z: Path, jdir: Path, tdir: Path, *, stored_shas: Optional[Set[str]] = None) -> int:
-        is_result = z.name.endswith("_result.zip")
+    def _cleanup_one(
+        self,
+        z: Path,
+        jdir: Path,
+        tdir: Path,
+        *,
+        stored_shas: Optional[Set[str]] = None,
+        store: Optional[Dict[str, Set[Tuple[str, int, int]]]] = None,
+    ) -> int:
+        name_low = z.name.lower()
+        is_handoff = name_low.endswith("handoff.zip")
+        is_result = name_low.endswith("result.zip")
+        is_dup_media = not is_handoff and not is_result and name_low.endswith(MEDIA_EXT)
         row = {"at": self.iso(), "path": str(z), "bytes": 0, "sha256": "", "nlink_before": 0, "action": ""}
         try:
             stz = z.stat()
@@ -3509,37 +3588,52 @@ class Ctx:
             self._jsonl("cleanup.jsonl", row)
             return 0
         links = [z]
-        if is_result:
+        if is_result or is_dup_media:
+            if store is None and stored_shas is None:
+                store = self._canonical_media_index((tdir,))
             row["sha256"] = _sha256(z)
-            have = set(stored_shas) if stored_shas is not None else (
-                {_sha256(f) for f in (self.film_root / "takes").glob("*") if f.is_file()}
-                if (self.film_root / "takes").is_dir() else set()
-            )
-            if tdir.is_dir():
-                have |= {_sha256(f) for f in tdir.rglob("*") if f.is_file()}
-            try:
-                with zipfile.ZipFile(z) as zf:
-                    members = [m for m in zf.namelist() if m.lower().endswith(MEDIA_EXT)]
-                    ok = bool(members) and all(hashlib.sha256(zf.read(m)).hexdigest() in have for m in members)
-            except (OSError, zipfile.BadZipFile, RuntimeError):
-                ok = False
-            if not ok:
-                row["action"] = "SKIP_NOT_STORED"
-                self._jsonl("cleanup.jsonl", row)
-                return 0
-            for base, root in ((tdir, self.film_root), (jdir, self.muse)):   # every other link of the same file
-                for f in (base.rglob("*") if base.is_dir() else []):
-                    try:
-                        s = f.stat()
-                    except OSError:
-                        continue
-                    if f != z and f.is_file() and s.st_ino and (s.st_dev, s.st_ino) == (stz.st_dev, stz.st_ino) \
-                            and f not in links:
-                        if self._junction_in(f, root):
-                            row["action"] = "SKIP_JUNCTION"
-                            self._jsonl("cleanup.jsonl", row)
-                            return 0
-                        links.append(f)
+            if is_result:
+                have = set(stored_shas) if stored_shas is not None else set(store or ())
+                if stored_shas is not None and tdir.is_dir():
+                    have |= {_sha256(f) for f in tdir.rglob("*") if f.is_file()}
+                try:
+                    with zipfile.ZipFile(z) as zf:
+                        members = [m for m in zf.namelist() if m.lower().endswith(MEDIA_EXT)]
+                        ok = bool(members) and all(hashlib.sha256(zf.read(m)).hexdigest() in have for m in members)
+                except (OSError, zipfile.BadZipFile, RuntimeError):
+                    ok = False
+                if not ok:
+                    row["action"] = "SKIP_NOT_STORED"
+                    self._jsonl("cleanup.jsonl", row)
+                    return 0
+                for base, root in ((tdir, self.film_root), (jdir, self.muse)):   # every other link of the same file
+                    for f in (base.rglob("*") if base.is_dir() else []):
+                        try:
+                            s = f.stat()
+                        except OSError:
+                            continue
+                        if f != z and f.is_file() and s.st_ino and (s.st_dev, s.st_ino) == (stz.st_dev, stz.st_ino) \
+                                and f not in links:
+                            if self._junction_in(f, root):
+                                row["action"] = "SKIP_JUNCTION"
+                                self._jsonl("cleanup.jsonl", row)
+                                return 0
+                            links.append(f)
+            else:
+                if stz.st_nlink != 1:
+                    return 0
+                if store is None:
+                    store = self._canonical_media_index((tdir,))
+                norm_z = os.path.normcase(os.path.abspath(str(z)))
+                holders = store.get(row["sha256"]) or set()
+                has_distinct_canonical = any(
+                    cp != norm_z and (not stz.st_ino or (cdev, cino) != (stz.st_dev, stz.st_ino))
+                    for (cp, cdev, cino) in holders
+                )
+                if not has_distinct_canonical:
+                    row["action"] = "SKIP_NOT_STORED"
+                    self._jsonl("cleanup.jsonl", row)
+                    return 0
         for f in links:
             try:
                 os.unlink(f)
