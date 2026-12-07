@@ -2035,19 +2035,33 @@ class ScreenplayCompiler:
                     subject_block = f"Subject: The setting itself ({loc_name}), empty of people. {prop_notes}"
                 elif is_multi:
                     other_cids = [c for c in frame_chars if c != primary_cid]
-                    other_info = char_map.get(other_cids[0], {}) if other_cids else {}
-                    other_desc = other_info.get("look_verbatim", "")
-                    # The other character keeps its own chapter wardrobe too (barefoot, towel...).
-                    other_wardrobe = cls._resolve_chapter_wardrobe(other_info, chapter_id, beat_id) if other_info else None
-                    if other_desc and other_wardrobe:
-                        other_desc = f"{other_desc.rstrip('.')}. {cls.wardrobe_sentence(other_wardrobe)}"
-                    other_traits = _persona.traits_text(other_info) if traits_on else ""
-                    if other_desc and other_traits:   # persona_v1: the other face in frame carries its traits too
-                        other_desc = f"{other_desc.rstrip('.')}. {other_traits}"
+
+                    def _fmt_other_desc(ocid: str) -> str:
+                        o_info = char_map.get(ocid, {})
+                        o_desc = str(o_info.get("look_verbatim") or "").strip()
+                        o_wardrobe = cls._resolve_chapter_wardrobe(o_info, chapter_id, beat_id) if o_info else None
+                        if o_desc and o_wardrobe:
+                            o_desc = f"{o_desc.rstrip('.')}. {cls.wardrobe_sentence(o_wardrobe)}"
+                        o_traits = _persona.traits_text(o_info) if traits_on else ""
+                        if o_desc and o_traits:  # persona_v1: the other face in frame carries its traits too
+                            o_desc = f"{o_desc.rstrip('.')}. {o_traits}"
+                        return o_desc.rstrip(".")
+
+                    other_desc = _fmt_other_desc(other_cids[0]) if other_cids else ""
+                    extra_others = ""
+                    if len(other_cids) >= 2 and (editorial_v5_on or live_grammar_on or cinema_v2_on or sd_on):
+                        parts_more: List[str] = []
+                        for ocid in other_cids[1:]:
+                            od_i = _fmt_other_desc(ocid)
+                            if od_i:
+                                oname_i = (char_map.get(ocid) or {}).get("name") or ocid
+                                parts_more.append(f"Also in frame, {oname_i}: {od_i}.")
+                        if parts_more:
+                            extra_others = " " + " ".join(parts_more)
                     subj_prefix = "Subject in frame" if is_offscreen_vo else "Primary speaker"
                     subject_block = (
                         f"{subj_prefix}: {char_desc} ({locked_gaze}).{persona_cue} "
-                        + (f"Other character present across the axis: {other_desc}." if other_desc else "")
+                        + (f"Other character present across the axis: {other_desc}.{extra_others}" if other_desc else extra_others.lstrip())
                     )
                 else:
                     subject_block = f"Subject: {char_desc_punct}{persona_cue}"
@@ -2389,19 +2403,27 @@ class ScreenplayCompiler:
                         f"[{dur_int - 0.5:.1f}-{dur_int}s] {settle_clause} "
                     )
                     other_line = ""
-                    if (persona_on or sd_on) and is_multi and not face_free_insert:   # persona_v1: 2nd face traits
-                        oid = next((c for c in frame_chars if c != primary_cid
-                                    and (not blk or c in (blk.get("in_frame") or []))), None)
-                        if sd_on:   # shot_design_v1: the second face gets its appearance line, never traits
+                    if (persona_on or sd_on or editorial_v5_on or live_grammar_on or cinema_v2_on) and is_multi and not face_free_insert:
+                        oids = [
+                            c for c in frame_chars
+                            if c != primary_cid and (not blk or c in (blk.get("in_frame") or []))
+                        ]
+                        if not (editorial_v5_on or live_grammar_on or cinema_v2_on):
+                            oids = oids[:1]
+                        other_parts: List[str] = []
+                        for oid in oids:
                             o_info = char_map.get(oid) or {}
-                            extra = str(o_info.get("look_verbatim") or "").strip().rstrip(".")
-                            o_wardrobe = cls._resolve_chapter_wardrobe(o_info, chapter_id, beat_id) if o_info else None
-                            if extra and o_wardrobe:
-                                extra = f"{extra}. {cls.wardrobe_sentence(o_wardrobe)}".rstrip(".")
-                        else:
-                            extra = _persona.traits_text(char_map.get(oid))
-                        if extra:
-                            other_line = f" Also in frame, {char_map[oid].get('name') or oid}: {extra}."
+                            if sd_on or editorial_v5_on or live_grammar_on or cinema_v2_on:
+                                extra = str(o_info.get("look_verbatim") or "").strip().rstrip(".")
+                                o_wardrobe = cls._resolve_chapter_wardrobe(o_info, chapter_id, beat_id) if o_info else None
+                                if extra and o_wardrobe:
+                                    extra = f"{extra}. {cls.wardrobe_sentence(o_wardrobe)}".rstrip(".")
+                            else:
+                                extra = _persona.traits_text(o_info)
+                            if extra:
+                                other_parts.append(f"Also in frame, {o_info.get('name') or oid}: {extra}.")
+                        if other_parts:
+                            other_line = " " + " ".join(other_parts)
                     subject = f"Subject: {char_desc_punct}{persona_cue}{other_line} {prop_notes}"
 
                 prompt = (
@@ -2458,7 +2480,13 @@ class ScreenplayCompiler:
             # Xác định keyframe key chống va chạm đa nhân vật / phục trang theo hồi / góc đặt máy / flashback
             framing_slug = re.sub(r"[^a-z0-9]+", "_", framing.lower()).strip("_")
             other_cids_for_kf = [c for c in frame_chars if c != primary_cid]
-            cast_slug = f"{primary_cid}_{other_cids_for_kf[0]}" if (is_multi and other_cids_for_kf) else (primary_cid or "prop_only")
+            if is_multi and other_cids_for_kf:
+                if len(other_cids_for_kf) >= 2 and (editorial_v5_on or live_grammar_on or cinema_v2_on):
+                    cast_slug = "_".join([primary_cid, *other_cids_for_kf])
+                else:
+                    cast_slug = f"{primary_cid}_{other_cids_for_kf[0]}"
+            else:
+                cast_slug = primary_cid or "prop_only"
             ctx_parts: List[str] = []
             if wardrobe:
                 w_slug = re.sub(r"[^a-z0-9]+", "_", wardrobe.lower()).strip("_")[:18].strip("_")
@@ -2555,13 +2583,20 @@ class ScreenplayCompiler:
 
             # Thu thập ảnh tham chiếu phụ (nhân vật thứ 2 trong OTS/Two-Shot + Master Location Plate nếu có)
             extra_refs: List[str] = []
-            if (anchors_dir and is_multi and other_cids_for_kf
-                    and not is_extra(char_map.get(other_cids_for_kf[0]) or {})):
-                sec_anchor = (char_map.get(other_cids_for_kf[0]) or {}).get("anchor_image")
-                if sec_anchor:
-                    sec_p = anchors_dir / Path(sec_anchor).name
-                    if sec_p.exists() and str(sec_p) != str(resolved_first_frame):
-                        extra_refs.append(str(sec_p))
+            if anchors_dir and is_multi and other_cids_for_kf:
+                _ref_cids = (
+                    other_cids_for_kf
+                    if (editorial_v5_on or live_grammar_on or cinema_v2_on or sd_on)
+                    else other_cids_for_kf[:1]
+                )
+                for _ocid in _ref_cids:
+                    if is_extra(char_map.get(_ocid) or {}):
+                        continue
+                    sec_anchor = (char_map.get(_ocid) or {}).get("anchor_image")
+                    if sec_anchor:
+                        sec_p = anchors_dir / Path(sec_anchor).name
+                        if sec_p.exists() and str(sec_p) != str(resolved_first_frame) and str(sec_p) not in extra_refs:
+                            extra_refs.append(str(sec_p))
             if anchors_dir:
                 plate_cand = anchors_dir.parent / "setups" / f"{loc_id}__master_plate.png"
                 if lg_variant:  # location_graph_v1: the time-variant plate when drawn, else the master
