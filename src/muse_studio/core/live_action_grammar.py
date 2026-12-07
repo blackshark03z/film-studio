@@ -426,7 +426,14 @@ def apply_live_action_cinematography_pass(
         if not bool(b.get("is_flashback")):
             cur_mood = str(b.get("color_mood") or "").strip().lower()
             if cur_mood in ("", "cinematic_neutral"):
-                b["color_mood"] = ARCHETYPE_COLOR_MOODS.get(arch, "cinematic_neutral")
+                from muse_studio.core import genre_directing as _gd_mood
+
+                gd_prof = _gd_mood.get_profile(b, bible) if _gd_mood.enabled(bible) else None
+                b["color_mood"] = (
+                    gd_prof.default_color_mood
+                    if gd_prof is not None
+                    else ARCHETYPE_COLOR_MOODS.get(arch, "cinematic_neutral")
+                )
 
         act = str(b.get("action_summary") or "")
         dlg = str(b.get("dialogue") or "")
@@ -631,6 +638,11 @@ def apply_live_action_cinematography_pass(
         )
         b["camera_angle_provenance"] = prov
 
+    from muse_studio.core import genre_directing as _gd
+
+    if _gd.enabled(bible):
+        _gd.apply_genre_directing_pass(beats, bible, char_names=char_names)
+
 
 def audit_live_action_grammar(
     beats: Sequence[Mapping[str, Any]],
@@ -739,4 +751,8 @@ def audit_live_action_grammar(
                     )
             else:
                 run_bids.clear()
+    from muse_studio.core import genre_directing as _gd
+
+    if _gd.enabled(bible):
+        findings.extend(_gd.audit_genre_craft(beats, bible))
     return findings

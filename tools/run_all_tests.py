@@ -247,7 +247,10 @@ def main(argv: list[str] | None = None) -> int:
             print(f"  {line}", file=sys.stderr)
         return 2
 
-    from tools import repo_hygiene_lint as _hygiene
+    try:
+        from tools import repo_hygiene_lint as _hygiene
+    except ImportError:
+        import repo_hygiene_lint as _hygiene
     hygiene_bad = _hygiene.run_all(REPO)
     if hygiene_bad:
         print(f"HYGIENE LINT FAIL ({len(hygiene_bad)}):", file=sys.stderr)

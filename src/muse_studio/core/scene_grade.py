@@ -32,11 +32,15 @@ LOOKS: Dict[str, Tuple[float, ...]] = {
     "cold": (-0.09, -0.02, 0.10, -0.07, 0.00, 0.08, -0.05, 0.06, 1.06, 0.88),
     "green": (-0.05, 0.08, -0.03, -0.05, 0.07, -0.03, -0.03, 0.02, 1.04, 0.88),
     "desaturated": (0.00, 0.00, 0.00, 0.00, 0.00, 0.00, 0.01, -0.01, 1.06, 0.60),
+    "noir_isolation": (-0.06, -0.02, 0.08, -0.04, -0.01, 0.05, 0.03, -0.03, 1.09, 0.86),
+    "action_kinetic": (-0.04, -0.01, 0.05, -0.02, 0.00, 0.02, 0.04, -0.03, 1.08, 0.96),
 }
 _KEYWORDS: List[Tuple[str, Tuple[str, ...]]] = [   # first family that matches wins
     ("warm_flashback", ("warm_flashback", "flashback")),
     ("cold_thriller", ("cold_thriller",)),
     ("chiaroscuro_contrast", ("chiaroscuro_contrast", "chiaroscuro", "split_contrast")),
+    ("noir_isolation", ("noir_isolation", "noir", "psychological_isolation")),
+    ("action_kinetic", ("action_kinetic", "martial_arts", "kinetic_combat")),
     ("desaturated", ("desatur", "bleak", "drab", "muted", "washed", "faded", "grey", "gray")),
     ("green", ("green", "sickly", "toxic", "teal", "swamp", "fluorescent")),
     ("cold", ("cold", "cool", "blue", "steel", "icy", "winter", "moonlit", "moonlight", "night", "dusk")),

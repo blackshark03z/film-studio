@@ -952,12 +952,24 @@ def sanitize_absent_cast_touch(
                 if tok.lower() not in in_tokens:
                     absent_tokens.add(tok.lower())
 
-    has_cross_touch = bool(_CROSS_PERSON_HAND_TOUCH_RE.search(action_text))
+    _neg_hands_re = re.compile(
+        r"\bhands?\s+(?:out\s+of\s+frame|empty|still|at\s+(?:his|her|their)\s+sides?|down|below\s+(?:the\s+)?(?:bottom\s+)?frame|"
+        r"in\s+(?:his|her|their)\s+pockets?)\b|\bno\s+hands\b",
+        re.I,
+    )
+    san_text = _neg_hands_re.sub(" ", action_text)
+    has_cross_touch = bool(_CROSS_PERSON_HAND_TOUCH_RE.search(san_text))
     if not has_cross_touch and absent_tokens:
-        low_words = {w.lower() for w in re.findall(r"[A-Za-z]{3,}", action_text)}
+        low_words = {w.lower() for w in re.findall(r"[A-Za-z]{3,}", san_text)}
+        # Trigger only on genuine physical-contact language when negative "hands out of frame" exclusions are stripped.
         if low_words & absent_tokens and re.search(
-            r"\b(?:shoulder|arm|back|hand|hands|hug(?:s|ged|ging)?|embrace[sd]?|touch(?:es|ed)?)\b",
-            action_text,
+            r"\b(?:shoulder|arm|back|hand|hands|hug(?:s|ged|ging)?|embrace[sd]?|touch(?:es|ed)?|rests?|pat(?:s|ted|ting)?|grips?)\b",
+            san_text,
+            re.I,
+        ) and not re.search(
+            r"\b(?:speaks?\s+to|looks?\s+(?:at|toward)|watches?|glances?\s+(?:at|toward)|faces?)\s+"
+            r"(?:[A-Z][a-z\-]+\b)",
+            san_text,
             re.I,
         ):
             has_cross_touch = True

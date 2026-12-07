@@ -800,6 +800,39 @@ class ScreenplayCompiler:
         return char_map[cid], (char_map[named[0]] if named else {})
 
     @classmethod
+    def _resolve_beat_addressee(
+        cls,
+        bible: Mapping[str, Any],
+        beat: Mapping[str, Any],
+        primary_cid: Optional[str],
+        char_map: Mapping[str, Mapping[str, Any]],
+        scene_cast: Sequence[str],
+    ) -> Tuple[Optional[str], Optional[str], bool]:
+        """Resolve ``(target, authored_side, speaker_matched)`` for a spoken beat under ``addressee_v1``."""
+        from muse_studio.core import director_pass as _dpass
+
+        speaker = str(beat.get("speaker") or "").strip().lower()
+        spk_id = str(beat.get("speaker_id") or "").strip()
+        info = char_map.get(primary_cid or "") or {}
+        speaker_matched = bool(
+            primary_cid
+            and (
+                (spk_id and spk_id == primary_cid)
+                or (
+                    speaker
+                    and (speaker in str(info.get("name") or "").lower() or speaker in primary_cid.lower())
+                )
+            )
+        )
+        if speaker_matched:
+            target, authored_side = _dpass.addressee_of(dict(beat), dict(bible), primary_cid, scene_cast)
+            return target, authored_side, True
+        if _dpass._addressee(dict(beat)):
+            target, authored_side = _dpass.addressee_of(dict(beat), dict(bible), None, scene_cast)
+            return target, authored_side, False
+        return None, None, False
+
+    @classmethod
     def addressee_plan(
         cls, bible: Mapping[str, Any], beat: Mapping[str, Any], primary_cid: Optional[str],
         char_map: Mapping[str, Mapping[str, Any]], *, blk: Optional[Mapping[str, Any]], scene_cast: Sequence[str],
@@ -808,17 +841,13 @@ class ScreenplayCompiler:
         """``addressee_v1``: the gaze texts of one dialogue shot. ``line`` leads the spoken line, ``reverse`` joins the
         in-frame block, ``eyeline`` is the wording of a still that draws both. Empty without an addressee, or when the
         beat's speaker is not the character this shot is built on. Dialogue text and timing are never touched."""
-        speaker = str(beat.get("speaker") or "").strip().lower()
-        info = char_map.get(primary_cid or "") or {}
-        if not speaker or not primary_cid \
-                or (speaker not in str(info.get("name") or "").lower() and speaker not in primary_cid.lower()):
+        target, authored_side, speaker_matched = cls._resolve_beat_addressee(
+            bible, beat, primary_cid, char_map, scene_cast
+        )
+        if not speaker_matched or not target:
             return {}
         from muse_studio.core import addressee as _addr
-        from muse_studio.core import director_pass as _dpass
 
-        target, authored_side = _dpass.addressee_of(dict(beat), dict(bible), primary_cid, scene_cast)
-        if not target:
-            return {}
         names = {cid: str(c.get("name") or "").strip() or cid for cid, c in char_map.items()}
         look, back = _addr.eyelines(primary_cid, target, authored_side, (blk or {}).get("marks"), speaker_gaze,
                                     str((char_map.get(target) or {}).get("axis_gaze") or ""))
@@ -1477,8 +1506,13 @@ class ScreenplayCompiler:
             cinematic_cam_on = bool((bible.get("world_rules") or {}).get("cinematic_camera_v2"))
             flow_dur_on = bool((bible.get("world_rules") or {}).get("flow_duration_plan_v1"))
             editorial_v5_on = bool((bible.get("world_rules") or {}).get("editorial_continuity_v5"))
+            from muse_studio.core import genre_directing as _gd
+
+            gd_on = _gd.enabled(bible)
+            gd_clauses = _gd.compile_prompt_clauses(b, bible) if gd_on else {}
             speaker = b.get("speaker")
-            on_cam_speaker = None if is_offscreen_vo else speaker
+            is_vo_speaker = is_offscreen_vo or (not frame_chars and not b.get("dialogue"))
+            on_cam_speaker = None if is_vo_speaker else speaker
             stage = b.get("staging_plan") or {}
             state_insert = stage.get("kind") == "state_insert"
             source_action = stage.get("kind") == "source_action"
@@ -1497,12 +1531,14 @@ class ScreenplayCompiler:
             primary_cid = primary_char.get("id") or (frame_chars[0] if frame_chars else "CHAR_DEFAULT")
             blk_explicit_empty = has_explicit_blk_in_frame and len(visible_chars) == 0 and not stage.get("character_id")
             # A beat with nobody present (or empty blocking.in_frame) is an empty setting: no cast, no character reference.
-            empty_scene = blk_explicit_empty or (
+            empty_scene = bool(b.get("empty_scene")) or blk_explicit_empty or (
                 not frame_chars and not on_cam_speaker and not stage.get("character_id") and not state_insert
             )
             if state_insert or empty_scene:
                 primary_char, primary_cid = {}, None
-            char_desc = primary_char.get("look_verbatim", "a realistic adult character")
+            if empty_scene:
+                listen_cast = None
+            char_desc = "" if (state_insert or empty_scene) else primary_char.get("look_verbatim", "a realistic adult character")
             faceless_craft = str(b.get("shot_craft") or "").strip().lower() in (
                 "architectural_establishing",
                 "pillow_atmospheric_cutaway",
@@ -1513,12 +1549,14 @@ class ScreenplayCompiler:
                 (cls._is_face_free_insert_v2(b) if g3_on else cls._is_face_free_insert(b))
                 or (faceless_craft and b.get("lead_face_required") is False)
             )
-            if face_free_insert:
+            if face_free_insert and char_desc:
                 char_desc = cls.strip_face_traits(char_desc)
             no_face = g3_on and face_free_insert   # gap_g3_v1: nothing in this prompt asks for a face, lips or eyes
             lens_guard = "" if no_face else " Nobody looks into the lens."
-            wardrobe = (b.get("wardrobe_override") or "").strip() or cls._resolve_chapter_wardrobe(primary_char, chapter_id, beat_id)
-            if wardrobe:
+            wardrobe = "" if (empty_scene or state_insert) else (
+                (b.get("wardrobe_override") or "").strip() or cls._resolve_chapter_wardrobe(primary_char, chapter_id, beat_id)
+            )
+            if wardrobe and char_desc:
                 sep = " " if char_desc.rstrip().endswith(".") else ". "
                 char_desc = f"{char_desc.rstrip()}{sep}{cls.wardrobe_sentence(wardrobe)}"
             persona_cue = ""
@@ -1534,6 +1572,8 @@ class ScreenplayCompiler:
                                           str(b.get("emotion") or "") if craft_s2 else None)
                 if cue:   # authored `performance` / `visible_behavior` win; the derived cue only fills a beat with neither
                     persona_cue = f" Performance: {cue.rstrip('.')}."
+            if gd_clauses.get("performance_clause") and not empty_scene and not face_free_insert:
+                persona_cue = f"{persona_cue} {gd_clauses['performance_clause']}".rstrip()
 
             voice_char = listen_cast[1] if listen_cast else primary_char
             voice_prof = voice_char.get("voice_profile", "calm, natural measured English voice")
@@ -1543,7 +1583,7 @@ class ScreenplayCompiler:
             framing = b.get("framing") or "Medium Shot"
             if g3_on and not b.get("framing"):   # gap_g3_v1 (F03): an unframed beat takes its chapter's charge
                 framing = cls.charge_default_framing(g3_charge, chapter_id) or framing
-            is_multi = cls._is_multi_person_shot(framing, frame_chars)
+            is_multi = False if empty_scene else cls._is_multi_person_shot(framing, frame_chars)
             dialogue = b.get("dialogue")
             if speech_only_on and isinstance(dialogue, str) and not is_offscreen_vo:   # dialogue_speech_only_v1 (ship1 D63)
                 dialogue = cls.speech_only(dialogue) or None
@@ -1824,6 +1864,8 @@ class ScreenplayCompiler:
                     cinematography_extras.append(
                         "Scene bridge tail: hold final beat with settled transitional poise before the location cut."
                     )
+            if gd_clauses.get("camera_clause"):
+                cinematography_extras.append(gd_clauses["camera_clause"])
             cinema_extra_str = " ".join(cinematography_extras)
 
             # Xác định nhu cầu giải phẫu tay
@@ -1890,10 +1932,13 @@ class ScreenplayCompiler:
             is_new_scene = (chapter_id != prev_chapter) or (loc_id != prev_location)
             authored_scene_card = str(b.get("scene_card_overlay") or "").strip()
             scene_card_overlay = authored_scene_card or None
-            char_desc_punct = char_desc if char_desc.endswith(".") else f"{char_desc}."
+            char_desc_punct = "" if (state_insert or empty_scene or not char_desc) else (
+                char_desc if char_desc.endswith(".") else f"{char_desc}."
+            )
 
             dialogue_timing = None
             gaze: Dict[str, str] = {}   # addressee_v1: gaze texts of a dialogue shot
+            resolved_addressee: Optional[str] = None
             vo_text_b = str(b.get("voiceover_text") or (narration if is_offscreen_vo else "") or "").strip()
             spoken_line_text = dialogue or (vo_text_b if is_offscreen_vo else None)
             if spoken_line_text:
@@ -1966,7 +2011,13 @@ class ScreenplayCompiler:
                         if avoid_wide_lip_zoom
                         else "clear view of lips"
                     )
-                    if pre_s:
+                    if empty_scene:
+                        pre_window = (
+                            f"Before the line: {pre_text} "
+                            if pre_s
+                            else "Calm atmospheric room tone before the line. "
+                        )
+                    elif pre_s:
                         pre_window = (
                             f"[0-{speech_start:g}s] Before the line, no words yet: {pre_text} Mouth closed, natural breath, "
                             f"{lip_cue_pre}, {locked_gaze}. "
@@ -2019,6 +2070,14 @@ class ScreenplayCompiler:
                             f"{cast_clause} Worn eyewear, face shield, or headgear stays firmly in its opening position "
                             "from start to finish without vanishing or shifting."
                         ).strip()
+                if addressee_on and dialogue and not is_offscreen_vo:
+                    resolved_addressee, _, _ = cls._resolve_beat_addressee(
+                        bible,
+                        b,
+                        voice_char.get("id") if listen_cast else primary_cid,
+                        char_map,
+                        (blk_states[idx - 1].get("present") or []) if blk_states is not None else [],
+                    )
                 if addressee_on and not no_face and not is_offscreen_vo:
                     gaze = cls.addressee_plan(
                         bible, b, voice_char.get("id") if listen_cast else primary_cid, char_map,
@@ -2152,7 +2211,7 @@ class ScreenplayCompiler:
                     if (empty_scene or is_offscreen_vo)
                     else "Natural eye blinks, authentic brow micro-expressions, and grounded upper-body presence without exaggerated head bobbing. "
                 )
-                if no_face and not is_offscreen_vo:   # gap_g3_v1: the line is heard over the detail; nobody is asked to show lips or eyes
+                if no_face and not is_offscreen_vo and not empty_scene:   # gap_g3_v1: the line is heard over the detail; nobody is asked to show lips or eyes
                     speaker_off = True
                     pname = str(voice_char.get("name") or "").strip() or str(speaker or "the speaker")
                     gaze_tag = acting_line = off_line = ""
@@ -2193,8 +2252,14 @@ class ScreenplayCompiler:
                     f"{cast_clause} "
                     f"No new lettering. No on-screen text, subtitles, watermarks, or logos.{lens_guard}"
                 ).strip()
+                gd_neg_tail = f" {gd_clauses['negative_guard']}" if gd_clauses.get("negative_guard") else ""
+                if gd_neg_tail:
+                    prompt = f"{prompt}{gd_neg_tail}"
                 if sixpart:
-                    six_faces = not no_face
+                    six_faces = False if empty_scene else (not no_face)
+                    six_rest = f"No new lettering. No on-screen text, subtitles, watermarks, or logos.{lens_guard}"
+                    if gd_neg_tail:
+                        six_rest = f"{six_rest}{gd_neg_tail}"
                     six = {
                         "Characters": f"{subject_block} {prop_notes} {cast_clause}",
                         "Scene": f"Setting ({loc_name}): {loc_desc}. {set_facts_str} Visual style: {visual_style}.",
@@ -2211,7 +2276,7 @@ class ScreenplayCompiler:
                             f"Single continuous unedited take, zero scene cuts, zero camera angle changes. {cinema_extra_str}"
                         ),
                         "Sound": sound_line,
-                        "Restrictions": f"No new lettering. No on-screen text, subtitles, watermarks, or logos.{lens_guard}",
+                        "Restrictions": six_rest,
                     }
             else:
                 # Beat không có thoại trực tiếp (chỉ có narration hoặc hành động chuyển cảnh)
@@ -2437,8 +2502,14 @@ class ScreenplayCompiler:
                     f"{cast_clause} "
                     f"No new lettering. No on-screen text, subtitles, watermarks, or logos.{lens_guard}"
                 ).strip()
+                gd_neg_tail = f" {gd_clauses['negative_guard']}" if gd_clauses.get("negative_guard") else ""
+                if gd_neg_tail:
+                    prompt = f"{prompt}{gd_neg_tail}"
                 if sixpart:
                     six_faces = not (state_insert or source_action or is_prop_insert or empty_scene or no_face)
+                    six_rest = f"No new lettering. No on-screen text, subtitles, watermarks, or logos.{lens_guard}"
+                    if gd_neg_tail:
+                        six_rest = f"{six_rest}{gd_neg_tail}"
                     six = {
                         "Characters": f"{subject} {cast_clause}",
                         "Scene": f"Setting ({loc_name}): {loc_desc}. {set_facts_str} Visual style: {visual_style}.",
@@ -2448,7 +2519,7 @@ class ScreenplayCompiler:
                             f"Single continuous unedited take, zero scene cuts, zero camera angle changes. {cinema_extra_str}"
                         ),
                         "Sound": f"{ambient}, no background music, no speech.",
-                        "Restrictions": f"No new lettering. No on-screen text, subtitles, watermarks, or logos.{lens_guard}",
+                        "Restrictions": six_rest,
                     }
 
             if blk and (blk.get("exit_side") or blk.get("enter_side")):
@@ -2479,7 +2550,7 @@ class ScreenplayCompiler:
 
             # Xác định keyframe key chống va chạm đa nhân vật / phục trang theo hồi / góc đặt máy / flashback
             framing_slug = re.sub(r"[^a-z0-9]+", "_", framing.lower()).strip("_")
-            other_cids_for_kf = [c for c in frame_chars if c != primary_cid]
+            other_cids_for_kf = [] if empty_scene else [c for c in frame_chars if c != primary_cid]
             if is_multi and other_cids_for_kf:
                 if len(other_cids_for_kf) >= 2 and (editorial_v5_on or live_grammar_on or cinema_v2_on):
                     cast_slug = "_".join([primary_cid, *other_cids_for_kf])
@@ -2648,6 +2719,11 @@ class ScreenplayCompiler:
                 "location_name": loc_name,
                 "characters_present": chars_present,
                 "primary_character_id": primary_cid,
+                **({"empty_scene": True} if empty_scene else {}),
+                **({"addressee": resolved_addressee} if resolved_addressee else {}),
+                **({"genre_resolved": str(b["genre_resolved"])} if b.get("genre_resolved") else {}),
+                **({"audio_rhythm_hint": str(b["audio_rhythm_hint"])} if b.get("audio_rhythm_hint") else {}),
+                **({"action_vector": str(b["action_vector"])} if b.get("action_vector") else {}),
                 **({"voice_character_id": voice_char.get("id") or ""} if listen_cast else {}),   # line_split_v1
                 **({"on_camera_listener": str(b["on_camera_listener"])} if b.get("on_camera_listener") else {}),
                 **({"lip_visibility": str(b["lip_visibility"])} if b.get("lip_visibility") else {}),
@@ -2941,13 +3017,14 @@ class ScreenplayCompiler:
     def audit_coverage(cls, shots: List[Dict[str, Any]], bible: Optional[Dict[str, Any]] = None) -> List[str]:
         """Kiểm tra độ phủ góc máy theo từng chương, ping-pong hội thoại (D2) & chi tiết bắt buộc must_show (D6)."""
         warnings: List[str] = []
+        addressee_on = isinstance(bible, Mapping) and (bible.get("world_rules") or {}).get("addressee_v1") is True
         by_ch: Dict[str, List[Dict[str, Any]]] = {}
         for s in shots:
-            by_ch.setdefault(s["chapter_id"], []).append(s)
+            by_ch.setdefault(s.get("chapter_id") or "CH01", []).append(s)
 
         for ch, ch_shots in by_ch.items():
             has_establishing = any(
-                "wide" in s["framing"].lower() or s.get("is_multi_person") for s in ch_shots
+                "wide" in (s.get("framing") or "").lower() or s.get("is_multi_person") for s in ch_shots
             )
             if not has_establishing:
                 warnings.append(f"{ch}: Thiếu Wide Shot hoặc Two-Shot thiết lập không gian.")
@@ -2968,6 +3045,21 @@ class ScreenplayCompiler:
             consec_cu = 0
             prev_ch_shot: Optional[Dict[str, Any]] = None
             for s in ch_shots:
+                if addressee_on:
+                    has_dialogue = bool(str(s.get("dialogue") or "").strip())
+                    amode = str(s.get("audio_mode") or "").strip().upper()
+                    if has_dialogue and amode not in ("HYBRID_VO", "NATIVE_OFFSCREEN_VO"):
+                        if isinstance(s.get("in_frame_cast"), (list, tuple)):
+                            in_frame_cast = list(s["in_frame_cast"])
+                        elif isinstance(s.get("blocking"), Mapping) and isinstance(s["blocking"].get("in_frame"), (list, tuple)):
+                            in_frame_cast = list(s["blocking"]["in_frame"])
+                        else:
+                            in_frame_cast = list(s.get("characters_present") or [])
+                        if (bool(s.get("is_multi_person")) or len(in_frame_cast) >= 2) and not str(s.get("addressee") or "").strip():
+                            sid = s.get("shot_id") or s.get("beat_id") or "UNKNOWN"
+                            warnings.append(
+                                f"DIALOGUE_MISSING_ADDRESSEE ({sid}): spoken multi-person dialogue shot lacks a resolved addressee."
+                            )
                 f_low = (s.get("framing") or "").lower()
                 is_tight_cu = ("close-up" in f_low or "closeup" in f_low) and ("medium" not in f_low)
                 if is_tight_cu:

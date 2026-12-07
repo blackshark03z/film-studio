@@ -206,6 +206,20 @@ def laps_for_boundaries(
                 if cand_post > post_val and cand_post >= MIN_LAP_S:
                     post_val = round(cand_post, 3)
 
+        rhythm = str(sh_cur.get("audio_rhythm_hint") or "").strip().lower()
+        if max_lap_s is None and rhythm == "staccato_impact":
+            if not any(a < trim_in < b for a, b in _spans(j["words"])):
+                pre_val = min(pre_val, 0.14)
+            if not any(a < (trim_in + win) < b for a, b in _spans(j["words"])):
+                post_val = min(post_val, 0.14)
+        elif editorial_v5 and max_lap_s is None and rhythm == "pensive_lingering" and eff_max_lag > MAX_LAG_S and not crosses_next:
+            avail_tail = max(0.0, float(j["raw_dur"]) - (trim_in + win))
+            lingering = min(1.05, eff_max_lag, avail_tail)
+            if nhf is not None:
+                lingering = min(lingering, float(nhf) - NEIGHBOUR_GUARD_S)
+            if lingering > post_val and lingering >= MIN_LAP_S:
+                post_val = round(lingering, 3)
+
         out.append({
             "pre_lap_max_s": pre_val,
             "post_lap_max_s": post_val,

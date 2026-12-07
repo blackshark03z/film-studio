@@ -1057,6 +1057,25 @@ def cmd_preflight(args) -> int:
     else:
         srt_gate = "NO_SRT"
 
+    # Failure-to-check guard: surface un-restaged RED generability shots in preflight (HARD when opted in).
+    generability_red_warnings: List[str] = []
+    if manifest and bible:
+        try:
+            from muse_studio.core import preprod as preprod_mod
+        except ImportError:
+            from core import preprod as preprod_mod
+        strict_gen_red = bool((bible.get("world_rules") or {}).get("strict_generability_preflight_v1"))
+        for sh in manifest.get("shots") or []:
+            rated = preprod_mod.rate_shot(dict(sh), bible)
+            if rated.get("level") == "RED":
+                reasons = ", ".join(r.get("family", "?") for r in rated.get("reasons") or () if r.get("level") == "RED")
+                sid = sh.get("shot_id") or sh.get("beat_id") or "UNKNOWN"
+                msg = f"GENERABILITY_RED_UNRESTAGED ({sid}): un-restaged RED action [{reasons or 'risk'}]"
+                if strict_gen_red:
+                    all_errors.append({"shot_id": sid, "severity": "HARD", "error": msg})
+                else:
+                    generability_red_warnings.append(msg)
+
     cov_warnings = list(manifest.get("coverage_warnings") or [])
     report_payload: Dict[str, Any] = {
         "passed": len(all_errors) == 0,
@@ -1064,6 +1083,7 @@ def cmd_preflight(args) -> int:
         "warnings": cov_warnings,
         "kf_staging_warnings": staging_warnings,
         "kf_face_warnings": face_warnings,
+        **({"generability_red_warnings": generability_red_warnings} if generability_red_warnings else {}),
         "kf_face_check": {k: face_summary.get(k) for k in ("checked", "weak", "skipped", "unmeasured", "not_required")
                           + (("unverified_by_design",) if face_summary.get("unverified_by_design") else ())},
         "strict_face": strict_face,
