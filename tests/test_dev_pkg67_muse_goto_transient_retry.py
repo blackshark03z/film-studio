@@ -41,3 +41,22 @@ def test_goto_with_retry_does_not_swallow_non_transient_errors() -> None:
             )
         )
     assert calls == 1
+
+
+def test_start_fresh_chat_staticmethod_falls_back_to_goto_with_retry(monkeypatch) -> None:
+    visited: list[str] = []
+
+    async def fast_sleep(_s: float) -> None:
+        return None
+
+    monkeypatch.setattr(asyncio, "sleep", fast_sleep)
+
+    class FakePage:
+        def locator(self, _sel: str):
+            raise RuntimeError("no button")
+
+        async def goto(self, url: str, *, timeout: int, wait_until: str) -> None:
+            visited.append(url)
+
+    asyncio.run(HeadlessMuseClient._start_fresh_chat(FakePage(), "https://muse.ai/"))
+    assert visited == ["https://muse.ai/"]

@@ -1301,7 +1301,7 @@ class HeadlessMuseClient:
                 return
         except Exception:
             pass
-        await self._goto_with_retry(page, muse_url, timeout_ms=45000)
+        await HeadlessMuseClient._goto_with_retry(page, muse_url, timeout_ms=45000)
         await asyncio.sleep(3)
 
     @staticmethod
