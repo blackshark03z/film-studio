@@ -247,6 +247,14 @@ def main(argv: list[str] | None = None) -> int:
             print(f"  {line}", file=sys.stderr)
         return 2
 
+    from tools import repo_hygiene_lint as _hygiene
+    hygiene_bad = _hygiene.run_all(REPO)
+    if hygiene_bad:
+        print(f"HYGIENE LINT FAIL ({len(hygiene_bad)}):", file=sys.stderr)
+        for line in hygiene_bad[:10]:
+            print(f"  {line}", file=sys.stderr)
+        return 2
+
     log_dir = args.log_dir or Path(tempfile.gettempdir()) / "film_studio_test_logs" / datetime.now().strftime("%Y%m%d-%H%M%S")
     log_dir.mkdir(parents=True, exist_ok=True)
     canaries = canary_paths()

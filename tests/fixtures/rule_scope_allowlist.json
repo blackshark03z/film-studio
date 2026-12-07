@@ -542,14 +542,6 @@
   },
   {
    "file": "src/muse_studio/core/screenplay_compiler.py",
-   "hash": "209be3bead44",
-   "kind": "seconds+timeline",
-   "sample": "[0-0.5s] Subtle pre-speech listening reaction and natural breath, clear view of lips, {}.",
-   "why": "2026-11-30 RULE_SCOPE_AUDIT.md section 4.3 test 2; today's hit, removed by R3",
-   "wp": "R3"
-  },
-  {
-   "file": "src/muse_studio/core/screenplay_compiler.py",
    "hash": "287859dac9dd",
    "kind": "timeline",
    "sample": "{}[{}-{}s] {}{} \"{}\"{} {} {}{} [{}-{}s] {} No further words from anyone after the line.",
@@ -566,6 +558,14 @@
   },
   {
    "file": "src/muse_studio/core/screenplay_compiler.py",
+   "hash": "2f7ce329c40d",
+   "kind": "timeline",
+   "sample": "[0-{}s] Before the line, no words yet: {} Mouth closed, natural breath, {}, {}.",
+   "why": "2026-11-30 RULE_SCOPE_AUDIT.md section 4.3 test 2; today's hit, removed by R3",
+   "wp": "R3"
+  },
+  {
+   "file": "src/muse_studio/core/screenplay_compiler.py",
    "hash": "366bf16774a4",
    "kind": "video_model",
    "sample": "CAST_CAP_TRIMMED ({}): the routed video model draws at most {} people in frame; dropped",
@@ -574,9 +574,25 @@
   },
   {
    "file": "src/muse_studio/core/screenplay_compiler.py",
+   "hash": "494090682f8c",
+   "kind": "seconds+timeline",
+   "sample": "[0-0.5s] Elevated spatial two-shot settles naturally across the room before the line.",
+   "why": "2026-11-30 RULE_SCOPE_AUDIT.md section 4.3 test 2; today's hit, removed by R3",
+   "wp": "R3"
+  },
+  {
+   "file": "src/muse_studio/core/screenplay_compiler.py",
    "hash": "6561a05faf9e",
    "kind": "seconds+timeline",
    "sample": "[0-0.5s] Keep the hand hovering with a visible air gap above the prop, without touching it",
+   "why": "2026-11-30 RULE_SCOPE_AUDIT.md section 4.3 test 2; today's hit, removed by R3",
+   "wp": "R3"
+  },
+  {
+   "file": "src/muse_studio/core/screenplay_compiler.py",
+   "hash": "6ad05cb1bc27",
+   "kind": "seconds+timeline",
+   "sample": "[0-0.5s] Quiet tense beat before the line; {} keeps lips resting closed in sharp midground",
    "why": "2026-11-30 RULE_SCOPE_AUDIT.md section 4.3 test 2; today's hit, removed by R3",
    "wp": "R3"
   },
@@ -598,9 +614,25 @@
   },
   {
    "file": "src/muse_studio/core/screenplay_compiler.py",
+   "hash": "a778f6c33fba",
+   "kind": "seconds+timeline",
+   "sample": "[0-0.5s] Subtle pre-speech listening reaction and natural breath, {}, {}.",
+   "why": "2026-11-30 RULE_SCOPE_AUDIT.md section 4.3 test 2; today's hit, removed by R3",
+   "wp": "R3"
+  },
+  {
+   "file": "src/muse_studio/core/screenplay_compiler.py",
    "hash": "ac73ce835e86",
    "kind": "seconds",
    "sample": "Locked-off static tripod shot of exactly 10 seconds, in exactly 16:9 aspect ratio: the cam",
+   "why": "2026-11-30 RULE_SCOPE_AUDIT.md section 4.3 test 2; today's hit, removed by R3",
+   "wp": "R3"
+  },
+  {
+   "file": "src/muse_studio/core/screenplay_compiler.py",
+   "hash": "be39fdaf051a",
+   "kind": "timeline",
+   "sample": "[0-{}s] Before the line, no words yet: {} Grounded room posture across the space.",
    "why": "2026-11-30 RULE_SCOPE_AUDIT.md section 4.3 test 2; today's hit, removed by R3",
    "wp": "R3"
   },
@@ -630,9 +662,9 @@
   },
   {
    "file": "src/muse_studio/core/screenplay_compiler.py",
-   "hash": "eaf377a6cc93",
+   "hash": "e6baff46747d",
    "kind": "timeline",
-   "sample": "[0-{}s] Before the line, no words yet: {} Mouth closed, natural breath, clear view of lips",
+   "sample": "[0-{}s] Before the line, no words yet: {} {} holds steady eye contact with lips closed whi",
    "why": "2026-11-30 RULE_SCOPE_AUDIT.md section 4.3 test 2; today's hit, removed by R3",
    "wp": "R3"
   },
