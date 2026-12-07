@@ -1110,10 +1110,12 @@ def has_large_parked_vehicle(text: str) -> bool:
 
 _WIDE_TABLETOP_PAPER_MICRO_RE = re.compile(
     r"\b(?:slides?|aligns?|taps?|unfolds?|places?|lays?|smooths?|pushes?)\s+"
-    r"(?:a\s+|an\s+|the\s+|his\s+|her\s+|their\s+|one\s+|second\s+|clean\s+|fresh\s+|folded\s+|open\s+|single\s+|printed\s+|typed\s+){0,5}"
-    r"(?:agreement(?:\s+sheet)?|sheet(?:\s+of\s+paper)?|paper|notice|contract|document|page|form|envelope|folder|lease)\b"
+    r"(?:(?:a|an|the|his|her|their|[a-z0-9\-]+)\s+){0,6}"
+    r"(?:agreement(?:\s+sheet)?|sheet(?:\s+of\s+paper)?|paper|notice|contract|document|page|form|envelope|folder|lease|"
+    r"ledger|binder|notebook|journal|register|receipt|deposit\s+slip|slip)\b"
     r"[^.;]*?\b(?:beside|across|onto|atop|on|over)\s+"
-    r"(?:the\s+|his\s+|her\s+|their\s+)?[^.;]*?\b(?:workbench|table|desk|counter|bench)\b",
+    r"(?:the\s+|his\s+|her\s+|their\s+)?[^.;]*?\b(?:workbench|table|desk|counter|bench)\b"
+    r"(?:\s+until\s+[^.;]+)?",
     re.I,
 )
 
@@ -1153,7 +1155,10 @@ def sanitize_wide_tabletop_micro_action(
     I2V generators jump-cut ~3x closer mid-clip to depict the millimeter paper alignment. Rewrites tabletop paper
     micro-placement into wide-readable upper-body gesture while preserving Medium / Close-up / Insert beats.
     """
-    if not action_text or is_insert or "wide" not in (framing or "").lower():
+    f_low = (framing or "").lower()
+    if not action_text or is_insert or not any(
+        k in f_low for k in ("wide", "over-the-shoulder", "ots", "two-shot", "two shot")
+    ):
         return action_text
     if not _WIDE_TABLETOP_PAPER_MICRO_RE.search(action_text):
         return action_text
