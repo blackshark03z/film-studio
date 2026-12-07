@@ -1301,8 +1301,48 @@ class HeadlessMuseClient:
                 return
         except Exception:
             pass
-        await page.goto(muse_url, timeout=45000, wait_until="domcontentloaded")
+        await self._goto_with_retry(page, muse_url, timeout_ms=45000)
         await asyncio.sleep(3)
+
+    @staticmethod
+    async def _goto_with_retry(
+        page: Any,
+        url: str,
+        *,
+        timeout_ms: int = 45000,
+        retries: int = 1,
+        retry_sleep_s: float = 2.0,
+    ) -> None:
+        """Navigate to ``url`` (`domcontentloaded`), retrying once on transient proxy/cold-start timeout."""
+        last_exc: Optional[BaseException] = None
+        for attempt in range(max(1, int(retries) + 1)):
+            cur_timeout = int(timeout_ms) if attempt == 0 else max(int(timeout_ms), 60000)
+            try:
+                await page.goto(url, timeout=cur_timeout, wait_until="domcontentloaded")
+                return
+            except Exception as exc:
+                msg = str(exc)
+                is_transient = (
+                    isinstance(exc, TimeoutError)
+                    or "Timeout" in type(exc).__name__
+                    or any(
+                        tok in msg
+                        for tok in (
+                            "Timeout",
+                            "ERR_TIMED_OUT",
+                            "ERR_CONNECTION_RESET",
+                            "ERR_PROXY_CONNECTION_FAILED",
+                            "ERR_TUNNEL_CONNECTION_FAILED",
+                            "ERR_NETWORK_CHANGED",
+                        )
+                    )
+                )
+                last_exc = exc
+                if not is_transient or attempt >= int(retries):
+                    raise
+                await asyncio.sleep(retry_sleep_s)
+        if last_exc is not None:
+            raise last_exc
 
     @staticmethod
     async def _find_attachment_card(page: Page, expected_zip_name: str, exact: bool = False):
@@ -1539,7 +1579,7 @@ class HeadlessMuseClient:
                     page = context.pages[0] if context.pages else await context.new_page()
 
                     ph.begin("session_check")
-                    await page.goto(self.muse_url, timeout=45000, wait_until="domcontentloaded")
+                    await self._goto_with_retry(page, self.muse_url, timeout_ms=45000)
                     await asyncio.sleep(2.0)
                     await self._check_page_errors(page, account_id)
 
@@ -1567,7 +1607,7 @@ class HeadlessMuseClient:
                                 except Exception:
                                     pass
                         page = context.pages[0] if context.pages else await context.new_page()
-                        await page.goto(self.muse_url, timeout=45000, wait_until="domcontentloaded")
+                        await self._goto_with_retry(page, self.muse_url, timeout_ms=45000)
                         await asyncio.sleep(2.0)
 
                     await self._start_fresh_chat(page, self.muse_url)
@@ -2518,7 +2558,7 @@ class HeadlessMuseClient:
                 raise
 
         async with self._readonly_session(account_id, profile_owner_check) as page:
-            await page.goto(self.muse_url, timeout=45000, wait_until="domcontentloaded")
+            await self._goto_with_retry(page, self.muse_url, timeout_ms=45000)
             if not await self._wait_chat_ready(page, account_id, initial_wait_s=3.0, allow_onboarding_pending=True):
                 raise NeedsLoginException(
                     f"NEEDS_LOGIN: session of {account_id} expired; discovery never logs in")
@@ -2544,7 +2584,7 @@ class HeadlessMuseClient:
                 if expired_vm_reason:
                     # Clicking the attachment card opened the preview overlay; reload main chat cleanly before Activity scan.
                     await self._close_task_dialog(page, account_id)
-                    await page.goto(self.muse_url, timeout=45000, wait_until="domcontentloaded")
+                    await self._goto_with_retry(page, self.muse_url, timeout_ms=45000)
                     await self._wait_chat_ready(page, account_id, initial_wait_s=2.0, allow_onboarding_pending=True)
             # 2) The Activity panel: open the tasks that fit this batch, best first.
             # Mature production accounts hold >60 historical tasks across days, so --stale-check (thread_check=True,
@@ -2592,7 +2632,7 @@ class HeadlessMuseClient:
                 if expired_vm_reason:
                     # Clicking the attachment card opened the preview overlay; reload main chat cleanly before Activity scan.
                     await self._close_task_dialog(page, account_id)
-                    await page.goto(self.muse_url, timeout=45000, wait_until="domcontentloaded")
+                    await self._goto_with_retry(page, self.muse_url, timeout_ms=45000)
                     await self._wait_chat_ready(page, account_id, initial_wait_s=2.0, allow_onboarding_pending=True)
             bid = re.compile(r"(?<![0-9a-z])" + re.escape(batch_id.lower()) + r"(?![0-9a-z])") if batch_id else None
 
