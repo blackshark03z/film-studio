@@ -389,3 +389,66 @@ def test_preflight_blocks_hard_spatial_continuity_contradictions(tmp_path: Path,
     err_blob = " ".join(str(e.get("error") or "") for e in out["errors"])
     assert "SPATIAL_EYELINE_POLARITY_CONFLICT" in err_blob
     assert "SPATIAL_SOLO_WIDE_IN_GROUP_SCENE" in err_blob
+
+
+def test_pilot_lessons_three_person_env_pan_and_twoshot_inframe_anchor() -> None:
+    """Regression from 3-min live Muse pilot:
+    1) `env_pan_to_subject_reveal` in a 3-person scene keeps all 3 cast in `in_frame` (no teleport hard-cut).
+    2) A 2-person `Two-Shot` in a 3-person scene uses `Z-depth spatial staging` between the 2 in-frame actors
+       rather than ordering actor 1 to look at the off-frame 3rd bystander.
+    """
+    beats = [
+        {
+            "beat_id": "B01",
+            "scene_id": "S01",
+            "chapter_id": "CH01",
+            "location": "LOC_ROOM",
+            "characters_present": ["CHAR_WALTER", "CHAR_GAVIN"],
+            "audio_mode": "SILENT_ACTION",
+            "dialogue": "",
+            "action_summary": "Walter sits quietly across from Gavin.",
+        },
+        {
+            "beat_id": "B02",
+            "scene_id": "S02",
+            "chapter_id": "CH01",
+            "location": "LOC_STATION",
+            "characters_present": ["CHAR_MIRIAM", "CHAR_CLAIRE", "CHAR_ORTIZ"],
+            "audio_mode": "SILENT_ACTION",
+            "dialogue": "",
+            "action_summary": "Dr. Samuel Ortiz reviews the green binder at the counter while Claire and Miriam stand nearby.",
+        },
+        {
+            "beat_id": "B03",
+            "scene_id": "S02",
+            "chapter_id": "CH01",
+            "location": "LOC_STATION",
+            "characters_present": ["CHAR_MIRIAM", "CHAR_CLAIRE"],
+            "speaker_id": "CHAR_CLAIRE",
+            "speaker": "Claire Vance",
+            "addressee": "CHAR_MIRIAM",
+            "audio_mode": "NATIVE_DIALOGUE",
+            "dialogue": "Permanent Charge Nurse clears Monday, Miriam.",
+            "action_summary": "They face a tense standoff across the counter.",
+        },
+    ]
+    char_names = {
+        "CHAR_WALTER": "Walter",
+        "CHAR_GAVIN": "Gavin",
+        "CHAR_MIRIAM": "Miriam",
+        "CHAR_CLAIRE": "Claire",
+        "CHAR_ORTIZ": "Dr. Ortiz",
+    }
+    cam_v2.plan_cinematic_coverage(beats, char_names=char_names)
+
+    # S02 opener (sc_num=1 -> env_pan_to_subject_reveal) keeps all 3 cast in frame
+    assert beats[1]["shot_craft"] == "env_pan_to_subject_reveal"
+    assert set(beats[1]["blocking"]["in_frame"]) == {"CHAR_MIRIAM", "CHAR_CLAIRE", "CHAR_ORTIZ"}
+
+    # B03 profile_two_shot_standoff has 2 in_frame + 1 off_frame -> Z-depth spatial staging, NOT "angled toward Dr. Ortiz off-screen"
+    assert beats[2]["shot_craft"] == "profile_two_shot_standoff"
+    sa = beats[2]["blocking"]["spatial_anchor"]
+    assert sa.startswith("Z-depth spatial staging:")
+    assert "Off-frame cast stays out of frame: Dr. Ortiz" in sa
+    assert "keeps eyeline angled toward Dr. Ortiz" not in sa
+

@@ -539,8 +539,19 @@ def import_fs_handoff_project(
                 }
             )
 
+    def _short_char_label(c_obj: Dict[str, Any]) -> str:
+        raw_nm = str(c_obj.get("name") or c_obj["id"]).strip()
+        toks = raw_nm.split()
+        if not toks:
+            return str(c_obj["id"])
+        if len(toks) >= 2 and toks[0].lower().rstrip(".") in {
+            "dr", "mr", "mrs", "ms", "prof", "capt", "sgt", "lt", "det", "rev", "fr", "chief", "officer", "coach",
+        }:
+            return f"{toks[0]} {toks[-1]}"
+        return toks[0]
+
     char_first_by_id = {
-        str(c["id"]): (str(c.get("name") or c["id"]).split()[0].strip() or str(c["id"]))
+        str(c["id"]): _short_char_label(c)
         for c in characters
         if isinstance(c, dict) and c.get("id")
     }

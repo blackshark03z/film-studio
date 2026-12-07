@@ -1162,18 +1162,28 @@ def plan_cinematic_coverage(
     if n_total == 0:
         return
 
+    def _short_display_name(raw_name: str) -> str:
+        toks = raw_name.split()
+        if not toks:
+            return raw_name
+        if len(toks) >= 2 and toks[0].lower().rstrip(".") in {
+            "dr", "mr", "mrs", "ms", "prof", "capt", "sgt", "lt", "det", "rev", "fr", "chief", "officer", "coach",
+        }:
+            return f"{toks[0]} {toks[-1]}"
+        return toks[0]
+
     disp_names: Dict[str, str] = {}
     if isinstance(char_names, Mapping):
         for k, v in char_names.items():
             ks = str(k or "").strip()
             vs = str(v or "").strip()
             if ks and vs:
-                disp_names[ks] = vs.split()[0]
+                disp_names[ks] = _short_display_name(vs)
     for b_scan in beats:
         sp_id = str(b_scan.get("speaker_id") or "").strip()
         sp_nm = str(b_scan.get("speaker") or "").strip()
         if sp_id and sp_nm and not sp_nm.upper().startswith("CHAR_") and sp_nm.upper() not in ("OFFSCREEN_NARRATOR", "NARRATOR"):
-            disp_names.setdefault(sp_id, sp_nm.split()[0])
+            disp_names.setdefault(sp_id, _short_display_name(sp_nm))
 
     def _d(cid: str) -> str:
         return _human_char_label(cid, disp_names)
@@ -1649,7 +1659,7 @@ def plan_cinematic_coverage(
                     continuity_role = "scene_establish"
                     framing = "Wide Shot"
                     lens_mm = 35
-                    in_frame = list(active_scene_cast[:2]) if active_scene_cast else list(beat_cids[:2])
+                    in_frame = list(active_scene_cast[:3]) if active_scene_cast else list(beat_cids[:3])
                     lead_face_required = len(in_frame) > 0
                     native_3d = True
                     motion_kind = "env_pan_to_subject_reveal"
@@ -2714,7 +2724,7 @@ def plan_cinematic_coverage(
                     f"(soft-focus back of shoulder, seen from behind) while {_d(tgt)} occupies midground "
                     f"screen-{screen_sides.get(tgt, 'left')} facing {_d(shd)}."
                 )
-            elif in_frame and off_frame:
+            elif len(in_frame) == 1 and off_frame:
                 foc = in_frame[0]
                 f_side = screen_sides.get(foc, "left")
                 partner_off, _, t_side = _spatial.resolve_interlocutor_and_gaze(
@@ -2733,15 +2743,13 @@ def plan_cinematic_coverage(
                         off_bits.append(f"{_d(oc)} off-screen {oc_side} ({z_defaults.get(oc, 'mid')})")
                 off_desc = "; ".join(off_bits)
                 wall_anchor_sa = zone_by_side[t_side]
-                clean_margin_note = ""
-                if len(in_frame) == 1:
-                    clean_margin_note = (
-                        f" {'Clean environmental margin anchor' if is_ext_beat else 'Clean architectural margin anchor'}: "
-                        f"keep screen-{t_side} border backed solidly by {wall_anchor_sa} "
-                        f"with zero stray off-screen hair or shoulder edge intrusion."
-                    )
-                    if not fg_elem:
-                        fg_elem = f"{margin_kind} ({wall_anchor_sa}) closing screen-{t_side} margin"
+                clean_margin_note = (
+                    f" {'Clean environmental margin anchor' if is_ext_beat else 'Clean architectural margin anchor'}: "
+                    f"keep screen-{t_side} border backed solidly by {wall_anchor_sa} "
+                    f"with zero stray off-screen hair or shoulder edge intrusion."
+                )
+                if not fg_elem:
+                    fg_elem = f"{margin_kind} ({wall_anchor_sa}) closing screen-{t_side} margin"
                 spatial_anchor = (
                     f"180-degree spatial anchor: {_d(foc)} on screen-{f_side} ({z_depth.get(foc, 'mid')} plane) "
                     f"keeps eyeline angled toward {_d(target_off)} off-screen {t_side}; {off_desc}.{clean_margin_note}"
@@ -2751,7 +2759,14 @@ def plan_cinematic_coverage(
                     f"{_d(ci)} screen-{screen_sides.get(ci, 'left')} ({z_depth.get(ci, z_defaults.get(ci, 'mid'))})"
                     for ci in in_frame
                 ]
-                spatial_anchor = "Z-depth spatial staging: " + "; ".join(pos_bits) + "."
+                off_hold = (
+                    " Off-frame cast stays out of frame: "
+                    + "; ".join(f"{_d(oc)} ({z_defaults.get(oc, 'bg')})" for oc in off_frame)
+                    + "."
+                    if off_frame
+                    else ""
+                )
+                spatial_anchor = "Z-depth spatial staging: " + "; ".join(pos_bits) + "." + off_hold
             if posture_clause:
                 spatial_anchor = f"{spatial_anchor} {posture_clause}".strip()
 
