@@ -1,9 +1,0 @@
-{
-  "probe": "_archive/m3_merge_plan/step6/6live_gate_nonsim.py (ParallelPoolEngine._halt_gate, simulate=False)",
-  "interpreter": "C:\film-work\_rt\studio-rt-20261122-2.venv\Scripts\python.exe -B",
-  "pythonpath": "C:\film-work\_rt\studio-rt-20261122-2\src",
-  "b1": {"MUSE_DATA_DIR": "D:\m3tmp_6live\a2\lane_h1_legacy\newdata", "status": "HALTED", "reason": "BLOCKED", "HALTED_EXIT_CODE": 4, "halt_sha256_prefix_before": "175629eac21ca81d", "halt_sha256_prefix_after": "175629eac21ca81d"},
-  "b2": {"MUSE_DATA_DIR": "D:\m3tmp_6live\a2\lane_b2b\data", "MUSE_HALT_FILE": "D:\m3tmp_6live\a2\lane_b2_shared\muse_halt.json", "status": "HALTED", "reason": "BLOCKED", "HALTED_EXIT_CODE": 4, "halt_sha256_prefix_before": "9df846f80fdcabe0", "halt_sha256_prefix_after": "9df846f80fdcabe0"},
-  "module_loaded_from": "C:\film-work\_rt\studio-rt-20261122-2\src\muse_studio\core\parallel_pool_engine.py",
-  "verdict": "PASS"
-}
