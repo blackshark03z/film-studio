@@ -1589,6 +1589,7 @@ class ScreenplayCompiler:
                     sanitize_absent_cast_touch as _san_touch,
                     sanitize_carry_then_load_action as _san_load,
                     sanitize_crowd_onlooker_lead_in as _san_crowd,
+                    sanitize_facial_micro_detail_for_wide_scale as _san_face_wide,
                     sanitize_heavy_case_bench_setdown as _san_case_set,
                     sanitize_off_frame_accompaniment as _san_off_acc,
                     sanitize_pedestrian_ghost_vehicle_departure as _san_ghost_veh,
@@ -1614,6 +1615,11 @@ class ScreenplayCompiler:
                 )
                 action_safe = _san_case_set(
                     action_safe,
+                    is_insert=bool(is_prop_insert or state_insert or face_free_insert or "insert" in framing.lower()),
+                )
+                action_safe = _san_face_wide(
+                    action_safe,
+                    framing=framing,
                     is_insert=bool(is_prop_insert or state_insert or face_free_insert or "insert" in framing.lower()),
                 )
                 action_safe = _san_gear(action_safe)

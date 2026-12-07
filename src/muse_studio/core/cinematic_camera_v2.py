@@ -1169,6 +1169,42 @@ def sanitize_wide_tabletop_micro_action(
     return re.sub(r"\s{2,}", " ", out).strip()
 
 
+_FACIAL_TEAR_LEAD_RE = re.compile(
+    r"\b(?:a\s+single\s+tear|one\s+(?:quiet\s+)?tear|tears?)\s+"
+    r"(?:tracks?|rolls?|slips?|slides?|courses?)\s+(?:quietly\s+|slowly\s+|silently\s+)?down\s+"
+    r"[^,;]+?(?:cheek|face)\s+as\s+",
+    re.I,
+)
+_EYE_WIPE_MICRO_RE = re.compile(
+    r",\s*wiping\s+(?:the\s+corner\s+of\s+)?(?:his|her|their)\s+eyes?\s+with\s+[^,.;]+",
+    re.I,
+)
+
+
+def sanitize_facial_micro_detail_for_wide_scale(
+    action_text: str,
+    *,
+    framing: str = "",
+    is_insert: bool = False,
+) -> str:
+    """Prevent 2x-5x mid-shot close-up jump cuts on Wide / Medium-Wide / OTS / Two-Shot setups (`SHOT_111_CH06`, `SHOT_116_CH06`).
+
+    Describing millimeter facial details (`"A single tear tracks quietly down Esther's weathered cheek as she speaks..."`,
+    `", wiping the corner of his eye with his cuff"`) on non-close framings forces I2V models to punch in 2x-5x closer
+    mid-take. Preserves Close-up / Medium Close-up shots untouched.
+    """
+    f_low = (framing or "").lower()
+    if not action_text or is_insert or "close" in f_low:
+        return action_text
+    if not any(k in f_low for k in ("wide", "over-the-shoulder", "ots", "two-shot", "two shot")):
+        return action_text
+    out = _FACIAL_TEAR_LEAD_RE.sub("", action_text).strip()
+    if out != action_text.strip() and out:
+        out = out[0].upper() + out[1:]
+    out = _EYE_WIPE_MICRO_RE.sub(" with bowed head and quiet emotion", out)
+    return re.sub(r"\s{2,}", " ", out).strip()
+
+
 _SELF_DRIVING_VEHICLE_RE = re.compile(
     r"((?:[A-Z][A-Za-z\-]+'?s\s+|the\s+|his\s+|her\s+|their\s+)(?:[a-z\-]+\s+){0,3}"
     r"(?:pickup(?:\s+truck)?|truck|sedan|car|suv|station\s+wagon|van|rig))\s+"
