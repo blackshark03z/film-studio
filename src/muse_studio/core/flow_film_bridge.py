@@ -293,6 +293,7 @@ def build_flow_cinema_prompt(
         sanitize_absent_cast_touch,
         sanitize_carry_then_load_action,
         sanitize_crowd_onlooker_lead_in,
+        sanitize_heavy_case_bench_setdown,
         sanitize_off_frame_accompaniment,
         sanitize_pedestrian_ghost_vehicle_departure,
         sanitize_phantom_tailgate_lean,
@@ -333,6 +334,10 @@ def build_flow_cinema_prompt(
     action_sanitized = sanitize_wide_tabletop_micro_action(
         action_sanitized,
         framing=str(shot.get("framing") or src_b.get("framing") or ""),
+        is_insert=("insert" in str(shot.get("framing") or "").lower() or str(shot.get("cutaway_type") or "") == "prop_insert"),
+    )
+    action_sanitized = sanitize_heavy_case_bench_setdown(
+        action_sanitized,
         is_insert=("insert" in str(shot.get("framing") or "").lower() or str(shot.get("cutaway_type") or "") == "prop_insert"),
     )
     action_sanitized = sanitize_worn_gear_manipulation(action_sanitized)

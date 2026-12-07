@@ -1107,6 +1107,28 @@ _WIDE_TABLETOP_PAPER_MICRO_RE = re.compile(
 )
 
 
+_HEAVY_CASE_SETDOWN_RE = re.compile(
+    r"\b(?:lowers?|sets?(?:\s+down)?|places?|lays?|heaves?|lifts?)\s+"
+    r"((?:the\s+|his\s+|her\s+|their\s+|a\s+|an\s+)(?:[a-z0-9\-]+\s+){0,5}"
+    r"(?:cello\s+case|instrument\s+case|guitar\s+case|violin\s+case|tool\s+chest|wooden\s+chest|trunk|suitcase|hard\s+case))\b"
+    r"(?:\s+[a-z\-]+)?\s+(?:onto|on|upon|atop|across)\s+"
+    r"((?:the\s+|his\s+|her\s+)?(?:[a-z0-9\-]+\s+){0,3}(?:workbench|table|bench|counter|desk))\b[^.;]*",
+    re.I,
+)
+
+
+def sanitize_heavy_case_bench_setdown(action_text: str, *, is_insert: bool = False) -> str:
+    """Rewrite mid-shot lowering/lifting of bulky cases onto workbenches into steady post-placement stance (`SHOT_073_CH04`).
+
+    When `T=0` `Image 1` already frames the heavy instrument case or chest on the workbench, asking the actor to
+    lower or lift it onto the workbench mid-take triggers a ~2x scale jump-cut or duplicate morphed case.
+    """
+    if not action_text or is_insert or not _HEAVY_CASE_SETDOWN_RE.search(action_text):
+        return action_text
+    out = _HEAVY_CASE_SETDOWN_RE.sub(r"stands steady beside \1 resting on \2", action_text)
+    return re.sub(r"\s{2,}", " ", out).strip()
+
+
 def sanitize_wide_tabletop_micro_action(
     action_text: str,
     *,
