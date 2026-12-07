@@ -100,6 +100,8 @@ def _background(shot: Mapping[str, Any]) -> str:
 
 def pair_facts(a: Mapping[str, Any], b: Mapping[str, Any]) -> Dict[str, Any]:
     """The machine pre-check of one cut (C10). Each fact is ``same`` | ``differs`` | ``unknown`` (never a verdict)."""
+    from . import sequence_continuity as _seq_pair
+
     bg_a, bg_b = _background(a), _background(b)
     background = "unknown" if not (bg_a and bg_b) else ("same" if bg_a == bg_b else "differs")
     ma, mb = _marks(a), _marks(b)
@@ -107,8 +109,10 @@ def pair_facts(a: Mapping[str, Any], b: Mapping[str, Any]) -> Dict[str, Any]:
     moved = {c: f"{ma[c]}->{mb[c]}" for c in shared if ma[c] != mb[c]}
     eyeline = "unknown" if not shared else ("differs" if moved else "same")
     presence = sorted(set(_in_frame(a)) ^ set(_in_frame(b)))
+    trans_issues = _seq_pair.detect_pair_transition_issues(a, b)
     return {"from": str(a["shot_id"]), "to": str(b["shot_id"]), "background": background, "eyeline": eyeline,
-            **({"side_changes": moved} if moved else {}), "cast_changes": presence}
+            **({"side_changes": moved} if moved else {}), "cast_changes": presence,
+            **({"transition_issues": trans_issues} if trans_issues else {})}
 
 
 import threading as _threading

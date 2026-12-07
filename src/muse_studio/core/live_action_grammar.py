@@ -550,7 +550,13 @@ def apply_live_action_cinematography_pass(
             b["framing"] = "Over-the-Shoulder"
             b["ots_shoulder_cid"] = shd_v
             blk_vp = dict(b.get("blocking") or {}) if isinstance(b.get("blocking"), Mapping) else {}
+            blk_vp["tier"] = "ots"
             blk_vp["in_frame"] = [spk_v, shd_v]
+            blk_vp["ots_shoulder_cid"] = shd_v
+            if isinstance(blk_vp.get("present"), list):
+                blk_vp["off_frame"] = [c for c in blk_vp["present"] if c not in blk_vp["in_frame"]]
+            if "zero stray off-screen hair or shoulder" in str(blk_vp.get("spatial_anchor") or ""):
+                blk_vp.pop("spatial_anchor", None)
             z_vp = dict(blk_vp.get("z_depth") or {}) if isinstance(blk_vp.get("z_depth"), Mapping) else {}
             z_vp[spk_v] = "mid"
             z_vp[shd_v] = "fore"
@@ -581,6 +587,9 @@ def apply_live_action_cinematography_pass(
                 b["framing"] = "Medium Close-up"
                 b["look_room_grammar"] = "short_sided_tension"
                 b["lock_static_camera"] = True
+                b.pop("ots_shoulder_cid", None)
+                if "foreground shoulder" in str(b.get("foreground_element") or "").lower():
+                    b.pop("foreground_element", None)
                 sp_map = blk_ss.get("screen_positions") if isinstance(blk_ss.get("screen_positions"), Mapping) else {}
                 marks_ss = blk_ss.get("marks") if isinstance(blk_ss.get("marks"), Mapping) else {}
                 raw_side_ss = str(
@@ -589,6 +598,9 @@ def apply_live_action_cinematography_pass(
                     or "screen-left"
                 ).lower()
                 blk_ss["in_frame"] = [cids[0]]
+                blk_ss.pop("ots_shoulder_cid", None)
+                if isinstance(blk_ss.get("present"), list):
+                    blk_ss["off_frame"] = [c for c in blk_ss["present"] if c not in blk_ss["in_frame"]]
                 b["blocking"] = blk_ss
                 # Short-siding faces the actor TOWARD the near frame edge (leaving 60%+ negative shadow space behind)
                 b["gaze"] = "looking screen-right" if "right" in raw_side_ss else "looking screen-left"
@@ -614,8 +626,14 @@ def apply_live_action_cinematography_pass(
             b["shot_craft"] = "telephoto_z_stack_single"
             b["framing"] = "Close-up"
             b["lock_static_camera"] = True
+            b.pop("ots_shoulder_cid", None)
+            if "foreground shoulder" in str(b.get("foreground_element") or "").lower():
+                b.pop("foreground_element", None)
             blk_tz = dict(b.get("blocking") or {}) if isinstance(b.get("blocking"), Mapping) else {}
             blk_tz["in_frame"] = list(cids[:2])
+            blk_tz.pop("ots_shoulder_cid", None)
+            if isinstance(blk_tz.get("present"), list):
+                blk_tz["off_frame"] = [c for c in blk_tz["present"] if c not in blk_tz["in_frame"]]
             blk_tz["z_depth"] = {cids[0]: "fore", cids[1]: "bg"}
             b["blocking"] = blk_tz
             b["camera_angle"] = (
@@ -660,6 +678,11 @@ def apply_live_action_cinematography_pass(
                 b["primary_character_id"] = lst_cid
                 blk_rel["tier"] = "ots"
                 blk_rel["in_frame"] = [lst_cid, spk_cid]
+                blk_rel["ots_shoulder_cid"] = spk_cid
+                if isinstance(blk_rel.get("present"), list):
+                    blk_rel["off_frame"] = [c for c in blk_rel["present"] if c not in blk_rel["in_frame"]]
+                if "zero stray off-screen hair or shoulder" in str(blk_rel.get("spatial_anchor") or ""):
+                    blk_rel.pop("spatial_anchor", None)
                 z_rel = dict(blk_rel.get("z_depth") or {}) if isinstance(blk_rel.get("z_depth"), Mapping) else {}
                 z_rel[lst_cid] = "mid"
                 z_rel[spk_cid] = "fore"

@@ -1028,6 +1028,46 @@ class KeyframeComposer:
                     f"turned completely away from camera ({shd_desc})."
                     + (f" Opening state: {opening.rstrip('.')}." if opening else "")
                 )
+            elif blk is not None and blk.get("same_bank_cluster") is True and len(chars_for_still) >= 2:
+                def _bank_look(cid_b: str) -> str:
+                    c_b = char_map.get(cid_b, {})
+                    if cid_b == primary_cid and wardrobe:
+                        return char_look
+                    lk_b = str(c_b.get("look_verbatim") or "")
+                    w_b = ScreenplayCompiler._resolve_chapter_wardrobe(c_b, chapter_id, shot.get("beat_id")) or ""
+                    return f"{lk_b.rstrip('.')}. {ScreenplayCompiler.wardrobe_sentence(w_b)}" if w_b else lk_b
+
+                b_side = str(blk.get("bank_side") or "left")
+                opp_gaze = "looking screen-right" if b_side == "left" else "looking screen-left"
+                postures_sb = (raw_shot_blk.get("postures") or {}) if raw_shot_blk else {}
+                c_a, c_b = chars_for_still[0], chars_for_still[1]
+                p_a = (
+                    "strictly seated upright in the padded armchair (never standing)"
+                    if postures_sb.get(c_a) == "seated"
+                    else f"{postures_sb.get(c_a, 'standing')} beside on mark"
+                )
+                p_b = (
+                    "strictly seated upright in the padded armchair (never standing)"
+                    if postures_sb.get(c_b) == "seated"
+                    else f"{postures_sb.get(c_b, 'standing')} beside on mark"
+                )
+                opening = shot.get("opening_state")
+                if str(shot.get("continuity_role") or "") == "character_exit":
+                    subject_desc = (
+                        f"Two characters side-by-side at the open interior doorway threshold on the screen-{b_side} wall, "
+                        f"angled toward the open hallway exit: Figure 1: {_bank_look(c_a)} ({p_a}). "
+                        f"Figure 2: {_bank_look(c_b)} ({p_b})."
+                        + (f" Opening state: {opening.rstrip('.')}." if opening else "")
+                    )
+                else:
+                    subject_desc = (
+                        f"Same-bank two-person cinema composition on the screen-{b_side} half of the room — two allies "
+                        f"positioned side-by-side BOTH {opp_gaze} across the room toward their off-screen interlocutor "
+                        f"(do NOT face each other; mouth naturally closed): "
+                        f"Figure 1: {_bank_look(c_a)} ({opp_gaze}, {p_a}). "
+                        f"Figure 2: {_bank_look(c_b)} ({opp_gaze}, {p_b})."
+                        + (f" Opening state: {opening.rstrip('.')}." if opening else "")
+                    )
             elif blk is not None and (
                 (blk.get("tier") == "wide" and len(blk.get("in_frame") or []) >= 2)
                 or ScreenplayCompiler.inframe_group_keyframe(blk, primary_cid, bool(shot.get("is_multi_person")), chars_present)
@@ -1157,6 +1197,17 @@ class KeyframeComposer:
                     kf_cinema_notes.append(
                         "Set continuity lock: match the exact room architecture, wall/counter materials, furniture style, "
                         "and dark nighttime window lighting of the attached master location plate reference."
+                    )
+                elif any("__side_left_" in r.name or "__side_right_" in r.name for r in refs):
+                    kf_cinema_notes.append(
+                        "Bank-zone spatial lock: match the wall/counter materials and lighting of the attached half-room "
+                        "side plate; frame ONLY this side zone of the room and keep furniture or chairs belonging to the "
+                        "opposite side of the room completely outside the camera frame."
+                    )
+                if str(shot.get("continuity_role") or "") in ("character_entrance", "character_exit") and not is_ext_kf:
+                    kf_cinema_notes.append(
+                        "Threshold doorway framing: clearly show the open interior doorway frame leading to the dim hallway "
+                        "corridor right beside the character."
                     )
             if shot.get("prop_state_carried"):  # D2: a prop already gone must not be drawn again
                 kf_cinema_notes.append(f"Continuity: {str(shot['prop_state_carried']).rstrip('.')}; do not draw it.")

@@ -241,6 +241,7 @@ def import_fs_handoff_project(
         "cinematic_camera_v2": True,
         "spatial_continuity_v1": True,
         "cinema_staging_v2": False,
+        "sequence_continuity_v1": False,
         "scene_boundary_v1": True,
         "live_action_grammar_v1": True,
         "editorial_continuity_v5": True,
@@ -622,10 +623,17 @@ def import_fs_handoff_project(
         if isinstance(shot.get("blocking"), dict) and isinstance(src_b.get("blocking"), dict):
             merged_blk = dict(src_b["blocking"])
             src_tier = merged_blk.get("tier")
+            src_plate = merged_blk.get("plate")
             merged_blk.update(shot["blocking"])
-            if story_bible.get("world_rules", {}).get("cinema_staging_v2") is True and src_tier == "wide" and len(src_b["blocking"].get("in_frame") or []) >= 3:
-                merged_blk["tier"] = "wide"
-                merged_blk["in_frame"] = list(src_b["blocking"]["in_frame"])
+            if (
+                story_bible.get("world_rules", {}).get("cinema_staging_v2") is True
+                or story_bible.get("world_rules", {}).get("sequence_continuity_v1") is True
+            ):
+                if src_tier == "wide" and len(src_b["blocking"].get("in_frame") or []) >= 3:
+                    merged_blk["tier"] = "wide"
+                    merged_blk["in_frame"] = list(src_b["blocking"]["in_frame"])
+                if src_plate in ("master", "detail", "reverse", "side_left", "side_right"):
+                    merged_blk["plate"] = src_plate
             shot["blocking"] = merged_blk
         elif src_b.get("blocking") is not None:
             shot["blocking"] = src_b["blocking"]

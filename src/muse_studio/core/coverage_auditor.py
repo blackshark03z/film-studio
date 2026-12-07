@@ -160,4 +160,10 @@ def audit_coverage(
         for sf in _sc_aud.audit_spatial_continuity(shots, bible):
             warnings.append(f"{sf['class']} ({sf['shot_id']}): {sf['finding']}")
 
+    from muse_studio.core import sequence_continuity as _seq_aud
+
+    if _seq_aud.enabled(bible):
+        for qf in _seq_aud.audit_sequence_continuity(shots, bible):
+            warnings.append(f"{qf['code']} ({qf['shot_id']}): {qf['detail']}")
+
     return warnings

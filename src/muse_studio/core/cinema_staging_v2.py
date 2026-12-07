@@ -1,39 +1,34 @@
-"""Theatrical K2 Ensemble Staging, Zero-Zoom, Prop-at-Rest & Shot/Reverse-Shot Engine (`cinema_staging_v2`).
+"""Unified 2-Bank Scene Floorplan, Character Lifecycle, Zero-Zoom & Prop-at-Rest Directing Engine (`cinema_staging_v2`).
 
-Addresses five core filmmaking & AI-generability gaps identified from pilot master review + *The K2* telemetry:
+Implements first-principles cinema continuity across multi-person scenes:
 1. **Zero Zoom-In (`0%` native or post-production digital zoom)**:
-   Bans synthetic `MasterAssembler` crop-zooms (`push_in`, `pull_out`, `axial_cut_in`, `dolly_pan_*`) and
-   generation-stage `dolly_push_in_realization` zoom prompts. High-stakes turns hold on locked-off static
-   sticks (`50mm` / `35mm`) so actor micro-expressions and eyes carry dramatic weight without camera drift.
+   Locks `camera_motion`, `post_camera_motion`, and `subpixel_move` to `"static"` (`optzoom=0:zoom=0`).
 2. **Prop-at-Rest Physics Lock (Zero Self-Moving Objects)**:
-   Separates human dialogue/reaction performance from hand-prop transfers. Strips/rewrites prop-moving
-   clauses (`rolling the tray`, `closing/extending the packet`, `pulling the walker`, `closing the binder`)
-   and dynamic `state_in -> state_out` holder transitions on character shots so furniture, trays, folders,
-   and binders never move by themselves while hands are hidden.
-3. **K2 3-Plane Ensemble Staging & Seated Landmark Persistence**:
-   Eliminates isolated 1-person blank-wall singles in `>= 2`-person rooms. Anchors seated characters
-   (e.g. an elder in an armchair) in 3-person Wide Masters and Asymmetric Vertical-Power Dirty OTS pairs,
-   while framing standing conversational pairs in tight complementary `50mm` Dirty-OTS reverse setups.
-4. **Reduced Mouth/Lip-Sync Ratio (`<= 50%`) + True Shot/Reverse-Shot Cutting**:
-   Routes exposition & counter-beats through 3-person Deep-Focus Ensemble geography (`distant_wide`) and
-   Back-of-Speaker Dirty-OTS Listener Reactions (`back_of_speaker`), and inserts crisp `1.8s` silent
-   reverse-angle reaction cuts (`reverse_reaction_cut`) on the addressee after peak confrontation lines.
-5. **Multi-Camera Canonical Setup Keyframe Reuse + OTS Back-Head & Night-Plate Locks**:
-   Binds repeated returns to the same physical camera setup (`MASTER_3P`, `OTS_A_OVER_B`, `OTS_B_OVER_A`)
-   to one shared `keyframe_key` so room architecture, lighting, cabinetry, and foreground hair/coats stay
-   pixel-locked across every dialogue cut.
+   Rewrites dynamic hand-prop manipulation verbs in character/dialogue beats into grounded at-rest poise and caps
+   0-actor static prop inserts before late-tail I2V camera drift.
+3. **2-Bank Max-Cut Spatial Floorplan (`Bank L` vs `Bank R`)**:
+   Partitions scene cast into two opposing spatial banks across the 180-degree line (`sequence_continuity`),
+   eliminating combinatorial 2-person pair-shuffling and axial foreground-swap jump cuts.
+4. **Formal Presence Lifecycle (`UNENTERED -> ENTERING -> ON_STAGE -> EXITING -> DEPARTED`)**:
+   Emits dedicated silent threshold `character_entrance` and `character_exit` shots so actors never teleport into
+   or vanish out of a room mid-scene.
+5. **Bank-Scoped Plates & Multi-Camera Canonical Setup Reuse**:
+   Binds single-bank shots (`OTS`, `same_bank_cluster` 2-ally shots, and tight singles) to `side_left` / `side_right`
+   spatial crops whenever opposite-bank occupants are `ON_STAGE`, ensuring full-room `master` plates never expose
+   empty furniture behind active dialogue.
 """
 from __future__ import annotations
 
 import copy
 import hashlib
 import re
-from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Set, Tuple
 
+from . import sequence_continuity as _seq
 from . import spatial_continuity as _spatial
 
 FLAG = "cinema_staging_v2"
-MAX_STATIC_PROP_INSERT_TRIM_S = 2.85
+STATIC_INSERT_WINDOW = 2.85
 
 PROP_AT_REST_VIDEO_CLAUSE = (
     "All furniture, rolling trays, binders, folders, walkers, and background objects remain completely "
@@ -45,53 +40,40 @@ _ZOOM_OR_DRIFT_ANGLE_RE = re.compile(
     re.I,
 )
 
-# High-risk prop-manipulation clauses in character/dialogue prose that cause poltergeist object movement when hands stay hidden
+# General grammatical prop-manipulation verb rewrites (zero script-specific nouns)
+_PROP_NOUN_CLASS = (
+    r"(?:tray|folder|packet|binder|clipboard|walker|envelope|cardholder|wallet|notebook|ledger|pen|file|chart|"
+    r"basket|sheet|blotter|tablet|phone|dossier|document|box|case|cup|glass|mug|bag|briefcase)"
+)
 _PROP_MOTION_REWRITES: Tuple[Tuple[re.Pattern[str], str], ...] = (
     (
-        re.compile(r",?\s*rolling\s+the\s+(?:overbed\s+)?tray[^.;]*", re.I),
-        " beside the stationary overbed tray",
+        re.compile(rf",?\s*rolling\s+the\s+(?:[\w-]+\s+){{0,2}}{_PROP_NOUN_CLASS}[^.;]*", re.I),
+        " beside the stationary surface",
     ),
     (
-        re.compile(r"\bleans?\s+over\s+the\s+rolling\s+tray\s+beside\s+a\s+([^.;]+)", re.I),
-        r"stands beside the stationary overbed tray where a \1 rests untouched",
-    ),
-    (
-        re.compile(
-            r"\b([A-Z][a-z]+)\s+closes\s+the\s+([^.;]+?)\s+(?:cleanly\s+)?on\s+the\s+(?:rolling\s+)?tray\s+and\s+extends\s+it[^.;]*\.?\s*(?:[A-Z][a-z]+\s+hesitates\s+before\s+taking\s+the\s+\w+[^.;]*\.?)?",
-            re.I,
-        ),
-        r"\1 stands firm beside the stationary \2 resting untouched on the tray while holding unwavering eye contact.",
+        re.compile(rf"\bleans?\s+over\s+the\s+(?:[\w-]+\s+){{0,2}}{_PROP_NOUN_CLASS}\s+beside\s+(a|an|the)\s+([^.;]+)", re.I),
+        r"stands beside the stationary surface where \1 \2 rests untouched",
     ),
     (
         re.compile(
-            r"\bpulls\s+the\s+rolling\s+walker\s+gently\s+within\s+([A-Z][a-z]+)'s\s+reach\s+while\s+([A-Z][a-z]+)\s+tucks\s+the\s+([^.;]+?)\s+safely\s+inside\s+(?:his|her)\s+\w+",
+            rf"\b([A-Z][a-z]+)\s+closes\s+the\s+([^.;]*?{_PROP_NOUN_CLASS})\s+[^.;]*?\band\s+extends\s+it[^.;]*\.?"
+            rf"\s*(?:[A-Z][a-z]+\s+hesitates\s+before\s+taking\s+the\s+\w+[^.;]*\.?)?",
             re.I,
         ),
-        r"stands quietly beside \1's armchair as \2 rests calmly with the \3 settled still in lap",
-    ),
-    (
-        re.compile(r"\bcloses\s+the\s+([^.;]+?binder)\s+partway\s+and\b", re.I),
-        r"stands poised behind the open stationary \1 on the counter and",
-    ),
-    (
-        re.compile(r"\brests\s+the\s+([^.;]+?cardholder)\s+squarely\s+in\s+(?:his|her)\s+lap", re.I),
-        r"sits composed and upright in the padded armchair with steady gaze",
-    ),
-    (
-        re.compile(r"\bholds\s+a\s+scuffed\s+tan\s+leather\s+cardholder[^.;]*", re.I),
-        "sits upright with calm dignity in the padded armchair",
+        r"\1 stands firm beside the stationary \2 resting untouched while holding unwavering eye contact.",
     ),
     (
         re.compile(
-            r"\b(?:slides|pushes|pulls|hands|passes|extends|flips\s+open|snaps\s+shut|picks\s+up|sets\s+down|tucks|nudges|taps|squares|lifts)\s+(?:the|a|an|his|her|beside\s+the)\s+"
-            r"(?:[\w-]+\s+){0,4}(?:tray|folder|packet|binder|clipboard|walker|envelope|cardholder|pen|file|chart|basket|sheet|blotter)\b[^.;]*",
+            rf"\b(?:slides|pushes|pulls|hands|passes|extends|flips\s+open|snaps\s+shut|picks\s+up|sets\s+down|"
+            rf"tucks|nudges|taps|squares|lifts|closes|opens|rests|holds)\s+(?:the|a|an|his|her|their|beside\s+the)\s+"
+            rf"(?:[\w-]+\s+){{0,5}}{_PROP_NOUN_CLASS}\b[^.;]*",
             re.I,
         ),
-        "holds grounded composure beside the stationary surface",
+        "holds grounded composure with hands settled still out of frame",
     ),
     (
-        re.compile(r"\bdrapes\s+(?:his|her)\s+stethoscope[^.;]*", re.I),
-        "stands composed on mark with steady clinical authority",
+        re.compile(r"\bdrapes\s+(?:his|her|their)\s+stethoscope[^.;]*", re.I),
+        "stands composed on mark with steady authority",
     ),
 )
 
@@ -113,13 +95,20 @@ _DEMO_EXTRACT_RE = re.compile(
     re.I,
 )
 
+_CAMERA_BREAKING_LOCOMOTION_RE = re.compile(
+    r"\b(?:walks?\s+(?:down|quietly|away|out|into|across|back)|doors?\s+swing\s+shut|steps?\s+(?:forward|calmly|cleanly|out|into|across|through)|"
+    r"gestures?\s+toward\s+the\s+[\w\s-]*?(?:schedule|board|door|corridor|hallway)|turning\s+toward\s+the\s+elevator|"
+    r"heading\s+to\s+[\w\s]+call)\b",
+    re.I,
+)
+
 
 def enabled(bible: Optional[Mapping[str, Any]]) -> bool:
-    """True strictly when `bible['world_rules']['cinema_staging_v2'] is True`."""
+    """True when `world_rules.cinema_staging_v2` or `world_rules.sequence_continuity_v1` is JSON `true`."""
     if not isinstance(bible, Mapping):
         return False
     wr = bible.get("world_rules")
-    return isinstance(wr, Mapping) and wr.get(FLAG) is True
+    return isinstance(wr, Mapping) and (wr.get(FLAG) is True or wr.get(_seq.SEQ_FLAG) is True)
 
 
 def sanitize_character_shot_prop_physics(text: str) -> str:
@@ -129,16 +118,7 @@ def sanitize_character_shot_prop_physics(text: str) -> str:
         return ""
     for pat, repl in _PROP_MOTION_REWRITES:
         out = pat.sub(repl, out)
-    out = re.sub(r"\s{2,}", " ", out).strip()
-    return out
-
-
-_CAMERA_BREAKING_LOCOMOTION_RE = re.compile(
-    r"\b(?:walks?\s+(?:down|quietly|away|out|into|across|back)|doors?\s+swing\s+shut|steps?\s+(?:forward|calmly|cleanly|out|into|across|through)|"
-    r"gestures?\s+toward\s+the\s+[\w\s-]*?(?:schedule|board|door|corridor|hallway)|turning\s+toward\s+the\s+elevator|"
-    r"heading\s+to\s+[\w\s]+call)\b",
-    re.I,
-)
+    return re.sub(r"\s{2,}", " ", out).strip()
 
 
 def sanitize_video_action_for_in_frame(
@@ -150,13 +130,10 @@ def sanitize_video_action_for_in_frame(
     char_names: Optional[Mapping[str, str]],
     primary_cid: str,
     postures: Mapping[str, str],
+    allow_threshold_step: bool = False,
 ) -> str:
-    """Ensure video motion prose only references characters physically in `in_frame` and uses stationary marks.
-
-    Prevents Muse I2V from spawning off-frame characters, morphing existing actors into off-frame cast, melting
-    solid walls into exit corridors, or inserting mid-shot jump-cuts/camera pans to chase room-crossing motion.
-    """
-    raw = sanitize_character_shot_prop_physics(action_text)
+    """Ensure video motion prose only references characters physically in `in_frame` and uses stationary marks."""
+    raw = str(action_text or "").strip() if allow_threshold_step else sanitize_character_shot_prop_physics(action_text)
     if not raw:
         return ""
     in_set = {str(c) for c in in_frame if c}
@@ -185,7 +162,6 @@ def sanitize_video_action_for_in_frame(
         if not s:
             continue
         if off_pat is not None and off_pat.search(s):
-            # Strip trailing subclauses referencing off-frame cast ("as Miriam joins them", "reporting cleanly to Dr. Ortiz")
             s_trimmed = re.sub(
                 r",?\s*\b(?:as|while|past|toward|towards|to|beside|between)\b[^.!?]*",
                 lambda m: "" if (off_pat and off_pat.search(m.group(0))) else m.group(0),
@@ -194,11 +170,10 @@ def sanitize_video_action_for_in_frame(
             ).strip()
             if s_trimmed and not s_trimmed.endswith((".", "!", "?")):
                 s_trimmed += "."
-            # If the sentence still names an off-frame character (e.g. off-frame character is the subject), drop it
             if not s_trimmed or len(s_trimmed.split()) < 4 or off_pat.search(s_trimmed):
                 continue
             s = s_trimmed
-        if _CAMERA_BREAKING_LOCOMOTION_RE.search(s):
+        if not allow_threshold_step and _CAMERA_BREAKING_LOCOMOTION_RE.search(s):
             continue
         kept_sentences.append(s)
 
@@ -211,8 +186,7 @@ def sanitize_video_action_for_in_frame(
     )
     if not kept_sentences:
         return grounded_fallback
-    joined = " ".join(kept_sentences)
-    return re.sub(r"\s{2,}", " ", joined).strip()
+    return re.sub(r"\s{2,}", " ", " ".join(kept_sentences)).strip()
 
 
 def extract_ots_back_signature(char_info: Optional[Mapping[str, Any]], wardrobe: str = "") -> str:
@@ -233,8 +207,6 @@ def extract_ots_back_signature(char_info: Optional[Mapping[str, Any]], wardrobe:
         wbc = char_info.get("wardrobe_by_chapter")
         if isinstance(wbc, Mapping) and wbc:
             cloth = str(next(iter(wbc.values())) or "").strip()
-    # Keep only upper-body garment cues (coats, scrubs, blazers, shirts, cardigans) relevant to a BACK OTS shoulder;
-    # strip front-only face/chest accessories (glasses, lanyards, keycards, badges, lapel pins) so they never render on a back!
     if cloth:
         upper_parts = [
             p.strip()
@@ -245,10 +217,7 @@ def extract_ots_back_signature(char_info: Optional[Mapping[str, Any]], wardrobe:
                 re.I,
             )
         ]
-        if upper_parts:
-            cloth = ", ".join(upper_parts[:2])
-        else:
-            cloth = ""
+        cloth = ", ".join(upper_parts[:2]) if upper_parts else ""
     bits: List[str] = []
     if demo:
         bits.append(demo)
@@ -267,7 +236,7 @@ def infer_location_time_of_day_lock(
     bible: Mapping[str, Any],
     manifest: Optional[Mapping[str, Any]] = None,
 ) -> str:
-    """Return an explicit NIGHT or DAY architectural window/lighting lock for `plan_missing_location_plates`."""
+    """Return an explicit NIGHT or DAY architectural window/lighting lock for location plates and scene keyframes."""
     loc_id = str(loc.get("id") or "").strip()
     blobs: List[str] = [
         str(loc.get("name") or ""),
@@ -282,9 +251,7 @@ def infer_location_time_of_day_lock(
                 blobs.append(str(sh.get("time_of_day") or ""))
                 blobs.append(str(sh.get("action_summary") or "")[:160])
     joined = " ".join(blobs)
-    has_night = bool(_NIGHT_CUE_RE.search(joined))
-    has_day = bool(_DAY_CUE_RE.search(joined))
-    if has_night and not has_day:
+    if _NIGHT_CUE_RE.search(joined) and not _DAY_CUE_RE.search(joined):
         return (
             "Nighttime lighting lock: pitch-dark rain-washed night glass at any exterior windows showing dark night "
             "trees/sky outside (strictly NO daylight, NO bright overcast daytime sky outside windows), illuminated "
@@ -309,8 +276,7 @@ def _clean_static_angle_text(angle: str) -> str:
     if not txt:
         return "locked-off 50mm three-quarter cinema setup on the viewer side of the 180-degree axis"
     txt = _ZOOM_OR_DRIFT_ANGLE_RE.sub("locked-off static three-quarter", txt)
-    txt = re.sub(r"\s{2,}", " ", txt).strip()
-    return txt
+    return re.sub(r"\s{2,}", " ", txt).strip()
 
 
 def _build_canonical_kf_override(
@@ -322,9 +288,10 @@ def _build_canonical_kf_override(
     postures: Mapping[str, str],
     bible_char_map: Mapping[str, Mapping[str, Any]],
     chapter_id: str,
+    plate: str = "master",
 ) -> str:
     slot_slug = re.sub(r"[^a-z0-9]+", "_", slot_name.lower()).strip("_")[:44]
-    pw_bits: List[str] = []
+    pw_bits: List[str] = [f"plate:{plate}"]
     for cid in in_frame:
         p = str(postures.get(cid) or "standing")
         c_obj = bible_char_map.get(cid) or {}
@@ -336,13 +303,164 @@ def _build_canonical_kf_override(
     return f"{loc_id}__cam2_{sc_slug}__{slot_slug}__{pw_hash}"
 
 
+def _stage_bank_cluster_shot(
+    b: Dict[str, Any],
+    blk: Dict[str, Any],
+    *,
+    bank_cids: Sequence[str],
+    bank_side: str,
+    primary_cid: str,
+    postures: Mapping[str, str],
+    char_names: Optional[Mapping[str, str]],
+    lip_visibility: str,
+    on_camera_listener: Optional[str] = None,
+) -> Tuple[List[str], str]:
+    """Configure `b` and `blk` as a `same_bank_cluster` 2-ally (or 1-person bank) shot on `side_<bank_side>`."""
+    cids = list(bank_cids[:2])
+    opp_side = _spatial.opposite_side(bank_side)
+    plate = f"side_{bank_side}"
+    blk["plate"] = plate
+    blk["bank_side"] = bank_side
+    b["ots_shoulder_cid"] = ""
+    b.pop("foreground_element", None)
+    if on_camera_listener:
+        b["on_camera_listener"] = on_camera_listener
+    else:
+        b.pop("on_camera_listener", None)
+    b["lip_visibility"] = lip_visibility
+    b["primary_character_id"] = primary_cid if primary_cid in cids else cids[0]
+    b["gaze"] = f"looking screen-{opp_side}"
+
+    if len(cids) >= 2:
+        # Order seated anchor consistently if present so canonical setup slot stays identical across speakers on this bank
+        ordered = sorted(cids, key=lambda c: (0 if postures.get(c) == _spatial.POSTURE_SEATED else 1, c))
+        slot = f"BANK_{bank_side.upper()}_CLUSTER_{'_'.join(ordered)}"
+        b["framing"] = "Medium Two-Shot"
+        b["shot_craft"] = "ots_listener_reaction" if lip_visibility == "offscreen_speaker" else "same_bank_two_shot"
+        b["camera_craft_v4"] = "establishing_wide_master"
+        b["continuity_role"] = "same_bank_cluster"
+        b["lens_mm"] = 35
+        b["lead_face_required"] = False
+        blk["tier"] = "two"
+        blk["same_bank_cluster"] = True
+        blk["in_frame"] = list(cids)
+        blk["z_depth"] = {cids[0]: "mid", cids[1]: "mid"}
+        desc_parts = [
+            f"{_human_label(c, char_names)} "
+            + ("seated upright in the armchair" if postures.get(c) == _spatial.POSTURE_SEATED else "standing beside on mark")
+            for c in ordered
+        ]
+        b["camera_angle"] = (
+            f"35mm locked-off medium two-shot on the screen-{bank_side} zone framing {' and '.join(desc_parts)} "
+            f"side-by-side, both looking screen-{opp_side} across the room toward their interlocutors"
+        )
+        b["opening_state"] = (
+            f"{' and '.join(desc_parts)} positioned side-by-side on the screen-{bank_side} half of the room, "
+            f"both looking screen-{opp_side}, mouths closed, hands resting still."
+        )
+        return cids, slot
+
+    sole = cids[0]
+    is_seat = postures.get(sole) == _spatial.POSTURE_SEATED
+    slot = f"SINGLE_50MM_{sole}_{bank_side.upper()}"
+    b["framing"] = "Medium Shot" if is_seat else "Medium Close-up"
+    b["shot_craft"] = "reaction_landing_hold" if lip_visibility != "on_camera" else "tight_single_clean_wall_anchor"
+    b["camera_craft_v4"] = "tight_single_clean_wall_anchor"
+    b["continuity_role"] = "bank_single"
+    b["lens_mm"] = 50
+    b["lead_face_required"] = True
+    blk["tier"] = "medium" if is_seat else "tight"
+    blk["same_bank_cluster"] = False
+    blk["in_frame"] = [sole]
+    blk["z_depth"] = {sole: "mid"}
+    nm = _human_label(sole, char_names)
+    p_clause = "seated upright in the padded armchair" if is_seat else "standing poised on mark"
+    b["camera_angle"] = (
+        f"50mm locked-off medium portrait on the screen-{bank_side} zone framing {nm} {p_clause}, "
+        f"looking screen-{opp_side} across the axis"
+    )
+    b["opening_state"] = f"{nm} is {p_clause} looking screen-{opp_side}, mouth closed, hands out of frame."
+    return [sole], slot
+
+
+def _stage_ots_shot(
+    b: Dict[str, Any],
+    blk: Dict[str, Any],
+    *,
+    target_cid: str,
+    shoulder_cid: str,
+    side_by_cid: Mapping[str, str],
+    postures: Mapping[str, str],
+    char_names: Optional[Mapping[str, str]],
+    lip_visibility: str,
+    on_camera_listener: Optional[str] = None,
+) -> Tuple[List[str], str]:
+    """Configure `b` and `blk` as a 50mm Dirty OTS shot bound to `side_<target_bank>`."""
+    t_side = side_by_cid.get(target_cid, "left")
+    s_side = _spatial.opposite_side(t_side)
+    tgt_p = postures.get(target_cid, _spatial.POSTURE_STANDING)
+    shd_p = postures.get(shoulder_cid, _spatial.POSTURE_STANDING)
+    t_nm = _human_label(target_cid, char_names)
+    s_nm = _human_label(shoulder_cid, char_names)
+
+    b["framing"] = "Over-the-Shoulder"
+    b["lens_mm"] = 50
+    b["primary_character_id"] = target_cid
+    b["ots_shoulder_cid"] = shoulder_cid
+    b["lip_visibility"] = lip_visibility
+    if on_camera_listener:
+        b["on_camera_listener"] = on_camera_listener
+        b["lead_face_required"] = False
+        b["shot_craft"] = "ots_listener_reaction"
+    else:
+        b.pop("on_camera_listener", None)
+        b["shot_craft"] = "dirty_ots_axis_pair"
+    b["camera_craft_v4"] = "dirty_ots_axis_pair"
+    b["gaze"] = f"looking screen-{s_side}"
+
+    blk["tier"] = "ots"
+    blk["same_bank_cluster"] = False
+    blk["in_frame"] = [target_cid, shoulder_cid]
+    blk["ots_shoulder_cid"] = shoulder_cid
+    blk["plate"] = f"side_{t_side}"
+    blk["bank_side"] = t_side
+    blk["z_depth"] = {target_cid: "mid", shoulder_cid: "fore"}
+    blk.pop("spatial_anchor", None)
+
+    b["foreground_element"] = (
+        f"soft-focus foreground back shoulder and head of {s_nm} anchored on screen-{s_side} (seen strictly from behind)"
+    )
+    if tgt_p == _spatial.POSTURE_SEATED and shd_p != _spatial.POSTURE_SEATED:
+        b["camera_angle"] = (
+            f"50mm locked-off 15-degree high-angle dirty over-the-shoulder setup looking down past standing {s_nm}'s "
+            f"screen-{s_side} shoulder onto {t_nm} seated upright in the padded armchair on screen-{t_side}"
+        )
+    elif tgt_p != _spatial.POSTURE_SEATED and shd_p == _spatial.POSTURE_SEATED:
+        b["camera_angle"] = (
+            f"50mm locked-off 12-degree low-angle dirty over-the-shoulder setup looking up past seated {s_nm}'s "
+            f"lower screen-{s_side} shoulder toward standing {t_nm} on screen-{t_side}"
+        )
+    else:
+        b["camera_angle"] = (
+            f"50mm locked-off 180-degree axis dirty over-the-shoulder setup past {s_nm}'s screen-{s_side} shoulder "
+            f"toward {t_nm} on screen-{t_side}"
+        )
+    t_p_lbl = "seated upright in the armchair" if tgt_p == _spatial.POSTURE_SEATED else "standing poised"
+    b["opening_state"] = (
+        f"{t_nm} is {t_p_lbl} in sharp focus on screen-{t_side} facing across the axis past {s_nm}'s soft-focus "
+        f"foreground back shoulder on screen-{s_side}, mouth naturally closed, hands out of frame."
+    )
+    slot = f"OTS_{target_cid}_OVER_{shoulder_cid}"
+    return [target_cid, shoulder_cid], slot
+
+
 def apply_cinema_staging_v2_pass(
     beats: List[Dict[str, Any]],
     bible: Optional[Mapping[str, Any]] = None,
     *,
     char_names: Optional[Mapping[str, str]] = None,
 ) -> None:
-    """Upgrade `beats` in-place with K2 multi-camera ensemble staging, zero-zoom, prop-at-rest, and reverse cuts."""
+    """Upgrade `beats` in-place with 2-Bank Floorplan, Presence Lifecycle (`Entrance/Exit`), and Cut-to-Cut Continuity."""
     if not enabled(bible) or not beats:
         return
 
@@ -352,7 +470,6 @@ def apply_cinema_staging_v2_pass(
             if isinstance(c, Mapping) and c.get("id"):
                 bible_char_map[str(c["id"])] = c
 
-    # Group contiguous scene runs
     scene_ranges: List[List[int]] = []
     for i, b in enumerate(beats):
         sk = str(b.get("scene_id") or f"{b.get('chapter_id')}|{b.get('location')}").strip()
@@ -365,574 +482,609 @@ def apply_cinema_staging_v2_pass(
         scene_ranges.append([i])
 
     expanded_beats: List[Dict[str, Any]] = []
+    scene_blocking_out: Dict[str, Dict[str, Any]] = {}
 
     for sc_indices in scene_ranges:
         sc_beats = [beats[i] for i in sc_indices]
         if not sc_beats:
             continue
 
-        # Collect active scene cast, screen sides, and scene-persistent seated anchors
-        all_sc_cast: List[str] = []
-        screen_sides: Dict[str, str] = {}
-        seated_cids: List[str] = []
-        posture_counts: Dict[str, int] = {}
+        sc_key = str(sc_beats[0].get("scene_id") or sc_beats[0].get("beat_id") or "S01").strip()
+        loc_id_sc = str(sc_beats[0].get("location") or "LOC_SET").strip()
+        chapter_id_sc = str(sc_beats[0].get("chapter_id") or "CH01").strip()
 
-        for b in sc_beats:
-            for c in (b.get("scene_cast") or b.get("characters_present") or []):
-                cs = str(c).strip()
-                if cs and cs not in all_sc_cast:
-                    all_sc_cast.append(cs)
-            blk = b.get("blocking") if isinstance(b.get("blocking"), Mapping) else {}
-            marks = blk.get("marks") if isinstance(blk.get("marks"), Mapping) else {}
-            for cid_m, m_info in marks.items():
-                if isinstance(m_info, Mapping) and m_info.get("side") in ("left", "right"):
-                    screen_sides.setdefault(str(cid_m), str(m_info["side"]))
-            sp_pos = blk.get("screen_positions") if isinstance(blk.get("screen_positions"), Mapping) else {}
-            for cid_s, s_val in sp_pos.items():
-                sv = str(s_val or "").lower().replace("screen-", "")
-                if sv in ("left", "right"):
-                    screen_sides.setdefault(str(cid_s), sv)
-            p_map = blk.get("postures") if isinstance(blk.get("postures"), Mapping) else {}
-            for cid_p, p_val in p_map.items():
-                if str(p_val) == _spatial.POSTURE_SEATED:
-                    posture_counts[str(cid_p)] = posture_counts.get(str(cid_p), 0) + 1
+        # Track postures across scene beats and partition into 2 opposing spatial banks
+        raw_sc_cids: List[str] = []
+        for b_scan in sc_beats:
+            for src_c in (b_scan.get("characters_present") or [], b_scan.get("scene_cast") or []):
+                for c_id in src_c:
+                    cs_id = str(c_id or "").strip()
+                    if cs_id and cs_id not in raw_sc_cids:
+                        raw_sc_cids.append(cs_id)
+        disp_names_sc = {
+            cid_d: _human_label(cid_d, char_names)
+            for cid_d in raw_sc_cids
+        }
+        postures_per_beat = _spatial.track_scene_postures(sc_beats, raw_sc_cids, disp_names_sc)
+        floorplan = _seq.partition_scene_banks(sc_beats, bible, postures_per_beat, scene_key=sc_key)
+        all_sc_cast = [*floorplan.bank_left, *floorplan.bank_right]
+        screen_sides = dict(floorplan.side_by_cid)
+        seated_cids = list(floorplan.seated_cids)
 
-        for cid_chk, cnt in posture_counts.items():
-            if cnt >= max(1, len(sc_beats) // 3):
-                seated_cids.append(cid_chk)
+        # Compute deterministic Entrance and Exit lifecycle schedules
+        deferred_arrivals = _seq.detect_deferred_opening_arrivals(sc_beats, all_sc_cast, bible_char_map, char_names)
+        arrivals_at_idx: Dict[int, List[str]] = {}
+        for cid_arr, arr_idx in deferred_arrivals.items():
+            arrivals_at_idx.setdefault(arr_idx, []).append(cid_arr)
 
-        for idx_c, cid_c in enumerate(all_sc_cast):
-            screen_sides.setdefault(cid_c, "left" if idx_c % 2 == 0 else "right")
+        departures_at_idx = _seq.detect_scene_departures(sc_beats, all_sc_cast)
 
+        initial_on_stage = [c for c in all_sc_cast if c not in deferred_arrivals]
+        if not initial_on_stage and all_sc_cast:
+            # Never start empty if cast exists: pull earliest active character on stage
+            first_c = all_sc_cast[0]
+            initial_on_stage = [first_c]
+            for k_arr, lst_arr in list(arrivals_at_idx.items()):
+                if first_c in lst_arr:
+                    lst_arr.remove(first_c)
+
+        # Record authoritative initial `scene_blocking` for `blocking.resolve()` parity on re-compiles
+        init_marks: Dict[str, Dict[str, str]] = {}
+        for c_m in all_sc_cast:
+            s_m = screen_sides.get(c_m, "left")
+            same_s_idx = (floorplan.bank_left if s_m == "left" else floorplan.bank_right).index(c_m)
+            init_marks[c_m] = {"side": s_m, "depth": ("front" if same_s_idx == 0 else "mid")}
+        scene_blocking_out[sc_key] = {
+            "present": list(initial_on_stage),
+            "marks": copy.deepcopy(init_marks),
+        }
+
+        on_stage: List[str] = list(initial_on_stage)
+        departed_cids: Set[str] = set()
+        prev_canon_slot = ""
+        prev_target_cid = ""
+        prev_ots_shd = ""
         on_lip_run = 0
+        spoken_on_camera_in_scene: Set[str] = set()
         dlg_turn_idx = 0
         rx_inserted_in_scene = 0
         max_rx_per_scene = 2 if len(sc_beats) >= 8 else 1
-        departed_cids: set[str] = set()
-        prev_canon_slot = ""
 
-        for loc_i, b in enumerate(sc_beats):
-            # Track characters exiting at or before this beat, or explicit solitary aftermath ("Alone ...")
-            act_raw_here = str(b.get("action_summary") or "")
-            cur_live_cast = [c for c in all_sc_cast if c not in departed_cids]
-            is_alone_beat = bool(re.search(r"\balone\b", act_raw_here, re.I)) and len(b.get("characters_present") or []) == 1
-            if is_alone_beat:
-                sole_c = str((b.get("characters_present") or [""])[0]).strip()
-                if sole_c:
-                    for c_other in all_sc_cast:
-                        if c_other != sole_c:
-                            departed_cids.add(c_other)
-                    cur_live_cast = [sole_c]
-            b["scene_cast"] = list(cur_live_cast)
-
-            loc_id = str(b.get("location") or "LOC_SET").strip()
-            chapter_id = str(b.get("chapter_id") or "CH01").strip()
-            scene_id = str(b.get("scene_id") or chapter_id).strip()
-            framing = str(b.get("framing") or "Medium Shot").strip()
-            craft = str(b.get("shot_craft") or "").strip().lower()
-            is_insert = (
-                "insert" in framing.lower()
-                or craft in ("macro_prop_insert", "overhead_90_tabletop", "tactical_prop_isolation_insert")
-                or b.get("cutaway_type") == "prop_insert"
-            )
-
-            # 1) Sanitize self-moving prop physics on all character beats
-            if not is_insert:
-                if b.get("action_summary"):
-                    b["action_summary"] = sanitize_character_shot_prop_physics(str(b["action_summary"]))
-                if b.get("pre_action"):
-                    b["pre_action"] = sanitize_character_shot_prop_physics(str(b["pre_action"]))
-                b["prop_at_rest_in_dialogue"] = True
-
-            blk = dict(b.get("blocking") or {}) if isinstance(b.get("blocking"), Mapping) else {}
-            postures = dict(blk.get("postures") or {}) if isinstance(blk.get("postures"), Mapping) else {}
-            for sc_seated in seated_cids:
-                if postures.get(sc_seated) in (None, "", _spatial.POSTURE_LEANING):
-                    postures[sc_seated] = _spatial.POSTURE_SEATED
-            if postures:
-                blk["postures"] = postures
-
-            in_frame = [str(c) for c in (blk.get("in_frame") or b.get("characters_present") or []) if str(c) and str(c) in cur_live_cast]
-            if not in_frame and not is_insert:
-                in_frame = [str(c) for c in (b.get("characters_present") or []) if str(c) and str(c) in cur_live_cast]
-            beat_cids = [str(c) for c in (b.get("characters_present") or []) if str(c) and str(c) in cur_live_cast]
-            dlg = str(b.get("dialogue") or "").strip()
-            vo_txt = str(b.get("voiceover_text") or "").strip()
-            has_spoken_dlg = bool(dlg) and not bool(b.get("offscreen_narrator"))
-
-            # 2) Fix empty-plate scene opener (`loc_i == 0`) when characters are actually described in the opening beat
-            if loc_i == 0 and not is_insert and len(in_frame) < min(3, len(cur_live_cast)) and (beat_cids or cur_live_cast):
-                seed_cast: List[str] = []
-                for sc_s in seated_cids:
-                    if sc_s in cur_live_cast and sc_s not in seed_cast:
-                        seed_cast.append(sc_s)
-                for bc in [*beat_cids, *cur_live_cast]:
-                    if bc in cur_live_cast and bc not in seed_cast:
-                        seed_cast.append(bc)
-                    if len(seed_cast) >= 3:
-                        break
-                in_frame = seed_cast[:3]
-                framing = "Wide Shot"
-                b["framing"] = framing
-                b["shot_craft"] = "establishing_wide_master"
-                b["camera_craft_v4"] = "establishing_wide_master"
-                b["continuity_role"] = "scene_establish"
-                b["lens_mm"] = 28
-                b["lead_face_required"] = False
-                b["primary_character_id"] = in_frame[0]
-                b["camera_angle"] = (
-                    f"28mm locked-off deep-focus wide master on the viewer side of the 180-degree axis establishing "
-                    f"room geography and {', '.join(_human_label(c, char_names) for c in in_frame)} on their marks"
-                )
-                blk["tier"] = "wide"
-                blk["in_frame"] = list(in_frame)
-                blk["z_depth"] = {
-                    c: ("mid" if idx_z == 0 else ("fore" if idx_z == 1 else "bg"))
-                    for idx_z, c in enumerate(in_frame)
-                }
-
-            # 3) Multi-person K2 staging: ban isolated 1-person blank-wall singles & flat 2-shots; use 3-person Masters + Complementary Reverse OTS!
-            spk_cid = str(b.get("speaker_id") or b.get("primary_character_id") or (in_frame[0] if in_frame else "")).strip()
-            if spk_cid and spk_cid not in cur_live_cast and cur_live_cast:
-                spk_cid = in_frame[0] if in_frame else cur_live_cast[0]
-
-            partner_cid, _, _ = _spatial.resolve_interlocutor_and_gaze(
-                subject_cid=spk_cid or (cur_live_cast[0] if cur_live_cast else ""),
-                beat=b,
-                active_scene_cast=cur_live_cast or beat_cids,
-                screen_sides=screen_sides,
-            )
-
-            if not is_insert and len(cur_live_cast) >= 2:
-                if has_spoken_dlg:
-                    dlg_turn_idx += 1
-
-                # Upgrade any 1-person solo shot OR flat spoken 2-person Two-Shot in a dialogue duel into
-                # either a 3-person Deep-Focus Ensemble Master (every 4th turn) or Complementary Reverse 50mm Dirty OTS!
-                is_last_aftermath = (loc_i == len(sc_beats) - 1) and not has_spoken_dlg
-                fl_now_check = str(b.get("framing") or "").lower()
-                is_flat_spoken_twoshot = (
-                    has_spoken_dlg
-                    and len(in_frame) == 2
-                    and str(b.get("shot_craft") or "") != "profile_two_shot_standoff"
-                    and ("two-shot" in fl_now_check or "two shot" in fl_now_check or fl_now_check == "medium wide shot")
-                    and "over-the-shoulder" not in fl_now_check
-                )
-                if (len(in_frame) == 1 or is_flat_spoken_twoshot) and partner_cid and not is_last_aftermath:
-                    if len(cur_live_cast) >= 3 and (dlg_turn_idx % 4 == 0):
-                        # 3-Person Deep-Focus K2 Ensemble Geography (includes seated anchor if present!)
-                        trio: List[str] = [spk_cid, partner_cid]
-                        for c_cand in [*seated_cids, *cur_live_cast]:
-                            if c_cand in cur_live_cast and c_cand not in trio:
-                                trio.append(c_cand)
-                            if len(trio) >= 3:
-                                break
-                        in_frame = trio[:3]
-                        framing = "Wide Shot"
-                        b["framing"] = framing
-                        b["shot_craft"] = "elevated_dialogue_geography"
-                        b["camera_craft_v4"] = "establishing_wide_master"
-                        b["lens_mm"] = 28
-                        b["lip_visibility"] = "distant_wide" if has_spoken_dlg else "none"
-                        b["lead_face_required"] = False
-                        b["ots_shoulder_cid"] = ""
-                        b.pop("on_camera_listener", None)
-                        blk["tier"] = "wide"
-                        blk["in_frame"] = list(in_frame)
-                        blk["z_depth"] = {
-                            c: ("mid" if i_z == 0 else ("fore" if i_z == 1 else "bg"))
-                            for i_z, c in enumerate(in_frame)
-                        }
-                        b["camera_angle"] = (
-                            f"28mm locked-off deep-focus three-person ensemble setup framing "
-                            f"{', '.join(_human_label(c, char_names) for c in in_frame)} on their locked room marks"
-                        )
-                    else:
-                        # Complementary 50mm Dirty OTS Pair (`OTS_spk_OVER_partner`)
-                        in_frame = [spk_cid, partner_cid]
-                        framing = "Over-the-Shoulder"
-                        b["framing"] = framing
-                        b["shot_craft"] = "dirty_ots_axis_pair"
-                        b["camera_craft_v4"] = "dirty_ots_axis_pair"
-                        b["lens_mm"] = 50
-                        b["primary_character_id"] = spk_cid
-                        b["ots_shoulder_cid"] = partner_cid
-                        b["lip_visibility"] = "on_camera" if has_spoken_dlg else "none"
-                        b.pop("on_camera_listener", None)
-                        blk["tier"] = "ots"
-                        blk["in_frame"] = list(in_frame)
-                        blk["z_depth"] = {spk_cid: "mid", partner_cid: "fore"}
-                        t_side = screen_sides.get(spk_cid, "left")
-                        s_side = _spatial.opposite_side(t_side)
-                        b["foreground_element"] = (
-                            f"soft-focus foreground back shoulder and head of {_human_label(partner_cid, char_names)} "
-                            f"anchored on screen-{s_side} (seen strictly from behind)"
-                        )
-                        b["camera_angle"] = (
-                            f"50mm locked-off 180-degree axis dirty over-the-shoulder setup past "
-                            f"{_human_label(partner_cid, char_names)}'s screen-{s_side} shoulder toward "
-                            f"{_human_label(spk_cid, char_names)} on screen-{t_side}"
-                        )
-
-                # Prevent Empty-Armchair 2-Shots: in a room with a seated landmark character (Walter),
-                # Wide / Medium-Wide shots must include the seated character (3-person ensemble), while 2-person visitor duels use 50mm Dirty OTS!
-                live_seated = [sc for sc in seated_cids if sc in cur_live_cast]
-                if live_seated and len(in_frame) == 2 and not any(sc in in_frame for sc in live_seated):
-                    fl_cur = str(b.get("framing") or "").lower()
-                    if ("wide" in fl_cur or "two-shot" in fl_cur or "two shot" in fl_cur) and "over-the-shoulder" not in fl_cur:
-                        if loc_i in (0, len(sc_beats) - 1) or (dlg_turn_idx % 4 == 1):
-                            sc_anchor = live_seated[0]
-                            in_frame = [in_frame[0], in_frame[1], sc_anchor]
-                            framing = "Wide Shot"
-                            b["framing"] = framing
-                            b["shot_craft"] = "elevated_dialogue_geography" if has_spoken_dlg else "establishing_wide_master"
-                            b["lens_mm"] = 28
-                            b["lip_visibility"] = "distant_wide" if has_spoken_dlg else "none"
-                            b["lead_face_required"] = False
-                            b["ots_shoulder_cid"] = ""
-                            blk["tier"] = "wide"
-                            blk["in_frame"] = list(in_frame)
-                            blk["z_depth"] = {in_frame[0]: "fore", in_frame[1]: "mid", sc_anchor: "bg"}
-                            b["camera_angle"] = (
-                                f"28mm locked-off deep-focus ensemble wide angle framing "
-                                f"{', '.join(_human_label(c, char_names) for c in in_frame)} with "
-                                f"{_human_label(sc_anchor, char_names)} seated in the armchair"
-                            )
-                        else:
-                            # Convert flat visitor 2-shot into tight 50mm Complementary Dirty OTS across visitor axis
-                            tgt_c = spk_cid if spk_cid in in_frame else in_frame[0]
-                            shd_c = next((c for c in in_frame if c != tgt_c), partner_cid)
-                            in_frame = [tgt_c, shd_c]
-                            framing = "Over-the-Shoulder"
-                            b["framing"] = framing
-                            b["shot_craft"] = "dirty_ots_axis_pair"
-                            b["lens_mm"] = 50
-                            b["primary_character_id"] = tgt_c
-                            b["ots_shoulder_cid"] = shd_c
-                            blk["tier"] = "ots"
-                            blk["in_frame"] = list(in_frame)
-                            blk["z_depth"] = {tgt_c: "mid", shd_c: "fore"}
-                            t_side = screen_sides.get(tgt_c, "left")
-                            s_side = _spatial.opposite_side(t_side)
-                            b["foreground_element"] = (
-                                f"soft-focus foreground back shoulder and head of {_human_label(shd_c, char_names)} "
-                                f"on screen-{s_side} (seen strictly from behind)"
-                            )
-                            b["camera_angle"] = (
-                                f"50mm locked-off 180-degree axis dirty over-the-shoulder setup past "
-                                f"{_human_label(shd_c, char_names)}'s screen-{s_side} shoulder toward "
-                                f"{_human_label(tgt_c, char_names)} on screen-{t_side}"
-                            )
-
-                # 4) Mouth / Lip-Sync Moderation: break >= 2 consecutive `on_camera` mouth-talking shots using Route-A Back-of-Speaker Listener OTS!
-                cur_lip = str(b.get("lip_visibility") or ("on_camera" if has_spoken_dlg else "none")).strip().lower()
-                is_turn = bool(b.get("is_scene_turn") or b.get("is_climax_closeup"))
-                if has_spoken_dlg and cur_lip == "on_camera":
-                    on_lip_run += 1
-                elif has_spoken_dlg:
-                    on_lip_run = 0
-
-                if (
-                    has_spoken_dlg
-                    and on_lip_run >= 2
-                    and not is_turn
-                    and partner_cid
-                    and partner_cid != spk_cid
-                    and loc_i >= 2
-                ):
-                    cand_listener_slot = f"OTS_{partner_cid}_OVER_{spk_cid}"
-                    if cand_listener_slot != prev_canon_slot:
-                        # Hold camera on Listener's silent reacting face past Speaker's blurred foreground shoulder (`back_of_speaker`)!
-                        in_frame = [partner_cid, spk_cid]
-                        framing = "Over-the-Shoulder"
-                        b["framing"] = framing
-                        b["shot_craft"] = "ots_listener_reaction"
-                        b["camera_craft_v4"] = "dirty_ots_axis_pair"
-                        b["continuity_role"] = "listener_reaction_ots"
-                        b["lens_mm"] = 50
-                        b["primary_character_id"] = partner_cid
-                        b["on_camera_listener"] = partner_cid
-                        b["ots_shoulder_cid"] = spk_cid
-                        b["lip_visibility"] = "back_of_speaker"
-                        b["speaker_in_frame"] = True
-                        b["lead_face_required"] = False
-                        blk["tier"] = "ots"
-                        blk["in_frame"] = list(in_frame)
-                        blk["z_depth"] = {partner_cid: "mid", spk_cid: "fore"}
-                        t_side = screen_sides.get(partner_cid, "left")
-                        s_side = _spatial.opposite_side(t_side)
-                        b["foreground_element"] = (
-                            f"soft-focus foreground back shoulder and neck of {_human_label(spk_cid, char_names)} "
-                            f"on screen-{s_side} (seen strictly from behind, mouth unseen)"
-                        )
-                        b["camera_angle"] = (
-                            f"50mm locked-off over-the-shoulder reaction angle past {_human_label(spk_cid, char_names)}'s "
-                            f"screen-{s_side} shoulder holding sharp focus on {_human_label(partner_cid, char_names)}'s "
-                            f"silent reacting face on screen-{t_side}"
-                        )
-                        on_lip_run = 0
-                    elif len(cur_live_cast) >= 3:
-                        # If listener OTS would jump-cut on the exact previous camera, pull out to 28mm 3-Person Ensemble Geography (`distant_wide`)!
-                        trio_rel: List[str] = [spk_cid, partner_cid]
-                        for c_cand in [*seated_cids, *cur_live_cast]:
-                            if c_cand in cur_live_cast and c_cand not in trio_rel:
-                                trio_rel.append(c_cand)
-                            if len(trio_rel) >= 3:
-                                break
-                        in_frame = trio_rel[:3]
-                        framing = "Wide Shot"
-                        b["framing"] = framing
-                        b["shot_craft"] = "elevated_dialogue_geography"
-                        b["camera_craft_v4"] = "establishing_wide_master"
-                        b["lens_mm"] = 28
-                        b["lip_visibility"] = "distant_wide"
-                        b["lead_face_required"] = False
-                        b["ots_shoulder_cid"] = ""
-                        b.pop("on_camera_listener", None)
-                        blk["tier"] = "wide"
-                        blk["in_frame"] = list(in_frame)
-                        blk["z_depth"] = {
-                            c: ("mid" if i_z == 0 else ("fore" if i_z == 1 else "bg"))
-                            for i_z, c in enumerate(in_frame)
-                        }
-                        b["camera_angle"] = (
-                            f"28mm locked-off deep-focus three-person ensemble setup framing "
-                            f"{', '.join(_human_label(c, char_names) for c in in_frame)} on their locked room marks"
-                        )
-                        on_lip_run = 0
-
-                # Prevent consecutive identical OTS setup jump-cuts when speaker changed or stayed
-                cur_shd_chk = str(b.get("ots_shoulder_cid") or "").strip()
-                cur_tgt_chk = str(b.get("primary_character_id") or (in_frame[0] if in_frame else "")).strip()
-                if cur_shd_chk and cur_tgt_chk and f"OTS_{cur_tgt_chk}_OVER_{cur_shd_chk}" == prev_canon_slot:
-                    # Flip to the complementary reverse OTS across the 180-degree axis!
-                    rev_tgt, rev_shd = cur_shd_chk, cur_tgt_chk
-                    in_frame = [rev_tgt, rev_shd]
-                    b["primary_character_id"] = rev_tgt
-                    b["ots_shoulder_cid"] = rev_shd
-                    if has_spoken_dlg and rev_tgt != spk_cid:
-                        b["on_camera_listener"] = rev_tgt
-                        b["lip_visibility"] = "back_of_speaker"
-                        b["shot_craft"] = "ots_listener_reaction"
-                        b["lead_face_required"] = False
-                    else:
-                        b.pop("on_camera_listener", None)
-                        b["lip_visibility"] = "on_camera" if has_spoken_dlg else "none"
-                        b["shot_craft"] = "dirty_ots_axis_pair"
-                    blk["tier"] = "ots"
-                    blk["in_frame"] = list(in_frame)
-                    blk["z_depth"] = {rev_tgt: "mid", rev_shd: "fore"}
-                    t_side_f = screen_sides.get(rev_tgt, "left")
-                    s_side_f = _spatial.opposite_side(t_side_f)
-                    b["foreground_element"] = (
-                        f"soft-focus foreground back shoulder and head of {_human_label(rev_shd, char_names)} "
-                        f"on screen-{s_side_f} (seen strictly from behind)"
-                    )
-                    b["camera_angle"] = (
-                        f"50mm locked-off 180-degree axis dirty over-the-shoulder counter-angle past "
-                        f"{_human_label(rev_shd, char_names)}'s screen-{s_side_f} shoulder toward "
-                        f"{_human_label(rev_tgt, char_names)} on screen-{t_side_f}"
-                    )
-
-                # 5) Asymmetric Vertical Power Geometry (*The K2* §2.1) when one OTS participant is seated and the other is standing
-                shd_now = str(b.get("ots_shoulder_cid") or "").strip()
-                tgt_now = str(b.get("primary_character_id") or (in_frame[0] if in_frame else "")).strip()
-                if shd_now and tgt_now and shd_now != tgt_now and "over-the-shoulder" in str(b.get("framing") or "").lower():
-                    tgt_p = postures.get(tgt_now, _spatial.POSTURE_STANDING)
-                    shd_p = postures.get(shd_now, _spatial.POSTURE_STANDING)
-                    t_side = screen_sides.get(tgt_now, "left")
-                    s_side = _spatial.opposite_side(t_side)
-                    if tgt_p == _spatial.POSTURE_SEATED and shd_p != _spatial.POSTURE_SEATED:
-                        b["shot_craft"] = (
-                            "ots_listener_reaction"
-                            if b.get("lip_visibility") == "back_of_speaker"
-                            else "asymmetric_vertical_power_ots"
-                        )
-                        b["camera_angle"] = (
-                            f"50mm locked-off 15-degree high-angle dirty over-the-shoulder setup looking down past "
-                            f"standing {_human_label(shd_now, char_names)}'s screen-{s_side} shoulder onto "
-                            f"{_human_label(tgt_now, char_names)} seated upright in the padded armchair on screen-{t_side}"
-                        )
-                    elif tgt_p != _spatial.POSTURE_SEATED and shd_p == _spatial.POSTURE_SEATED:
-                        b["shot_craft"] = (
-                            "ots_listener_reaction"
-                            if b.get("lip_visibility") == "back_of_speaker"
-                            else "asymmetric_vertical_power_ots"
-                        )
-                        b["camera_angle"] = (
-                            f"50mm locked-off 12-degree low-angle dirty over-the-shoulder setup looking up past "
-                            f"seated {_human_label(shd_now, char_names)}'s lower screen-{s_side} shoulder toward "
-                            f"standing {_human_label(tgt_now, char_names)} on screen-{t_side}"
-                        )
-
-            # 6) Enforce 100% Zero Zoom-In (generation + post-production)
-            b["camera_motion"] = "static"
-            b["camera_move"] = "static"
-            b["post_camera_motion"] = "static"
-            b["subpixel_move"] = "static"
-            b["lock_static_camera"] = True
-            b["force_native_camera_motion"] = False
-            b["allow_camera_motion"] = False
-            b.pop("allow_post_zoom", None)
-            b.pop("intentional_camera_motion", None)
-            if str(b.get("shot_craft") or "") in ("dolly_push_in_realization", "motivated_dolly_or_pullback"):
-                b["shot_craft"] = "dirty_ots_axis_pair" if b.get("ots_shoulder_cid") else "reaction_landing_hold"
-            b["camera_angle"] = _clean_static_angle_text(str(b.get("camera_angle") or ""))
-
-            # Update gaze polarity cleanly for current primary character
-            prim_final = str(b.get("primary_character_id") or (in_frame[0] if in_frame else "")).strip()
-            if prim_final and not is_insert:
-                _, gaze_locked, _ = _spatial.resolve_interlocutor_and_gaze(
-                    subject_cid=prim_final,
-                    beat=b,
-                    active_scene_cast=all_sc_cast or in_frame,
-                    screen_sides=screen_sides,
-                    look_room_grammar=str(b.get("look_room_grammar") or ""),
-                )
-                b["gaze"] = gaze_locked
-
-            # 7) Canonical Multi-Camera Setup Keyframe Override (`canonical_kf_override`)
-            has_enter_exit = any(
-                isinstance(ev, Mapping) and str(ev.get("type") or ev.get("event") or "").lower() in ("enter", "exit")
-                for ev in (b.get("scene_events") or [])
-            )
-            if is_insert and not in_frame and not has_spoken_dlg and not vo_txt:
-                cur_trim = b.get("target_trim_duration_s")
-                try:
-                    trim_val = float(cur_trim) if cur_trim is not None else MAX_STATIC_PROP_INSERT_TRIM_S
-                except (TypeError, ValueError):
-                    trim_val = MAX_STATIC_PROP_INSERT_TRIM_S
-                capped_trim = min(trim_val, MAX_STATIC_PROP_INSERT_TRIM_S)
-                b["target_trim_duration_s"] = capped_trim
-                b["needed_duration_s"] = capped_trim
-                b["estimated_screen_s"] = capped_trim
-            if not is_insert and in_frame:
-                shd_slot = str(b.get("ots_shoulder_cid") or "").strip()
-                if shd_slot and prim_final and shd_slot != prim_final:
-                    canon_slot = f"OTS_{prim_final}_OVER_{shd_slot}"
-                    t_nm = _human_label(prim_final, char_names)
-                    s_nm = _human_label(shd_slot, char_names)
-                    t_p_lbl = "seated upright in the armchair" if postures.get(prim_final) == _spatial.POSTURE_SEATED else "standing poised"
-                    b["opening_state"] = (
-                        f"{t_nm} is {t_p_lbl} in sharp focus facing across the axis past {s_nm}'s soft-focus foreground "
-                        f"back shoulder, mouth naturally closed, hands out of frame."
-                    )
-                elif len(in_frame) >= 3:
-                    ordered_3 = sorted(in_frame[:3], key=lambda c: (0 if screen_sides.get(c) == "left" else 1, c))
-                    canon_slot = "MASTER3_" + "_".join(ordered_3)
-                    in_frame = ordered_3
-                    blk["tier"] = "wide"
-                    b["characters_present"] = list(ordered_3)
-                    b["lead_face_required"] = False
-                    if spk_cid and spk_cid in ordered_3:
-                        prim_final = spk_cid
-                    else:
-                        prim_final = ordered_3[0]
-                    seat_notes = [
-                        f"{_human_label(c, char_names)} seated upright in the armchair"
-                        for c in ordered_3
-                        if postures.get(c) == _spatial.POSTURE_SEATED
-                    ]
-                    stand_notes = [
-                        f"{_human_label(c, char_names)} standing on mark"
-                        for c in ordered_3
-                        if postures.get(c) != _spatial.POSTURE_SEATED
-                    ]
-                    b["opening_state"] = (
-                        "Ensemble positioned on locked room marks before the line: "
-                        + ", ".join([*seat_notes, *stand_notes])
-                        + ", mouths naturally closed, hands still."
-                    )
-                elif len(in_frame) == 2:
-                    c_l = next((c for c in in_frame if screen_sides.get(c) == "left"), in_frame[0])
-                    c_r = next((c for c in in_frame if c != c_l), in_frame[-1])
-                    canon_slot = f"TWO_{c_l}_{c_r}"
-                    if spk_cid and spk_cid in in_frame:
-                        prim_final = spk_cid
-                    else:
-                        prim_final = in_frame[0]
-                else:
-                    prim_final = in_frame[0]
-                    canon_slot = f"SOLO_{in_frame[0]}_{screen_sides.get(in_frame[0], 'left').upper()}"
-
-                b["primary_character_id"] = prim_final
-                focus_for_gaze = str(b.get("on_camera_listener") or prim_final).strip()
-                if focus_for_gaze:
-                    _, gaze_locked2, _ = _spatial.resolve_interlocutor_and_gaze(
-                        subject_cid=focus_for_gaze,
-                        beat=b,
-                        active_scene_cast=all_sc_cast or in_frame,
-                        screen_sides=screen_sides,
-                        look_room_grammar=str(b.get("look_room_grammar") or ""),
-                    )
-                    b["gaze"] = gaze_locked2
-
-                if has_enter_exit and loc_i > 0:
-                    canon_slot += f"__EV_{b.get('beat_id')}"
-
-                b["canonical_setup_slot"] = canon_slot
-                prev_canon_slot = canon_slot
-                b["canonical_kf_override"] = _build_canonical_kf_override(
-                    loc_id=loc_id,
-                    scene_id=scene_id,
-                    slot_name=canon_slot,
-                    in_frame=in_frame,
-                    postures=postures,
-                    bible_char_map=bible_char_map,
-                    chapter_id=chapter_id,
-                )
-
-            blk["in_frame"] = list(in_frame)
-            blk["present"] = list(cur_live_cast)
-            blk["scene_cast"] = list(cur_live_cast)
-            if b.get("ots_shoulder_cid"):
-                blk["ots_shoulder_cid"] = str(b["ots_shoulder_cid"])
+        def _finalize_and_append(
+            beat_obj: Dict[str, Any],
+            slot_name: str,
+            postures_map: Mapping[str, str],
+            *,
+            allow_step: bool = False,
+        ) -> None:
+            nonlocal prev_canon_slot, prev_target_cid, prev_ots_shd, on_lip_run
+            blk_f = dict(beat_obj.get("blocking") or {}) if isinstance(beat_obj.get("blocking"), Mapping) else {}
+            in_f = [str(c) for c in (blk_f.get("in_frame") or beat_obj.get("characters_present") or []) if c]
+            plate_f = str(blk_f.get("plate") or "master")
+            blk_f["present"] = list(on_stage)
+            blk_f["scene_cast"] = list(on_stage)
+            blk_f["marks"] = {c: copy.deepcopy(init_marks[c]) for c in on_stage if c in init_marks}
+            for c_in in in_f:
+                if c_in in init_marks and c_in not in blk_f["marks"]:
+                    blk_f["marks"][c_in] = copy.deepcopy(init_marks[c_in])
+            blk_f["screen_positions"] = {c: f"screen-{screen_sides.get(c, 'left')}" for c in all_sc_cast}
+            blk_f["postures"] = dict(postures_map)
+            if beat_obj.get("ots_shoulder_cid"):
+                blk_f["ots_shoulder_cid"] = str(beat_obj["ots_shoulder_cid"])
             else:
-                blk.pop("ots_shoulder_cid", None)
-            if in_frame:
-                blk["screen_positions"] = {c: f"screen-{screen_sides.get(c, 'left')}" for c in all_sc_cast}
-            if is_insert and not in_frame and not has_spoken_dlg and not vo_txt:
-                cur_trim = b.get("target_trim_duration_s")
-                try:
-                    trim_val = float(cur_trim) if cur_trim is not None else MAX_STATIC_PROP_INSERT_TRIM_S
-                except (TypeError, ValueError):
-                    trim_val = MAX_STATIC_PROP_INSERT_TRIM_S
-                capped_trim = min(trim_val, MAX_STATIC_PROP_INSERT_TRIM_S)
-                b["target_trim_duration_s"] = capped_trim
-                b["needed_duration_s"] = capped_trim
-                b["estimated_screen_s"] = capped_trim
-            if not is_insert and in_frame:
-                b["action_summary"] = sanitize_video_action_for_in_frame(
-                    str(b.get("action_summary") or ""),
-                    in_frame=in_frame,
+                blk_f.pop("ots_shoulder_cid", None)
+
+            beat_obj["camera_motion"] = "static"
+            beat_obj["camera_move"] = "static"
+            beat_obj["post_camera_motion"] = "static"
+            beat_obj["subpixel_move"] = "static"
+            beat_obj["lock_static_camera"] = True
+            beat_obj["force_native_camera_motion"] = False
+            beat_obj["allow_camera_motion"] = False
+            beat_obj.pop("allow_post_zoom", None)
+            beat_obj.pop("intentional_camera_motion", None)
+            beat_obj["camera_angle"] = _clean_static_angle_text(str(beat_obj.get("camera_angle") or ""))
+            beat_obj["scene_cast"] = list(on_stage)
+            beat_obj["characters_present"] = list(in_f)
+
+            is_ins_f = "insert" in str(beat_obj.get("framing") or "").lower() or beat_obj.get("cutaway_type") == "prop_insert"
+            if not is_ins_f and in_f:
+                beat_obj["canonical_setup_slot"] = slot_name
+                beat_obj["canonical_kf_override"] = _build_canonical_kf_override(
+                    loc_id=str(beat_obj.get("location") or loc_id_sc),
+                    scene_id=sc_key,
+                    slot_name=slot_name,
+                    in_frame=in_f,
+                    postures=postures_map,
+                    bible_char_map=bible_char_map,
+                    chapter_id=str(beat_obj.get("chapter_id") or chapter_id_sc),
+                    plate=plate_f,
+                )
+                beat_obj["action_summary"] = sanitize_video_action_for_in_frame(
+                    str(beat_obj.get("action_summary") or ""),
+                    in_frame=in_f,
                     all_scene_cast=all_sc_cast,
                     bible_char_map=bible_char_map,
                     char_names=char_names,
-                    primary_cid=str(b.get("primary_character_id") or in_frame[0]),
-                    postures=postures,
+                    primary_cid=str(beat_obj.get("primary_character_id") or in_f[0]),
+                    postures=postures_map,
+                    allow_threshold_step=allow_step,
                 )
-                b.pop("scene_entry_motivate", None)
-                b.pop("scene_exit_motivate", None)
-            b["blocking"] = blk
-            expanded_beats.append(b)
+                if not allow_step:
+                    beat_obj.pop("scene_entry_motivate", None)
+                    beat_obj.pop("scene_exit_motivate", None)
+                prev_canon_slot = slot_name
+                prev_target_cid = str(beat_obj.get("primary_character_id") or in_f[0])
+                prev_ots_shd = str(beat_obj.get("ots_shoulder_cid") or "")
 
-            # Advance departed_cids AFTER this beat renders if exit events occurred on this beat
-            for ev_x in (b.get("scene_events") or []):
-                if isinstance(ev_x, Mapping) and str(ev_x.get("type") or ev_x.get("event") or "").lower() == "exit":
-                    ex_cid = str(ev_x.get("character_id") or "").strip()
-                    if ex_cid:
-                        departed_cids.add(ex_cid)
-            if re.search(r"\bturning\s+toward\s+the\s+elevator\s+hall\b|\bsteps?\s+out\s+into\s+the\s+corridor\b", act_raw_here, re.I):
-                if spk_cid:
-                    departed_cids.add(spk_cid)
+            has_dlg_f = bool(str(beat_obj.get("dialogue") or "").strip()) and not bool(beat_obj.get("offscreen_narrator"))
+            if has_dlg_f and str(beat_obj.get("lip_visibility") or "on_camera") == "on_camera":
+                on_lip_run += 1
+                spk_f = str(beat_obj.get("speaker_id") or "").strip()
+                if spk_f:
+                    spoken_on_camera_in_scene.add(spk_f)
+            else:
+                on_lip_run = 0
 
-            # 8) Optional Crisp `1.8s` Silent Reverse-Angle Reaction Cut after peak confrontation turns!
-            nxt_b = sc_beats[loc_i + 1] if (loc_i + 1) < len(sc_beats) else None
-            nxt_is_silent_on_partner = bool(
-                nxt_b is not None
-                and not str(nxt_b.get("dialogue") or "").strip()
-                and partner_cid in (nxt_b.get("characters_present") or [])
+            beat_obj["blocking"] = blk_f
+            expanded_beats.append(beat_obj)
+
+        for loc_i, b in enumerate(sc_beats):
+            postures = dict(postures_per_beat[loc_i]) if loc_i < len(postures_per_beat) else {}
+            for sc_s in seated_cids:
+                if postures.get(sc_s) in (None, "", _spatial.POSTURE_LEANING):
+                    postures[sc_s] = _spatial.POSTURE_SEATED
+
+            dlg = str(b.get("dialogue") or "").strip()
+            vo_txt = str(b.get("voiceover_text") or "").strip()
+            has_spoken_dlg = bool(dlg) and not bool(b.get("offscreen_narrator"))
+            framing_raw = str(b.get("framing") or "Medium Shot").strip()
+            craft_raw = str(b.get("shot_craft") or "").strip().lower()
+            is_insert = (
+                "insert" in framing_raw.lower()
+                or craft_raw in ("macro_prop_insert", "overhead_90_tabletop", "tactical_prop_isolation_insert")
+                or b.get("cutaway_type") == "prop_insert"
             )
+
+            # STEP A: Scheduled threshold entrances arriving right before `loc_i`
+            entering_now = [c for c in arrivals_at_idx.get(loc_i, []) if c not in on_stage and c not in departed_cids]
+            if entering_now:
+                beat_cids_raw = [str(c) for c in (b.get("characters_present") or []) if c]
+                already_arrival_beat = (
+                    craft_raw == "arrival_eyeline_bridge"
+                    or (not has_spoken_dlg and not vo_txt and set(beat_cids_raw) <= set(entering_now))
+                )
+                for c_e in entering_now:
+                    if c_e not in on_stage:
+                        on_stage.append(c_e)
+                if already_arrival_beat:
+                    blk_arr = dict(b.get("blocking") or {}) if isinstance(b.get("blocking"), Mapping) else {}
+                    blk_arr["enters"] = list(entering_now)
+                    e_side = screen_sides.get(entering_now[0], "left")
+                    blk_arr["enter_side"] = {c_e: screen_sides.get(c_e, e_side) for c_e in entering_now}
+                    blk_arr["in_frame"] = list(entering_now[:2])
+                    blk_arr["plate"] = f"side_{e_side}"
+                    blk_arr["tier"] = "medium"
+                    b["blocking"] = blk_arr
+                    b["continuity_role"] = "character_entrance"
+                    if not has_spoken_dlg and not vo_txt:
+                        _finalize_and_append(b, f"DOOR_ENTER_{'_'.join(entering_now[:2])}", postures, allow_step=True)
+                        continue
+                else:
+                    ent_beat = _seq.make_threshold_entrance_beat(b, entering_now, floorplan, bible_char_map, char_names)
+                    _finalize_and_append(ent_beat, f"DOOR_ENTER_{'_'.join(entering_now[:2])}", postures, allow_step=True)
+
+            # STEP B: Silent departure beat converted in-place to threshold exit shot
+            dep_now = [c for c in departures_at_idx.get(loc_i, []) if c in on_stage]
+            if dep_now and not is_insert and not has_spoken_dlg and not vo_txt:
+                ex_in_place = _seq.make_threshold_exit_beat(b, dep_now, floorplan, bible_char_map, char_names, in_place=True)
+                _finalize_and_append(ex_in_place, f"DOOR_EXIT_{'_'.join(dep_now[:2])}", postures, allow_step=True)
+                for c_d in dep_now:
+                    if c_d in on_stage:
+                        on_stage.remove(c_d)
+                    departed_cids.add(c_d)
+                continue
+
+            # STEP C: Static prop insert
+            blk = dict(b.get("blocking") or {}) if isinstance(b.get("blocking"), Mapping) else {}
+            if is_insert:
+                blk["tier"] = "insert"
+                blk["in_frame"] = []
+                blk["plate"] = "detail"
+                b["ots_shoulder_cid"] = ""
+                if not has_spoken_dlg and not vo_txt:
+                    cur_trim = b.get("target_trim_duration_s")
+                    try:
+                        tv = float(cur_trim) if cur_trim is not None else STATIC_INSERT_WINDOW
+                    except (TypeError, ValueError):
+                        tv = STATIC_INSERT_WINDOW
+                    capped = min(tv, STATIC_INSERT_WINDOW)
+                    b["target_trim_duration_s"] = capped
+                    b["needed_duration_s"] = capped
+                    b["estimated_screen_s"] = capped
+                b["blocking"] = blk
+                _finalize_and_append(b, f"INSERT_{b.get('beat_id')}", postures)
+                continue
+
+            # Sanitize self-moving props on character beats
+            if b.get("action_summary"):
+                b["action_summary"] = sanitize_character_shot_prop_physics(str(b["action_summary"]))
+            if b.get("pre_action"):
+                b["pre_action"] = sanitize_character_shot_prop_physics(str(b["pre_action"]))
+            b["prop_at_rest_in_dialogue"] = True
+
+            live_L = [c for c in floorplan.bank_left if c in on_stage]
+            live_R = [c for c in floorplan.bank_right if c in on_stage]
+
+            spk_cid = str(b.get("speaker_id") or b.get("primary_character_id") or (on_stage[0] if on_stage else "")).strip()
+            if spk_cid not in on_stage and on_stage:
+                spk_cid = on_stage[0]
+            spk_side = screen_sides.get(spk_cid, "left")
+            opp_bank = live_R if spk_side == "left" else live_L
+            own_bank = live_L if spk_side == "left" else live_R
+
+            addr_raw = str(b.get("addressee") or "").strip()
+            if addr_raw and addr_raw in on_stage and addr_raw != spk_cid:
+                partner_cid = addr_raw
+            elif opp_bank:
+                partner_cid = opp_bank[0]
+            else:
+                partner_cid = next((c for c in on_stage if c != spk_cid), "")
+
+            if has_spoken_dlg:
+                dlg_turn_idx += 1
+            is_turn = bool(b.get("is_scene_turn") or b.get("is_climax_closeup"))
+            is_vo_or_closing = bool(b.get("offscreen_narrator")) or bool(vo_txt) or (loc_i == len(sc_beats) - 1 and not has_spoken_dlg)
+
+            # Lookahead speaker bank to pick scale shifts cleanly on consecutive same-bank turns
+            nxt_b_raw = sc_beats[loc_i + 1] if (loc_i + 1) < len(sc_beats) else None
+            nxt_spk = str((nxt_b_raw or {}).get("speaker_id") or "").strip()
+            nxt_same_bank = bool(
+                nxt_spk
+                and nxt_spk in own_bank
+                and not arrivals_at_idx.get(loc_i + 1)
+                and not dep_now
+            )
+
+            slot_chosen = ""
+
+            # --- COVERAGE CASE 1: Solo character alone on stage (`len(on_stage) == 1`) ---
+            if len(on_stage) == 1:
+                sole = on_stage[0]
+                s_side = screen_sides.get(sole, "left")
+                opp_s = _spatial.opposite_side(s_side)
+                sole_mcu_slot = f"SINGLE_50MM_{sole}_{s_side.upper()}"
+                if prev_canon_slot == sole_mcu_slot or (loc_i == len(sc_beats) - 1 and prev_canon_slot):
+                    # 3-rung architectural wide pullback (`off_on_stage == []` -> `master` plate is 100% legal!)
+                    slot_chosen = f"SOLO_WIDE_MASTER_{sole}"
+                    b["framing"] = "Wide Shot"
+                    b["shot_craft"] = "establishing_wide_master"
+                    b["camera_craft_v4"] = "establishing_wide_master"
+                    b["continuity_role"] = "scene_aftermath_wide"
+                    b["lens_mm"] = 24
+                    b["lead_face_required"] = False
+                    b["primary_character_id"] = sole
+                    b["ots_shoulder_cid"] = ""
+                    b.pop("foreground_element", None)
+                    b["gaze"] = f"looking screen-{opp_s}"
+                    b["camera_angle"] = (
+                        f"24mm locked-off architectural wide view framing {_human_label(sole, char_names)} alone within "
+                        "the quiet night room geography"
+                    )
+                    blk["tier"] = "wide"
+                    blk["same_bank_cluster"] = False
+                    blk["in_frame"] = [sole]
+                    blk["plate"] = "master"
+                    blk["z_depth"] = {sole: "mid"}
+                else:
+                    _, slot_chosen = _stage_bank_cluster_shot(
+                        b, blk,
+                        bank_cids=[sole],
+                        bank_side=s_side,
+                        primary_cid=sole,
+                        postures=postures,
+                        char_names=char_names,
+                        lip_visibility="on_camera" if has_spoken_dlg else "none",
+                    )
+
+            # --- COVERAGE CASE 2: Exactly 2 characters on stage (`len(on_stage) == 2`) ---
+            elif len(on_stage) == 2:
+                if (loc_i == 0 and not has_spoken_dlg) or is_vo_or_closing:
+                    c_l = live_L[0] if live_L else on_stage[0]
+                    c_r = next((c for c in on_stage if c != c_l), on_stage[-1])
+                    slot_chosen = f"MASTER2_{c_l}_{c_r}"
+                    b["framing"] = "Wide Shot"
+                    b["shot_craft"] = "establishing_wide_master"
+                    b["camera_craft_v4"] = "establishing_wide_master"
+                    b["continuity_role"] = "scene_aftermath_wide" if is_vo_or_closing else "scene_establish"
+                    b["lens_mm"] = 35
+                    b["lead_face_required"] = False
+                    b["primary_character_id"] = spk_cid
+                    b["ots_shoulder_cid"] = ""
+                    b.pop("foreground_element", None)
+                    b.pop("on_camera_listener", None)
+                    b["lip_visibility"] = "distant_wide" if has_spoken_dlg else "none"
+                    blk["tier"] = "wide"
+                    blk["same_bank_cluster"] = (len(live_L) == 2 or len(live_R) == 2)
+                    blk["in_frame"] = [c_l, c_r]
+                    blk["plate"] = "master"
+                    blk["z_depth"] = {c_l: "mid", c_r: "mid"}
+                    b["camera_angle"] = (
+                        f"35mm locked-off wide two-person room view framing {_human_label(c_l, char_names)} and "
+                        f"{_human_label(c_r, char_names)} on their marks"
+                    )
+                elif len(live_L) == 2 or len(live_R) == 2:
+                    b_side2 = "left" if len(live_L) == 2 else "right"
+                    cand_cluster = f"BANK_{b_side2.upper()}_CLUSTER_{'_'.join(sorted(on_stage))}"
+                    if prev_canon_slot == cand_cluster:
+                        _, slot_chosen = _stage_bank_cluster_shot(
+                            b, blk,
+                            bank_cids=[spk_cid],
+                            bank_side=b_side2,
+                            primary_cid=spk_cid,
+                            postures=postures,
+                            char_names=char_names,
+                            lip_visibility="on_camera" if has_spoken_dlg else "none",
+                        )
+                    else:
+                        _, slot_chosen = _stage_bank_cluster_shot(
+                            b, blk,
+                            bank_cids=on_stage,
+                            bank_side=b_side2,
+                            primary_cid=spk_cid,
+                            postures=postures,
+                            char_names=char_names,
+                            lip_visibility="on_camera" if has_spoken_dlg else "none",
+                        )
+                else:
+                    # 1 on Bank L vs 1 on Bank R: clean complementary 50mm Dirty OTS reverse pair on bank-scoped side plates
+                    use_listener_rev = (
+                        has_spoken_dlg
+                        and partner_cid
+                        and (
+                            (on_lip_run >= 2 and not is_turn and spk_cid in spoken_on_camera_in_scene)
+                            or f"OTS_{spk_cid}_OVER_{partner_cid}" == prev_canon_slot
+                        )
+                    )
+                    if use_listener_rev:
+                        _, slot_chosen = _stage_ots_shot(
+                            b, blk,
+                            target_cid=partner_cid,
+                            shoulder_cid=spk_cid,
+                            side_by_cid=screen_sides,
+                            postures=postures,
+                            char_names=char_names,
+                            lip_visibility="back_of_speaker",
+                            on_camera_listener=partner_cid,
+                        )
+                    else:
+                        _, slot_chosen = _stage_ots_shot(
+                            b, blk,
+                            target_cid=spk_cid,
+                            shoulder_cid=partner_cid,
+                            side_by_cid=screen_sides,
+                            postures=postures,
+                            char_names=char_names,
+                            lip_visibility="on_camera" if has_spoken_dlg else "none",
+                        )
+
+            # --- COVERAGE CASE 3: Exactly 3 characters on stage (`len(on_stage) == 3`) ---
+            elif len(on_stage) == 3:
+                ordered_3 = [*live_L, *live_R]
+                master3_slot = "MASTER3_" + "_".join(ordered_3)
+                if loc_i == 0 or (is_vo_or_closing and prev_canon_slot != master3_slot):
+                    slot_chosen = master3_slot
+                    b["framing"] = "Wide Shot"
+                    b["shot_craft"] = "establishing_wide_master"
+                    b["camera_craft_v4"] = "establishing_wide_master"
+                    b["continuity_role"] = "scene_establish"
+                    b["lens_mm"] = 28
+                    b["lead_face_required"] = False
+                    b["primary_character_id"] = spk_cid if spk_cid in ordered_3 else ordered_3[0]
+                    b["ots_shoulder_cid"] = ""
+                    b.pop("foreground_element", None)
+                    b.pop("on_camera_listener", None)
+                    b["lip_visibility"] = "distant_wide" if has_spoken_dlg else "none"
+                    blk["tier"] = "wide"
+                    blk["same_bank_cluster"] = False
+                    blk["in_frame"] = list(ordered_3)
+                    blk["plate"] = "master"
+                    blk["z_depth"] = {
+                        c: ("mid" if i_z == 0 else ("fore" if i_z == 1 else "bg"))
+                        for i_z, c in enumerate(ordered_3)
+                    }
+                    seat_notes = [
+                        f"{_human_label(c, char_names)} seated upright in the armchair"
+                        for c in ordered_3 if postures.get(c) == _spatial.POSTURE_SEATED
+                    ]
+                    stand_notes = [
+                        f"{_human_label(c, char_names)} standing on mark"
+                        for c in ordered_3 if postures.get(c) != _spatial.POSTURE_SEATED
+                    ]
+                    b["camera_angle"] = (
+                        f"28mm locked-off deep-focus three-person wide master establishing "
+                        f"{', '.join(_human_label(c, char_names) for c in ordered_3)} on their room marks"
+                    )
+                    b["opening_state"] = (
+                        "Ensemble positioned on locked room marks: "
+                        + ", ".join([*seat_notes, *stand_notes])
+                        + ", mouths naturally closed, hands still."
+                    )
+                elif len(own_bank) == 2:
+                    # Speaker is on the 2-ally bank (`[Gavin, Claire]` or `[Ortiz, Miriam]`)
+                    ordered_own = sorted(own_bank, key=lambda c: (0 if postures.get(c) == _spatial.POSTURE_SEATED else 1, c))
+                    cand_bank_slot = f"BANK_{spk_side.upper()}_CLUSTER_{'_'.join(ordered_own)}"
+                    solo_opp = opp_bank[0] if opp_bank else partner_cid
+                    if prev_canon_slot == cand_bank_slot:
+                        # Avoid same-setup jump cut: shift to 50mm Dirty OTS over opposite solo partner (or 50mm single if opposite is seated)
+                        if solo_opp and postures.get(solo_opp) != _spatial.POSTURE_SEATED:
+                            _, slot_chosen = _stage_ots_shot(
+                                b, blk,
+                                target_cid=spk_cid,
+                                shoulder_cid=solo_opp,
+                                side_by_cid=screen_sides,
+                                postures=postures,
+                                char_names=char_names,
+                                lip_visibility="on_camera" if has_spoken_dlg else "none",
+                            )
+                        else:
+                            _, slot_chosen = _stage_bank_cluster_shot(
+                                b, blk,
+                                bank_cids=[spk_cid],
+                                bank_side=spk_side,
+                                primary_cid=spk_cid,
+                                postures=postures,
+                                char_names=char_names,
+                                lip_visibility="on_camera" if has_spoken_dlg else "none",
+                            )
+                    else:
+                        _, slot_chosen = _stage_bank_cluster_shot(
+                            b, blk,
+                            bank_cids=own_bank,
+                            bank_side=spk_side,
+                            primary_cid=spk_cid,
+                            postures=postures,
+                            char_names=char_names,
+                            lip_visibility="on_camera" if has_spoken_dlg else "none",
+                        )
+                else:
+                    # Speaker is the 1-person bank (`Walter` seated on Bank R, or `Claire` standing on Bank R)
+                    if postures.get(spk_cid) == _spatial.POSTURE_SEATED:
+                        _, slot_chosen = _stage_bank_cluster_shot(
+                            b, blk,
+                            bank_cids=[spk_cid],
+                            bank_side=spk_side,
+                            primary_cid=spk_cid,
+                            postures=postures,
+                            char_names=char_names,
+                            lip_visibility="on_camera" if has_spoken_dlg else "none",
+                        )
+                    else:
+                        # Pin shoulder partner to `opp_bank[0]` so foreground shoulder NEVER swaps between `opp_bank[0]` and `opp_bank[1]`!
+                        pinned_shd = opp_bank[0] if opp_bank else partner_cid
+                        cand_ots = f"OTS_{spk_cid}_OVER_{pinned_shd}"
+                        if cand_ots == prev_canon_slot and opp_bank:
+                            _, slot_chosen = _stage_bank_cluster_shot(
+                                b, blk,
+                                bank_cids=opp_bank,
+                                bank_side=_spatial.opposite_side(spk_side),
+                                primary_cid=opp_bank[0],
+                                postures=postures,
+                                char_names=char_names,
+                                lip_visibility="offscreen_speaker" if has_spoken_dlg else "none",
+                                on_camera_listener=opp_bank[0] if has_spoken_dlg else None,
+                            )
+                        else:
+                            _, slot_chosen = _stage_ots_shot(
+                                b, blk,
+                                target_cid=spk_cid,
+                                shoulder_cid=pinned_shd,
+                                side_by_cid=screen_sides,
+                                postures=postures,
+                                char_names=char_names,
+                                lip_visibility="on_camera" if has_spoken_dlg else "none",
+                            )
+
+            # --- COVERAGE CASE 4: 4+ characters on stage (`len(on_stage) >= 4`) ---
+            # NEVER use full-room `master` plate; alternate cleanly between opposing 2-bank setups (`side_left` <-> `side_right`)!
+            else:
+                ordered_own = sorted(own_bank[:2], key=lambda c: (0 if postures.get(c) == _spatial.POSTURE_SEATED else 1, c))
+                cand_own_slot = (
+                    f"BANK_{spk_side.upper()}_CLUSTER_{'_'.join(ordered_own)}"
+                    if len(ordered_own) >= 2
+                    else f"SINGLE_50MM_{spk_cid}_{spk_side.upper()}"
+                )
+                opp_side = _spatial.opposite_side(spk_side)
+                lst_lead = partner_cid if partner_cid in opp_bank else (opp_bank[0] if opp_bank else "")
+                ordered_opp = sorted(opp_bank[:2], key=lambda c: (0 if postures.get(c) == _spatial.POSTURE_SEATED else 1, c))
+                cand_opp_cluster = (
+                    f"BANK_{opp_side.upper()}_CLUSTER_{'_'.join(ordered_opp)}"
+                    if len(ordered_opp) >= 2
+                    else (f"SINGLE_50MM_{lst_lead}_{opp_side.upper()}" if lst_lead else "")
+                )
+
+                if prev_canon_slot == cand_own_slot:
+                    # Consecutive speaker on the SAME bank!
+                    # Route to opposite-bank `offscreen_speaker` listener cluster if non-turn, else 50mm tight single on speaker!
+                    if has_spoken_dlg and not is_turn and opp_bank and lst_lead:
+                        _, slot_chosen = _stage_bank_cluster_shot(
+                            b, blk,
+                            bank_cids=opp_bank[:2],
+                            bank_side=opp_side,
+                            primary_cid=lst_lead,
+                            postures=postures,
+                            char_names=char_names,
+                            lip_visibility="offscreen_speaker",
+                            on_camera_listener=lst_lead,
+                        )
+                    else:
+                        _, slot_chosen = _stage_bank_cluster_shot(
+                            b, blk,
+                            bank_cids=[spk_cid],
+                            bank_side=spk_side,
+                            primary_cid=spk_cid,
+                            postures=postures,
+                            char_names=char_names,
+                            lip_visibility="on_camera" if has_spoken_dlg else "none",
+                        )
+                elif (
+                    has_spoken_dlg
+                    and on_lip_run >= 2
+                    and not is_turn
+                    and spk_cid in spoken_on_camera_in_scene
+                    and opp_bank
+                    and lst_lead
+                ):
+                    # Lip-sync breathing gate: after 2 consecutive on-lip dialogue shots (once this speaker has already
+                    # been introduced on-camera), play a non-turn beat on the opposite listener bank (or punch in 2 rungs)!
+                    rx_cids = [lst_lead] if prev_canon_slot == cand_opp_cluster else opp_bank[:2]
+                    _, slot_chosen = _stage_bank_cluster_shot(
+                        b, blk,
+                        bank_cids=rx_cids,
+                        bank_side=opp_side,
+                        primary_cid=lst_lead,
+                        postures=postures,
+                        char_names=char_names,
+                        lip_visibility="offscreen_speaker",
+                        on_camera_listener=lst_lead,
+                    )
+                elif nxt_same_bank and (postures.get(spk_cid) == _spatial.POSTURE_SEATED or is_turn):
+                    # Speaker 1 of a 2-beat same-bank run takes the 50mm single so Speaker 2 pulls out cleanly to the 35mm 2-ally bank shot!
+                    _, slot_chosen = _stage_bank_cluster_shot(
+                        b, blk,
+                        bank_cids=[spk_cid],
+                        bank_side=spk_side,
+                        primary_cid=spk_cid,
+                        postures=postures,
+                        char_names=char_names,
+                        lip_visibility="on_camera" if has_spoken_dlg else "none",
+                    )
+                else:
+                    _, slot_chosen = _stage_bank_cluster_shot(
+                        b, blk,
+                        bank_cids=own_bank[:2],
+                        bank_side=spk_side,
+                        primary_cid=spk_cid,
+                        postures=postures,
+                        char_names=char_names,
+                        lip_visibility="on_camera" if has_spoken_dlg else "none",
+                    )
+
+            b["blocking"] = blk
+            _finalize_and_append(b, slot_chosen, postures)
+
+            # STEP D: Post-beat threshold exit shot if characters depart right after this spoken/VO beat
+            if dep_now:
+                ex_after = _seq.make_threshold_exit_beat(b, dep_now, floorplan, bible_char_map, char_names, in_place=False)
+                _finalize_and_append(ex_after, f"DOOR_EXIT_{'_'.join(dep_now[:2])}", postures, allow_step=True)
+                for c_d in dep_now:
+                    if c_d in on_stage:
+                        on_stage.remove(c_d)
+                    departed_cids.add(c_d)
+                continue
+
+            # STEP E: Optional `1.8s` Silent Reverse-Bank Reaction Cut after peak confrontation lines
+            #         (only when it will not create a same-setup jump cut with `loc_i + 1`!)
             raw_int = b.get("dramatic_intensity")
             try:
                 int_val = float(raw_int) if isinstance(raw_int, (int, float)) and not isinstance(raw_int, bool) else 2.0
@@ -940,20 +1092,23 @@ def apply_cinema_staging_v2_pass(
                     int_val *= 5.0
             except (TypeError, ValueError):
                 int_val = 2.0
-            is_high_stakes_line = (
+            nxt_has_arrival = bool(arrivals_at_idx.get(loc_i + 1))
+            nxt_is_silent = bool(nxt_b_raw is not None and not str(nxt_b_raw.get("dialogue") or "").strip())
+            nxt_spk_on_opp_bank = bool(nxt_spk and nxt_spk in opp_bank)
+            should_insert_rx = (
                 has_spoken_dlg
                 and str(b.get("lip_visibility") or "on_camera") == "on_camera"
-                and (bool(b.get("is_scene_turn")) or int_val >= 4.0)
+                and (bool(b.get("is_scene_turn")) or int_val >= 4.5)
                 and len(dlg.split()) >= 7
-                and bool(partner_cid)
-                and partner_cid != spk_cid
-                and not nxt_is_silent_on_partner
+                and bool(opp_bank)
+                and not nxt_is_silent
+                and not nxt_spk_on_opp_bank  # if opposite bank speaks immediately next, the cut itself IS their reaction+response!
                 and rx_inserted_in_scene < max_rx_per_scene
             )
-            if is_high_stakes_line:
+            if should_insert_rx:
                 rx_inserted_in_scene += 1
                 rx = copy.deepcopy(b)
-                base_bid = str(b.get("beat_id") or f"B{loc_i+1:03d}")
+                base_bid = str(b.get("beat_id") or f"B{loc_i + 1:03d}")
                 rx["beat_id"] = f"{base_bid}_RX"
                 rx.pop("shot_id", None)
                 rx.pop("scene_card_overlay", None)
@@ -964,6 +1119,7 @@ def apply_cinema_staging_v2_pass(
                 rx["dialogue_utterances"] = []
                 rx["speaker"] = ""
                 rx["speaker_id"] = ""
+                rx["addressee"] = None
                 rx["offscreen_narrator"] = False
                 rx["audio_mode"] = "SILENT_ACTION"
                 rx["is_scene_turn"] = False
@@ -972,69 +1128,44 @@ def apply_cinema_staging_v2_pass(
                 rx["needed_duration_s"] = 1.8
                 rx["estimated_screen_s"] = 1.8
                 rx["continuity_role"] = "reverse_reaction_cut"
-                rx["shot_craft"] = "reaction_landing_hold"
-                rx["camera_craft_v4"] = "dirty_ots_axis_pair"
-                rx["framing"] = "Over-the-Shoulder"
-                rx["lens_mm"] = 50
-                rx["primary_character_id"] = partner_cid
-                rx["ots_shoulder_cid"] = spk_cid
-                rx["lip_visibility"] = "none"
-                rx["lead_face_required"] = False
-                rx.pop("on_camera_listener", None)
-                rx["characters_present"] = [partner_cid, spk_cid]
-                t_side_rx = screen_sides.get(partner_cid, "left")
-                s_side_rx = _spatial.opposite_side(t_side_rx)
-                rx["gaze"] = f"looking screen-{s_side_rx}"
-                p_nm_rx = _human_label(partner_cid, char_names)
-                s_nm_rx = _human_label(spk_cid, char_names)
-                p_post_rx = postures.get(partner_cid, _spatial.POSTURE_STANDING)
-                s_post_rx = postures.get(spk_cid, _spatial.POSTURE_STANDING)
-                if p_post_rx == _spatial.POSTURE_SEATED and s_post_rx != _spatial.POSTURE_SEATED:
-                    rx["camera_angle"] = (
-                        f"50mm locked-off 15-degree high-angle dirty over-the-shoulder setup looking down past "
-                        f"standing {s_nm_rx}'s screen-{s_side_rx} shoulder onto {p_nm_rx} seated upright in the padded armchair on screen-{t_side_rx}"
-                    )
-                elif p_post_rx != _spatial.POSTURE_SEATED and s_post_rx == _spatial.POSTURE_SEATED:
-                    rx["camera_angle"] = (
-                        f"50mm locked-off 12-degree low-angle dirty over-the-shoulder setup looking up past "
-                        f"seated {s_nm_rx}'s lower screen-{s_side_rx} shoulder toward standing {p_nm_rx} on screen-{t_side_rx}"
+                rx_blk: Dict[str, Any] = {}
+                rx_partner = partner_cid if partner_cid in opp_bank else opp_bank[0]
+                rx_side = screen_sides.get(rx_partner, _spatial.opposite_side(spk_side))
+                if len(on_stage) <= 3 and rx_partner != spk_cid:
+                    _, rx_slot = _stage_ots_shot(
+                        rx, rx_blk,
+                        target_cid=rx_partner,
+                        shoulder_cid=spk_cid,
+                        side_by_cid=screen_sides,
+                        postures=postures,
+                        char_names=char_names,
+                        lip_visibility="none",
                     )
                 else:
-                    rx["camera_angle"] = (
-                        f"50mm locked-off 180-degree axis dirty over-the-shoulder reaction counter-angle past "
-                        f"{s_nm_rx}'s screen-{s_side_rx} shoulder onto {p_nm_rx}'s silent reacting face on screen-{t_side_rx}"
+                    _, rx_slot = _stage_bank_cluster_shot(
+                        rx, rx_blk,
+                        bank_cids=[rx_partner] if nxt_has_arrival else opp_bank[:2],
+                        bank_side=rx_side,
+                        primary_cid=rx_partner,
+                        postures=postures,
+                        char_names=char_names,
+                        lip_visibility="none",
                     )
-                rx["foreground_element"] = (
-                    f"soft-focus foreground back shoulder and head of {s_nm_rx} on screen-{s_side_rx} (seen strictly from behind)"
-                )
-                rx_slot = f"OTS_{partner_cid}_OVER_{spk_cid}"
-                rx["canonical_setup_slot"] = rx_slot
-                prev_canon_slot = rx_slot
-                rx_p_lbl = "seated upright in the armchair" if p_post_rx == _spatial.POSTURE_SEATED else "standing poised"
-                rx["opening_state"] = (
-                    f"{p_nm_rx} is {rx_p_lbl} in sharp focus facing across the axis past {s_nm_rx}'s soft-focus foreground "
-                    f"back shoulder, mouth naturally closed, hands out of frame."
-                )
+                p_nm_rx = _human_label(rx_partner, char_names)
                 rx["action_summary"] = (
-                    f"{p_nm_rx} holds steady eye contact across the axis in tense silence, absorbing the words with "
-                    f"subtle jaw tension and composed expression, lips resting completely closed."
+                    f"{p_nm_rx} holds steady eye contact across the room in tense silence, absorbing the words with "
+                    "subtle jaw tension and composed expression, lips resting completely closed."
                 )
-                rx_blk = copy.deepcopy(blk)
-                rx_blk["tier"] = "ots"
-                rx_blk["in_frame"] = [partner_cid, spk_cid]
-                rx_blk["ots_shoulder_cid"] = spk_cid
-                rx_blk["z_depth"] = {partner_cid: "mid", spk_cid: "fore"}
+                rx["continuity_role"] = "reverse_reaction_cut"
                 rx["blocking"] = rx_blk
-                rx["canonical_kf_override"] = _build_canonical_kf_override(
-                    loc_id=loc_id,
-                    scene_id=scene_id,
-                    slot_name=rx_slot,
-                    in_frame=[partner_cid, spk_cid],
-                    postures=postures,
-                    bible_char_map=bible_char_map,
-                    chapter_id=chapter_id,
-                )
-                expanded_beats.append(rx)
+                _finalize_and_append(rx, rx_slot, postures)
+
+    if isinstance(bible, dict) and scene_blocking_out:
+        existing_sb = bible.get("scene_blocking")
+        merged_sb = dict(existing_sb) if isinstance(existing_sb, Mapping) else {}
+        for sk_out, sb_val in scene_blocking_out.items():
+            merged_sb.setdefault(sk_out, sb_val)
+        bible["scene_blocking"] = merged_sb
 
     beats[:] = expanded_beats
 
@@ -1043,11 +1174,11 @@ def audit_cinema_staging_v2(
     shots: Sequence[Mapping[str, Any]],
     bible: Optional[Mapping[str, Any]] = None,
 ) -> List[Dict[str, Any]]:
-    """Mechanically verify zero-zoom, prop-at-rest, mouth-ratio discipline, and multi-camera setup reuse."""
+    """Mechanically verify zero-zoom, prop-at-rest, mouth-ratio discipline, setup reuse, AND full sequence continuity."""
     if not shots or (bible is not None and not enabled(bible)):
         return []
 
-    findings: List[Dict[str, Any]] = []
+    findings: List[Dict[str, Any]] = list(_seq.audit_sequence_continuity(shots, bible))
     on_lip_count = 0
     unique_kfs = set()
     char_shots = 0
@@ -1095,10 +1226,10 @@ def audit_cinema_staging_v2(
                 "code": "CS2_EXCESSIVE_ON_LIP_RATIO",
                 "severity": "WARN",
                 "shot_id": "ALL",
-                "detail": f"on_camera lip shots = {on_lip_count}/{len(shots)} ({on_lip_count/len(shots):.0%}) > 58%",
+                "detail": f"on_camera lip shots = {on_lip_count}/{len(shots)} ({on_lip_count / len(shots):.0%}) > 58%",
             }
         )
-    if char_shots >= 8 and len(unique_kfs) > int(char_shots * 0.80):
+    if char_shots >= 8 and len(unique_kfs) > int(char_shots * 0.85):
         findings.append(
             {
                 "code": "CS2_LOW_CAMERA_SETUP_REUSE",
@@ -1108,3 +1239,7 @@ def audit_cinema_staging_v2(
             }
         )
     return findings
+
+
+# Backwards-compatible alias for tests referencing MAX_STATIC_PROP_INSERT_TRIM_S
+MAX_STATIC_PROP_INSERT_TRIM_S = STATIC_INSERT_WINDOW

@@ -331,9 +331,22 @@ def resolve(bible: Mapping[str, Any], beats: Sequence[Mapping[str, Any]], graph:
                     enter_side[cid] = side
             elif fresh and cid in explicit:
                 enter_side[cid] = ""   # filled from the mark below
+        bk_marks_in = bk.get("marks") if isinstance(bk.get("marks"), Mapping) else {}
+        seq_on = isinstance((bible or {}).get("world_rules"), Mapping) and (
+            (bible or {})["world_rules"].get("cinema_staging_v2") is True
+            or (bible or {})["world_rules"].get("sequence_continuity_v1") is True
+        )
         new = [c for c in present if c not in marks]
         for cid in [c for c in new if gaze_side(chars.get(c))] + [c for c in new if not gaze_side(chars.get(c))]:
             if cid not in marks:
+                pre_nm = _norm_mark(bk_marks_in.get(cid)) if seq_on else None
+                if pre_nm is not None:
+                    lm_pre = landmark(loc, pre_nm["side"])
+                    if lm_pre and "at" not in pre_nm:
+                        pre_nm["at"] = lm_pre
+                    marks[cid] = pre_nm
+                    derived[cid] = False
+                    continue
                 side = default_side(chars.get(cid), [m["side"] for m in marks.values()])
                 partner_sides = [marks[p]["side"] for p in pairs.get(key, {}).get(cid, ()) if p in marks]
                 if side in partner_sides and opposite_side(side) not in partner_sides:
@@ -561,7 +574,10 @@ def shot_blocking(state: Mapping[str, Any], beat: Mapping[str, Any], *, framing:
                 kept[idx_ev] = cid_m
         in_frame = kept
 
-    if insert:
+    explicit_plate = str(bk_in.get("plate") or "").strip()
+    if explicit_plate in ("master", "detail", "reverse", "side_left", "side_right"):
+        plate = explicit_plate
+    elif insert:
         plate = "detail"
     elif not in_frame:
         plate = "master"
@@ -671,6 +687,13 @@ def shot_blocking(state: Mapping[str, Any], beat: Mapping[str, Any], *, framing:
         out["z_depth"] = {str(k): str(v) for k, v in bk_in["z_depth"].items()}
     if isinstance(bk_in.get("screen_positions"), Mapping):
         out["screen_positions"] = {str(k): str(v) for k, v in bk_in["screen_positions"].items()}
+    ots_shd = str(beat.get("ots_shoulder_cid") or bk_in.get("ots_shoulder_cid") or "").strip()
+    if ots_shd and ots_shd in in_frame:
+        out["ots_shoulder_cid"] = ots_shd
+    if bk_in.get("same_bank_cluster") is True:
+        out["same_bank_cluster"] = True
+    if bk_in.get("bank_side") in ("left", "right"):
+        out["bank_side"] = str(bk_in["bank_side"])
     for k_ev in ("enters", "exits"):
         ev_vals = bk_in.get(k_ev)
         if isinstance(ev_vals, Sequence) and not isinstance(ev_vals, (str, bytes)) and ev_vals:
@@ -683,6 +706,8 @@ def shot_blocking(state: Mapping[str, Any], beat: Mapping[str, Any], *, framing:
 def fingerprint(block: Mapping[str, Any]) -> str:
     """kf_key part: a still drawn under one blocking never serves another."""
     core = {k: block.get(k) for k in ("tier", "in_frame", "marks", "plate")}
+    if block.get("same_bank_cluster"):
+        core["same_bank_cluster"] = True
     if block.get("edge"):   # presence_edge_v1: a still drawn with an edge partner never serves a shot without one
         core["edge"] = [block["edge"], block.get("edge_side")]
     return "bk_" + hashlib.sha256(json.dumps(core, sort_keys=True).encode("utf-8")).hexdigest()[:8]

@@ -2180,7 +2180,8 @@ class ScreenplayCompiler:
                     def _fmt_other_desc(ocid: str) -> str:
                         o_info = char_map.get(ocid, {})
                         o_wardrobe = cls._resolve_chapter_wardrobe(o_info, chapter_id, beat_id) if o_info else None
-                        if cinema_staging_v2_on and ocid == str(b.get("ots_shoulder_cid") or ""):
+                        _ots_shd_here = str(b.get("ots_shoulder_cid") or (blk or {}).get("ots_shoulder_cid") or "")
+                        if ocid == _ots_shd_here:
                             from muse_studio.core import cinema_staging_v2 as _cs2_dlg_ots
 
                             return (
@@ -2588,7 +2589,8 @@ class ScreenplayCompiler:
                         other_parts: List[str] = []
                         for oid in oids:
                             o_info = char_map.get(oid) or {}
-                            if cinema_staging_v2_on and oid == str(b.get("ots_shoulder_cid") or ""):
+                            _ots_shd_sil = str(b.get("ots_shoulder_cid") or (blk or {}).get("ots_shoulder_cid") or "")
+                            if oid == _ots_shd_sil:
                                 from muse_studio.core import cinema_staging_v2 as _cs2_sil_ots
 
                                 o_w_ots = cls._resolve_chapter_wardrobe(o_info, chapter_id, beat_id) if o_info else ""
@@ -2799,8 +2801,9 @@ class ScreenplayCompiler:
             else:
                 resolved_first_frame = anchor_file
 
-            # Thu thập ảnh tham chiếu phụ (nhân vật thứ 2 trong OTS/Two-Shot + Master Location Plate nếu có)
+            # Thu thập ảnh tham chiếu phụ (nhân vật thứ 2 trong Two-Shot + Location Plate theo phân vùng)
             extra_refs: List[str] = []
+            _ots_shd_ref = str(b.get("ots_shoulder_cid") or (blk or {}).get("ots_shoulder_cid") or "").strip()
             if anchors_dir and is_multi and other_cids_for_kf:
                 _ref_cids = (
                     other_cids_for_kf
@@ -2808,6 +2811,8 @@ class ScreenplayCompiler:
                     else other_cids_for_kf[:1]
                 )
                 for _ocid in _ref_cids:
+                    if _ots_shd_ref and _ocid == _ots_shd_ref:
+                        continue
                     if is_extra(char_map.get(_ocid) or {}):
                         continue
                     sec_anchor = (char_map.get(_ocid) or {}).get("anchor_image")
@@ -2816,10 +2821,19 @@ class ScreenplayCompiler:
                         if sec_p.exists() and str(sec_p) != str(resolved_first_frame) and str(sec_p) not in extra_refs:
                             extra_refs.append(str(sec_p))
             if anchors_dir:
-                plate_cand = anchors_dir.parent / "setups" / f"{loc_id}__master_plate.png"
+                setups_dir_v = anchors_dir.parent / "setups"
+                plate_cand = setups_dir_v / f"{loc_id}__master_plate.png"
                 if lg_variant:  # location_graph_v1: the time-variant plate when drawn, else the master
-                    lg_plate = _lgraph.variant_plate_path(anchors_dir.parent / "setups", loc_id, lg_variant)
+                    lg_plate = _lgraph.variant_plate_path(setups_dir_v, loc_id, lg_variant)
                     plate_cand = lg_plate if lg_plate.exists() else plate_cand
+                elif cinema_staging_v2_on and blk and str(blk.get("plate") or "") in ("side_left", "side_right"):
+                    from muse_studio.core import plate_gate as _pg_vid
+
+                    side_p = _pg_vid.ensure_side_plate(setups_dir_v, loc_id, str(blk["plate"]).split("_", 1)[1])
+                    if side_p is not None and side_p.exists():
+                        plate_cand = side_p
+                    elif blk.get("off_frame"):
+                        plate_cand = setups_dir_v / "__omit_occupied_master__.png"
                 if plate_cand.exists() and str(plate_cand) != str(resolved_first_frame):
                     extra_refs.append(str(plate_cand))
             if resolved_first_frame:
@@ -3046,7 +3060,18 @@ class ScreenplayCompiler:
                 shots[-1]["generability"] = gen
             if blk:
                 if (cinematic_cam_on or spatial_cont_on or cinema_staging_v2_on) and isinstance(b.get("blocking"), dict):
-                    for _bk_extra in ("spatial_anchor", "screen_positions", "z_depth", "postures", "scene_cast"):
+                    for _bk_extra in (
+                        "spatial_anchor",
+                        "screen_positions",
+                        "z_depth",
+                        "postures",
+                        "scene_cast",
+                        "ots_shoulder_cid",
+                        "same_bank_cluster",
+                        "bank_side",
+                        "enters",
+                        "exits",
+                    ):
                         if b["blocking"].get(_bk_extra) is not None and _bk_extra not in blk:
                             blk[_bk_extra] = b["blocking"][_bk_extra]
                     if cinema_staging_v2_on and b["blocking"].get("tier") == "wide" and len(b["blocking"].get("in_frame") or []) >= 3:

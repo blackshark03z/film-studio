@@ -524,6 +524,10 @@ class FilmQCEngine:
 
         strand_sides: Dict[Tuple[str, str], set] = {}   # gap_g2_v1: (chapter, character) -> sides its strands lock
 
+        from muse_studio.core import sequence_continuity as _seq_ax
+        from muse_studio.core.preprod_axis import scene_axis_enabled
+        seq_axis_on = _seq_ax.enabled(bible) and scene_axis_enabled(bible)
+
         for shot in shots:
             sid = shot.get("shot_id") or shot.get("id") or "?"
             ok, errs = cls.validate_shot_preflight(shot, prev_shot=prev_shot)
@@ -536,10 +540,19 @@ class FilmQCEngine:
             scoped = bool(by_strand and isinstance(blk, dict) and blk.get("scene"))
             if scoped:
                 ch = str(blk["scene"])   # the strand key SC / SC@strand: intercut strands do not share an axis
+            elif seq_axis_on and isinstance(blk, dict) and blk.get("scene"):
+                ch = str(blk["scene"])
             side = shot_screen_side(shot)
-            if cid and side:
+            is_exit_turn = str(shot.get("continuity_role") or "") == "character_exit"
+            if cid and side and not is_exit_turn:
                 key = (ch, cid)
-                locked = bible_side.get(str(cid)) or seen_side_by_scene_char.get(key)
+                scene_mark_gaze: Optional[str] = None
+                if seq_axis_on and isinstance(blk, dict) and isinstance(blk.get("marks"), dict):
+                    m_info = blk["marks"].get(str(cid))
+                    m_side = str((m_info or {}).get("side") or "").lower().replace("screen-", "") if isinstance(m_info, dict) else ""
+                    if m_side in ("left", "right"):
+                        scene_mark_gaze = "right" if m_side == "left" else "left"
+                locked = scene_mark_gaze or bible_side.get(str(cid)) or seen_side_by_scene_char.get(key)
                 known = strand_sides.get((chapter, cid), set()) if by_strand and not scoped else set()
                 if known and not bible_side.get(str(cid)):
                     if side in known:
@@ -561,6 +574,18 @@ class FilmQCEngine:
             findings.extend(cls._pair_facing_findings(sid, shot, bible))
             prev_shot = shot
 
+        from muse_studio.core import sequence_continuity as _seq_qc
+
+        if _seq_qc.enabled(bible):
+            for sf in _seq_qc.audit_sequence_continuity(shots, bible):
+                findings.append(
+                    {
+                        "shot_id": sf.get("shot_id") or "?",
+                        "severity": sf.get("severity") or "HARD",
+                        "error": f"{sf.get('code')}: {sf.get('detail')}",
+                    }
+                )
+
         return len(findings) == 0, findings
 
     @staticmethod
@@ -571,12 +596,29 @@ class FilmQCEngine:
         It still fails when both gazes point the same way, because no placement makes that pair face each other."""
         present = shot.get("characters_present") or []
         stage = shot.get("staging") or {}
+        blk_pf = shot.get("blocking") if isinstance(shot.get("blocking"), dict) else {}
         if (not bible or not shot.get("is_multi_person") or len(present) < 2
-                or shot.get("cutaway_type") == "prop_insert" or stage.get("kind") == "state_insert"):
+                or shot.get("cutaway_type") == "prop_insert" or stage.get("kind") == "state_insert"
+                or blk_pf.get("same_bank_cluster") is True
+                or str(shot.get("continuity_role") or "") in ("same_bank_cluster", "character_exit", "character_entrance")):
             return []
+        from muse_studio.core.blocking import enabled as blocking_enabled
         from muse_studio.core.preprod_axis import (
             pair_faces_away, pair_placement, scene_axis_enabled, scene_pair_faces_away,
         )
+
+        # Order-invariant 3-person wide group check: by Pigeonhole Principle, 2 of 3 characters in {left, right}
+        # always share one bank; as long as both left and right banks are occupied in-frame, the group faces across.
+        in_f_pf = [str(c) for c in (blk_pf.get("in_frame") or present) if c]
+        if blocking_enabled(bible) and blk_pf.get("tier") == "wide" and len(in_f_pf) >= 3:
+            marks_w = blk_pf.get("marks") if isinstance(blk_pf.get("marks"), dict) else {}
+            sides_w = {
+                str((marks_w.get(cid) or {}).get("side") or "").lower().replace("screen-", "")
+                for cid in in_f_pf
+                if isinstance(marks_w.get(cid), dict)
+            } & {"left", "right"}
+            if sides_w == {"left", "right"}:
+                return []
 
         by_id = {str(c.get("id")): c for c in bible.get("characters") or [] if isinstance(c, dict)}
         a, b = by_id.get(str(present[0])), by_id.get(str(present[1]))
@@ -584,8 +626,6 @@ class FilmQCEngine:
             return []
         marks: Optional[Dict[str, Any]] = None
         if scene_axis_enabled(bible):  # world_rules.scene_axis_v1: the sides come from this shot's blocking marks
-            from muse_studio.core.blocking import enabled as blocking_enabled
-
             blk = shot.get("blocking")
             # blocking_v1 off: saved marks are stale and the keyframe composer ignores them, so does this check
             if blocking_enabled(bible) and isinstance(blk, dict) and isinstance(blk.get("marks"), dict):
