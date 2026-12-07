@@ -174,3 +174,50 @@ def trim_process_working_set() -> bool:
         except Exception:
             return False
     return True
+
+
+def ffmpeg_governed_cmd(cmd: Any, *, default_threads: int = 2) -> Any:
+    """Inject bounded `-filter_threads`, `-filter_complex_threads`, and `-threads` into FFmpeg commands.
+
+    Prevents FFmpeg `filter_complex` (`amix`, `loudnorm`, `ebur128`, `curves`, `noise`) from defaulting to all
+    logical CPUs and starving foreground desktop responsiveness or concurrent Chromium workers.
+    """
+    if not isinstance(cmd, (list, tuple)) or len(cmd) < 2:
+        return cmd
+    exe = os.path.basename(str(cmd[0])).lower()
+    if exe not in ("ffmpeg", "ffmpeg.exe"):
+        return cmd
+    args = [str(x) for x in cmd]
+    if args[1] in ("-version", "-h", "-help", "-encoders", "-decoders", "-filters"):
+        return cmd
+    t_str = str(_env_threads(default_threads))
+    inject: list[str] = []
+    if "-filter_threads" not in args:
+        inject.extend(["-filter_threads", t_str])
+    if "-filter_complex_threads" not in args:
+        inject.extend(["-filter_complex_threads", t_str])
+    if "-threads" not in args:
+        inject.extend(["-threads", t_str])
+    if not inject:
+        return cmd
+    return [args[0], *inject, *args[1:]]
+
+
+def run_governed_subprocess(
+    cmd: Any,
+    *,
+    run_fn: Any = None,
+    default_threads: int = 2,
+    **kwargs: Any,
+) -> Any:
+    """Run subprocess at `BelowNormal` on Windows with bounded FFmpeg threads, preserving monkeypatched `run_fn`."""
+    import subprocess as _sp
+
+    fn = run_fn if run_fn is not None else _sp.run
+    if getattr(fn, "__module__", "") != "subprocess":
+        return fn(cmd, **kwargs)
+    gov_cmd = ffmpeg_governed_cmd(cmd, default_threads=default_threads)
+    call_kw = dict(kwargs)
+    if "creationflags" not in call_kw:
+        call_kw.update(subprocess_low_priority_kwargs())
+    return fn(gov_cmd, **call_kw)

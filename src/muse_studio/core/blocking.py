@@ -465,6 +465,49 @@ def _edge_sentence(edge: Sequence[str], edge_side: Mapping[str, str], subject: s
     return "; ".join(parts) + ("; nobody else walks into frame." if walkers else "; nobody walks into frame.")
 
 
+def _beat_active_cast(
+    beat: Mapping[str, Any],
+    candidates: Sequence[str],
+    primary_cid: Optional[str],
+    char_map: Mapping[str, Mapping[str, Any]],
+) -> List[str]:
+    """Return candidates explicitly active in `beat` (`primary_cid`, `addressee`, or named in action prose).
+
+    Fixes `SHOT_149_CH08` where a 5-character recital scene dropped `CHAR_ESTHER` into `off_frame` behind passive
+    early `scene_cast` entries even though `action_summary` explicitly staged `"glances up at Esther in the aisle"`.
+    """
+    active: List[str] = []
+    cand_set = set(candidates)
+    for k_id in (
+        primary_cid,
+        beat.get("addressee"),
+        beat.get("addressee_id"),
+        beat.get("listener_id"),
+        beat.get("on_camera_listener"),
+    ):
+        cid_s = str(k_id or "").strip()
+        if cid_s and cid_s in cand_set and cid_s not in active:
+            active.append(cid_s)
+    prose = " ".join(
+        str(beat.get(f) or "").strip() for f in ("action_summary", "action", "pre_action")
+    ).strip()
+    if prose:
+        for cid_c in candidates:
+            if cid_c in active:
+                continue
+            cobj = char_map.get(cid_c) or {}
+            raw_nm = str(cobj.get("name") or "").strip()
+            tokens: List[str] = []
+            if raw_nm:
+                tokens.append(raw_nm)
+                first_tok = raw_nm.split()[0].strip()
+                if len(first_tok) >= 3:
+                    tokens.append(first_tok)
+            if any(re.search(rf"\b{re.escape(tok)}\b", prose, flags=re.I) for tok in tokens):
+                active.append(cid_c)
+    return active
+
+
 def shot_blocking(state: Mapping[str, Any], beat: Mapping[str, Any], *, framing: str, chars_present: Sequence[str],
                   primary_cid: Optional[str], char_map: Mapping[str, Mapping[str, Any]],
                   loc: Optional[Mapping[str, Any]], insert: bool = False, empty: bool = False,
@@ -508,9 +551,14 @@ def shot_blocking(state: Mapping[str, Any], beat: Mapping[str, Any], *, framing:
     intended_in_frame: Optional[List[str]] = None
     if cast_cap and t == "wide" and len(in_frame) > cast_cap:
         intended_in_frame = list(in_frame)
-        kept = in_frame[:cast_cap]
-        if primary_cid and primary_cid in in_frame and primary_cid not in kept:
-            kept = kept[:-1] + [primary_cid]   # the speaker / subject is never the one dropped
+        kept = list(in_frame[:cast_cap])
+        must_keep = _beat_active_cast(beat, in_frame, primary_cid, char_map)[:cast_cap]
+        missing_must = [c for c in must_keep if c not in kept]
+        if missing_must:
+            must_set = set(must_keep)
+            evictable_idx = [i for i in range(len(kept) - 1, -1, -1) if kept[i] not in must_set]
+            for idx_ev, cid_m in zip(evictable_idx, missing_must):
+                kept[idx_ev] = cid_m
         in_frame = kept
 
     if insert:

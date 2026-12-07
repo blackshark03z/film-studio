@@ -36,6 +36,15 @@ except Exception:  # pragma: no cover
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont, ImageStat
 
+
+def _run_subproc(cmd: Any, **kwargs: Any) -> Any:
+    try:
+        from studio_face.cpu_governor import run_governed_subprocess
+
+        return run_governed_subprocess(cmd, run_fn=subprocess.run, **kwargs)
+    except ImportError:  # pragma: no cover
+        return subprocess.run(cmd, **kwargs)
+
 try:
     from .cinema_audio_engine import CinemaAudioEngine, VoiceTimbreMatcher
     from .delivery_packager import DeliveryPackager, PromoGateError
@@ -683,7 +692,7 @@ class MasterAssembler:
         ``dlg_wav`` / ``cmd_norm`` dialogue input / pre / post the sequential loop would have given them."""
 
         def run(item: Tuple[List[str], bool]) -> int:
-            return subprocess.run(item[0], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=item[1]).returncode
+            return _run_subproc(item[0], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=item[1]).returncode
 
         rc_by_out: Dict[str, int] = {}
         if a_cmds:
@@ -845,13 +854,13 @@ class MasterAssembler:
         def _run_cmd_with_nv_fallback(cmd_to_run: List[str]) -> None:
             uses_nv = "h264_nvenc" in cmd_to_run and nv_sem is not None
             if not uses_nv:
-                subprocess.run(cmd_to_run, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
+                _run_subproc(cmd_to_run, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
                 return
             with nv_sem:
-                r = subprocess.run(cmd_to_run, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                r = _run_subproc(cmd_to_run, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             if r.returncode != 0:
                 fb_cmd = cls._nvenc_to_x264_fallback(cmd_to_run)
-                subprocess.run(fb_cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
+                _run_subproc(fb_cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
 
         def _encode(job: Dict[str, Any]) -> None:
             if not atomic:   # flag OFF (assemble_prewarm_v1): the encode writes the clip in place, as before
@@ -1354,13 +1363,13 @@ class MasterAssembler:
             "-af", "loudnorm=I=-16:TP=-1.5:LRA=11:print_format=json",
             "-f", "null", "-",
         ]
-        p1 = subprocess.run(pass1_cmd, capture_output=True, text=True, check=True)
+        p1 = _run_subproc(pass1_cmd, capture_output=True, text=True, check=True)
         stderr = p1.stderr
         json_matches = re.findall(r"\{[^{}]*\"input_i\"[^{}]*\}", stderr, re.DOTALL)
 
         v_args = ["-c:v", "copy"] if has_video else ["-vn"]
         if not json_matches:
-            subprocess.run(
+            _run_subproc(
                 [
                     "ffmpeg", "-y", "-i", str(input_media),
                     *v_args,
@@ -1378,7 +1387,7 @@ class MasterAssembler:
         stats = json.loads(json_matches[-1])
         inp_i = str(stats.get("input_i", "-24.0"))
         if "-inf" in inp_i.lower():
-            subprocess.run(
+            _run_subproc(
                 [
                     "ffmpeg", "-y", "-i", str(input_media),
                     *v_args,
@@ -1400,7 +1409,7 @@ class MasterAssembler:
             f"measured_thresh={stats['input_thresh']}:"
             f"offset={stats['target_offset']}:linear=true"
         )
-        subprocess.run(
+        _run_subproc(
             [
                 "ffmpeg", "-y", "-i", str(input_media),
                 *v_args,
@@ -1426,7 +1435,7 @@ class MasterAssembler:
             "-af", "ebur128=framelog=verbose:peak=true",
             "-f", "null", "-",
         ]
-        res = subprocess.run(cmd, capture_output=True, text=True)
+        res = _run_subproc(cmd, capture_output=True, text=True)
         text = res.stderr
         i_match = re.findall(r"I:\s*(-?\d+(?:\.\d+)?)\s*LUFS", text)
         tp_match = re.findall(r"Peak:\s*(-?\d+(?:\.\d+)?)\s*dBFS", text)
@@ -2894,7 +2903,7 @@ class MasterAssembler:
         else:
             # Phase B: Encode normalize đa luồng FFmpeg song song
             def _run_norm_job(job: Dict[str, Any]) -> float:
-                subprocess.run(job["cmd_norm"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
+                _run_subproc(job["cmd_norm"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
                 return cls._probe_duration(job["norm_out"])
 
             norm_workers = min(4, max(1, (os.cpu_count() or 4) // 2), max(1, len(norm_jobs)))
@@ -3210,7 +3219,7 @@ class MasterAssembler:
             encoding="utf-8",
         )
         concat_mp4 = work_dir / "concat_video.mp4"
-        subprocess.run(
+        _run_subproc(
             [
                 "ffmpeg", "-y", "-f", "concat", "-safe", "0", "-i", str(concat_txt),
                 "-c:v", "copy", "-c:a", "copy", str(concat_mp4),
@@ -3381,7 +3390,7 @@ class MasterAssembler:
                     "[room][foley]amix=inputs=2:duration=longest:normalize=0,asplit=2[me_mix][me_out];"
                 )
         bus_fc += "[dlg_mix][me_mix]amix=inputs=2:duration=longest:normalize=0[mix_out]"
-        subprocess.run(
+        _run_subproc(
             [
                 "ffmpeg", "-y", *bus_inputs,
                 "-filter_complex", bus_fc,
@@ -3416,12 +3425,12 @@ class MasterAssembler:
             wav = output_mp4.with_name(f"{output_mp4.stem}.{label}.wav")
             m4a = output_mp4.with_name(f"{output_mp4.stem}.{label}.m4a")
             gained = _apply_curve_with(ld, bus, bus_dir / f"{label}_final.wav")
-            subprocess.run(
+            _run_subproc(
                 ["ffmpeg", "-y", "-i", str(gained), "-t", f"{total_dur:.3f}",
                  "-vn", "-c:a", "pcm_s24le", str(wav)],
                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True,
             )
-            subprocess.run(
+            _run_subproc(
                 ["ffmpeg", "-y", "-i", str(gained), "-t", f"{total_dur:.3f}",
                  "-vn", "-c:a", "aac", "-b:a", "384k", "-ar", "48000", "-ac", "2",
                  "-movflags", "+faststart", str(m4a)],
@@ -3459,7 +3468,7 @@ class MasterAssembler:
                         stem_pool.submit(_write_stem_with, loud, dlg_bus, "dialogue_stem"),
                         stem_pool.submit(_write_stem_with, loud, me_bus, "me_stem"),
                     ]
-                subprocess.run(
+                _run_subproc(
                     [
                         "ffmpeg", "-y",
                         "-i", str(concat_mp4),

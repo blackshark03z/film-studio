@@ -25,6 +25,15 @@ import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 from scipy.ndimage import minimum_filter1d, uniform_filter1d
 
+
+def _run_subproc(cmd: Any, **kwargs: Any) -> Any:
+    try:
+        from studio_face.cpu_governor import run_governed_subprocess
+
+        return run_governed_subprocess(cmd, run_fn=subprocess.run, **kwargs)
+    except ImportError:  # pragma: no cover
+        return subprocess.run(cmd, **kwargs)
+
 _VIDEO_INFO_LOCK = threading.Lock()
 _MAX_VIDEO_INFO_CACHE = 512
 _VIDEO_INFO_CACHE: Dict[Tuple[str, int, int], Tuple[float, int, int]] = {}
@@ -693,7 +702,7 @@ class DeliveryPackager:
             ffmeta_p = Path(td) / "ffmeta.txt"
             ffmeta_p.write_text("\n".join(meta_lines), encoding="utf-8")
             tmp_out = Path(td) / "muxed_chapters.mp4"
-            subprocess.run(
+            _run_subproc(
                 [
                     "ffmpeg", "-y",
                     "-i", str(target_mp4),
@@ -1146,7 +1155,7 @@ class DeliveryPackager:
         ``peak_limited`` is True when the peak ceiling, not the loudness target, set the gain (the result then
         sits below ``target_lufs`` by ``shortfall_lu``).
         """
-        p1 = subprocess.run(
+        p1 = _run_subproc(
             ["ffmpeg", "-hide_banner", "-nostats", "-i", str(media), "-af",
              f"loudnorm=I={target_lufs}:TP={true_peak_db}:LRA=11:print_format=json", "-f", "null", "-"],
             capture_output=True, text=True,
@@ -1198,7 +1207,7 @@ class DeliveryPackager:
     def _ebur128_gain(
         input_args: List[str], input_bytes: Optional[bytes], target_lufs: float, true_peak_db: float
     ) -> Optional[Dict[str, float]]:
-        res = subprocess.run(
+        res = _run_subproc(
             ["ffmpeg", "-hide_banner", "-nostats", *input_args, "-af",
              "ebur128=peak=true:metadata=1,ametadata=mode=print:file=-", "-f", "null", "-"],
             input=input_bytes, capture_output=True,
@@ -1723,7 +1732,7 @@ class DeliveryPackager:
                         "\n".join(f"file '{str(p.resolve()).replace(chr(92), '/')}'" for p in parts),
                         encoding="utf-8",
                     )
-                    subprocess.run(
+                    _run_subproc(
                         [
                             "ffmpeg", "-y", "-f", "concat", "-safe", "0", "-i", str(list_file),
                             "-c", "copy", "-movflags", "+faststart", str(dst_tmp),
