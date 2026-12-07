@@ -5340,6 +5340,23 @@ def _batch_clip(muse: str, ident: str, take: Path) -> Path:
         digest = digest or _sha256(take)
         if _sha256(cand) == digest:
             return cand
+    for rec_p in sorted((root / "BATCHES_V2").glob(f"*/verified_clips/{ident}_receipt.json")):
+        rec = _read_json(rec_p)
+        if not isinstance(rec, dict):
+            continue
+        rec_bytes = rec.get("bytes")
+        if rec_bytes is not None and int(rec_bytes) != size:
+            continue
+        digest = digest or _sha256(take)
+        if str(rec.get("sha256") or "").lower() != digest.lower():
+            continue
+        restored = rec_p.with_name(f"{ident}.mp4")
+        if not restored.exists():
+            try:
+                os.link(take, restored)
+            except OSError:
+                shutil.copyfile(take, restored)
+        return restored
     return take
 
 
