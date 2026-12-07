@@ -303,3 +303,49 @@ def test_ots_reaction_strips_front_face_leak_and_off_frame_cast_and_setting_titl
             assert "foreground back shoulder" in cp.lower()
 
 
+def test_static_prop_insert_caps_editorial_trim_before_veo_tail_drift_and_preserves_dr_honorific() -> None:
+    bible, beats = _sample_bible(), _sample_beats()
+    beats.append(
+        {
+            "beat_id": "B006",
+            "scene_id": "S01",
+            "chapter_id": "CH01",
+            "location": "LOC_ROOM_214",
+            "characters_present": [],
+            "scene_cast": ["CHAR_WALTER", "CHAR_GAVIN", "CHAR_MIRIAM", "CHAR_CLAIRE"],
+            "framing": "Static Prop Insert",
+            "cutaway_type": "prop_insert",
+            "action_summary": "Open green MAR clinical binder resting untouched on the desk.",
+            "dialogue": "",
+            "target_trim_duration_s": 5.5,
+            "duration_s": 6,
+        }
+    )
+    char_names = {
+        "CHAR_WALTER": "Walter",
+        "CHAR_GAVIN": "Gavin",
+        "CHAR_MIRIAM": "Miriam",
+        "CHAR_CLAIRE": "Claire",
+    }
+    cam_v2.plan_cinematic_coverage(beats, apply_duration_plan=True, char_names=char_names, bible=bible)
+    ins_beat = [b for b in beats if b.get("beat_id") == "B006"][0]
+    assert ins_beat["target_trim_duration_s"] <= cs2.MAX_STATIC_PROP_INSERT_TRIM_S
+
+    # Ensure honorific "Dr." never splits mid-sentence when sanitizing in-frame video motion
+    cleaned = cs2.sanitize_video_action_for_in_frame(
+        "Dr. Ortiz holds steady eye contact behind the counter while Claire walks out into the corridor.",
+        in_frame=["CHAR_ORTIZ"],
+        all_scene_cast=["CHAR_ORTIZ", "CHAR_CLAIRE"],
+        bible_char_map={
+            "CHAR_ORTIZ": {"name": "Dr. Samuel Ortiz"},
+            "CHAR_CLAIRE": {"name": "Claire Vance"},
+        },
+        char_names={"CHAR_ORTIZ": "Dr. Ortiz", "CHAR_CLAIRE": "Claire"},
+        primary_cid="CHAR_ORTIZ",
+        postures={"CHAR_ORTIZ": "standing"},
+    )
+    assert "Dr. Ortiz holds steady eye contact behind the counter" in cleaned
+    assert "Claire" not in cleaned
+
+
+

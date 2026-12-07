@@ -33,6 +33,7 @@ from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 from . import spatial_continuity as _spatial
 
 FLAG = "cinema_staging_v2"
+MAX_STATIC_PROP_INSERT_TRIM_S = 2.85
 
 PROP_AT_REST_VIDEO_CLAUSE = (
     "All furniture, rolling trays, binders, folders, walkers, and background objects remain completely "
@@ -179,7 +180,7 @@ def sanitize_video_action_for_in_frame(
         off_pat = re.compile(r"\b(?:" + "|".join(re.escape(t) for t in uniq) + r")\b", re.I)
 
     kept_sentences: List[str] = []
-    for sent in re.split(r"(?<=[.!?])\s+", raw):
+    for sent in re.split(r"(?<!\bDr)(?<!\bMr)(?<!\bMs)(?<!\bSt)(?<=[.!?])\s+", raw):
         s = sent.strip()
         if not s:
             continue
@@ -795,6 +796,16 @@ def apply_cinema_staging_v2_pass(
                 isinstance(ev, Mapping) and str(ev.get("type") or ev.get("event") or "").lower() in ("enter", "exit")
                 for ev in (b.get("scene_events") or [])
             )
+            if is_insert and not in_frame and not has_spoken_dlg and not vo_txt:
+                cur_trim = b.get("target_trim_duration_s")
+                try:
+                    trim_val = float(cur_trim) if cur_trim is not None else MAX_STATIC_PROP_INSERT_TRIM_S
+                except (TypeError, ValueError):
+                    trim_val = MAX_STATIC_PROP_INSERT_TRIM_S
+                capped_trim = min(trim_val, MAX_STATIC_PROP_INSERT_TRIM_S)
+                b["target_trim_duration_s"] = capped_trim
+                b["needed_duration_s"] = capped_trim
+                b["estimated_screen_s"] = capped_trim
             if not is_insert and in_frame:
                 shd_slot = str(b.get("ots_shoulder_cid") or "").strip()
                 if shd_slot and prim_final and shd_slot != prim_final:
@@ -880,6 +891,16 @@ def apply_cinema_staging_v2_pass(
                 blk.pop("ots_shoulder_cid", None)
             if in_frame:
                 blk["screen_positions"] = {c: f"screen-{screen_sides.get(c, 'left')}" for c in all_sc_cast}
+            if is_insert and not in_frame and not has_spoken_dlg and not vo_txt:
+                cur_trim = b.get("target_trim_duration_s")
+                try:
+                    trim_val = float(cur_trim) if cur_trim is not None else MAX_STATIC_PROP_INSERT_TRIM_S
+                except (TypeError, ValueError):
+                    trim_val = MAX_STATIC_PROP_INSERT_TRIM_S
+                capped_trim = min(trim_val, MAX_STATIC_PROP_INSERT_TRIM_S)
+                b["target_trim_duration_s"] = capped_trim
+                b["needed_duration_s"] = capped_trim
+                b["estimated_screen_s"] = capped_trim
             if not is_insert and in_frame:
                 b["action_summary"] = sanitize_video_action_for_in_frame(
                     str(b.get("action_summary") or ""),
