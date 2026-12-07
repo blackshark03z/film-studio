@@ -1947,14 +1947,18 @@ class ScreenplayCompiler:
                     shot_audio_mode = "NATIVE_DIALOGUE"
                     voiceover_text = None
                 else:
-                    avoid_wide_lip_zoom = (editorial_v5_on or live_grammar_on or cinema_v2_on) and ("wide" in framing.lower())
+                    _fl = framing.lower()
+                    avoid_wide_lip_zoom = (editorial_v5_on or live_grammar_on or cinema_v2_on) and any(
+                        k in _fl for k in ("wide", "over-the-shoulder", "over the shoulder", "ots", "two-shot", "two shot")
+                    )
+                    _dist_word = "wide " if "wide" in _fl else ""
                     lip_cue_pre = (
-                        "holding the exact opening wide camera distance"
+                        f"holding the exact opening {_dist_word}camera distance"
                         if avoid_wide_lip_zoom
                         else "clear view of lips by the end of this window"
                     )
                     lip_cue_short = (
-                        "holding the exact opening wide camera distance"
+                        f"holding the exact opening {_dist_word}camera distance"
                         if avoid_wide_lip_zoom
                         else "clear view of lips"
                     )
