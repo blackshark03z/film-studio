@@ -273,3 +273,33 @@ def test_still_continuity_time_lock_ignores_incidental_morning_noun_and_preserve
     assert inferred_locks["S1"]["time_of_day"] == "night"
     assert inferred_locks["S2"]["time_of_day"] == "night"
 
+
+def test_ots_reaction_strips_front_face_leak_and_off_frame_cast_and_setting_title() -> None:
+    bible, beats = _sample_bible(), _sample_beats()
+    beats[1]["action_summary"] = (
+        "Gavin nudges the open blue transfer packet closer to Walter's elbow. "
+        "Claire stands near the foot of the bed with her burgundy blazer buttoned."
+    )
+    char_names = {
+        "CHAR_WALTER": "Walter",
+        "CHAR_GAVIN": "Gavin",
+        "CHAR_MIRIAM": "Miriam",
+        "CHAR_CLAIRE": "Claire",
+    }
+    cam_v2.plan_cinematic_coverage(beats, apply_duration_plan=True, char_names=char_names, bible=bible)
+    manifest = ScreenplayCompiler.compile_shots(bible, beats, strict_bible=False)
+
+    for sh in manifest["shots"]:
+        cp = sh["compiled_prompt"]
+        # Facility title never appears in parentheses where Veo bakes it onto hospital walls
+        assert "Setting (Sycamore Ridge" not in cp
+        # Off-frame Claire's burgundy blazer never leaks into Gavin/Walter 2-person OTS prompt
+        if sh.get("beat_id") == "B002":
+            assert "burgundy blazer" not in cp.lower()
+            assert "claire stands" not in cp.lower()
+        # Silent OTS reaction cut on Gavin over Walter's back shoulder never leaks Walter's glasses/mustache face
+        if sh.get("continuity_role") == "reverse_reaction_cut" and sh.get("primary_character_id") == "CHAR_GAVIN":
+            assert "gold-rimmed" not in cp.lower()
+            assert "foreground back shoulder" in cp.lower()
+
+

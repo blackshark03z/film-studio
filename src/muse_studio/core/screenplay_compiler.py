@@ -765,6 +765,9 @@ class ScreenplayCompiler:
             for cid in ids:
                 info = char_map.get(cid) or {}
                 name = str(info.get("name") or "").strip() or cid
+                if cid == str(blk.get("ots_shoulder_cid") or ""):
+                    labels.append(f"{name} (foreground back shoulder seen strictly from behind, face unseen)")
+                    continue
                 look = short_look(info) if info.get("look_verbatim") else ""
                 labels.append(f"{name} ({look})" if look else name)
             return labels[0] if len(labels) == 1 else ", ".join(labels[:-1]) + " and " + labels[-1]
@@ -2176,8 +2179,15 @@ class ScreenplayCompiler:
 
                     def _fmt_other_desc(ocid: str) -> str:
                         o_info = char_map.get(ocid, {})
-                        o_desc = str(o_info.get("look_verbatim") or "").strip()
                         o_wardrobe = cls._resolve_chapter_wardrobe(o_info, chapter_id, beat_id) if o_info else None
+                        if cinema_staging_v2_on and ocid == str(b.get("ots_shoulder_cid") or ""):
+                            from muse_studio.core import cinema_staging_v2 as _cs2_dlg_ots
+
+                            return (
+                                "foreground back shoulder seen strictly from behind (face and mouth unseen — "
+                                f"{_cs2_dlg_ots.extract_ots_back_signature(o_info, o_wardrobe or '')})"
+                            )
+                        o_desc = str(o_info.get("look_verbatim") or "").strip()
                         if o_desc and o_wardrobe:
                             o_desc = f"{o_desc.rstrip('.')}. {cls.wardrobe_sentence(o_wardrobe)}"
                         o_traits = _persona.traits_text(o_info) if traits_on else ""
@@ -2341,6 +2351,8 @@ class ScreenplayCompiler:
                     f"{cast_clause} "
                     f"No new lettering. No on-screen text, subtitles, watermarks, or logos.{lens_guard}"
                 ).strip()
+                if cinema_staging_v2_on:
+                    prompt = prompt.replace(f"Setting ({loc_name}):", "Setting:", 1)
                 gd_neg_tail = f" {gd_clauses['negative_guard']}" if gd_clauses.get("negative_guard") else ""
                 if gd_neg_tail:
                     prompt = f"{prompt}{gd_neg_tail}"
@@ -2349,9 +2361,12 @@ class ScreenplayCompiler:
                     six_rest = f"No new lettering. No on-screen text, subtitles, watermarks, or logos.{lens_guard}"
                     if gd_neg_tail:
                         six_rest = f"{six_rest}{gd_neg_tail}"
+                    _dlg_scene_str = f"Setting ({loc_name}): {loc_desc}. {set_facts_str} Visual style: {visual_style}."
+                    if cinema_staging_v2_on:
+                        _dlg_scene_str = _dlg_scene_str.replace(f"Setting ({loc_name}):", "Setting:", 1)
                     six = {
                         "Characters": f"{subject_block} {prop_notes} {cast_clause}",
-                        "Scene": f"Setting ({loc_name}): {loc_desc}. {set_facts_str} Visual style: {visual_style}.",
+                        "Scene": _dlg_scene_str,
                         "Timeline": (
                             f"{pre_window}"
                             f"[{speech_start:g}-{speech_end:g}s] {gaze_lead}{speech_lead} \"{spoken_line_text}\"{off_line} "
@@ -2523,9 +2538,15 @@ class ScreenplayCompiler:
                     cast_clause = "Keep all faces out of frame for the entire take."
                 elif empty_scene:
                     opening = f"Image 1 is the exact first frame of the shot, {framing_p}. "
-                    subject = f"Subject: the empty setting itself. {prop_notes}"
+                    subject = f"Subject: the stationary detail shown in image 1. {prop_notes}" if (cinema_staging_v2_on and "insert" in framing_p.lower()) else f"Subject: the empty setting itself. {prop_notes}"
                     hold = f"Hold the exact opening state of image 1: {opening_state.rstrip('.')}. " if opening_state else ""
-                    timeline = f"{hold}{action_safe} "
+                    if cinema_staging_v2_on and "insert" in framing_p.lower():
+                        timeline = (
+                            "Hold completely still for the full take on the exact stationary open document/prop shown in image 1 "
+                            "under steady ambient lighting; zero page turning, zero paper rotation, zero text morphing, and zero hands entering frame. "
+                        )
+                    else:
+                        timeline = f"{hold}{action_safe} "
                     cast_clause = (
                         "Keep all people, hands, and arms completely out of frame for the entire take."
                         if (editorial_v5_on or live_grammar_on or cinema_v2_on)
@@ -2567,6 +2588,15 @@ class ScreenplayCompiler:
                         other_parts: List[str] = []
                         for oid in oids:
                             o_info = char_map.get(oid) or {}
+                            if cinema_staging_v2_on and oid == str(b.get("ots_shoulder_cid") or ""):
+                                from muse_studio.core import cinema_staging_v2 as _cs2_sil_ots
+
+                                o_w_ots = cls._resolve_chapter_wardrobe(o_info, chapter_id, beat_id) if o_info else ""
+                                other_parts.append(
+                                    f"Foreground back shoulder (seen strictly from behind, face and mouth unseen): "
+                                    f"{_cs2_sil_ots.extract_ots_back_signature(o_info, o_w_ots or '')}."
+                                )
+                                continue
                             if sd_on or editorial_v5_on or live_grammar_on or cinema_v2_on:
                                 extra = str(o_info.get("look_verbatim") or "").strip().rstrip(".")
                                 o_wardrobe = cls._resolve_chapter_wardrobe(o_info, chapter_id, beat_id) if o_info else None
@@ -2591,6 +2621,8 @@ class ScreenplayCompiler:
                     f"{cast_clause} "
                     f"No new lettering. No on-screen text, subtitles, watermarks, or logos.{lens_guard}"
                 ).strip()
+                if cinema_staging_v2_on:
+                    prompt = prompt.replace(f"Setting ({loc_name}):", "Setting:", 1)
                 gd_neg_tail = f" {gd_clauses['negative_guard']}" if gd_clauses.get("negative_guard") else ""
                 if gd_neg_tail:
                     prompt = f"{prompt}{gd_neg_tail}"
@@ -2599,9 +2631,12 @@ class ScreenplayCompiler:
                     six_rest = f"No new lettering. No on-screen text, subtitles, watermarks, or logos.{lens_guard}"
                     if gd_neg_tail:
                         six_rest = f"{six_rest}{gd_neg_tail}"
+                    _sil_scene_str = f"Setting ({loc_name}): {loc_desc}. {set_facts_str} Visual style: {visual_style}."
+                    if cinema_staging_v2_on:
+                        _sil_scene_str = _sil_scene_str.replace(f"Setting ({loc_name}):", "Setting:", 1)
                     six = {
                         "Characters": f"{subject} {cast_clause}",
-                        "Scene": f"Setting ({loc_name}): {loc_desc}. {set_facts_str} Visual style: {visual_style}.",
+                        "Scene": _sil_scene_str,
                         "Timeline": timeline,
                         "Camera": (
                             f"{opening}Start exactly from image 1. {cam_motion_clause} "

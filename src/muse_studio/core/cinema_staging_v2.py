@@ -82,11 +82,15 @@ _PROP_MOTION_REWRITES: Tuple[Tuple[re.Pattern[str], str], ...] = (
     ),
     (
         re.compile(
-            r"\b(?:slides|pushes|pulls|hands|passes|extends|flips\s+open|snaps\s+shut|picks\s+up|sets\s+down|tucks)\s+(?:the|a|an|his|her)\s+"
-            r"(?:[\w-]+\s+){0,3}(?:tray|folder|packet|binder|clipboard|walker|envelope|cardholder|pen|file|chart)\b[^.;]*",
+            r"\b(?:slides|pushes|pulls|hands|passes|extends|flips\s+open|snaps\s+shut|picks\s+up|sets\s+down|tucks|nudges|taps|squares|lifts)\s+(?:the|a|an|his|her|beside\s+the)\s+"
+            r"(?:[\w-]+\s+){0,4}(?:tray|folder|packet|binder|clipboard|walker|envelope|cardholder|pen|file|chart|basket|sheet|blotter)\b[^.;]*",
             re.I,
         ),
         "holds grounded composure beside the stationary surface",
+    ),
+    (
+        re.compile(r"\bdrapes\s+(?:his|her)\s+stethoscope[^.;]*", re.I),
+        "stands composed on mark with steady clinical authority",
     ),
 )
 
@@ -126,6 +130,88 @@ def sanitize_character_shot_prop_physics(text: str) -> str:
         out = pat.sub(repl, out)
     out = re.sub(r"\s{2,}", " ", out).strip()
     return out
+
+
+_CAMERA_BREAKING_LOCOMOTION_RE = re.compile(
+    r"\b(?:walks?\s+(?:down|quietly|away|out|into|across|back)|doors?\s+swing\s+shut|steps?\s+(?:forward|calmly|cleanly|out|into|across|through)|"
+    r"gestures?\s+toward\s+the\s+[\w\s-]*?(?:schedule|board|door|corridor|hallway)|turning\s+toward\s+the\s+elevator|"
+    r"heading\s+to\s+[\w\s]+call)\b",
+    re.I,
+)
+
+
+def sanitize_video_action_for_in_frame(
+    action_text: str,
+    *,
+    in_frame: Sequence[str],
+    all_scene_cast: Sequence[str],
+    bible_char_map: Mapping[str, Mapping[str, Any]],
+    char_names: Optional[Mapping[str, str]],
+    primary_cid: str,
+    postures: Mapping[str, str],
+) -> str:
+    """Ensure video motion prose only references characters physically in `in_frame` and uses stationary marks.
+
+    Prevents Muse I2V from spawning off-frame characters, morphing existing actors into off-frame cast, melting
+    solid walls into exit corridors, or inserting mid-shot jump-cuts/camera pans to chase room-crossing motion.
+    """
+    raw = sanitize_character_shot_prop_physics(action_text)
+    if not raw:
+        return ""
+    in_set = {str(c) for c in in_frame if c}
+    off_cids = [str(c) for c in all_scene_cast if c and str(c) not in in_set]
+
+    off_tokens: List[str] = []
+    for ocid in off_cids:
+        c_obj = bible_char_map.get(ocid) or {}
+        full = str(c_obj.get("name") or _human_label(ocid, char_names) or "").strip()
+        if full:
+            off_tokens.append(full)
+            parts = [p for p in full.split() if len(p) > 2 and p.lower() not in ("dr.", "mr.", "ms.", "mrs.", "nurse")]
+            off_tokens.extend(parts)
+        for al in (c_obj.get("aliases") or []):
+            al_s = str(al or "").strip()
+            if len(al_s) > 2:
+                off_tokens.append(al_s)
+    off_pat: Optional[re.Pattern[str]] = None
+    if off_tokens:
+        uniq = sorted({t for t in off_tokens if t}, key=len, reverse=True)
+        off_pat = re.compile(r"\b(?:" + "|".join(re.escape(t) for t in uniq) + r")\b", re.I)
+
+    kept_sentences: List[str] = []
+    for sent in re.split(r"(?<=[.!?])\s+", raw):
+        s = sent.strip()
+        if not s:
+            continue
+        if off_pat is not None and off_pat.search(s):
+            # Strip trailing subclauses referencing off-frame cast ("as Miriam joins them", "reporting cleanly to Dr. Ortiz")
+            s_trimmed = re.sub(
+                r",?\s*\b(?:as|while|past|toward|towards|to|beside|between)\b[^.!?]*",
+                lambda m: "" if (off_pat and off_pat.search(m.group(0))) else m.group(0),
+                s,
+                flags=re.I,
+            ).strip()
+            if s_trimmed and not s_trimmed.endswith((".", "!", "?")):
+                s_trimmed += "."
+            # If the sentence still names an off-frame character (e.g. off-frame character is the subject), drop it
+            if not s_trimmed or len(s_trimmed.split()) < 4 or off_pat.search(s_trimmed):
+                continue
+            s = s_trimmed
+        if _CAMERA_BREAKING_LOCOMOTION_RE.search(s):
+            continue
+        kept_sentences.append(s)
+
+    prim_nm = _human_label(primary_cid or (in_frame[0] if in_frame else ""), char_names)
+    is_seated = postures.get(primary_cid) == _spatial.POSTURE_SEATED
+    grounded_fallback = (
+        f"{prim_nm} sits upright and composed in the armchair on mark, holding steady eye contact with natural subtle facial expression."
+        if is_seated
+        else f"{prim_nm} stands composed on mark holding steady eye contact and grounded upper-body stillness."
+    )
+    if not kept_sentences:
+        return grounded_fallback
+    joined = " ".join(kept_sentences)
+    return re.sub(r"\s{2,}", " ", joined).strip()
 
 
 def extract_ots_back_signature(char_info: Optional[Mapping[str, Any]], wardrobe: str = "") -> str:
@@ -788,8 +874,24 @@ def apply_cinema_staging_v2_pass(
             blk["in_frame"] = list(in_frame)
             blk["present"] = list(cur_live_cast)
             blk["scene_cast"] = list(cur_live_cast)
+            if b.get("ots_shoulder_cid"):
+                blk["ots_shoulder_cid"] = str(b["ots_shoulder_cid"])
+            else:
+                blk.pop("ots_shoulder_cid", None)
             if in_frame:
                 blk["screen_positions"] = {c: f"screen-{screen_sides.get(c, 'left')}" for c in all_sc_cast}
+            if not is_insert and in_frame:
+                b["action_summary"] = sanitize_video_action_for_in_frame(
+                    str(b.get("action_summary") or ""),
+                    in_frame=in_frame,
+                    all_scene_cast=all_sc_cast,
+                    bible_char_map=bible_char_map,
+                    char_names=char_names,
+                    primary_cid=str(b.get("primary_character_id") or in_frame[0]),
+                    postures=postures,
+                )
+                b.pop("scene_entry_motivate", None)
+                b.pop("scene_exit_motivate", None)
             b["blocking"] = blk
             expanded_beats.append(b)
 
@@ -899,6 +1001,7 @@ def apply_cinema_staging_v2_pass(
                 rx_blk = copy.deepcopy(blk)
                 rx_blk["tier"] = "ots"
                 rx_blk["in_frame"] = [partner_cid, spk_cid]
+                rx_blk["ots_shoulder_cid"] = spk_cid
                 rx_blk["z_depth"] = {partner_cid: "mid", spk_cid: "fore"}
                 rx["blocking"] = rx_blk
                 rx["canonical_kf_override"] = _build_canonical_kf_override(
