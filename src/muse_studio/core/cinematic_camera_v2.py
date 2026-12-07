@@ -962,10 +962,15 @@ def sanitize_absent_cast_touch(
         ):
             has_cross_touch = True
 
-    if not has_cross_touch:
-        return action_text
+    if has_cross_touch:
+        return f"{solo_name} holds a steady, grounded posture with quiet composure, shoulders settled and untouched."
 
-    return f"{solo_name} holds a steady, grounded posture with quiet composure, shoulders settled and untouched."
+    if absent_tokens:
+        lead_m = re.match(r"^\s*(?:(?:Dr|Mr|Mrs|Ms|Judge|Coach|Officer)\.?\s+)?([A-Z][A-Za-z\-]{2,})\b", action_text)
+        if lead_m and lead_m.group(1).lower() in absent_tokens:
+            return f"{solo_name} watches quietly with steady, grounded composure, posture settled and attentive."
+
+    return action_text
 
 
 _SOLO_TRAILING_BYSTANDER_RE = re.compile(
