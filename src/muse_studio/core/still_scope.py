@@ -164,6 +164,41 @@ def garment_belongs_only_to_absent_cast(
     return bool(matched_owners) and matched_owners.isdisjoint(in_frame)
 
 
+def state_names_absent_cast(
+    bible: Mapping[str, Any],
+    in_frame_cast: list[str] | tuple[str, ...] | set[str],
+    state: str,
+) -> bool:
+    """True when ``state`` names a character from ``bible`` who is NOT in ``in_frame_cast``."""
+    if not state or not in_frame_cast:
+        return False
+    in_set = {str(c).strip() for c in in_frame_cast if str(c).strip()}
+    if not in_set:
+        return False
+    vis_words = name_words(
+        [n for ch in bible.get("characters") or [] if str(ch.get("id") or "").strip() in in_set for n in full_names(ch)]
+    )
+    abs_words = (
+        name_words(
+            [
+                n
+                for ch in bible.get("characters") or []
+                if str(ch.get("id") or "").strip() not in in_set
+                for n in full_names(ch)
+            ]
+        )
+        - vis_words
+    )
+    if not abs_words:
+        return False
+    said = {w.lower() for w in re.findall(r"[^\W\d_]+", state)}
+    if not (said & abs_words):
+        return False
+    places = [name_words([str(loc.get("name") or "")]) for loc in bible.get("locations") or []]
+    place_words = set().union(*[p & abs_words for p in places if said & (p - abs_words)])
+    return bool((said & abs_words) - place_words)
+
+
 def _char_names(char: Mapping[str, Any]) -> list:
     aliases = char.get("aliases") or []
     names = [char.get("name") or "", *([aliases] if isinstance(aliases, str) else aliases)]

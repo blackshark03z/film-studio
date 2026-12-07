@@ -1231,6 +1231,10 @@ class ScreenplayCompiler:
                     state_note,
                 ):
                     continue
+                if state_note and _still_scope.state_names_absent_cast(bible, list(in_frame_cast), state_note):
+                    if not text_matched:
+                        continue
+                    state_note = ""
             if matched_out is not None and raw_id:
                 matched_out.append(raw_id)
 

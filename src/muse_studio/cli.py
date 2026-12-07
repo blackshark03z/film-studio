@@ -1254,6 +1254,24 @@ def _pin_accepts_reject(res: Dict[str, Any], pin: Dict[str, Any]) -> bool:
     return _ij.pin_releases(list(res.get("defects") or []), pin.get("judge"))
 
 
+def _copy_canonical_file(src: Path, dest: Path) -> bool:
+    """Copy ``src`` onto ``dest`` without crashing on hardlinked same-inode pairs or mutating an old hardlink target."""
+    src_p, dest_p = Path(src), Path(dest)
+    if src_p.resolve() == dest_p.resolve():
+        return False
+    if src_p.exists() and dest_p.exists():
+        try:
+            if os.path.samefile(src_p, dest_p):
+                return False
+        except OSError:
+            pass
+    dest_p.parent.mkdir(parents=True, exist_ok=True)
+    if dest_p.exists() or dest_p.is_symlink():
+        dest_p.unlink()
+    shutil.copyfile(src_p, dest_p)
+    return True
+
+
 def _apply_pin_to_result(res: Dict[str, Any], pin: Dict[str, Any]) -> Dict[str, Any]:
     """A copy of an evaluation ``res`` with a promote-take pin applied: the reviewer's trim window replaces the
     engine's (``master_assembler`` reads ``metrics.trim_window``) and an accepted QC reject becomes PASS, the engine
@@ -2358,14 +2376,16 @@ def _qc_audit(args, stats: Optional[Dict[str, Any]] = None,
         }
         if passed_cpath is not None:
             dest = canonical_dir / f"{sid}.mp4"
-            copied_now = passed_cpath.resolve() != dest.resolve()
-            if copied_now:
-                shutil.copyfile(passed_cpath, dest)
+            same_resolved = passed_cpath.resolve() == dest.resolve()
+            copied_now = _copy_canonical_file(passed_cpath, dest)
             passed_clips[sid] = str(dest)
             # A later reader re-checks the copy against this. Only a copy made NOW from a verified source gets a new
             # SHA; an existing canonical that won keeps the SHA recorded for it (its match was checked above).
             per_shot[sid]["copy_sha256"] = (
-                prev_rec.get("copy_sha256") if not copied_now and prev_rec.get("copy_sha256") else _file_sha256(dest))
+                prev_rec.get("copy_sha256")
+                if (not copied_now and same_resolved and prev_rec.get("copy_sha256"))
+                else _file_sha256(dest)
+            )
             if chosen_info["fingerprint_status"] == "current":
                 render_fingerprints[sid] = chosen_info["fingerprint"]
         else:
@@ -2693,15 +2713,14 @@ def _promote_take(args) -> int:
     if pin:
         pin["why"] = why
     dest.parent.mkdir(parents=True, exist_ok=True)
-    if src.resolve() != dest.resolve():
-        shutil.copyfile(src, dest)
+    _copy_canonical_file(src, dest)
     canonical_strip = pdir / "qc_strips" / f"{sid}_strip.jpg"
     canonical_strip.parent.mkdir(parents=True, exist_ok=True)
     strip_raw = chosen.get("strip_path")
     strip_out: Optional[str] = None
-    if strip_raw and Path(strip_raw).is_file() and Path(strip_raw).resolve() != canonical_strip.resolve():
+    if strip_raw and Path(strip_raw).is_file():
         # The take's own strip; the canonical strip itself is never trusted (it may belong to another take).
-        shutil.copyfile(strip_raw, canonical_strip)
+        _copy_canonical_file(Path(strip_raw), canonical_strip)
         strip_out = str(canonical_strip)
     else:
         try:
