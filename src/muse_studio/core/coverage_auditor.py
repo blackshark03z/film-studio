@@ -154,4 +154,10 @@ def audit_coverage(
                 f"MUST_SHOW_UNCOVERED ({ch_scope or 'GLOBAL'}): Chưa có shot hiển thị chi tiết '{what}'."
             )
 
+    if isinstance(bible, Mapping) and (bible.get("world_rules") or {}).get("spatial_continuity_v1") is True:
+        from muse_studio.core import spatial_continuity as _sc_aud
+
+        for sf in _sc_aud.audit_spatial_continuity(shots, bible):
+            warnings.append(f"{sf['class']} ({sf['shot_id']}): {sf['finding']}")
+
     return warnings

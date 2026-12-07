@@ -383,8 +383,18 @@ def beat_axis_findings(beat: Dict[str, Any], bible: Dict[str, Any]) -> List[str]
     spk_raw = str(beat.get("speaker") or "")
     spk = by_name.get(spk_raw) or (spk_raw if spk_raw in by_id else None)
     ots_shd = str(beat.get("ots_shoulder_cid") or "").strip()
+    on_cam_lst = str(beat.get("on_camera_listener") or "").strip()
     prim_cid = str(beat.get("primary_character_id") or "").strip()
-    if ots_shd and prim_cid in by_id and prim_cid != ots_shd:
+    if scene_axis_enabled(bible):
+        blk_m = (beat.get("blocking") or {}).get("marks") if isinstance(beat.get("blocking"), dict) else None
+        if isinstance(blk_m, dict):
+            for cid_m, mk_m in blk_m.items():
+                if cid_m in by_id and isinstance(mk_m, dict) and str(mk_m.get("side") or "") in ("left", "right"):
+                    s_m = "screen-" + str(mk_m["side"])
+                    by_id[cid_m] = {**by_id[cid_m], "stands": s_m, "axis": opposite(s_m)}
+    if on_cam_lst and on_cam_lst in by_id:
+        gaze_subject = on_cam_lst
+    elif ots_shd and prim_cid in by_id and prim_cid != ots_shd:
         # Dirty OTS coverage (e.g. listener reaction over speaker's shoulder): `gaze` belongs to the facing subject!
         gaze_subject = prim_cid
     else:

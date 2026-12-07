@@ -513,12 +513,10 @@ def apply_live_action_cinematography_pass(
             lead = cids[0]
             lead_nm = _human_name(lead, char_names)
             blk = dict(b.get("blocking") or {}) if isinstance(b.get("blocking"), Mapping) else {}
-            blk["in_frame"] = [lead]
-            blk.setdefault("z_depth", {lead: "mid"})
-            blk["foreground_element"] = "foreground structural pillar or vehicle edge creating 3D parallax wipe"
-            b["blocking"] = blk
-            b["lead_face_required"] = True
+            sc_present = list(blk.get("present") or blk.get("scene_cast") or b.get("scene_cast") or cids)
             if arch == "action_combat_or_chase":
+                blk["in_frame"] = [lead]
+                blk.setdefault("z_depth", {lead: "mid"})
                 b["shot_craft"] = "kinetic_pursuit_tracking"
                 b["framing"] = "Medium Shot"
                 b["camera_angle"] = (
@@ -526,36 +524,78 @@ def apply_live_action_cinematography_pass(
                     "past foreground architectural depth"
                 )
             else:
+                co_vis = list(dict.fromkeys([lead, *[c for c in sc_present if c != lead]]))[:2]
+                blk["in_frame"] = co_vis
+                blk["z_depth"] = {co_vis[0]: "mid", **({co_vis[1]: "bg"} if len(co_vis) >= 2 else {})}
                 b["shot_craft"] = "tactical_perimeter_silhouette"
                 b["framing"] = "Medium Wide Shot"
                 b["camera_angle"] = (
                     f"35mm low-key tactical corridor/perimeter angle framing {lead_nm} against practical rim backlight"
                 )
+            blk["foreground_element"] = "foreground structural pillar or vehicle edge creating 3D parallax wipe"
+            b["blocking"] = blk
+            b["lead_face_required"] = True
 
-        # Fix 2: Vertical power geometry (standing dominant vs seated subordinate)
+        # Fix 2: Vertical power geometry (standing dominant vs seated subordinate) -> bind explicit ots_shoulder_cid!
         elif arch == "dialogue_power_confrontation" and len(cids) >= 2 and _VERTICAL_POWER_RE.search(blob):
+            spk_v = str(b.get("speaker_id") or cids[0]).strip()
+            if spk_v not in cids:
+                spk_v = cids[0]
+            partners_v = [c for c in cids if c != spk_v]
+            addr_v = str(b.get("addressee") or "").strip()
+            shd_v = addr_v if (addr_v and addr_v in partners_v) else (partners_v[0] if partners_v else cids[-1])
+            shd_nm = _human_name(shd_v, char_names)
+            spk_nm = _human_name(spk_v, char_names)
             b["shot_craft"] = "asymmetric_vertical_power_ots"
             b["framing"] = "Over-the-Shoulder"
+            b["ots_shoulder_cid"] = shd_v
+            blk_vp = dict(b.get("blocking") or {}) if isinstance(b.get("blocking"), Mapping) else {}
+            blk_vp["in_frame"] = [spk_v, shd_v]
+            z_vp = dict(blk_vp.get("z_depth") or {}) if isinstance(blk_vp.get("z_depth"), Mapping) else {}
+            z_vp[spk_v] = "mid"
+            z_vp[shd_v] = "fore"
+            blk_vp["z_depth"] = z_vp
+            b["blocking"] = blk_vp
+            b["foreground_element"] = f"soft-focus foreground shoulder of {shd_nm} (seen strictly from behind)"
             b["camera_angle"] = (
-                "50mm asymmetric vertical-power dirty over-the-shoulder setup tilting past foreground shoulder "
-                "to emphasize standing-over-seated height dominance"
+                f"50mm asymmetric vertical-power dirty over-the-shoulder setup tilting past {shd_nm}'s foreground shoulder "
+                f"toward {spk_nm} to emphasize standing-over-seated height dominance"
             )
 
         # Fix 3: Short-sided psychological entrapment on cornered/deceived silent beats
+        # (skip narrowing to 1-person if the previous 2 beats in the same scene were already 1-person solo shots in a >=2-person room)
         elif _ENTRAPMENT_DECEPTION_RE.search(blob) and len(cids) >= 1 and not dlg.strip():
-            b["shot_craft"] = "short_sided_entrapment_single"
-            b["framing"] = "Medium Close-up"
-            b["look_room_grammar"] = "short_sided_tension"
-            b["lock_static_camera"] = True
-            blk_ss = b.get("blocking") if isinstance(b.get("blocking"), Mapping) else {}
-            sp_map = blk_ss.get("screen_positions") if isinstance(blk_ss.get("screen_positions"), Mapping) else {}
-            lead_pos = str(sp_map.get(cids[0]) or "screen-left").lower()
-            # Short-siding faces the actor TOWARD the near frame edge (leaving 60%+ negative shadow space behind)
-            b["gaze"] = "looking screen-right" if "right" in lead_pos else "looking screen-left"
-            b["camera_angle"] = (
-                "85mm locked short-sided close-up placing subject near the looked-at frame edge with 60%+ low-key "
-                "negative shadow space behind"
+            blk_ss = dict(b.get("blocking") or {}) if isinstance(b.get("blocking"), Mapping) else {}
+            sc_pres_ss = list(blk_ss.get("present") or blk_ss.get("scene_cast") or b.get("scene_cast") or cids)
+            prev2_solo = (
+                len(sc_pres_ss) >= 2
+                and idx >= 2
+                and all(
+                    str(beats[idx - k].get("scene_id") or f"{beats[idx - k].get('chapter_id')}|{beats[idx - k].get('location')}").strip() == sc_key
+                    and len(((beats[idx - k].get("blocking") or {}).get("in_frame") or beats[idx - k].get("characters_present") or [])) == 1
+                    for k in (1, 2)
+                )
             )
+            if not prev2_solo:
+                b["shot_craft"] = "short_sided_entrapment_single"
+                b["framing"] = "Medium Close-up"
+                b["look_room_grammar"] = "short_sided_tension"
+                b["lock_static_camera"] = True
+                sp_map = blk_ss.get("screen_positions") if isinstance(blk_ss.get("screen_positions"), Mapping) else {}
+                marks_ss = blk_ss.get("marks") if isinstance(blk_ss.get("marks"), Mapping) else {}
+                raw_side_ss = str(
+                    sp_map.get(cids[0])
+                    or ((marks_ss.get(cids[0]) or {}).get("side") if isinstance(marks_ss.get(cids[0]), Mapping) else "")
+                    or "screen-left"
+                ).lower()
+                blk_ss["in_frame"] = [cids[0]]
+                b["blocking"] = blk_ss
+                # Short-siding faces the actor TOWARD the near frame edge (leaving 60%+ negative shadow space behind)
+                b["gaze"] = "looking screen-right" if "right" in raw_side_ss else "looking screen-left"
+                b["camera_angle"] = (
+                    "85mm locked short-sided close-up placing subject near the looked-at frame edge with 60%+ low-key "
+                    "negative shadow space behind"
+                )
 
         # Fix 4: Intimate parting / grief telephoto Z-stacking (`ep15_s1`), unless CU hoarding held the scale back
         elif (
@@ -574,6 +614,10 @@ def apply_live_action_cinematography_pass(
             b["shot_craft"] = "telephoto_z_stack_single"
             b["framing"] = "Close-up"
             b["lock_static_camera"] = True
+            blk_tz = dict(b.get("blocking") or {}) if isinstance(b.get("blocking"), Mapping) else {}
+            blk_tz["in_frame"] = list(cids[:2])
+            blk_tz["z_depth"] = {cids[0]: "fore", cids[1]: "bg"}
+            b["blocking"] = blk_tz
             b["camera_angle"] = (
                 "85mm shallow-DOF choker close-up holding sharp focus on foreground eyes while the second figure "
                 "stands offset in soft rear bokeh"

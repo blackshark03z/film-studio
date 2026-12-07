@@ -1109,6 +1109,19 @@ def cmd_preflight(args) -> int:
                 else:
                     generability_red_warnings.append(msg)
 
+    spatial_continuity_warnings: List[str] = []
+    if manifest and bible and (bible.get("world_rules") or {}).get("spatial_continuity_v1") is True:
+        try:
+            from muse_studio.core import spatial_continuity as spatial_mod
+        except ImportError:
+            from core import spatial_continuity as spatial_mod
+        for sf in spatial_mod.audit_spatial_continuity(flagged_shots, bible):
+            s_msg = f"{sf['class']}: {sf['finding']}"
+            if sf["severity"] == "HARD":
+                all_errors.append({"shot_id": sf["shot_id"], "severity": "HARD", "error": s_msg})
+            else:
+                spatial_continuity_warnings.append(f"{sf['shot_id']}: {s_msg}")
+
     cov_warnings = list(manifest.get("coverage_warnings") or [])
     report_payload: Dict[str, Any] = {
         "passed": len(all_errors) == 0,
@@ -1117,6 +1130,7 @@ def cmd_preflight(args) -> int:
         "kf_staging_warnings": staging_warnings,
         "kf_face_warnings": face_warnings,
         **({"generability_red_warnings": generability_red_warnings} if generability_red_warnings else {}),
+        **({"spatial_continuity_warnings": spatial_continuity_warnings} if spatial_continuity_warnings else {}),
         "kf_face_check": {k: face_summary.get(k) for k in ("checked", "weak", "skipped", "unmeasured", "not_required")
                           + (("unverified_by_design",) if face_summary.get("unverified_by_design") else ())},
         "strict_face": strict_face,

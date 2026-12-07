@@ -1179,7 +1179,7 @@ def plan_cinematic_coverage(
         return _human_char_label(cid, disp_names)
 
     bible_axis_gaze: Dict[str, str] = {}
-    bible_loc_meta: Dict[str, Dict[str, str]] = {}
+    bible_loc_meta: Dict[str, Dict[str, Any]] = {}
     if isinstance(bible, Mapping):
         for ch_b in bible.get("characters") or []:
             if isinstance(ch_b, Mapping) and ch_b.get("id") and ch_b.get("axis_gaze"):
@@ -1193,7 +1193,10 @@ def plan_cinematic_coverage(
                     "desc": " ".join(
                         str(loc_b.get(k) or "") for k in ("description", "look_verbatim", "visual_dna")
                     ).strip(),
+                    "set_facts": [str(f) for f in (loc_b.get("set_facts") or []) if str(f).strip()],
                 }
+
+    from . import spatial_continuity as _spatial
 
     def _is_exterior_loc(loc_key: str, beat_obj: Mapping[str, Any]) -> bool:
         lm = bible_loc_meta.get(loc_key) or {}
@@ -1390,7 +1393,7 @@ def plan_cinematic_coverage(
             if first_seen.get(first_c, 0) == 0:
                 initial_scene_cast = [first_c]
 
-        # Lock 180-degree screen side per scene cast member (respecting any pre-authored blocking.marks)
+        # Lock 180-degree screen side per scene cast member (respecting pre-authored blocking.marks, then bible axis_gaze)
         screen_sides: Dict[str, str] = {}
         z_defaults: Dict[str, str] = {}
         for sb_m in sc_beats:
@@ -1402,13 +1405,17 @@ def plan_cinematic_coverage(
                         screen_sides.setdefault(str(mc_id).strip(), str(mc_info["side"]))
         for k_c, cid in enumerate(all_scene_cids):
             if cid not in screen_sides:
-                used_sides = set(screen_sides.values())
-                if "left" not in used_sides:
+                gaze_pref = str(bible_axis_gaze.get(cid) or "").lower()
+                pref_side = "left" if "screen-right" in gaze_pref else ("right" if "screen-left" in gaze_pref else "")
+                used_sides = list(screen_sides.values())
+                if pref_side and (len(used_sides) == 0 or pref_side not in used_sides or len(used_sides) >= 2):
+                    screen_sides[cid] = pref_side
+                elif "left" not in used_sides:
                     screen_sides[cid] = "left"
                 elif "right" not in used_sides:
                     screen_sides[cid] = "right"
                 else:
-                    screen_sides[cid] = "left" if (k_c % 2 == 0) else "right"
+                    screen_sides[cid] = "left" if used_sides.count("left") <= used_sides.count("right") else "right"
             z_defaults[cid] = "mid" if k_c < 2 else ("bg" if k_c % 2 == 0 else "fore")
 
         active_scene_cast: List[str] = list(initial_scene_cast)
@@ -1421,9 +1428,13 @@ def plan_cinematic_coverage(
         prev_dlg_craft = ""
         prev_sc_in_frame: List[str] = []
         prev_sc_framing = ""
+        scene_postures = _spatial.track_scene_postures(sc_beats, all_scene_cids, disp_names)
+        last_seen_beat_idx: Dict[str, int] = {}
+        consecutive_solo_in_group = 0
 
         for loc_i, b in enumerate(sc_beats):
             idx = sc_start + loc_i
+            beat_postures = scene_postures[loc_i] if loc_i < len(scene_postures) else {}
             for ex_c in exited_earlier:
                 if ex_c in active_scene_cast:
                     active_scene_cast.remove(ex_c)
@@ -1463,6 +1474,11 @@ def plan_cinematic_coverage(
                 if is_ext_beat
                 else interior_margin_anchors_for_location(loc_str, loc_name=loc_name_cur, loc_desc=loc_desc_cur)
             )
+            loc_set_facts = lm_cur.get("set_facts") or ()
+            zone_by_side = {
+                "left": _spatial.deterministic_zone_anchor(loc_str, "left", margin_anchors, set_facts=loc_set_facts),
+                "right": _spatial.deterministic_zone_anchor(loc_str, "right", margin_anchors, set_facts=loc_set_facts),
+            }
             margin_kind = "clean environmental margin" if is_ext_beat else "clean architectural edge"
             ext_fg_frame = (
                 "natural outdoor foreground silhouette (vehicle fender, timber post, tree trunk, or terrain berm) framing foreground depth"
@@ -1835,7 +1851,18 @@ def plan_cinematic_coverage(
 
             # 9) Multi-character coverage (`n_scene >= 2` or 2+ in beat)
             elif n_scene >= 2 or len(beat_cids) >= 2:
-                pair = list(dict.fromkeys([c for c in [*beat_cids, *active_scene_cast] if c]))[:2]
+                pair = _spatial.select_active_ensemble_subset(
+                    beat=b,
+                    active_scene_cast=active_scene_cast if len(active_scene_cast) >= 2 else list(dict.fromkeys([*beat_cids, *active_scene_cast])),
+                    primary_cid=primary_cid,
+                    screen_sides=screen_sides,
+                    disp_names=disp_names,
+                    last_seen_beat_idx=last_seen_beat_idx,
+                    cur_loc_i=loc_i,
+                    target_count=2,
+                )
+                if len(pair) < 2:
+                    pair = list(dict.fromkeys([c for c in [*beat_cids, *active_scene_cast] if c]))[:2]
                 c_left = next((c for c in pair if screen_sides.get(c) == "left"), pair[0])
                 c_right = next((c for c in pair if c != c_left), pair[-1])
                 spk_cid = primary_cid if primary_cid in pair else c_left
@@ -1847,6 +1874,10 @@ def plan_cinematic_coverage(
                     and not _REMOTE_VOICE_RE.search(addr_cand)
                 ):
                     lst_cid = addr_cand
+                    if lst_cid not in pair:
+                        pair = [spk_cid, lst_cid]
+                        c_left = next((c for c in pair if screen_sides.get(c) == "left"), pair[0])
+                        c_right = next((c for c in pair if c != c_left), pair[-1])
                 else:
                     lst_cid = c_right if spk_cid == c_left else c_left
                 slot = loc_i % 6
@@ -1855,10 +1886,31 @@ def plan_cinematic_coverage(
                 if has_on_camera_dlg:
                     sc_dlg_count += 1
 
+                ensemble_orphan_due = (
+                    n_scene >= 3
+                    and loc_i >= 2
+                    and not loc_changed
+                    and not arriving_here
+                    and not leaving_here
+                    and not is_turn
+                    and not is_explicit_high_intensity
+                    and authored_in_frame is None
+                    and not _AUTHORITY_RE.search(text_probe)
+                    and not _VULNERABLE_RE.search(text_probe)
+                    and not _WORKBENCH_RE.search(act)
+                    and not _FG_ARCHITECTURAL_RE.search(act)
+                    and not _FRAME_WITHIN_RE.search(act)
+                    and not _STANDOFF_RE.search(text_probe)
+                    and any((loc_i - last_seen_beat_idx.get(c, 0)) >= 4 for c in active_scene_cast)
+                    and "ots" not in hint_low
+                    and "over-the-shoulder" not in hint_low
+                )
+
                 # Editorial & Continuity v5: Eligible Route-A Non-Lip-Sync Dialogue Coverage (~30% of multi-char turns)
                 eligible_off_lip = (
                     has_on_camera_dlg
                     and len(beat_cids) >= 2
+                    and not _is_remote_voice(b)
                     and bool(spk_cid)
                     and bool(lst_cid)
                     and spk_cid != lst_cid
@@ -1928,6 +1980,36 @@ def plan_cinematic_coverage(
                         z_depth[ci] = "mid"
                     setup_tag = f"DEPART_{lv_c}_{loc_str}"
                     prev_was_closeup = False
+                elif ensemble_orphan_due:
+                    # 3-Person Ensemble Geography Re-Anchor: prevents characters 3..N from vanishing for 6+ shots
+                    trio = _spatial.select_active_ensemble_subset(
+                        beat=b,
+                        active_scene_cast=active_scene_cast,
+                        primary_cid=spk_cid,
+                        screen_sides=screen_sides,
+                        disp_names=disp_names,
+                        last_seen_beat_idx=last_seen_beat_idx,
+                        cur_loc_i=loc_i,
+                        target_count=3,
+                    )
+                    shot_craft = "elevated_dialogue_geography" if has_on_camera_dlg else "deep_focus_z_staging"
+                    camera_craft_v4 = "establishing_wide_master"
+                    continuity_role = "spatial_geography"
+                    framing = "Wide Shot"
+                    lens_mm = 28
+                    in_frame = trio
+                    for ti, tc in enumerate(in_frame):
+                        z_depth[tc] = "mid" if ti == 0 else ("fore" if ti == 1 else "bg")
+                    if has_on_camera_dlg:
+                        lip_visibility = "distant_wide"
+                        speaker_in_frame_flag = True
+                        visual_primary_cid = spk_cid
+                    angle = (
+                        f"28mm deep-focus ensemble geography angle on the viewer side of the 180-degree axis "
+                        f"re-anchoring {', '.join(_d(c) for c in in_frame)} on their locked marks"
+                    )
+                    setup_tag = f"ENSEMBLE_GEO_{loc_str}_{'_'.join(in_frame)}"
+                    prev_was_closeup = False
                 elif (
                     _STANDOFF_RE.search(text_probe)
                     and len(pair) >= 2
@@ -1956,6 +2038,9 @@ def plan_cinematic_coverage(
                         and "over-the-shoulder" not in hint_low
                     )
                     off_choice = (sc_off_lip_count + sc_num) % 3
+                    if consecutive_solo_in_group >= 1 and off_choice == 2:
+                        # Avoid stacking an isolated 1-person reaction single right after a solo shot in a group scene
+                        off_choice = 0 if can_elevated else 1
                     if off_choice == 0 and can_elevated:
                         last_elevated_dlg_idx = sc_dlg_count
                         shot_craft = "elevated_dialogue_geography"
@@ -2024,7 +2109,7 @@ def plan_cinematic_coverage(
                         z_depth = {lst_cid: "mid"}
                         t_side = screen_sides.get(lst_cid, "left")
                         s_side = "right" if t_side == "left" else "left"
-                        wall_anchor_rx = margin_anchors[idx % len(margin_anchors)]
+                        wall_anchor_rx = zone_by_side[s_side]
                         fg_elem = f"{margin_kind} ({wall_anchor_rx}) closing the off-screen-{s_side} margin"
                         angle = (
                             f"50mm complementary reaction single on the viewer side of the 180-degree axis framing "
@@ -2048,13 +2133,13 @@ def plan_cinematic_coverage(
                         z_depth = {spk_cid: "mid"}
                         s_side = screen_sides.get(spk_cid, "left")
                         l_side = "right" if s_side == "left" else "left"
-                        wall_anchor_rc = margin_anchors[idx % len(margin_anchors)]
+                        wall_anchor_rc = zone_by_side[l_side]
                         fg_elem = f"{margin_kind} ({wall_anchor_rc}) closing the off-screen-{l_side} margin"
                         angle = (
                             f"50mm complementary 40-degree reverse counter-angle on the viewer side of the 180-degree axis "
                             f"framing {_d(spk_cid)} on screen-{s_side} angled toward {_d(lst_cid)} off-screen {l_side}"
                         )
-                        setup_tag = f"REV_COUNTER_{spk_cid}_{idx % len(_CLEAN_WALL_ANCHORS)}"
+                        setup_tag = f"REV_COUNTER_{spk_cid}_TO_{lst_cid}"
                     else:
                         shot_craft = "deep_focus_z_staging"
                         framing = "Medium Wide Two-Shot"
@@ -2074,22 +2159,22 @@ def plan_cinematic_coverage(
                     camera_craft_v4 = "deep_focus_foreground_frame"
                     framing = "Medium Wide Shot"
                     lens_mm = 28 if (idx % 2 == 0) else 35
-                    in_frame = [c_left, c_right] if len(beat_cids) >= 2 else [spk_cid]
-                    z_depth = {c_left: "mid", c_right: "bg"} if len(in_frame) >= 2 else {spk_cid: "mid"}
+                    in_frame = [spk_cid, lst_cid] if (len(pair) >= 2 and spk_cid != lst_cid) else [spk_cid]
+                    z_depth = {in_frame[0]: "mid", in_frame[1]: "bg"} if len(in_frame) >= 2 else {spk_cid: "mid"}
                     fg_elem = ext_fg_frame if is_ext_beat else int_fg_frame
                     angle = (
                         f"deep-focus {lens_mm}mm frame-within-a-frame view looking past outdoor foreground silhouette toward {_d(spk_cid)}"
                         if is_ext_beat
                         else f"deep-focus {lens_mm}mm frame-within-a-frame view looking past doorway jamb or window mullion toward {_d(spk_cid)}"
                     )
-                    setup_tag = f"FRAME_{spk_cid}"
+                    setup_tag = f"FRAME_{'_'.join(in_frame)}"
                     prev_was_closeup = False
                 elif slot == 4 and len(beat_cids) == 1 and _WORKBENCH_RE.search(act):
                     shot_craft = "workbench_hip_level"
                     framing = "Medium Wide Shot"
                     lens_mm = 35
-                    in_frame = [spk_cid]
-                    z_depth = {spk_cid: "mid"}
+                    in_frame = [spk_cid, lst_cid] if (len(pair) >= 2 and spk_cid != lst_cid) else [spk_cid]
+                    z_depth = {in_frame[0]: "mid", in_frame[1]: "bg"} if len(in_frame) >= 2 else {spk_cid: "mid"}
                     lm_wb4 = bible_loc_meta.get(loc_str) or {}
                     fg_elem, angle, wb_tag4 = hip_level_staging_for_location(
                         loc_str,
@@ -2099,7 +2184,7 @@ def plan_cinematic_coverage(
                         subject_label=_d(spk_cid),
                         variant="oblique",
                     )
-                    setup_tag = f"{wb_tag4}_{spk_cid}"
+                    setup_tag = f"{wb_tag4}_{'_'.join(in_frame)}"
                     prev_was_closeup = False
                 elif slot in (2, 4) and (len(beat_cids) >= 2 or "ots" in hint_low or "over-the-shoulder" in hint_low):
                     shot_craft = "dirty_ots_axis_pair"
@@ -2120,6 +2205,7 @@ def plan_cinematic_coverage(
                     setup_tag = f"OTS_{target_c}_OVER_{shoulder_c}"
                     prev_was_closeup = False
                 elif slot == 3 or len(beat_cids) == 1:
+                    co_pair = [spk_cid, lst_cid] if (len(pair) >= 2 and spk_cid != lst_cid) else [spk_cid]
                     if _AUTHORITY_RE.search(text_probe) or intensity >= 4:
                         use_v4_auth = (
                             bool(_ULTIMATUM_RE.search(text_probe))
@@ -2134,63 +2220,81 @@ def plan_cinematic_coverage(
                         camera_craft_v4 = "low_angle_authority"
                         framing = "Medium Wide Shot"
                         lens_mm = 32
-                        in_frame = [spk_cid]
-                        z_depth = {spk_cid: "mid"}
+                        in_frame = list(co_pair)
+                        z_depth = {in_frame[0]: "mid", in_frame[1]: "bg"} if len(in_frame) >= 2 else {spk_cid: "mid"}
                         angle = (
                             f"subtle 12-degree low-angle three-quarter setup looking up toward {_d(spk_cid)} "
                             f"on screen-{screen_sides.get(spk_cid, 'left')}"
                         )
-                        setup_tag = f"LOW_{spk_cid}"
+                        setup_tag = f"LOW_{'_'.join(in_frame)}"
                     elif _VULNERABLE_RE.search(text_probe):
                         use_v4_vuln = bool(_GRIEF_CORNERED_RE.search(text_probe)) or ("high_angle_isolation" in emitted_crafts)
                         shot_craft = "high_angle_vulnerability" if use_v4_vuln else "high_angle_isolation"
                         camera_craft_v4 = "high_angle_vulnerability"
                         framing = "Medium Wide Shot"
                         lens_mm = 35
-                        in_frame = [spk_cid]
-                        z_depth = {spk_cid: "mid"}
+                        in_frame = list(co_pair)
+                        z_depth = {in_frame[0]: "mid", in_frame[1]: "bg"} if len(in_frame) >= 2 else {spk_cid: "mid"}
                         angle = (
                             f"subtle 12-degree high-angle three-quarter setup looking down gently toward {_d(spk_cid)} "
                             f"at screen-{screen_sides.get(spk_cid, 'left')}"
                         )
-                        setup_tag = f"HIGH_{spk_cid}"
+                        setup_tag = f"HIGH_{'_'.join(in_frame)}"
                     elif _FG_ARCHITECTURAL_RE.search(act) or _FRAME_WITHIN_RE.search(act):
                         use_v4_fg = bool(_FG_ARCHITECTURAL_RE.search(act)) or ("frame_within_a_frame" in emitted_crafts)
                         shot_craft = "deep_focus_foreground_frame" if use_v4_fg else "frame_within_a_frame"
                         camera_craft_v4 = "deep_focus_foreground_frame"
                         framing = "Medium Wide Shot"
                         lens_mm = 28 if (idx % 2 == 0) else 35
-                        in_frame = [spk_cid]
-                        z_depth = {spk_cid: "mid"}
+                        in_frame = list(co_pair)
+                        z_depth = {in_frame[0]: "mid", in_frame[1]: "bg"} if len(in_frame) >= 2 else {spk_cid: "mid"}
                         fg_elem = ext_fg_frame if is_ext_beat else int_fg_frame
                         angle = (
                             f"deep-focus {lens_mm}mm frame-within-a-frame view looking past outdoor foreground silhouette toward {_d(spk_cid)}"
                             if is_ext_beat
                             else f"deep-focus {lens_mm}mm frame-within-a-frame view looking past doorway jamb or window mullion toward {_d(spk_cid)}"
                         )
-                        setup_tag = f"FRAME_{spk_cid}"
+                        setup_tag = f"FRAME_{'_'.join(in_frame)}"
+                    elif consecutive_solo_in_group >= 1 and slot != 3 and len(pair) >= 2 and spk_cid != lst_cid:
+                        shot_craft = "dirty_ots_axis_pair"
+                        camera_craft_v4 = "dirty_ots_axis_pair"
+                        framing = "Over-the-Shoulder"
+                        lens_mm = 50
+                        target_c = spk_cid
+                        shoulder_c = lst_cid
+                        ots_shoulder_cid = shoulder_c
+                        in_frame = [target_c, shoulder_c]
+                        z_depth = {target_c: "mid", shoulder_c: "fore"}
+                        t_side = screen_sides.get(target_c, "left")
+                        s_side = "right" if t_side == "left" else "left"
+                        fg_elem = f"soft-focus foreground shoulder of {_d(shoulder_c)} anchored on screen-{s_side}"
+                        angle = (
+                            f"180-degree axis dirty over-the-shoulder three-quarter view on the viewer side of the line "
+                            f"past {_d(shoulder_c)}'s screen-{s_side} shoulder toward {_d(target_c)} on screen-{t_side}"
+                        )
+                        setup_tag = f"OTS_{target_c}_OVER_{shoulder_c}"
                     else:
                         shot_craft = "tight_single_clean_wall_anchor"
                         framing = "Medium Shot"
                         lens_mm = 50
                         in_frame = [spk_cid]
                         z_depth = {spk_cid: "mid"}
-                        wall_anchor = margin_anchors[idx % len(margin_anchors)]
                         s_side = screen_sides.get(spk_cid, "left")
                         off_side = "right" if s_side == "left" else "left"
+                        wall_anchor = zone_by_side[off_side]
                         fg_elem = f"{margin_kind} ({wall_anchor}) closing the off-screen-{off_side} margin"
                         angle = (
                             f"50mm tight three-quarter single on {_d(spk_cid)} at screen-{s_side} "
                             f"backed cleanly against {wall_anchor} on screen-{off_side}"
                         )
-                        setup_tag = f"CLEAN_WALL_{spk_cid}_{idx % len(_CLEAN_WALL_ANCHORS)}"
+                        setup_tag = f"CLEAN_WALL_{spk_cid}_{off_side}"
                     prev_was_closeup = False
                 else:  # slot == 5 or 0 mid-scene
                     if (
                         has_on_camera_dlg
                         and prev_dlg_speaker
                         and prev_dlg_speaker != spk_cid
-                        and len(beat_cids) >= 2
+                        and len(pair) >= 2
                         and not _FG_ARCHITECTURAL_RE.search(act)
                         and not _FRAME_WITHIN_RE.search(act)
                         and not _WORKBENCH_RE.search(act)
@@ -2205,13 +2309,13 @@ def plan_cinematic_coverage(
                         z_depth = {spk_cid: "mid"}
                         s_side = screen_sides.get(spk_cid, "left")
                         l_side = "right" if s_side == "left" else "left"
-                        wall_anchor_rc2 = margin_anchors[idx % len(margin_anchors)]
+                        wall_anchor_rc2 = zone_by_side[l_side]
                         fg_elem = f"{margin_kind} ({wall_anchor_rc2}) closing the off-screen-{l_side} margin"
                         angle = (
                             f"50mm complementary 40-degree reverse counter-angle on the viewer side of the 180-degree axis "
                             f"framing {_d(spk_cid)} on screen-{s_side} angled toward {_d(lst_cid)} off-screen {l_side}"
                         )
-                        setup_tag = f"REV_COUNTER_{spk_cid}_{idx % len(_CLEAN_WALL_ANCHORS)}"
+                        setup_tag = f"REV_COUNTER_{spk_cid}_TO_{lst_cid}"
                     elif _FG_ARCHITECTURAL_RE.search(act) or _FRAME_WITHIN_RE.search(act):
                         use_v4_fg = bool(_FG_ARCHITECTURAL_RE.search(act)) or ("frame_within_a_frame" in emitted_crafts)
                         shot_craft = "deep_focus_foreground_frame" if use_v4_fg else "frame_within_a_frame"
@@ -2226,13 +2330,13 @@ def plan_cinematic_coverage(
                             if is_ext_beat
                             else f"architectural {lens_mm}mm frame-within-a-frame wide composition layering two characters across foreground and background"
                         )
-                        setup_tag = f"FRAME_TWO_{loc_str}"
+                        setup_tag = f"FRAME_TWO_{loc_str}_{c_left}_{c_right}"
                     elif _WORKBENCH_RE.search(act) or (slot == 5 and idx % 2 == 0):
                         shot_craft = "workbench_hip_level"
                         framing = "Medium Wide Shot"
                         lens_mm = 35
-                        in_frame = [spk_cid]
-                        z_depth = {spk_cid: "mid"}
+                        in_frame = [spk_cid, lst_cid] if (len(pair) >= 2 and spk_cid != lst_cid) else [spk_cid]
+                        z_depth = {in_frame[0]: "mid", in_frame[1]: "bg"} if len(in_frame) >= 2 else {spk_cid: "mid"}
                         lm_wb5 = bible_loc_meta.get(loc_str) or {}
                         fg_elem, angle, wb_tag5 = hip_level_staging_for_location(
                             loc_str,
@@ -2242,30 +2346,39 @@ def plan_cinematic_coverage(
                             subject_label=_d(spk_cid),
                             variant="oblique",
                         )
-                        setup_tag = f"{wb_tag5}_{spk_cid}"
+                        setup_tag = f"{wb_tag5}_{'_'.join(in_frame)}"
                     elif has_on_camera_dlg and loc_i >= 2 and spk_cid:
                         shot_craft = "tight_single_clean_wall_anchor"
                         framing = "Medium Shot"
                         lens_mm = 50
                         in_frame = [spk_cid]
                         z_depth = {spk_cid: "mid"}
-                        wall_anchor_ms = margin_anchors[idx % len(margin_anchors)]
                         s_side = screen_sides.get(spk_cid, "left")
                         off_side = "right" if s_side == "left" else "left"
+                        wall_anchor_ms = zone_by_side[off_side]
                         fg_elem = f"{margin_kind} ({wall_anchor_ms}) closing the off-screen-{off_side} margin"
                         angle = (
                             f"50mm tight three-quarter single on {_d(spk_cid)} at screen-{s_side} "
                             f"backed cleanly against {wall_anchor_ms} on screen-{off_side}"
                         )
-                        setup_tag = f"CLEAN_WALL_{spk_cid}_{idx % len(_CLEAN_WALL_ANCHORS)}"
+                        setup_tag = f"CLEAN_WALL_{spk_cid}_{off_side}"
                     else:
                         shot_craft = "deep_focus_z_staging"
                         framing = "Wide Shot"
                         lens_mm = 24
-                        in_frame = list(active_scene_cast[:3])
+                        in_frame = _spatial.select_active_ensemble_subset(
+                            beat=b,
+                            active_scene_cast=active_scene_cast,
+                            primary_cid=spk_cid,
+                            screen_sides=screen_sides,
+                            disp_names=disp_names,
+                            last_seen_beat_idx=last_seen_beat_idx,
+                            cur_loc_i=loc_i,
+                            target_count=3,
+                        )
                         z_depth = {c_left: "fore", c_right: "bg"}
                         angle = "deep-focus 24mm diagonal wide staging separating foreground actor from background environment"
-                        setup_tag = f"DEEP_WIDE_{loc_str}"
+                        setup_tag = f"DEEP_WIDE_{loc_str}_{'_'.join(in_frame)}"
                     prev_was_closeup = False
 
             # 10) Single-character motivated beat (never flat static eye-level!)
@@ -2393,6 +2506,44 @@ def plan_cinematic_coverage(
             else:
                 prev_was_off_lip_dlg = False
 
+            # Group-scene solo-run cap: never allow 3+ consecutive isolated 1-person shots in a >=2-person room
+            # without re-anchoring spatial geography via Dirty OTS.
+            if (
+                n_scene >= 2
+                and len(in_frame) == 1
+                and consecutive_solo_in_group >= 2
+                and authored_in_frame is None
+                and not bool(b.get("director_angle_locked"))
+                and not arriving_here
+                and not leaving_here
+                and shot_craft not in FACELESS_CRAFTS
+                and lip_visibility in ("on_camera", "none")
+            ):
+                subj_sr = in_frame[0]
+                partner_sr, _, _ = _spatial.resolve_interlocutor_and_gaze(
+                    subject_cid=subj_sr,
+                    beat=b,
+                    active_scene_cast=active_scene_cast,
+                    screen_sides=screen_sides,
+                )
+                if partner_sr and partner_sr != subj_sr:
+                    shot_craft = "dirty_ots_axis_pair"
+                    camera_craft_v4 = "dirty_ots_axis_pair"
+                    framing = "Over-the-Shoulder"
+                    lens_mm = 50
+                    ots_shoulder_cid = partner_sr
+                    in_frame = [subj_sr, partner_sr]
+                    z_depth = {subj_sr: "mid", partner_sr: "fore"}
+                    t_side_sr = screen_sides.get(subj_sr, "left")
+                    s_side_sr = "right" if t_side_sr == "left" else "left"
+                    fg_elem = f"soft-focus foreground shoulder of {_d(partner_sr)} anchored on screen-{s_side_sr}"
+                    angle = (
+                        f"180-degree axis dirty over-the-shoulder three-quarter view on the viewer side of the line "
+                        f"past {_d(partner_sr)}'s screen-{s_side_sr} shoulder toward {_d(subj_sr)} on screen-{t_side_sr}"
+                    )
+                    setup_tag = f"OTS_{subj_sr}_OVER_{partner_sr}"
+                    prev_was_closeup = False
+
             # Anti-jump-cut continuity guard: never repeat the exact same solo character + framing rung + shot_craft
             # back-to-back within a scene (pivot to 180-degree partner Dirty OTS when a partner is present, else step 1 rung).
             _DISTINCT_VERTICAL_CRAFTS = (
@@ -2454,6 +2605,7 @@ def plan_cinematic_coverage(
                         setup_tag = f"STEP_MS_{subj_jc}_{idx}"
 
             # Enforce 30-degree rule: adjacent beats NEVER get identical camera_angle string
+            canonical_angle_for_key = angle
             if angle == prev_angle:
                 angle = f"{angle} (oblique 30-degree shifted setup)"
             prev_angle = angle
@@ -2461,6 +2613,13 @@ def plan_cinematic_coverage(
             prev_sc_in_frame = list(in_frame)
             prev_sc_framing = framing
             emitted_crafts.add(shot_craft)
+            for seen_c in in_frame:
+                last_seen_beat_idx[seen_c] = loc_i
+            if n_scene >= 2 and in_frame:
+                if len(in_frame) == 1:
+                    consecutive_solo_in_group += 1
+                else:
+                    consecutive_solo_in_group = 0
 
             # Synthesize grounded anti-mannequin opening_state & safe pre-speech motivation when unauthored
             if not str(b.get("opening_state") or "").strip():
@@ -2484,29 +2643,47 @@ def plan_cinematic_coverage(
                 if synth_open:
                     b["opening_state"] = synth_open
 
-            # Lock 180-degree complementary eyeline polarity (`looking screen-right` vs `looking screen-left`) on on-camera beats
-            # (skip off-lip beats where b['speaker'] is off-screen so preprod_review never misattributes listener gaze to speaker)
+            # Lock 180-degree complementary eyeline polarity (`looking screen-right` vs `looking screen-left`) across ALL face shots
             if (
-                not str(b.get("gaze") or "").strip()
-                and shot_craft not in FACELESS_CRAFTS
+                shot_craft not in FACELESS_CRAFTS
                 and in_frame
-                and lip_visibility in ("on_camera", "none")
             ):
-                gaze_subj = spk if (has_on_camera_dlg and spk and spk in screen_sides) else (
-                    visual_primary_cid if (visual_primary_cid and visual_primary_cid in screen_sides) else in_frame[0]
-                )
-                if gaze_subj in bible_axis_gaze:
-                    b["gaze"] = bible_axis_gaze[gaze_subj]
+                if lip_visibility in ("offscreen_speaker", "back_of_speaker") and on_camera_listener_cid and on_camera_listener_cid in screen_sides:
+                    gaze_subj = on_camera_listener_cid
+                elif has_on_camera_dlg and spk and spk in screen_sides:
+                    gaze_subj = spk
+                elif visual_primary_cid and visual_primary_cid in screen_sides:
+                    gaze_subj = visual_primary_cid
                 else:
-                    subj_side_g = screen_sides.get(gaze_subj, "left")
-                    addr_g = str(b.get("addressee") or "").strip()
-                    gaze_tgt = next(
-                        (c for c in (addr_g, spk, *active_scene_cast) if c and c != gaze_subj and c in screen_sides),
-                        "",
+                    gaze_subj = in_frame[0]
+                authored_gaze = str(b.get("gaze") or "").strip()
+                look_room_cur = str(b.get("look_room_grammar") or "").strip()
+                if n_scene >= 2:
+                    _, resolved_gaze, _ = _spatial.resolve_interlocutor_and_gaze(
+                        subject_cid=gaze_subj,
+                        beat=b,
+                        active_scene_cast=active_scene_cast,
+                        screen_sides=screen_sides,
+                        look_room_grammar=look_room_cur,
                     )
-                    if gaze_tgt and screen_sides[gaze_tgt] != subj_side_g:
-                        b["gaze"] = f"looking screen-{screen_sides[gaze_tgt]}"
+                    subj_side_chk = screen_sides.get(gaze_subj, "left")
+                    authored_conflicts = (
+                        not authored_gaze
+                        or (
+                            look_room_cur != "short_sided_tension"
+                            and (
+                                (subj_side_chk == "left" and "screen-left" in authored_gaze.lower())
+                                or (subj_side_chk == "right" and "screen-right" in authored_gaze.lower())
+                            )
+                        )
+                    )
+                    if authored_conflicts:
+                        b["gaze"] = resolved_gaze
+                elif not authored_gaze:
+                    if gaze_subj in bible_axis_gaze:
+                        b["gaze"] = bible_axis_gaze[gaze_subj]
                     else:
+                        subj_side_g = screen_sides.get(gaze_subj, "left")
                         b["gaze"] = "looking screen-right" if subj_side_g == "left" else "looking screen-left"
 
             if (
@@ -2527,6 +2704,7 @@ def plan_cinematic_coverage(
 
             # Build spatial anchor text for intra-scene cuts where part of scene_cast is off-frame
             off_frame = [c for c in active_scene_cast if c not in in_frame]
+            posture_clause = _spatial.format_posture_lock_clause(in_frame, beat_postures, disp_names)
             spatial_anchor = ""
             if shot_craft in ("dirty_ots_axis_pair", "ots_listener_reaction") and len(in_frame) >= 2:
                 tgt, shd = in_frame[0], in_frame[1]
@@ -2539,13 +2717,22 @@ def plan_cinematic_coverage(
             elif in_frame and off_frame:
                 foc = in_frame[0]
                 f_side = screen_sides.get(foc, "left")
-                off_desc = "; ".join(
-                    f"{_d(oc)} off-screen {screen_sides.get(oc, 'right')} ({z_defaults.get(oc, 'mid')})"
-                    for oc in off_frame
+                partner_off, _, t_side = _spatial.resolve_interlocutor_and_gaze(
+                    subject_cid=foc,
+                    beat=b,
+                    active_scene_cast=[foc, *off_frame],
+                    screen_sides=screen_sides,
                 )
-                target_off = off_frame[0]
-                t_side = screen_sides.get(target_off, "right")
-                wall_anchor_sa = margin_anchors[idx % len(margin_anchors)]
+                target_off = partner_off if (partner_off and partner_off in off_frame) else off_frame[0]
+                off_bits: List[str] = []
+                for oc in off_frame:
+                    oc_side = screen_sides.get(oc, t_side)
+                    if oc_side == f_side:
+                        off_bits.append(f"{_d(oc)} off-frame deeper on the {f_side} room flank ({z_defaults.get(oc, 'bg')})")
+                    else:
+                        off_bits.append(f"{_d(oc)} off-screen {oc_side} ({z_defaults.get(oc, 'mid')})")
+                off_desc = "; ".join(off_bits)
+                wall_anchor_sa = zone_by_side[t_side]
                 clean_margin_note = ""
                 if len(in_frame) == 1:
                     clean_margin_note = (
@@ -2565,22 +2752,35 @@ def plan_cinematic_coverage(
                     for ci in in_frame
                 ]
                 spatial_anchor = "Z-depth spatial staging: " + "; ".join(pos_bits) + "."
+            if posture_clause:
+                spatial_anchor = f"{spatial_anchor} {posture_clause}".strip()
 
             prop_sig = _prop_signature(b, act, craft=shot_craft)
-            open_sig = hashlib.sha256(str(b.get("opening_state") or "").strip().lower().encode("utf-8")).hexdigest()[:8] if b.get("opening_state") else ""
-            cache_key = compute_camera_setup_cache_key(
+            canonical_slot = _spatial.physical_camera_setup_slot(
+                framing=framing,
+                shot_craft=shot_craft,
+                in_frame=in_frame,
+                visual_primary_cid=visual_primary_cid,
+                ots_shoulder_cid=ots_shoulder_cid,
+                screen_sides=screen_sides,
+            )
+            cache_key = _spatial.compute_canonical_setup_key(
                 scene_id=sc_id,
                 location=loc_str,
                 time_of_day=tod_str,
+                canonical_slot=canonical_slot,
                 in_frame=in_frame,
-                camera_setup_tag=setup_tag or shot_craft.upper(),
-                prop_visual_sig=prop_sig,
-                framing=framing,
-                camera_angle=angle,
                 visual_primary_cid=visual_primary_cid,
-                lip_visibility=lip_visibility,
                 ots_shoulder_cid=ots_shoulder_cid,
-                opening_state_sig=open_sig,
+                lip_visibility=lip_visibility,
+                postures=beat_postures,
+                prop_visual_sig=prop_sig,
+                has_enter_or_exit=bool(arriving_here or leaving_here),
+                unique_beat_tag=(
+                    f"INS_{idx}"
+                    if shot_craft in ("macro_prop_insert", "overhead_90_tabletop", "pillow_atmospheric_cutaway")
+                    else ""
+                ),
             )
 
             # Populate beat fields cleanly
@@ -2603,13 +2803,26 @@ def plan_cinematic_coverage(
             if speaker_in_frame_flag is not None:
                 b["speaker_in_frame"] = bool(speaker_in_frame_flag)
 
-            # Blocking contract payload (preserving any authored keys)
+            # Blocking contract payload (preserving any authored keys and synchronizing marks with screen_sides)
             blk_out = dict(existing_blk)
+            prev_marks = dict(blk_out.get("marks") or {}) if isinstance(blk_out.get("marks"), Mapping) else {}
+            synced_marks: Dict[str, Dict[str, str]] = {}
+            for c_mk in active_scene_cast:
+                if c_mk in screen_sides:
+                    old_m = dict(prev_marks.get(c_mk) or {}) if isinstance(prev_marks.get(c_mk), Mapping) else {}
+                    old_m["side"] = screen_sides[c_mk]
+                    old_m.setdefault("depth", "front" if active_scene_cast.index(c_mk) < 2 else "mid")
+                    synced_marks[c_mk] = old_m
+            if synced_marks:
+                blk_out["marks"] = synced_marks
+            blk_out["present"] = list(active_scene_cast)
             blk_out["in_frame"] = list(in_frame)
             blk_out["off_frame"] = list(off_frame)
             blk_out["scene_cast"] = list(active_scene_cast)
             blk_out["screen_positions"] = {c: f"screen-{screen_sides[c]}" for c in active_scene_cast if c in screen_sides}
             blk_out["z_depth"] = {c: z_depth.get(c, z_defaults.get(c, "mid")) for c in in_frame}
+            blk_out["postures"] = {c: beat_postures.get(c, "standing") for c in active_scene_cast}
+            b["canonical_setup_slot"] = canonical_slot
             if arriving_here:
                 blk_out["enters"] = list(arriving_here)
                 blk_out["enter_side"] = {c: screen_sides.get(c, "left") for c in arriving_here}

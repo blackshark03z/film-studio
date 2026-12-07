@@ -568,6 +568,10 @@ def build_flow_cinema_prompt(
         pieces.append("Keep all people, hands, and arms completely out of frame from start to finish.")
     elif len(in_frame) == 1 and not blk.get("enter_side"):
         pieces.append("Solo single-person frame: no extra people, hands, or arms entering from off-screen edges.")
+    elif len(in_frame) >= 2 and not str(shot.get("ots_shoulder_cid") or src_b.get("ots_shoulder_cid") or "").strip():
+        pieces.append(
+            "Multi-character spatial lock: every person in frame holds their opening screen-left/screen-right mark and seated/standing posture from Image 1 without swapping sides or vanishing."
+        )
     if in_frame:
         gear_probe = " ".join(
             f"{char_map_flow.get(str(c), {}).get('look_verbatim', '')} {char_map_flow.get(str(c), {}).get('visual_description', '')}"
@@ -755,6 +759,32 @@ def build_flow_keyframe_prompt(
             if isinstance(ch, Mapping) and ch.get("id"):
                 char_by_id[str(ch["id"]).strip()] = ch
 
+    blk = shot.get("blocking") if isinstance(shot.get("blocking"), Mapping) else {}
+    in_frame = list(blk.get("in_frame") or []) if "in_frame" in blk else list(shot.get("characters_present") or [])
+    marks_kf = blk.get("marks") if isinstance(blk.get("marks"), Mapping) else {}
+    scr_pos_kf = blk.get("screen_positions") if isinstance(blk.get("screen_positions"), Mapping) else {}
+    postures_kf = blk.get("postures") if isinstance(blk.get("postures"), Mapping) else {}
+    z_depth_kf = blk.get("z_depth") if isinstance(blk.get("z_depth"), Mapping) else {}
+
+    def _slot_tag_for_char(cid_s: str) -> str:
+        side_raw = ""
+        m_entry = marks_kf.get(cid_s)
+        if isinstance(m_entry, Mapping) and str(m_entry.get("side") or "") in ("left", "right"):
+            side_raw = f"screen-{m_entry['side']}"
+        elif scr_pos_kf.get(cid_s):
+            side_raw = str(scr_pos_kf[cid_s]).strip()
+        pos_raw = str(postures_kf.get(cid_s) or "").strip()
+        z_raw = str(z_depth_kf.get(cid_s) or "").strip()
+        qual: list[str] = []
+        if side_raw and len(in_frame) >= 2:
+            qual.append(f"positioned on {side_raw}")
+        if z_raw in ("fore", "mid", "bg") and len(in_frame) >= 2:
+            z_lbl = {"fore": "foreground", "mid": "midground", "bg": "background"}[z_raw]
+            qual.append(z_lbl)
+        if pos_raw in ("seated", "kneeling", "leaning"):
+            qual.append(pos_raw)
+        return (", " + ", ".join(qual)) if qual else ""
+
     ref_clauses: list[str] = []
     img_idx = 1
     if has_plate:
@@ -766,11 +796,23 @@ def build_flow_keyframe_prompt(
         wb_map = ch.get("wardrobe_by_chapter") if isinstance(ch.get("wardrobe_by_chapter"), Mapping) else {}
         wb = _sanitize_outside_quotes(str(wb_map.get(ch_id) or shot.get("wardrobe_resolved") or "").strip().rstrip("."), subs)
         wb_clause = f" wearing {wb[0].lower() + wb[1:]}" if wb else ""
-        ref_clauses.append(f"preserving the exact facial features and hair of Image {img_idx} ({vis}{wb_clause})")
+        slot_clause = _slot_tag_for_char(str(cid))
+        ref_clauses.append(f"preserving the exact facial features and hair of Image {img_idx} ({vis}{wb_clause}{slot_clause})")
         img_idx += 1
 
-    blk = shot.get("blocking") if isinstance(shot.get("blocking"), Mapping) else {}
-    in_frame = list(blk.get("in_frame") or []) if "in_frame" in blk else list(shot.get("characters_present") or [])
+    ots_shd_check = str(shot.get("ots_shoulder_cid") or "").strip()
+    extra_ensemble_clauses: list[str] = []
+    for extra_cid in in_frame:
+        ecs = str(extra_cid or "").strip()
+        if not ecs or ecs in kept_char_ids or (ots_shd_check and ecs == ots_shd_check):
+            continue
+        ch_ex = char_by_id.get(ecs, {})
+        vis_ex = id_to_vis.get(ecs, "another present character")
+        wb_map_ex = ch_ex.get("wardrobe_by_chapter") if isinstance(ch_ex.get("wardrobe_by_chapter"), Mapping) else {}
+        wb_ex = _sanitize_outside_quotes(str(wb_map_ex.get(ch_id) or "").strip().rstrip("."), subs)
+        wb_ex_clause = f" wearing {wb_ex[0].lower() + wb_ex[1:]}" if wb_ex else ""
+        slot_ex = _slot_tag_for_char(ecs)
+        extra_ensemble_clauses.append(f"{vis_ex}{wb_ex_clause}{slot_ex}")
     spatial_anchor = _sanitize_outside_quotes(str(blk.get("spatial_anchor") or "").strip(), subs)
     fg = _sanitize_outside_quotes(str(shot.get("foreground_element") or "").strip(), subs)
     from muse_studio.core.cinematic_camera_v2 import (
@@ -808,6 +850,8 @@ def build_flow_keyframe_prompt(
     ]
     if ref_clauses:
         pieces.append("Reference continuity: " + "; ".join(ref_clauses) + ".")
+    if extra_ensemble_clauses:
+        pieces.append("Additional co-present cast in frame: " + "; ".join(extra_ensemble_clauses) + ".")
     if loc_desc:
         pieces.append(f"Setting: {loc_desc}.")
     if fg:

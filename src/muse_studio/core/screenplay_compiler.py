@@ -1524,8 +1524,13 @@ class ScreenplayCompiler:
             editorial_v5_on = bool((bible.get("world_rules") or {}).get("editorial_continuity_v5"))
             from muse_studio.core import genre_directing as _gd
 
+            spatial_cont_on = bool((bible.get("world_rules") or {}).get("spatial_continuity_v1"))
             gd_on = _gd.enabled(bible)
             speaker = b.get("speaker")
+            if not speaker and (cinematic_cam_on or spatial_cont_on):
+                _sid_fb = str(b.get("speaker_id") or "").strip()
+                if _sid_fb and _sid_fb in char_map and _sid_fb.upper() not in ("OFFSCREEN_NARRATOR", "NARRATOR"):
+                    speaker = _sid_fb
             stage = b.get("staging_plan") or {}
             state_insert = stage.get("kind") == "state_insert"
             source_action = stage.get("kind") == "source_action"
@@ -1613,6 +1618,22 @@ class ScreenplayCompiler:
             voice_prof = voice_char.get("voice_profile", "calm, natural measured English voice")
             # Ưu tiên hướng nhìn DOP dàn dựng riêng theo cảnh (b["gaze"]), fallback về axis_gaze mặc định của nhân vật
             locked_gaze = b.get("gaze") or primary_char.get("axis_gaze") or "looking screen-right"
+            if (cinematic_cam_on or (bible.get("world_rules") or {}).get("spatial_continuity_v1") is True) and not empty_scene and str(b.get("look_room_grammar") or "").strip() != "short_sided_tension":
+                _blk_pre = blk_states[idx - 1] if blk_states is not None else (b.get("blocking") if isinstance(b.get("blocking"), dict) else {})
+                _pres_pre = list((_blk_pre or {}).get("present") or b.get("scene_cast") or frame_chars or [])
+                if len(_pres_pre) >= 2:
+                    _foc_pre = str(b.get("on_camera_listener") or primary_cid or "").strip()
+                    _marks_pre = (_blk_pre or {}).get("marks") if isinstance((_blk_pre or {}).get("marks"), dict) else {}
+                    _sp_pre = (b.get("blocking") or {}).get("screen_positions") if isinstance(b.get("blocking"), dict) else {}
+                    _side_pre = ""
+                    if isinstance(_marks_pre, dict) and isinstance(_marks_pre.get(_foc_pre), dict):
+                        _side_pre = str(_marks_pre[_foc_pre].get("side") or "").lower()
+                    elif isinstance(_sp_pre, dict) and _sp_pre.get(_foc_pre):
+                        _side_pre = str(_sp_pre[_foc_pre]).lower().replace("screen-", "")
+                    if _side_pre == "left":
+                        locked_gaze = "looking screen-right"
+                    elif _side_pre == "right":
+                        locked_gaze = "looking screen-left"
 
             framing = b.get("framing") or "Medium Shot"
             if g3_on and not b.get("framing"):   # gap_g3_v1 (F03): an unframed beat takes its chapter's charge
@@ -2641,10 +2662,14 @@ class ScreenplayCompiler:
                 ctx_parts.append(f"ins{idx:03d}")
             if stage:
                 ctx_parts.append(f"st_{stage['fingerprint']}")
+            spatial_cont_on = (bible.get("world_rules") or {}).get("spatial_continuity_v1") is True
             if opening_state:
-                # os2_ on two-shots: older two-shot stills under os_ were drawn without the opening state.
-                os_tag = "os2_" if is_multi else "os_"
-                ctx_parts.append(os_tag + hashlib.sha256(opening_state.encode("utf-8")).hexdigest()[:8])
+                if spatial_cont_on and b.get("camera_setup_cache_key") and not stage and shot_role != "insert" and "insert" not in framing.lower():
+                    ctx_parts.append("csk_" + str(b["camera_setup_cache_key"])[:10])
+                else:
+                    # os2_ on two-shots: older two-shot stills under os_ were drawn without the opening state.
+                    os_tag = "os2_" if is_multi else "os_"
+                    ctx_parts.append(os_tag + hashlib.sha256(opening_state.encode("utf-8")).hexdigest()[:8])
             if blk:  # blocking_v1: a still drawn under one blocking/plate never serves another (before ps_, kept last)
                 ctx_parts.append(_blocking.fingerprint(blk))
                 if cls.inframe_group_keyframe(blk, primary_cid, is_multi, chars_present):
@@ -2840,6 +2865,8 @@ class ScreenplayCompiler:
                 shots[-1]["dialogue_utterances"] = list(b["dialogue_utterances"])
             if b.get("camera_setup_cache_key"):
                 shots[-1]["camera_setup_cache_key"] = str(b["camera_setup_cache_key"])
+            if b.get("canonical_setup_slot"):
+                shots[-1]["canonical_setup_slot"] = str(b["canonical_setup_slot"])
             if b.get("intentional_camera_motion") is not None:
                 shots[-1]["intentional_camera_motion"] = dict(b["intentional_camera_motion"]) if isinstance(b["intentional_camera_motion"], dict) else b["intentional_camera_motion"]
             if "director_angle_locked" in b:
@@ -2913,6 +2940,8 @@ class ScreenplayCompiler:
                 if _b_dp.get("inserted"):
                     shots[-1]["director_pass"] = {
                         k: _b_dp[k] for k in ("inserted", "class", "anchor_beat_id") if k in _b_dp}
+            elif (cinematic_cam_on or spatial_cont_on) and str(b.get("scene_id") or "").strip():
+                shots[-1]["scene_id"] = str(b["scene_id"]).strip()
             if isinstance(b.get("speaker_id"), str) and b["speaker_id"].strip():
                 shots[-1]["speaker_id"] = b["speaker_id"].strip()
             if isinstance(b.get("spoken_line"), str) and b["spoken_line"].strip() and b.get("spoken_line_src"):
@@ -2948,6 +2977,10 @@ class ScreenplayCompiler:
             if gen is not None:
                 shots[-1]["generability"] = gen
             if blk:
+                if (cinematic_cam_on or spatial_cont_on) and isinstance(b.get("blocking"), dict):
+                    for _bk_extra in ("spatial_anchor", "screen_positions", "z_depth", "postures", "scene_cast"):
+                        if b["blocking"].get(_bk_extra) is not None and _bk_extra not in blk:
+                            blk[_bk_extra] = b["blocking"][_bk_extra]
                 shots[-1]["blocking"] = blk
                 if insert_at_rest:
                     shots[-1]["prop_at_rest"] = True   # WP-O: the still and the video both keep every hand out

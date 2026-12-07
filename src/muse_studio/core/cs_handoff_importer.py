@@ -239,12 +239,16 @@ def import_fs_handoff_project(
     world_rules: Dict[str, Any] = {
         "camera_stabilize_v1": True,
         "cinematic_camera_v2": True,
+        "spatial_continuity_v1": True,
+        "scene_boundary_v1": True,
         "live_action_grammar_v1": True,
         "editorial_continuity_v5": True,
         "jl_speech_v1": True,
         "flow_native_all_v1": bool(flow_native_all),
         "flow_duration_plan_v1": True,
         "blocking_v1": True,
+        "scene_axis_v1": True,
+        "pair_side_v1": True,
         "causal_state_v1": True,
         "prop_holder_v1": True,
         "character_state_v1": True,
@@ -422,9 +426,20 @@ def import_fs_handoff_project(
             first_nm = str(c_entry.get("name") or "").split()[0].strip()
             if len(first_nm) >= 3 and re.search(rf"\b{re.escape(first_nm)}\b", act_raw_check):
                 present.append(cid_chk)
+        char_axis_by_id = {str(c["id"]): str(c.get("axis_gaze") or "").lower() for c in characters}
         for cid in present:
             if cid not in axis:
-                axis[cid] = "left" if (len(axis) % 2 == 0) else "right"
+                g_pref = char_axis_by_id.get(cid, "")
+                pref_s = "left" if "screen-right" in g_pref else ("right" if "screen-left" in g_pref else "")
+                used_s = list(axis.values())
+                if pref_s and (not used_s or pref_s not in used_s or len(used_s) >= 2):
+                    axis[cid] = pref_s
+                elif "left" not in used_s:
+                    axis[cid] = "left"
+                elif "right" not in used_s:
+                    axis[cid] = "right"
+                else:
+                    axis[cid] = "left" if (used_s.count("left") <= used_s.count("right")) else "right"
         marks = {cid: {"side": axis[cid], "depth": "mid"} for cid in present}
 
         # Crisp 2-3 frame Dip-to-Black on major chapter/day leaps; cross-dissolve only on VO bridges
@@ -535,7 +550,7 @@ def import_fs_handoff_project(
             fs_beats,
             apply_duration_plan=use_flow_dur,
             char_names=char_first_by_id,
-            bible={"world_rules": world_rules},
+            bible=story_bible,
         )
     elif use_flow_dur:
         _cam_v2.assign_flow_duration_and_model(fs_beats)
@@ -597,6 +612,8 @@ def import_fs_handoff_project(
             shot["blocking"] = src_b["blocking"]
         shot["transition_out"] = src_b["transition_out"]
         for k_copy in (
+            "scene_id",
+            "canonical_setup_slot",
             "camera_angle",
             "post_camera_motion",
             "foreground_element",
