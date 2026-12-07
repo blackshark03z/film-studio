@@ -82,16 +82,23 @@ def _ordered(manifest: Mapping[str, Any]) -> List[Dict[str, Any]]:
     return sorted(shots, key=lambda s: (s.get("order") if isinstance(s.get("order"), (int, float)) else 1e9))
 
 
+def _explicit_tod(shot: Mapping[str, Any]) -> Optional[str]:
+    for key in ("time_of_day", "time_of_day_lock"):
+        lock = _txt(shot.get(key))
+        if lock:
+            return lock
+    return None
+
+
 def _authored_tod(shot: Mapping[str, Any]) -> Optional[str]:
     """The time of day this shot AUTHORS: its compiled ``time_of_day`` (the beat's own, ``location_graph``), else its
     ``time_of_day_lock``, else a time word in its opening / action, else in its authored weather. Lighting moods and the
     location's description are not authored per scene (D66: the porch's "low amber evening or early-morning light" and
     a "warm low sun" mood turned a night scene into golden hour)."""
     from .take_chaining import _keyword_tod
-    for key in ("time_of_day", "time_of_day_lock"):
-        lock = _txt(shot.get(key))
-        if lock:
-            return lock
+    explicit = _explicit_tod(shot)
+    if explicit:
+        return explicit
     for key in ("opening_state", "action_summary", "authored_weather"):
         word = _keyword_tod(_txt(shot.get(key)))
         if word:
@@ -101,18 +108,23 @@ def _authored_tod(shot: Mapping[str, Any]) -> Optional[str]:
 
 def time_locks(manifest: Mapping[str, Any], bible: Any) -> Dict[str, Dict[str, str]]:
     """{shot id: {"time_of_day", "source"}} per scene row: the first value the row authors, carried forward until a
-    later shot authors another; shots before the first authored one take it too (one scene, one time). A row that
-    authors none takes its location's ``time_of_day_lock``. Rows are ``scene_row_review.scene_rows``."""
+    later shot explicitly authors ``time_of_day`` / ``time_of_day_lock``; shots before the first authored one take it too
+    (one scene, one time — incidental nouns like 'morning bed-board schedule' in a later shot's action_summary do not
+    flip an established scene time). A row that authors none takes its location's ``time_of_day_lock``."""
     from .scene_row_review import scene_rows
     locs = {str(x.get("id")): x for x in ((bible or {}).get("locations") or []) if isinstance(x, dict)}
     out: Dict[str, Dict[str, str]] = {}
     for _key, shots in scene_rows(manifest, bible):
+        explicit = [_explicit_tod(s) for s in shots]
         own = [_authored_tod(s) for s in shots]
-        carried = next(((v, str(shots[i]["shot_id"])) for i, v in enumerate(own) if v), None)
-        for s, v in zip(shots, own):
+        carried = (
+            next(((v, str(shots[i]["shot_id"])) for i, v in enumerate(explicit) if v), None)
+            or next(((v, str(shots[i]["shot_id"])) for i, v in enumerate(own) if v), None)
+        )
+        for s, exp_v in zip(shots, explicit):
             sid = str(s["shot_id"])
-            if v:
-                carried = (v, sid)
+            if exp_v:
+                carried = (exp_v, sid)
             if carried:
                 out[sid] = {"time_of_day": carried[0],
                             "source": "authored" if carried[1] == sid else f"scene ({carried[1]})"}
@@ -329,17 +341,24 @@ def card(shot: Mapping[str, Any], bible: Any, lock: Optional[Mapping[str, str]],
     loc = locs.get(str(shot.get("location"))) or {}
     facts = blk.get("set_facts") if isinstance(blk.get("set_facts"), list) else (loc.get("set_facts") or [])
     pr = props(shot, bible, beats)
+    rules = (bible or {}).get("world_rules") if isinstance(bible, Mapping) else {}
+    cs2_people = bool(isinstance(rules, Mapping) and rules.get("cinema_staging_v2") is True and with_people)
+    card_action = (
+        _txt(shot.get("opening_state")) or _txt(shot.get("action_summary"))
+        if cs2_people and shot.get("canonical_kf_override")
+        else _txt(shot.get("action_summary"))
+    )
     out = {
         "framing": _txt(shot.get("framing")),
         "in_frame": who or (["nobody"] if with_people or not _in_frame(shot) else []),
         "opening": _txt(shot.get("opening_state")),
-        "action": _txt(shot.get("action_summary")),
+        "action": card_action,
         "place": _txt(shot.get("location_name")) or _txt(loc.get("name")) or str(shot.get("location") or ""),
         "set_facts": [_txt(f) for f in facts[:4] if _txt(f)],
         "time_of_day": _txt((lock or {}).get("time_of_day")) or "not authored",
         "wardrobe": {nm.get(c, c): w for c, w in wardrobe(shot, bible).items()} if with_people else {},
-        "props": pr["states"],
-        "prop_looks": pr["looks"],
+        "props": [] if cs2_people else pr["states"],
+        "prop_looks": {} if cs2_people else pr["looks"],
         "not_in_story_yet": pr["not_yet"],
     }
     return {k: v for k, v in out.items() if v not in ("", [], {})}

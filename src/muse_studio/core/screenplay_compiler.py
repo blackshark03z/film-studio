@@ -2993,6 +2993,8 @@ class ScreenplayCompiler:
                 shots[-1]["eyeline"] = gaze["eyeline"]
             if lg_tod:
                 shots[-1]["time_of_day"] = lg_tod
+            elif cinema_staging_v2_on and str(b.get("time_of_day") or "").strip():
+                shots[-1]["time_of_day"] = str(b.get("time_of_day") or "").strip().lower()
             if g1_weather is not None:   # gap_g1_v1: the variant plate draws the weather the video prompts use
                 _g1.stamp_weather(shots[-1], bible, b, g1_weather)
             if cs is not None:

@@ -1,6 +1,7 @@
 """Unit & integration tests for `cinema_staging_v2` (zero-zoom, prop-at-rest, K2 3-plane ensemble, OTS hair/night locks, Shot/Reverse-Shot)."""
 from __future__ import annotations
 
+import json
 from pathlib import Path
 from typing import Any, Dict, List
 
@@ -238,3 +239,37 @@ def test_seated_character_never_resolves_standing_full_body_turnaround(tmp_path:
     seated_ref = KeyframeComposer._resolve_character_ref(c_info, "Wide Shot", anchors, cinema_v2=True, posture="seated")
     assert standing_ref == fb
     assert seated_ref == tq
+
+
+def test_still_continuity_time_lock_ignores_incidental_morning_noun_and_preserves_cs2_canonical_cards() -> None:
+    from muse_studio.core import still_continuity as sc
+
+    bible, beats = _sample_bible(), _sample_beats()
+    for b in beats:
+        b["time_of_day"] = "NIGHT"
+    beats[1]["action_summary"] = "Claire gestures toward the morning bed-board schedule mounted behind the counter."
+    char_names = {
+        "CHAR_WALTER": "Walter",
+        "CHAR_GAVIN": "Gavin",
+        "CHAR_MIRIAM": "Miriam",
+        "CHAR_CLAIRE": "Claire",
+    }
+    cam_v2.plan_cinematic_coverage(beats, apply_duration_plan=True, char_names=char_names, bible=bible)
+    manifest = ScreenplayCompiler.compile_shots(bible, beats, strict_bible=False)
+
+    locks = sc.time_locks(manifest, bible)
+    for sh in manifest["shots"]:
+        assert sh.get("time_of_day") == "night"
+        assert locks[sh["shot_id"]]["time_of_day"] == "night"
+        c = sc.card(sh, bible, locks.get(sh["shot_id"]))
+        assert "props" not in c
+
+    # Even without explicit shot time_of_day, an established night scene does not flip on "morning bed-board schedule"
+    inferred_shots = [
+        {"shot_id": "S1", "order": 1, "scene_id": "S02", "location": "LOC_NS", "action_summary": "Under recessed night lighting at the station."},
+        {"shot_id": "S2", "order": 2, "scene_id": "S02", "location": "LOC_NS", "action_summary": "Claire points to the morning bed-board schedule."},
+    ]
+    inferred_locks = sc.time_locks({"shots": inferred_shots}, {})
+    assert inferred_locks["S1"]["time_of_day"] == "night"
+    assert inferred_locks["S2"]["time_of_day"] == "night"
+
