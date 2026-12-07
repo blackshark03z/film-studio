@@ -219,13 +219,30 @@ def decompose_red_action_to_generable_shots(
         single.setdefault("ai_generability_tier", "GREEN")
         return [single]
 
+    orig_sid = str(beat.get("shot_id") or "").strip()
+
+    def _clean_micro(src_b: Mapping[str, Any], suf: str, cast_ids: List[str], keep_dlg: bool = False) -> Dict[str, Any]:
+        d = copy.deepcopy(dict(src_b))
+        d["beat_id"] = f"{base_id}_{suf}"
+        if orig_sid:
+            d["shot_id"] = f"{orig_sid}_{suf}"
+        else:
+            d.pop("shot_id", None)
+        d["characters_present"] = list(cast_ids)
+        for k_drop in ("staging", "staging_plan", "generability"):
+            d.pop(k_drop, None)
+        if isinstance(d.get("blocking"), Mapping):
+            d["blocking"] = {"in_frame": list(cast_ids)}
+        if not keep_dlg:
+            d["dialogue"] = ""
+            for k_drop in ("narration", "voiceover_text", "voiceover_utt_ids", "offscreen_narrator", "pre_action", "pre_action_s"):
+                d.pop(k_drop, None)
+        return d
+
     micro_shots: List[Dict[str, Any]] = []
     if has_multi_limb:
         # Beat A: Single-vector commitment / lunge (no tangled limbs; 4s veo_lite request trimmed to 1.5s)
-        s1 = copy.deepcopy(dict(beat))
-        s1["beat_id"] = f"{base_id}_A"
-        s1["dialogue"] = ""
-        s1["characters_present"] = [lead]
+        s1 = _clean_micro(beat, "A", [lead], keep_dlg=False)
         s1["framing"] = "Medium Close-up"
         s1["shot_craft"] = "kinetic_pursuit_tracking"
         s1["camera_move"] = "pan_right"
@@ -239,10 +256,7 @@ def decompose_red_action_to_generable_shots(
         micro_shots.append(s1)
 
         # Beat B: Tight kinetic impact / whip pass (avoids full-body physics entanglement; 4s request trimmed to 1.0s)
-        s2 = copy.deepcopy(dict(beat))
-        s2["beat_id"] = f"{base_id}_B"
-        s2["dialogue"] = ""
-        s2["characters_present"] = [lead]
+        s2 = _clean_micro(beat, "B", [lead], keep_dlg=False)
         s2["framing"] = "Close-up"
         s2["shot_craft"] = "action_impact_micro_cut"
         s2["camera_move"] = "pan_left"
@@ -259,9 +273,7 @@ def decompose_red_action_to_generable_shots(
         target = second or lead
         target_nm = _human_name(target, char_names)
         has_dlg = bool(str(beat.get("dialogue") or "").strip())
-        s3 = copy.deepcopy(dict(beat))
-        s3["beat_id"] = f"{base_id}_C"
-        s3["characters_present"] = [target]
+        s3 = _clean_micro(beat, "C", [target], keep_dlg=has_dlg)
         s3["framing"] = "Medium Close-up"
         s3["shot_craft"] = "reaction_landing_hold"
         s3["camera_move"] = "static"
@@ -278,10 +290,7 @@ def decompose_red_action_to_generable_shots(
 
     # Action + small tactile prop -> separate body stride from clean faceless macro prop insert (0-cr still insert eligible)
     prop_name = prop_match.group(1) if prop_match else "object"
-    s1 = copy.deepcopy(dict(beat))
-    s1["beat_id"] = f"{base_id}_A"
-    s1["dialogue"] = ""
-    s1["characters_present"] = [lead]
+    s1 = _clean_micro(beat, "A", [lead], keep_dlg=False)
     s1["framing"] = "Medium Shot"
     s1["shot_craft"] = "kinetic_pursuit_tracking"
     s1["camera_move"] = "pan_right"
@@ -293,9 +302,7 @@ def decompose_red_action_to_generable_shots(
     s1["ai_generability_tier"] = "GREEN"
     s1["decomposed_from"] = base_id
 
-    s2 = copy.deepcopy(dict(beat))
-    s2["beat_id"] = f"{base_id}_B"
-    s2["characters_present"] = []
+    s2 = _clean_micro(beat, "B", [], keep_dlg=bool(str(beat.get("dialogue") or "").strip()))
     s2["framing"] = "Static Prop Insert"
     s2["shot_craft"] = "tactical_prop_isolation_insert"
     s2["camera_move"] = "static"
@@ -356,6 +363,10 @@ def assign_live_action_camera_move(
     ):
         return "static"
 
+    # 2b) Genre directing preference: lock tripod on non-turn spoken dialogue when prefer_static_dialogue is active
+    if dlg.strip() and not is_turn and beat_or_shot.get("genre_prefer_static_dialogue") is True:
+        return "static"
+
     # 3) High-stakes power speech (`intensity >= 4` with dialogue): real cinema locks the tripod so micro-expressions read!
     if arch in ("dialogue_power_confrontation", "intimate_parting_or_grief") and dlg.strip() and intensity >= 4.0:
         return "static" if (idx % 3 != 2) else ("pan_right" if idx % 2 == 0 else "pan_left")
@@ -383,6 +394,11 @@ def apply_live_action_cinematography_pass(
     """Upgrade planned beats in-place with live-action blocking, camera rig discipline, and lighting contrast."""
     if not enabled(bible) or not beats:
         return
+
+    from muse_studio.core import genre_directing as _gd
+
+    if _gd.enabled(bible):
+        _gd.apply_genre_directing_pass(beats, bible, char_names=char_names)
 
     bible_loc_blob: Dict[str, str] = {}
     if isinstance(bible, Mapping):
@@ -541,8 +557,20 @@ def apply_live_action_cinematography_pass(
                 "negative shadow space behind"
             )
 
-        # Fix 4: Intimate parting / grief telephoto Z-stacking (`ep15_s1`)
-        elif arch == "intimate_parting_or_grief" and len(cids) >= 2 and idx % 2 == 1:
+        # Fix 4: Intimate parting / grief telephoto Z-stacking (`ep15_s1`), unless CU hoarding held the scale back
+        elif (
+            arch == "intimate_parting_or_grief"
+            and len(cids) >= 2
+            and idx % 2 == 1
+            and not b.get("cu_hoarded_downgrade")
+            and not (
+                _gd.enabled(bible)
+                and (_gd.get_profile(b, bible) is not None)
+                and _gd.get_profile(b, bible).hoard_tight_cu_for_turns  # type: ignore[union-attr]
+                and not bool(b.get("is_scene_turn") or b.get("is_climax_closeup"))
+                and _gd._parse_intensity(b) < 4.5
+            )
+        ):
             b["shot_craft"] = "telephoto_z_stack_single"
             b["framing"] = "Close-up"
             b["lock_static_camera"] = True
@@ -637,11 +665,6 @@ def apply_live_action_cinematography_pass(
             }
         )
         b["camera_angle_provenance"] = prov
-
-    from muse_studio.core import genre_directing as _gd
-
-    if _gd.enabled(bible):
-        _gd.apply_genre_directing_pass(beats, bible, char_names=char_names)
 
 
 def audit_live_action_grammar(

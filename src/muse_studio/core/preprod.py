@@ -6,8 +6,8 @@ Two machine steps around one LLM fan-out:
    `[...]`), groups them into chunks per chapter and writes one bible task plus one task per chunk under
    `<P>/preprod/tasks/`. Each task names its answer file under `<P>/preprod/answers/`.
 2. The LLM step answers the tasks: the bible task first, then every chunk task in parallel. Answers reference
-   segment ids, never retyped text, so the source words reach the beats verbatim. Any runner works: Claude Code
-   subagents (recipe in `.claude/skills/muse-director/references/preprod.md`) or `run_with_callable` with a
+   segment ids, never retyped text, so the source words reach the beats verbatim. Any runner works: subagents
+   following `.claude/skills/muse-director/SKILL.md` or `run_with_callable` with a
    `llm_callable(prompt) -> dict | str`.
 3. `finish(P)` validates every answer (bad chunks are listed for re-run only), merges them into
    `story_bible.json` + `beats.json` with deterministic interaction-contract defaults, splits over-long lines at

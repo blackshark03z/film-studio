@@ -108,11 +108,12 @@ def build_context(stages: list[str], source: str) -> str:
     return (
         f"Muse stage skills ({source}): detected {'; '.join(labels)}. "
         f"Before acting on this stage, invoke these skills with the Skill tool unless already loaded "
-        f"in this session: {', '.join(skills)}. Their rules apply on top of CLAUDE.md "
+        f"in this session: {', '.join(skills)}. Their rules apply on top of AGENTS.md "
         f"(Owner review points unchanged; Muse spend needs no approval, other providers still do)."
     )
 
 
+REPO_ROOT = Path(__file__).resolve().parents[2]
 SKILL_PATHS = {
     "muse-director": Path(__file__).resolve().parents[1] / "skills" / "muse-director" / "SKILL.md",
 }
@@ -121,7 +122,13 @@ TRANSCRIPT_TAIL_BYTES = 65536
 
 
 def _skill_path(name: str) -> str:
-    return str(SKILL_PATHS.get(name, FILM_SKILLS_DIR / name / "SKILL.md"))
+    if name in SKILL_PATHS:
+        return str(SKILL_PATHS[name])
+    for rel in ((".claude", "skills", name, "SKILL.md"), (".agents", "skills", name, "SKILL.md")):
+        cand = REPO_ROOT.joinpath(*rel)
+        if cand.is_file():
+            return str(cand)
+    return str(FILM_SKILLS_DIR / name / "SKILL.md")
 
 
 def build_agy_context(stages: list[str], source: str) -> str:

@@ -15,30 +15,37 @@ import re
 from dataclasses import dataclass
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
+from muse_studio.core.director_pass import size_class
+
 FLAG = "genre_directing_v1"
 
 GENRE_ALIASES: Dict[str, str] = {
     "psychological_drama": "psychological_drama",
     "psych_drama": "psychological_drama",
-    "drama": "psychological_drama",
     "human_drama": "psychological_drama",
     "vn_psych_drama": "psychological_drama",
     "us_human_drama": "psychological_drama",
+    "drama": "psychological_drama",
     "martial_arts_action": "martial_arts_action",
     "martial_arts": "martial_arts_action",
-    "action": "martial_arts_action",
     "action_combat": "martial_arts_action",
+    "kung_fu": "martial_arts_action",
     "kungfu": "martial_arts_action",
     "wuxia": "martial_arts_action",
+    "action": "martial_arts_action",
     "tactical_suspense": "tactical_suspense",
     "suspense": "tactical_suspense",
     "thriller": "tactical_suspense",
     "noir": "tactical_suspense",
     "intimate_grief": "intimate_grief",
-    "grief": "intimate_grief",
-    "melodrama": "intimate_grief",
     "family_drama": "intimate_grief",
+    "melodrama": "intimate_grief",
+    "grief": "intimate_grief",
 }
+
+_SORTED_GENRE_ALIASES: List[Tuple[str, str]] = sorted(
+    GENRE_ALIASES.items(), key=lambda kv: len(kv[0]), reverse=True
+)
 
 _MARTIAL_COMBO_RE = re.compile(
     r"\b(exchange[sd]?\s+blows?|flurry|combo|combination|parr(?:y|ies|ied)|counter[- ]?strike|"
@@ -47,9 +54,13 @@ _MARTIAL_COMBO_RE = re.compile(
     r"dodge[sd]?\s+and\s+strike[sd]?|strikes?\s+twice|rapid\s+punches)\b",
     re.I,
 )
-_MARTIAL_BEATS_RE = re.compile(
-    r"\b(kick\w*|punch\w*|strike[sd]?|block[sd]?|parr\w*|dodge[sd]?|stanc[ea]s?|fist|"
-    r"sparr?\w*|martial|combat|duel|sword|blade|kata|dojo|dojo\s+mat|leap[sd]?)\b",
+_EXPLICIT_MARTIAL_NOUN_RE = re.compile(
+    r"\b(martial\s+arts|kung\s*fu|wuxia|dojo|kata|sparr\w*|roundhouse|flying\s+kick|"
+    r"spin\w*\s+kick|hand[- ]to[- ]hand|karate|taekwondo|judo)\b",
+    re.I,
+)
+_COMBAT_STRIKE_TOKEN_RE = re.compile(
+    r"\b(kick(?:s|ed|ing)?|punch(?:es|ed|ing)?|parr(?:y|ies|ied)|dodge[sd]?|uppercut|jab(?:s|bed)?|duel(?:s|ing)?)\b",
     re.I,
 )
 _AVERSION_SUBTEXT_RE = re.compile(
@@ -63,16 +74,37 @@ _POWER_DOMINANCE_RE = re.compile(
     re.I,
 )
 
+_NON_DLG_MICRO_DROP_KEYS = (
+    "narration",
+    "voiceover_text",
+    "voiceover_utt_ids",
+    "offscreen_narrator",
+    "dialogue_utterances",
+    "pre_action",
+    "pre_action_s",
+    "speaker",
+    "speaker_id",
+    "addressee",
+    "listener_anchor",
+    "listener_side",
+    "on_camera_listener",
+    "ots_shoulder_cid",
+    "lip_visibility",
+)
+
 
 @dataclass(frozen=True)
 class GenreDirectingProfile:
     genre: str
     default_color_mood: str
     lighting_style: str
+    compact_lighting: str
     lens_grammar: str
     performance_rule: str
+    compact_performance: str
     camera_restraint: str
     negative_guards: str
+    compact_negatives: str
     audio_rhythm_hint: str
     hoard_tight_cu_for_turns: bool = False
     prefer_static_dialogue: bool = True
@@ -82,11 +114,14 @@ GENRE_PROFILES: Dict[str, GenreDirectingProfile] = {
     "psychological_drama": GenreDirectingProfile(
         genre="psychological_drama",
         default_color_mood="chiaroscuro_contrast",
-        lighting_style="4.5:1 chiaroscuro key-to-fill split, motivated practical warmth balanced against cool ambient shadow",
-        lens_grammar="50mm restrained natural eye-line compressing smoothly to 85mm shallow-DOF isolation on emotional snap turns",
-        performance_rule="restrained internal stillness, subtle micro-tension in jaw and brow, unspoken subtext carried in eye-line pauses rather than outward theatrics",
-        camera_restraint="locked-off tripod composure; hold framing steady so psychological shifts register cleanly on the actor",
+        lighting_style="4.5:1 chiaroscuro key-to-fill split, practical warmth balanced against cool ambient shadow",
+        compact_lighting="4.5:1 chiaroscuro split lighting",
+        lens_grammar="50mm natural perspective compressing smoothly to 85mm shallow-DOF isolation on dramatic turns",
+        performance_rule="restrained internal stillness, subtle micro-tension in jaw and brow, unspoken subtext without outward theatrics",
+        compact_performance="restrained internal stillness, subtle micro-tension",
+        camera_restraint="locked-off tripod composure holding framing steady",
         negative_guards="zero theatrical weeping, zero exaggerated head nodding or shaking, zero sudden melodramatic gasps",
+        compact_negatives="zero theatrical weeping or melodramatic gasps",
         audio_rhythm_hint="pensive_lingering",
         hoard_tight_cu_for_turns=True,
         prefer_static_dialogue=True,
@@ -95,10 +130,13 @@ GENRE_PROFILES: Dict[str, GenreDirectingProfile] = {
         genre="martial_arts_action",
         default_color_mood="action_kinetic",
         lighting_style="crisp high-contrast directional rim backlight separating agile silhouettes and flying dust from dark negative space",
-        lens_grammar="35mm clean spatial tracking for approach/recovery arcs paired with 50mm-85mm tight single-vector impact inserts",
+        compact_lighting="crisp high-contrast rim backlight",
+        lens_grammar="35mm spatial tracking for approach/recovery arcs paired with 50mm-85mm tight single-vector impact inserts",
         performance_rule="coiled athletic weight distribution, razor-sharp focus, committed single-vector kinetic follow-through",
-        camera_restraint="conserve horizontal momentum direction across cuts; avoid chaotic multi-axis whip spins that break geography",
+        compact_performance="coiled athletic weight and committed single-vector follow-through",
+        camera_restraint="conserve horizontal momentum direction across cuts without chaotic multi-axis whip spins",
         negative_guards="zero entangled extra limbs, zero rubber-arm warping, zero slow-motion jelly morphing, zero mid-air limb cloning",
+        compact_negatives="zero entangled extra limbs or rubber-arm warping",
         audio_rhythm_hint="staccato_impact",
         hoard_tight_cu_for_turns=False,
         prefer_static_dialogue=False,
@@ -107,10 +145,13 @@ GENRE_PROFILES: Dict[str, GenreDirectingProfile] = {
         genre="tactical_suspense",
         default_color_mood="cold_thriller",
         lighting_style="steely low-key practical illumination with crisp architectural edge shadows and cool slate negative fill",
+        compact_lighting="steely low-key practical rim shadows",
         lens_grammar="35mm deep architectural parallax geometry keeping foreground cover and mid-ground threat legible",
-        performance_rule="alert stillness, controlled breathing, guarded peripheral scanning without frantic glancing",
-        camera_restraint="disciplined measured glide on locked level horizon; never drift aimlessly across empty corners",
+        performance_rule="alert stillness, controlled breathing, guarded peripheral scanning without frantic motion",
+        compact_performance="alert stillness and controlled breathing",
+        camera_restraint="disciplined measured glide on locked level horizon",
         negative_guards="zero shaky handheld jitter, zero spontaneous flashlight flicker distortions, zero unmotivated zoom snaps",
+        compact_negatives="zero shaky jitter or abrupt zoom snaps",
         audio_rhythm_hint="tense_restrained",
         hoard_tight_cu_for_turns=True,
         prefer_static_dialogue=True,
@@ -119,10 +160,13 @@ GENRE_PROFILES: Dict[str, GenreDirectingProfile] = {
         genre="intimate_grief",
         default_color_mood="warm",
         lighting_style="soft diffused side-window natural key falling across weathered texture with gentle warm ochre falloff",
-        lens_grammar="85mm telephoto shallow depth of field layering foreground quiet eyes against soft-focus memory background",
+        compact_lighting="soft warm side-window key with ochre falloff",
+        lens_grammar="85mm telephoto shallow depth of field layering foreground subject against soft-focus memory background",
         performance_rule="quiet unforced breath, still shoulders, understated vulnerability held in silence",
-        camera_restraint="unobtrusive motionless tripod witness; allow emotional stillness to breathe untouched",
+        compact_performance="quiet unforced breath and understated stillness",
+        camera_restraint="unobtrusive motionless tripod witness allowing stillness to breathe",
         negative_guards="zero exaggerated sobbing contortions, zero synthetic glowing tear streaks on wide shots",
+        compact_negatives="zero exaggerated sobbing contortions",
         audio_rhythm_hint="gentle_tail",
         hoard_tight_cu_for_turns=True,
         prefer_static_dialogue=True,
@@ -138,35 +182,45 @@ def enabled(bible: Optional[Mapping[str, Any]]) -> bool:
     return isinstance(wr, Mapping) and wr.get(FLAG) is True
 
 
+def _normalize_genre_token(raw: Any) -> str:
+    s = re.sub(r"[^a-z0-9]+", "_", str(raw or "").strip().lower()).strip("_")
+    # Strip production-medium prefix `live_action` so `live_action_thriller` never matches `action`.
+    s = re.sub(r"(?:^|_)live_action(?=_|$)", "", s).strip("_")
+    return re.sub(r"_+", "_", s)
+
+
 def resolve_genre(beat_or_shot: Optional[Mapping[str, Any]], bible: Optional[Mapping[str, Any]] = None) -> Optional[str]:
-    """Resolve canonical genre key from beat, bible metadata, or clear textual cues."""
+    """Resolve canonical genre key from beat, bible metadata, or unambiguous martial-arts cues."""
     candidates: List[str] = []
     if isinstance(beat_or_shot, Mapping):
-        for k in ("genre", "story_genre", "directing_genre"):
-            v = str(beat_or_shot.get(k) or "").strip().lower().replace("-", "_").replace(" ", "_")
+        for k in ("genre_resolved", "genre", "story_genre", "directing_genre"):
+            v = _normalize_genre_token(beat_or_shot.get(k))
             if v:
                 candidates.append(v)
     if isinstance(bible, Mapping):
         for k in ("genre", "story_genre", "tone_genre"):
-            v = str(bible.get(k) or "").strip().lower().replace("-", "_").replace(" ", "_")
+            v = _normalize_genre_token(bible.get(k))
             if v:
                 candidates.append(v)
         wr = bible.get("world_rules")
         if isinstance(wr, Mapping):
-            v = str(wr.get("genre") or "").strip().lower().replace("-", "_").replace(" ", "_")
+            v = _normalize_genre_token(wr.get("genre"))
             if v:
                 candidates.append(v)
 
     for cand in candidates:
         if cand in GENRE_ALIASES:
             return GENRE_ALIASES[cand]
-        for alias, target in GENRE_ALIASES.items():
-            if alias in cand:
+        for alias, target in _SORTED_GENRE_ALIASES:
+            if re.search(rf"(?:^|_){re.escape(alias)}(?:_|$)", cand):
                 return target
 
     if isinstance(beat_or_shot, Mapping):
         act = str(beat_or_shot.get("action_summary") or "")
-        if _MARTIAL_BEATS_RE.search(act):
+        if _MARTIAL_COMBO_RE.search(act) or _EXPLICIT_MARTIAL_NOUN_RE.search(act):
+            return "martial_arts_action"
+        combat_roots = {m.group(0).lower()[:4] for m in _COMBAT_STRIKE_TOKEN_RE.finditer(act)}
+        if len(combat_roots) >= 2:
             return "martial_arts_action"
     return None
 
@@ -197,6 +251,57 @@ def _parse_intensity(beat: Mapping[str, Any]) -> float:
         return val
     except (TypeError, ValueError):
         return 2.5
+
+
+def _is_tight_cu(framing: str) -> bool:
+    low = (framing or "").strip().lower()
+    if not low or "insert" in low or "macro" in low:
+        return False
+    return size_class(framing) in ("CU", "ECU")
+
+
+def _is_hoardable_character_cu(beat: Mapping[str, Any]) -> bool:
+    """True only for on-face character close-ups (never prop/hand detail ECUs or cutaways)."""
+    if beat.get("lead_face_required") is False or beat.get("empty_scene"):
+        return False
+    if beat.get("cutaway_type") or (beat.get("staging") or {}).get("kind") in ("state_insert", "source_action"):
+        return False
+    if str(beat.get("shot_role") or "").strip().lower() in ("insert", "cutaway"):
+        return False
+    if not [c for c in (beat.get("characters_present") or []) if str(c).strip()]:
+        return False
+    return _is_tight_cu(str(beat.get("framing") or ""))
+
+
+def _prepare_micro_beat(
+    beat: Mapping[str, Any],
+    *,
+    beat_id: str,
+    suffix: str,
+    cast: Sequence[str],
+    keep_dialogue: bool = False,
+) -> Dict[str, Any]:
+    """Clone a beat into a clean micro-shot without colliding `shot_id` or leaking stale staging/blocking/VO."""
+    m = copy.deepcopy(dict(beat))
+    m["beat_id"] = beat_id
+    m["characters_present"] = list(cast)
+    orig_sid = str(beat.get("shot_id") or "").strip()
+    if orig_sid:
+        m["shot_id"] = f"{orig_sid}_{suffix}"
+    else:
+        m.pop("shot_id", None)
+
+    for k in ("staging", "staging_plan", "generability"):
+        m.pop(k, None)
+
+    if isinstance(m.get("blocking"), Mapping):
+        m["blocking"] = {"in_frame": list(cast)}
+
+    if not keep_dialogue:
+        m["dialogue"] = ""
+        for k in _NON_DLG_MICRO_DROP_KEYS:
+            m.pop(k, None)
+    return m
 
 
 def decompose_martial_arts_beat(
@@ -231,11 +336,8 @@ def decompose_martial_arts_beat(
     vec_phrase = "screen-left toward screen-right" if vec_right else "screen-right toward screen-left"
     dlg = str(beat.get("dialogue") or "").strip()
 
-    s1 = copy.deepcopy(dict(beat))
+    s1 = _prepare_micro_beat(beat, beat_id=f"{base_id}_K1", suffix="K1", cast=[attacker], keep_dialogue=False)
     s1.update({
-        "beat_id": f"{base_id}_K1",
-        "dialogue": "",
-        "characters_present": [attacker],
         "framing": "Medium Wide Shot",
         "shot_craft": "combat_coiled_anticipation",
         "camera_move": "static",
@@ -250,11 +352,8 @@ def decompose_martial_arts_beat(
         "action_summary": f"{att_nm} drops center of gravity and pivots rear hip silently to coil energy toward {vec_phrase}.",
     })
 
-    s2 = copy.deepcopy(dict(beat))
+    s2 = _prepare_micro_beat(beat, beat_id=f"{base_id}_K2", suffix="K2", cast=[attacker], keep_dialogue=False)
     s2.update({
-        "beat_id": f"{base_id}_K2",
-        "dialogue": "",
-        "characters_present": [attacker],
         "framing": "Medium Shot",
         "shot_craft": "combat_single_vector_strike",
         "camera_move": pan_move,
@@ -269,11 +368,8 @@ def decompose_martial_arts_beat(
     })
 
     target_cid = defender or attacker
-    s3 = copy.deepcopy(dict(beat))
+    s3 = _prepare_micro_beat(beat, beat_id=f"{base_id}_K3", suffix="K3", cast=[target_cid], keep_dialogue=False)
     s3.update({
-        "beat_id": f"{base_id}_K3",
-        "dialogue": "",
-        "characters_present": [target_cid],
         "framing": "Close-up",
         "shot_craft": "combat_impact_recoil_insert",
         "camera_move": "static",
@@ -289,11 +385,15 @@ def decompose_martial_arts_beat(
     })
 
     s4_cast = [attacker, defender] if defender else [attacker]
-    s4 = copy.deepcopy(dict(beat))
+    s4 = _prepare_micro_beat(
+        beat,
+        beat_id=f"{base_id}_K4",
+        suffix="K4",
+        cast=s4_cast,
+        keep_dialogue=bool(dlg or beat.get("narration") or beat.get("voiceover_text")),
+    )
     s4.update({
-        "beat_id": f"{base_id}_K4",
         "dialogue": dlg if dlg else "",
-        "characters_present": s4_cast,
         "framing": "Medium Wide Shot" if defender else "Medium Shot",
         "shot_craft": "combat_standoff_breather",
         "camera_move": "static",
@@ -323,18 +423,19 @@ def apply_genre_directing_pass(
     *,
     char_names: Optional[Mapping[str, str]] = None,
 ) -> None:
-    """Apply in-place genre directing refinements when ``world_rules.genre_directing_v1 is True``."""
+    """Apply in-place, idempotent genre directing refinements when ``world_rules.genre_directing_v1 is True``."""
     if not beats or not enabled(bible):
         return
 
     combat_vector_flipped = False
-    for idx, b in enumerate(beats):
+    for b in beats:
         profile = get_profile(b, bible)
         if profile is None:
             continue
 
         b["genre_resolved"] = profile.genre
         b["audio_rhythm_hint"] = b.get("audio_rhythm_hint") or profile.audio_rhythm_hint
+        b["genre_prefer_static_dialogue"] = profile.prefer_static_dialogue
         b.setdefault("lighting_directive", profile.lighting_style)
         if not bool(b.get("is_flashback")):
             cur_mood = str(b.get("color_mood") or "").strip().lower()
@@ -345,35 +446,30 @@ def apply_genre_directing_pass(
         dlg = str(b.get("dialogue") or "")
         blob = f"{act} {dlg} {b.get('subtext') or ''}"
         frm = str(b.get("framing") or "").strip()
-        frm_low = frm.lower()
         is_turn = bool(b.get("is_scene_turn") or b.get("is_climax_closeup"))
         intensity = _parse_intensity(b)
         cids = [str(c).strip() for c in (b.get("characters_present") or []) if str(c).strip()]
 
         if profile.genre == "psychological_drama":
-            # Hoard tight close-ups strictly for earned emotional turns or intense peaks
             if (
                 profile.hoard_tight_cu_for_turns
-                and ("close-up" in frm_low or "closeup" in frm_low)
-                and "medium" not in frm_low
-                and "insert" not in frm_low
+                and _is_hoardable_character_cu(b)
                 and not is_turn
                 and intensity < 4.5
             ):
-                b["framing"] = "Medium Close-up" if dlg.strip() or len(cids) == 1 else "Medium Shot"
+                b["framing"] = "Medium Close-up" if (dlg.strip() or len(cids) == 1) else "Medium Shot"
                 b["cu_hoarded_downgrade"] = True
+                if str(b.get("shot_craft") or "").strip().lower() == "telephoto_z_stack_single":
+                    b["shot_craft"] = "subtext_aversion_study"
+                if "close-up" in str(b.get("camera_angle") or "").lower() or "choker" in str(b.get("camera_angle") or "").lower():
+                    b.pop("camera_angle", None)
 
-            # Psychological aversion & subtext containment
             if _AVERSION_SUBTEXT_RE.search(blob) and not b.get("look_room_grammar"):
                 b["look_room_grammar"] = "off_axis_aversion"
                 b.setdefault("shot_craft", "subtext_aversion_study")
             elif _POWER_DOMINANCE_RE.search(blob) and len(cids) >= 2 and not b.get("shot_craft"):
                 b["shot_craft"] = "asymmetric_vertical_power_ots"
 
-            if not str(b.get("performance") or "").strip() and not b.get("empty_scene") and cids:
-                b["performance"] = profile.performance_rule
-
-            # Trigger acoustic pre-snap breathing hush on emotional turns
             if is_turn and not dlg.strip():
                 b.setdefault("silence_before_snap", True)
 
@@ -383,24 +479,22 @@ def apply_genre_directing_pass(
                 b["action_vector"] = vec
                 if str(b.get("shot_craft") or "") == "combat_standoff_breather":
                     combat_vector_flipped = not combat_vector_flipped
-            if not str(b.get("performance") or "").strip() and not b.get("empty_scene") and cids:
-                b["performance"] = profile.performance_rule
             if _MARTIAL_COMBO_RE.search(act) and not b.get("decomposed_from"):
                 b.setdefault("genre_warning_hint", "MARTIAL_COMBO_NEEDS_DECOMPOSITION")
-
-        elif profile.genre in ("tactical_suspense", "intimate_grief"):
-            if not str(b.get("performance") or "").strip() and not b.get("empty_scene") and cids:
-                b["performance"] = profile.performance_rule
 
 
 def compile_prompt_clauses(
     beat: Mapping[str, Any],
     bible: Optional[Mapping[str, Any]],
+    *,
+    no_face: bool = False,
+    empty_scene: bool = False,
+    compact: bool = False,
 ) -> Dict[str, str]:
     """Return structured prompt augmentation clauses for ``ScreenplayCompiler`` under ``genre_directing_v1``.
 
-    Keys: ``camera_clause``, ``performance_clause``, ``negative_guard``, ``six_restriction``.
-    Returns empty dict when flag is OFF or no genre resolves.
+    Keys: ``camera_clause``, ``performance_clause``, ``negative_guard``.
+    Suppresses all face/gaze/eyeline/body wording when ``no_face`` or ``empty_scene`` is active.
     """
     if not enabled(bible):
         return {}
@@ -408,7 +502,33 @@ def compile_prompt_clauses(
     if profile is None:
         return {}
 
-    empty_sc = bool(beat.get("empty_scene")) or not (beat.get("characters_present") or [])
+    is_empty = bool(empty_scene or beat.get("empty_scene"))
+    if no_face or is_empty:
+        light = profile.compact_lighting if compact else profile.lighting_style
+        return {
+            "camera_clause": f"Genre lighting ({profile.genre}): {light}.",
+            "performance_clause": "",
+            "negative_guard": "",
+        }
+
+    if compact:
+        cam_parts = [f"Genre ({profile.genre}): {profile.compact_lighting}."]
+        if beat.get("look_room_grammar") == "off_axis_aversion":
+            cam_parts.append("Restrained off-axis gaze.")
+        if beat.get("action_vector") and profile.genre == "martial_arts_action":
+            cam_parts.append(f"Vector: {beat['action_vector']}.")
+        existing_perf = str(beat.get("performance") or "").lower()
+        perf_clause = (
+            ""
+            if profile.compact_performance.lower() in existing_perf or profile.performance_rule.lower() in existing_perf
+            else f"Genre performance: {profile.compact_performance}."
+        )
+        return {
+            "camera_clause": " ".join(cam_parts),
+            "performance_clause": perf_clause,
+            "negative_guard": f"Prohibited: {profile.compact_negatives}.",
+        }
+
     camera_parts: List[str] = [f"Genre visual grammar ({profile.genre}): {profile.lighting_style}."]
     if beat.get("look_room_grammar") == "off_axis_aversion":
         camera_parts.append("Eyeline choreography: subject avoids direct axis contact, holding restrained off-axis gaze.")
@@ -416,16 +536,17 @@ def compile_prompt_clauses(
         camera_parts.append(f"Conserved momentum vector across cut: {beat['action_vector']}.")
     camera_parts.append(f"Optic & discipline: {profile.lens_grammar}; {profile.camera_restraint}.")
 
-    perf_clause = ""
-    if not empty_sc:
-        perf_clause = f"Genre behavioral containment: {profile.performance_rule}."
-
+    existing_perf = str(beat.get("performance") or "").lower()
+    perf_clause = (
+        ""
+        if profile.performance_rule.lower() in existing_perf
+        else f"Genre behavioral containment: {profile.performance_rule}."
+    )
     neg = f"Prohibited artifacts: {profile.negative_guards}."
     return {
         "camera_clause": " ".join(camera_parts),
         "performance_clause": perf_clause,
         "negative_guard": neg,
-        "six_restriction": neg,
     }
 
 
@@ -450,12 +571,12 @@ def audit_genre_craft(
         bid = str(b.get("beat_id") or f"#{idx + 1}")
         act = str(b.get("action_summary") or "")
         dlg = str(b.get("dialogue") or "").strip()
-        frm_low = str(b.get("framing") or "").lower()
+        frm = str(b.get("framing") or "")
         is_turn = bool(b.get("is_scene_turn") or b.get("is_climax_closeup"))
 
         if profile.genre == "psychological_drama":
             psych_beats += 1
-            if ("close-up" in frm_low or "closeup" in frm_low) and "medium" not in frm_low and "insert" not in frm_low:
+            if _is_hoardable_character_cu(b):
                 psych_tight_cu += 1
                 if not is_turn and _parse_intensity(b) < 4.5:
                     findings.append({

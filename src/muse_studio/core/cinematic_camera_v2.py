@@ -960,17 +960,33 @@ def sanitize_absent_cast_touch(
     san_text = _neg_hands_re.sub(" ", action_text)
     has_cross_touch = bool(_CROSS_PERSON_HAND_TOUCH_RE.search(san_text))
     if not has_cross_touch and absent_tokens:
-        low_words = {w.lower() for w in re.findall(r"[A-Za-z]{3,}", san_text)}
-        # Trigger only on genuine physical-contact language when negative "hands out of frame" exclusions are stripped.
-        if low_words & absent_tokens and re.search(
-            r"\b(?:shoulder|arm|back|hand|hands|hug(?:s|ged|ging)?|embrace[sd]?|touch(?:es|ed)?|rests?|pat(?:s|ted|ting)?|grips?)\b",
-            san_text,
+        abs_alt = "|".join(re.escape(t) for t in sorted(absent_tokens, key=len, reverse=True))
+        in_alt = "|".join(re.escape(t) for t in sorted(in_tokens, key=len, reverse=True)) if in_tokens else ""
+        subj_target = rf"(?:him|her|them|{in_alt}'?s|{in_alt})" if in_alt else r"(?:him|her|them)"
+        # Match interpersonal physical contact involving an absent character (never triggered by the solo actor's own hands).
+        contact_verb = (
+            r"(?:hug(?:s|ged|ging)?|embrace[sd]?|touch(?:es|ed|ing)?|pat(?:s|ted|ting)?|grip(?:s|ped|ping)?|"
+            r"grab(?:s|bed|bing)?|hold(?:s|ing)?|clutch(?:es|ed|ing)?|stroke[sd]?|caress(?:es|ed)?|"
+            r"clasp(?:s|ed|ing)?|squeeze[sd]?|shove[sd]?|pull(?:s|ed|ing)?)"
+        )
+        absent_does_touch = re.compile(
+            rf"\b(?:{abs_alt})\b[^.;]{{0,55}}?\b(?:{contact_verb}|(?:rests?|places?|lays?|puts?)\s+(?:his|her|their|a)\s+(?:[a-z\-]+\s+){{0,2}}(?:hands?|arm|palm|fingers?))\b",
             re.I,
-        ) and not re.search(
-            r"\b(?:speaks?\s+to|looks?\s+(?:at|toward)|watches?|glances?\s+(?:at|toward)|faces?)\s+"
-            r"(?:[A-Z][a-z\-]+\b)",
-            san_text,
+        )
+        solo_touches_absent = re.compile(
+            rf"\b{contact_verb}\s+(?:(?:{abs_alt})(?:'s)?\b|(?:his|her|their)\s+(?:shoulder|arm|back|hand))\b.*\b(?:{abs_alt})\b"
+            rf"|\b{contact_verb}\s+(?:{abs_alt})(?:'s)?\b",
             re.I,
+        )
+        absent_possessive_body_on_solo = re.compile(
+            rf"\b(?:{abs_alt})'s\s+(?:[a-z\-]+\s+){{0,2}}(?:hands?|arm|palm|fingers?)\b[^.;]{{0,35}}?\b(?:on|atop|upon|across|over|around)\b"
+            rf"|\b(?:hands?|arm|palm|fingers?)\s+(?:on|atop|upon|across|over|around)\s+{subj_target}\b.*\b(?:{abs_alt})\b",
+            re.I,
+        )
+        if (
+            absent_does_touch.search(san_text)
+            or solo_touches_absent.search(san_text)
+            or absent_possessive_body_on_solo.search(san_text)
         ):
             has_cross_touch = True
 

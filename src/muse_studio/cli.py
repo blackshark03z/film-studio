@@ -1065,11 +1065,44 @@ def cmd_preflight(args) -> int:
         except ImportError:
             from core import preprod as preprod_mod
         strict_gen_red = bool((bible.get("world_rules") or {}).get("strict_generability_preflight_v1"))
-        for sh in manifest.get("shots") or []:
-            rated = preprod_mod.rate_shot(dict(sh), bible)
-            if rated.get("level") == "RED":
+        beats_by_id = framing_gate.load_beats(pdir)
+        waived_ids: set = set()
+        waivers_p = pdir / "preprod" / "review" / "waivers.json"
+        if waivers_p.is_file():
+            try:
+                w_raw = json.loads(waivers_p.read_text(encoding="utf-8"))
+                w_items = w_raw.get("waivers") if isinstance(w_raw, dict) else w_raw
+                if isinstance(w_items, list):
+                    for wi in w_items:
+                        if isinstance(wi, dict):
+                            for wk in ("shot_id", "beat_id", "target"):
+                                if wi.get(wk):
+                                    waived_ids.add(str(wi[wk]))
+            except (OSError, ValueError):
+                pass
+        for sh in flagged_shots:
+            sid = sh.get("shot_id") or sh.get("beat_id") or "UNKNOWN"
+            bid = str(sh.get("beat_id") or "")
+            src_b = beats_by_id.get(bid) if isinstance(beats_by_id, dict) else None
+            cand_sh = dict(sh)
+            if isinstance(src_b, dict):
+                for bk in ("staging", "staging_plan", "pre_action", "opening_state", "generability_waiver", "generability"):
+                    if bk not in cand_sh and bk in src_b:
+                        cand_sh[bk] = src_b[bk]
+            if "staging" not in cand_sh and isinstance(cand_sh.get("staging_plan"), dict):
+                cand_sh["staging"] = cand_sh["staging_plan"]
+            st_kind = (cand_sh.get("staging") or {}).get("kind") if isinstance(cand_sh.get("staging"), dict) else None
+            if st_kind in ("omit", "state_insert"):
+                continue
+            if cand_sh.get("generability_waiver") or sid in waived_ids or (bid and bid in waived_ids):
+                continue
+            rated = preprod_mod.rate_shot(cand_sh, bible)
+            carried_lvl = preprod_mod.rating_level(cand_sh.get("generability"))
+            if rated.get("level") == "RED" or carried_lvl == "RED":
                 reasons = ", ".join(r.get("family", "?") for r in rated.get("reasons") or () if r.get("level") == "RED")
-                sid = sh.get("shot_id") or sh.get("beat_id") or "UNKNOWN"
+                if not reasons and carried_lvl == "RED":
+                    gen_obj = cand_sh.get("generability")
+                    reasons = str(gen_obj.get("reason") or "carried RED") if isinstance(gen_obj, dict) else "carried RED"
                 msg = f"GENERABILITY_RED_UNRESTAGED ({sid}): un-restaged RED action [{reasons or 'risk'}]"
                 if strict_gen_red:
                     all_errors.append({"shot_id": sid, "severity": "HARD", "error": msg})
@@ -1114,6 +1147,8 @@ def cmd_preflight(args) -> int:
         print(f"    [FRAMING_GATE_WARN] {w}")
     for w in dp_warnings[:8]:
         print(f"    [DIRECTOR_PASS_WARN] {w}")
+    for w in generability_red_warnings[:8]:
+        print(f"    [GENERABILITY_RED_WARN] {w}")
     for w in face_warnings[:8]:
         print(f"    [KF_FACE_WARN] {w}")
     if face_summary.get("skipped") and face_summary.get("skipped") != "NO_LEAD":

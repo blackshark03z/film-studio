@@ -1,14 +1,15 @@
 #!/usr/bin/env python3
 """Executable repository-hygiene & agent-contract linter.
 
-Replaces prose policy checks in AGENTS.md / CLAUDE.md / skills with deterministic assertions:
+Replaces prose policy checks in AGENTS.md / skills / hooks with deterministic assertions:
 1. `docs/drama/STATUS.md` stays <= 80 lines.
 2. Safety-critical OFF flags (`STALE_LIVE_CLOSE_ENABLED`, `shot_design_merge_v1`,
-   `qc_parallel_v1`, `spec_takes_v1`, `wave_min_fill`) remain OFF by default in code.
-3. Active agent entrypoints & skills contain no stale/contradictory directives
-   (old `OWNER_GO_LIVE: NO`, old `D:\\AI FILM MAKER\\` paths, old `stage_skills.py`).
+   `qc_parallel_v1`, `spec_takes_v1`, `wave_min_fill`) remain OFF by default across `src/`.
+3. Active agent entrypoints, skills, and hooks contain no stale/contradictory directives
+   (old `OWNER_GO_LIVE: NO`, old `D:\\AI FILM MAKER\\` paths, old `stage_skills.py`,
+   deleted `CLAUDE.md`, deleted `muse-director/references/{commands,lessons,preprod}.md`).
 4. `.agents/skills.json`, `.agents/hooks.json`, `.claude/settings.json`, and
-   `.claude/hooks/stage_skills_muse.py` point to existing files/skills.
+   `.claude/hooks/stage_skills_muse.py` (including every skill listed in `STAGES`) resolve cleanly.
 5. `.gitignore` protects secrets, browser profiles, leases, halts, and sqlite stores.
 """
 from __future__ import annotations
@@ -24,8 +25,8 @@ ROOT = Path(__file__).resolve().parents[1]
 
 ACTIVE_AGENT_FILES_GLOBS = (
     "AGENTS.md",
-    "CLAUDE.md",
     ".claude/agents/*.md",
+    ".claude/hooks/*.py",
     ".claude/skills/**/*.md",
     ".agents/skills/**/*.md",
     ".opencode/skills/**/*.md",
@@ -62,12 +63,47 @@ def check_off_flags_in_code(repo: Path = ROOT) -> List[str]:
         if not re.search(r"^\s*STALE_LIVE_CLOSE_ENABLED\s*=\s*False\b", text, re.M):
             errors.append("lane_intake.py: STALE_LIVE_CLOSE_ENABLED must default to False")
 
-    importer = repo / "src" / "muse_studio" / "core" / "cs_handoff_importer.py"
-    if importer.exists():
-        text = importer.read_text(encoding="utf-8")
-        for flag in ("shot_design_merge_v1", "qc_parallel_v1", "spec_takes_v1"):
-            if re.search(rf'["\']{re.escape(flag)}["\']\s*:\s*True', text):
-                errors.append(f"cs_handoff_importer.py: {flag} must stay OFF in default world_rules")
+    src_root = repo / "src"
+    off_flags = {"shot_design_merge_v1", "qc_parallel_v1", "spec_takes_v1"}
+    if src_root.exists():
+        for py in sorted(src_root.rglob("*.py")):
+            if "/tests/" in py.as_posix():
+                continue
+            text = py.read_text(encoding="utf-8", errors="replace")
+            if not any(f in text for f in off_flags):
+                continue
+            rel = py.relative_to(repo).as_posix()
+            try:
+                tree = ast.parse(text, filename=str(py))
+            except SyntaxError:
+                continue
+            # Collect dict nodes nested inside conditional `if ...:` bodies (opt-in flag forwarding, not defaults)
+            guarded_dicts: set[int] = set()
+            for node in ast.walk(tree):
+                if isinstance(node, ast.If):
+                    for sub in ast.walk(node):
+                        if isinstance(sub, ast.Dict):
+                            guarded_dicts.add(id(sub))
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Dict) and id(node) not in guarded_dicts:
+                    for k_node, v_node in zip(node.keys, node.values):
+                        if (
+                            isinstance(k_node, ast.Constant)
+                            and k_node.value in off_flags
+                            and isinstance(v_node, ast.Constant)
+                            and v_node.value is True
+                        ):
+                            errors.append(f"{rel}: {k_node.value} must stay OFF by default")
+                elif isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
+                    if node.func.attr in ("get", "setdefault") and len(node.args) >= 2:
+                        k0, v1 = node.args[0], node.args[1]
+                        if (
+                            isinstance(k0, ast.Constant)
+                            and k0.value in off_flags
+                            and isinstance(v1, ast.Constant)
+                            and v1.value is True
+                        ):
+                            errors.append(f"{rel}: {k0.value} must stay OFF by default")
 
     autopilot = repo / "src" / "film_pipeline" / "agentic" / "lane_autopilot.py"
     if autopilot.exists():
@@ -84,7 +120,13 @@ def check_no_stale_directives(repo: Path = ROOT) -> List[str]:
         (re.compile(r"OWNER_GO_LIVE\s*:\s*NO", re.I), "stale OWNER_GO_LIVE: NO"),
         (re.compile(r"D:\\AI FILM MAKER\\", re.I), "stale pre-merge path D:\\AI FILM MAKER\\"),
         (re.compile(r"(?<![A-Za-z0-9_])stage_skills\.py\b"), "stale hook filename stage_skills.py (expected stage_skills_muse.py)"),
+        (re.compile(r"(?<![A-Za-z0-9_/-])CLAUDE\.md\b"), "dangling reference to deleted CLAUDE.md"),
+        (
+            re.compile(r"references/(?:commands|lessons|preprod)\.md\b"),
+            "dangling reference to deleted muse-director reference doc",
+        ),
     )
+    neg_words = ("never", "forbid", "must not", "ban", "disallowed", "do not", "don't", "avoid")
     for path in _iter_active_agent_files(repo):
         rel = path.relative_to(repo).as_posix()
         text = path.read_text(encoding="utf-8", errors="replace")
@@ -94,7 +136,7 @@ def check_no_stale_directives(repo: Path = ROOT) -> List[str]:
                     errors.append(f"{rel}:{idx}: {msg}")
             if "--approve-storyboard" in line:
                 lower = line.lower()
-                if not any(w in lower for w in ("never", "forbid", "must not", "ban", "disallowed")):
+                if not any(w in lower for w in neg_words):
                     errors.append(f"{rel}:{idx}: recommends forbidden flag --approve-storyboard")
     return errors
 
@@ -123,11 +165,27 @@ def check_hooks_and_skills_wiring(repo: Path = ROOT) -> List[str]:
     hook_py = repo / ".claude" / "hooks" / "stage_skills_muse.py"
     if hook_py.exists():
         tree = ast.parse(hook_py.read_text(encoding="utf-8"), filename=str(hook_py))
-        # Ensure module parses cleanly and defines STAGES & CLI_STAGE
-        names = {n.targets[0].id for n in tree.body if isinstance(n, ast.Assign) and n.targets and isinstance(n.targets[0], ast.Name)}
+        assigns = {
+            n.targets[0].id: n.value
+            for n in tree.body
+            if isinstance(n, ast.Assign) and n.targets and isinstance(n.targets[0], ast.Name)
+        }
         for req in ("STAGES", "CLI_STAGE"):
-            if req not in names:
+            if req not in assigns:
                 errors.append(f".claude/hooks/stage_skills_muse.py: missing {req}")
+        stages_node = assigns.get("STAGES")
+        if isinstance(stages_node, ast.Dict):
+            referenced_skills = set()
+            for val in stages_node.values:
+                if isinstance(val, ast.Tuple) and len(val.elts) >= 3 and isinstance(val.elts[2], ast.List):
+                    for elt in val.elts[2].elts:
+                        if isinstance(elt, ast.Constant) and isinstance(elt.value, str):
+                            referenced_skills.add(elt.value)
+            for sname in sorted(referenced_skills):
+                in_claude = (repo / ".claude" / "skills" / sname / "SKILL.md").is_file()
+                in_agents = (repo / ".agents" / "skills" / sname / "SKILL.md").is_file()
+                if not (in_claude or in_agents):
+                    errors.append(f".claude/hooks/stage_skills_muse.py: STAGES references missing repo skill '{sname}'")
 
     return errors
 

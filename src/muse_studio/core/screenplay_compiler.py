@@ -807,6 +807,8 @@ class ScreenplayCompiler:
         primary_cid: Optional[str],
         char_map: Mapping[str, Mapping[str, Any]],
         scene_cast: Sequence[str],
+        *,
+        allow_implicit_speaker: bool = False,
     ) -> Tuple[Optional[str], Optional[str], bool]:
         """Resolve ``(target, authored_side, speaker_matched)`` for a spoken beat under ``addressee_v1``."""
         from muse_studio.core import director_pass as _dpass
@@ -821,6 +823,12 @@ class ScreenplayCompiler:
                 or (
                     speaker
                     and (speaker in str(info.get("name") or "").lower() or speaker in primary_cid.lower())
+                )
+                or (
+                    allow_implicit_speaker
+                    and not speaker
+                    and not spk_id
+                    and bool(str(beat.get("dialogue") or "").strip())
                 )
             )
         )
@@ -1408,6 +1416,14 @@ class ScreenplayCompiler:
         authored_beats = list(beats)  # before staging adds cutaways (their short trims are legitimate)
         beats, staging_review = plan_staging(bible, beats, include_optional=cinematic_cutaways)
         char_map: Dict[str, Dict[str, Any]] = {c["id"]: c for c in bible.get("characters", [])}
+        from muse_studio.core import genre_directing as _gd_top
+
+        if _gd_top.enabled(bible):
+            _gd_top.apply_genre_directing_pass(
+                beats,
+                bible,
+                char_names={cid: str(c.get("name") or cid) for cid, c in char_map.items()},
+            )
         loc_map: Dict[str, Dict[str, Any]] = {loc["id"]: loc for loc in bible.get("locations", [])}
         props_ledger: List[Dict[str, Any]] = bible.get("props_ledger", [])
         visual_style = bible.get("world_rules", {}).get(
@@ -1509,14 +1525,14 @@ class ScreenplayCompiler:
             from muse_studio.core import genre_directing as _gd
 
             gd_on = _gd.enabled(bible)
-            gd_clauses = _gd.compile_prompt_clauses(b, bible) if gd_on else {}
             speaker = b.get("speaker")
-            is_vo_speaker = is_offscreen_vo or (not frame_chars and not b.get("dialogue"))
-            on_cam_speaker = None if is_vo_speaker else speaker
             stage = b.get("staging_plan") or {}
             state_insert = stage.get("kind") == "state_insert"
             source_action = stage.get("kind") == "source_action"
             listener_reaction = stage.get("kind") == "reaction"
+            has_explicit_empty_chars = ("characters_present" in b) and len(frame_chars) == 0 and not stage.get("character_id")
+            is_vo_speaker = is_offscreen_vo or has_explicit_empty_chars or (not frame_chars and not b.get("dialogue"))
+            on_cam_speaker = None if is_vo_speaker else speaker
             primary_char = char_map[stage["character_id"]] if stage.get("character_id") else cls._match_character(
                 on_cam_speaker, frame_chars, char_map
             )
@@ -1531,13 +1547,18 @@ class ScreenplayCompiler:
             primary_cid = primary_char.get("id") or (frame_chars[0] if frame_chars else "CHAR_DEFAULT")
             blk_explicit_empty = has_explicit_blk_in_frame and len(visible_chars) == 0 and not stage.get("character_id")
             # A beat with nobody present (or empty blocking.in_frame) is an empty setting: no cast, no character reference.
-            empty_scene = bool(b.get("empty_scene")) or blk_explicit_empty or (
-                not frame_chars and not on_cam_speaker and not stage.get("character_id") and not state_insert
+            empty_scene = (not state_insert) and (
+                bool(b.get("empty_scene"))
+                or blk_explicit_empty
+                or has_explicit_empty_chars
+                or (not frame_chars and not on_cam_speaker and not stage.get("character_id"))
             )
             if state_insert or empty_scene:
                 primary_char, primary_cid = {}, None
             if empty_scene:
                 listen_cast = None
+                chars_present = []
+                frame_chars = []
             char_desc = "" if (state_insert or empty_scene) else primary_char.get("look_verbatim", "a realistic adult character")
             faceless_craft = str(b.get("shot_craft") or "").strip().lower() in (
                 "architectural_establishing",
@@ -1552,6 +1573,17 @@ class ScreenplayCompiler:
             if face_free_insert and char_desc:
                 char_desc = cls.strip_face_traits(char_desc)
             no_face = g3_on and face_free_insert   # gap_g3_v1: nothing in this prompt asks for a face, lips or eyes
+            gd_clauses = (
+                _gd.compile_prompt_clauses(
+                    b,
+                    bible,
+                    no_face=bool(no_face or face_free_insert or state_insert),
+                    empty_scene=empty_scene,
+                    compact=sixpart,
+                )
+                if gd_on
+                else {}
+            )
             lens_guard = "" if no_face else " Nobody looks into the lens."
             wardrobe = "" if (empty_scene or state_insert) else (
                 (b.get("wardrobe_override") or "").strip() or cls._resolve_chapter_wardrobe(primary_char, chapter_id, beat_id)
@@ -1572,8 +1604,10 @@ class ScreenplayCompiler:
                                           str(b.get("emotion") or "") if craft_s2 else None)
                 if cue:   # authored `performance` / `visible_behavior` win; the derived cue only fills a beat with neither
                     persona_cue = f" Performance: {cue.rstrip('.')}."
+            gd_perf_added = ""
             if gd_clauses.get("performance_clause") and not empty_scene and not face_free_insert:
-                persona_cue = f"{persona_cue} {gd_clauses['performance_clause']}".rstrip()
+                gd_perf_added = f" {gd_clauses['performance_clause']}"
+                persona_cue = f"{persona_cue}{gd_perf_added}".rstrip()
 
             voice_char = listen_cast[1] if listen_cast else primary_char
             voice_prof = voice_char.get("voice_profile", "calm, natural measured English voice")
@@ -2070,19 +2104,25 @@ class ScreenplayCompiler:
                             f"{cast_clause} Worn eyewear, face shield, or headgear stays firmly in its opening position "
                             "from start to finish without vanishing or shifting."
                         ).strip()
-                if addressee_on and dialogue and not is_offscreen_vo:
+                _scene_cast_here = (
+                    (blk_states[idx - 1].get("present") or [])
+                    if blk_states is not None
+                    else list(b.get("scene_cast") or [])
+                )
+                if addressee_on and dialogue and not is_offscreen_vo and not empty_scene:
                     resolved_addressee, _, _ = cls._resolve_beat_addressee(
                         bible,
                         b,
                         voice_char.get("id") if listen_cast else primary_cid,
                         char_map,
-                        (blk_states[idx - 1].get("present") or []) if blk_states is not None else [],
+                        _scene_cast_here,
+                        allow_implicit_speaker=True,
                     )
-                if addressee_on and not no_face and not is_offscreen_vo:
+                if addressee_on and not no_face and not is_offscreen_vo and not empty_scene:
                     gaze = cls.addressee_plan(
                         bible, b, voice_char.get("id") if listen_cast else primary_cid, char_map,
                         blk=blk or ({"in_frame": [primary_cid]} if listen_cast else None),
-                        scene_cast=(blk_states[idx - 1].get("present") or []) if blk_states is not None else [],
+                        scene_cast=_scene_cast_here,
                         chars_present=chars_present, is_multi=is_multi,
                         speaker_gaze=(voice_char.get("axis_gaze") or "looking screen-right") if listen_cast
                         else locked_gaze)
@@ -2150,6 +2190,16 @@ class ScreenplayCompiler:
                             else "Keep all people, figures, and silhouettes out of frame."
                         )
                         hand_clause = ""
+                elif empty_scene:
+                    off_spk_lbl = str(speaker or "a voice").strip()
+                    speech_lead = f"From off screen in English ({voice_prof}{subtext_clause}), {off_spk_lbl} says verbatim:"
+                    tail_text = "The voice stops cleanly while the empty room holds still."
+                    cast_clause = (
+                        "Keep all people, hands, and arms completely out of frame for the entire take."
+                        if (editorial_v5_on or live_grammar_on or cinema_v2_on)
+                        else "Keep all people, figures, and silhouettes out of frame."
+                    )
+                    hand_clause = ""
                 else:
                     speech_lead = f"Speaking directly in English ({voice_prof}{subtext_clause}), the character says verbatim:"
                     tail_text = "Mouth closes cleanly and lingering gaze holds quiet emotional weight."
@@ -2547,6 +2597,17 @@ class ScreenplayCompiler:
             prompt = re.sub(r"\s+", " ", prompt)
             if sixpart:
                 prompt = cls._sixpart_prompt(six, six_faces, no_face)
+                if gd_on and len(prompt) > SIXPART_MAX_CHARS:
+                    # Shed optional genre extras in priority order to strictly honor SIXPART_MAX_CHARS (2800).
+                    if gd_clauses.get("negative_guard"):
+                        six["Restrictions"] = six["Restrictions"].replace(f" {gd_clauses['negative_guard']}", "")
+                        prompt = cls._sixpart_prompt(six, six_faces, no_face)
+                    if len(prompt) > SIXPART_MAX_CHARS and gd_perf_added:
+                        six["Characters"] = six["Characters"].replace(gd_perf_added.strip(), "")
+                        prompt = cls._sixpart_prompt(six, six_faces, no_face)
+                    if len(prompt) > SIXPART_MAX_CHARS and gd_clauses.get("camera_clause"):
+                        six["Camera"] = six["Camera"].replace(gd_clauses["camera_clause"], "").strip()
+                        prompt = cls._sixpart_prompt(six, six_faces, no_face)
 
             # Xác định keyframe key chống va chạm đa nhân vật / phục trang theo hồi / góc đặt máy / flashback
             framing_slug = re.sub(r"[^a-z0-9]+", "_", framing.lower()).strip("_")
@@ -2724,6 +2785,7 @@ class ScreenplayCompiler:
                 **({"genre_resolved": str(b["genre_resolved"])} if b.get("genre_resolved") else {}),
                 **({"audio_rhythm_hint": str(b["audio_rhythm_hint"])} if b.get("audio_rhythm_hint") else {}),
                 **({"action_vector": str(b["action_vector"])} if b.get("action_vector") else {}),
+                **({"silence_before_snap": True} if b.get("silence_before_snap") is True else {}),
                 **({"voice_character_id": voice_char.get("id") or ""} if listen_cast else {}),   # line_split_v1
                 **({"on_camera_listener": str(b["on_camera_listener"])} if b.get("on_camera_listener") else {}),
                 **({"lip_visibility": str(b["lip_visibility"])} if b.get("lip_visibility") else {}),
@@ -3045,7 +3107,7 @@ class ScreenplayCompiler:
             consec_cu = 0
             prev_ch_shot: Optional[Dict[str, Any]] = None
             for s in ch_shots:
-                if addressee_on:
+                if addressee_on and not s.get("empty_scene"):
                     has_dialogue = bool(str(s.get("dialogue") or "").strip())
                     amode = str(s.get("audio_mode") or "").strip().upper()
                     if has_dialogue and amode not in ("HYBRID_VO", "NATIVE_OFFSCREEN_VO"):
