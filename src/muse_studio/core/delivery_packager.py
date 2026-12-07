@@ -1388,6 +1388,7 @@ class DeliveryPackager:
         tmp_out = media.with_name(media.stem + ".ln_tmp" + media.suffix)
         # loudness_gain_curve already subtracts 0.3 dB internally, so -0.2 dB here totals 0.5 dB AAC margin.
         ceiling = true_peak_db - 0.2
+        eff_target = float(target_lufs)
         max_red = cls.MAX_LIMITER_REDUCTION_DB
         try:
             pcm = cls.read_pcm_stereo(media)
@@ -1397,9 +1398,9 @@ class DeliveryPackager:
             return None
         res: Optional[Dict[str, Any]] = None
         try:
-            for _ in range(4):
+            for _ in range(5):
                 res = cls.loudness_gain_curve(
-                    media, tmp_wav, target_lufs, ceiling, fast=True, preloaded_pcm=pcm,
+                    media, tmp_wav, eff_target, ceiling, fast=True, preloaded_pcm=pcm,
                     max_reduction_db=max_red,
                 )
                 if res is None:
@@ -1418,11 +1419,11 @@ class DeliveryPackager:
                 if encoded["input_tp"] > true_peak_db:
                     ceiling -= (encoded["input_tp"] - true_peak_db) + 0.3  # lower, re-encode from the original
                     continue
-                if (
-                    float(target_lufs) - encoded["input_i"] > cls.PROMO_LOUDNESS_TOLERANCE_LU - 0.2
-                    and max_red < 18.0
-                ):
-                    max_red = 18.0
+                lu_err = float(target_lufs) - encoded["input_i"]
+                if abs(lu_err) > cls.PROMO_LOUDNESS_TOLERANCE_LU - 0.3:
+                    eff_target += lu_err
+                    if lu_err > 0.0:
+                        max_red = max(max_red, 18.0)
                     continue
                 break
             os.replace(tmp_out, media)  # ``media`` stays untouched until here, so every attempt starts from it
