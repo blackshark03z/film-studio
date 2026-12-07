@@ -300,6 +300,7 @@ def build_flow_cinema_prompt(
         sanitize_solo_unnamed_bystanders,
         sanitize_t0_arrival_action,
         sanitize_trailing_before_walk_clause,
+        sanitize_wide_tabletop_micro_action,
         sanitize_worn_gear_manipulation,
     )
 
@@ -328,6 +329,11 @@ def build_flow_cinema_prompt(
         off_frame_ids=off_frame,
         char_map=char_map_flow,
         has_exit=bool(blk.get("exit_side")),
+    )
+    action_sanitized = sanitize_wide_tabletop_micro_action(
+        action_sanitized,
+        framing=str(shot.get("framing") or src_b.get("framing") or ""),
+        is_insert=("insert" in str(shot.get("framing") or "").lower() or str(shot.get("cutaway_type") or "") == "prop_insert"),
     )
     action_sanitized = sanitize_worn_gear_manipulation(action_sanitized)
     action_sanitized = sanitize_carry_then_load_action(action_sanitized)

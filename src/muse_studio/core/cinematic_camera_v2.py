@@ -1097,6 +1097,40 @@ def has_large_parked_vehicle(text: str) -> bool:
     return bool(text and _LARGE_VEHICLE_RE.search(text))
 
 
+_WIDE_TABLETOP_PAPER_MICRO_RE = re.compile(
+    r"\b(?:slides?|aligns?|taps?|unfolds?|places?|lays?|smooths?|pushes?)\s+"
+    r"(?:a\s+|an\s+|the\s+|his\s+|her\s+|their\s+|one\s+|second\s+|clean\s+|fresh\s+|folded\s+|open\s+|single\s+|printed\s+|typed\s+){0,5}"
+    r"(?:agreement(?:\s+sheet)?|sheet(?:\s+of\s+paper)?|paper|notice|contract|document|page|form|envelope|folder|lease)\b"
+    r"[^.;]*?\b(?:beside|across|onto|atop|on|over)\s+"
+    r"(?:the\s+|his\s+|her\s+|their\s+)?[^.;]*?\b(?:workbench|table|desk|counter|bench)\b",
+    re.I,
+)
+
+
+def sanitize_wide_tabletop_micro_action(
+    action_text: str,
+    *,
+    framing: str = "",
+    is_insert: bool = False,
+) -> str:
+    """Prevent ~3x mid-shot punch-in jump cuts on Wide / Medium-Wide shots (`SHOT_047_CH03_v2_t1`).
+
+    When `framing` is Wide (`Wide Shot`, `Medium Wide Shot`) and `action_summary` asks a full-body subject to
+    `"slide a second clean agreement sheet neatly beside the non-renewal notice across the maple workbench"`,
+    I2V generators jump-cut ~3x closer mid-clip to depict the millimeter paper alignment. Rewrites tabletop paper
+    micro-placement into wide-readable upper-body gesture while preserving Medium / Close-up / Insert beats.
+    """
+    if not action_text or is_insert or "wide" not in (framing or "").lower():
+        return action_text
+    if not _WIDE_TABLETOP_PAPER_MICRO_RE.search(action_text):
+        return action_text
+    out = _WIDE_TABLETOP_PAPER_MICRO_RE.sub(
+        "gestures calmly toward the surface with steady composure",
+        action_text,
+    )
+    return re.sub(r"\s{2,}", " ", out).strip()
+
+
 _SELF_DRIVING_VEHICLE_RE = re.compile(
     r"((?:[A-Z][A-Za-z\-]+'?s\s+|the\s+|his\s+|her\s+|their\s+)(?:[a-z\-]+\s+){0,3}"
     r"(?:pickup(?:\s+truck)?|truck|sedan|car|suv|station\s+wagon|van|rig))\s+"

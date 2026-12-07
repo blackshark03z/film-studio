@@ -1596,6 +1596,7 @@ class ScreenplayCompiler:
                     sanitize_solo_unnamed_bystanders as _san_byst,
                     sanitize_t0_arrival_action as _san_arr_t0,
                     sanitize_trailing_before_walk_clause as _san_bwalk,
+                    sanitize_wide_tabletop_micro_action as _san_wide_paper,
                     sanitize_worn_gear_manipulation as _san_gear,
                 )
                 _off_cast = list((blk.get("off_frame") if blk else None) or [])
@@ -1604,6 +1605,11 @@ class ScreenplayCompiler:
                     off_frame_ids=_off_cast,
                     char_map=char_map,
                     has_exit=bool((blk or {}).get("exit_side")),
+                )
+                action_safe = _san_wide_paper(
+                    action_safe,
+                    framing=framing,
+                    is_insert=bool(is_prop_insert or state_insert or face_free_insert or "insert" in framing.lower()),
                 )
                 action_safe = _san_gear(action_safe)
                 action_safe = _san_load(action_safe)
