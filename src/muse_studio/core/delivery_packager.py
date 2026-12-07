@@ -1294,6 +1294,7 @@ class DeliveryPackager:
     def loudness_gain_curve(
         cls, media: Path, work_wav: Path, target_lufs: float = -16.0, true_peak_db: float = -1.5,
         fast: bool = False, preloaded_pcm: Optional[np.ndarray] = None,
+        *, max_reduction_db: Optional[float] = None,
     ) -> Optional[Dict[str, Any]]:
         """The per-sample gain that brings ``media`` to ``target_lufs`` with true peak ``<= true_peak_db``.
 
@@ -1322,8 +1323,9 @@ class DeliveryPackager:
             return None
         if not fast:
             pcm = cls.read_pcm_stereo(media)
+        eff_max_red = float(cls.MAX_LIMITER_REDUCTION_DB if max_reduction_db is None else max_reduction_db)
         gain = float(target_lufs) - first["input_i"]
-        max_gain = float(true_peak_db) - first["input_tp"] + cls.MAX_LIMITER_REDUCTION_DB
+        max_gain = float(true_peak_db) - first["input_tp"] + eff_max_red
         gain = min(gain, max_gain)
         ceiling = float(true_peak_db) - 0.3
         needs_limit = first["input_tp"] + gain > float(true_peak_db)
@@ -1384,8 +1386,9 @@ class DeliveryPackager:
         media = Path(media)
         tmp_wav = media.with_name(media.stem + ".ln_tmp.wav")
         tmp_out = media.with_name(media.stem + ".ln_tmp" + media.suffix)
-        # 0.5 dB under the ceiling: the AAC re-encode overshoots its input peaks.
-        ceiling = true_peak_db - 0.5
+        # loudness_gain_curve already subtracts 0.3 dB internally, so -0.2 dB here totals 0.5 dB AAC margin.
+        ceiling = true_peak_db - 0.2
+        max_red = cls.MAX_LIMITER_REDUCTION_DB
         try:
             pcm = cls.read_pcm_stereo(media)
         except (OSError, ValueError, subprocess.SubprocessError):
@@ -1394,9 +1397,10 @@ class DeliveryPackager:
             return None
         res: Optional[Dict[str, Any]] = None
         try:
-            for _ in range(3):
+            for _ in range(4):
                 res = cls.loudness_gain_curve(
-                    media, tmp_wav, target_lufs, ceiling, fast=True, preloaded_pcm=pcm
+                    media, tmp_wav, target_lufs, ceiling, fast=True, preloaded_pcm=pcm,
+                    max_reduction_db=max_red,
                 )
                 if res is None:
                     return None
@@ -1409,9 +1413,18 @@ class DeliveryPackager:
                     input=scaled_bytes, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True,
                 )
                 encoded = cls.measure_constant_gain(tmp_out, target_lufs, true_peak_db)
-                if encoded is None or encoded["input_tp"] <= true_peak_db:
+                if encoded is None:
                     break
-                ceiling -= (encoded["input_tp"] - true_peak_db) + 0.3  # lower, re-encode from the original
+                if encoded["input_tp"] > true_peak_db:
+                    ceiling -= (encoded["input_tp"] - true_peak_db) + 0.3  # lower, re-encode from the original
+                    continue
+                if (
+                    float(target_lufs) - encoded["input_i"] > cls.PROMO_LOUDNESS_TOLERANCE_LU - 0.2
+                    and max_red < 18.0
+                ):
+                    max_red = 18.0
+                    continue
+                break
             os.replace(tmp_out, media)  # ``media`` stays untouched until here, so every attempt starts from it
         finally:
             tmp_wav.unlink(missing_ok=True)
