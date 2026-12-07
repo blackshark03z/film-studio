@@ -381,11 +381,16 @@ class KeyframeComposer:
                 set_str = " ".join([set_str] + [f + "." for f in _lgraph.spatial_facts(bible, loc_id)]).strip()
             lighting = (loc.get("lighting_mood") or "").strip()
             lighting_str = f"Lighting: {lighting.rstrip('.')}." if lighting else ""
+            tod_lock_str = ""
+            if ((bible.get("world_rules") or {}).get("cinema_staging_v2")) is True:
+                from muse_studio.core import cinema_staging_v2 as _cs2_plate
+
+                tod_lock_str = _cs2_plate.infer_location_time_of_day_lock(loc, bible, manifest)
 
             prompt = (
                 f"16:9 widescreen architectural master location plate, empty set with zero people, "
                 f"no characters in frame, {visual_style}. "
-                f"Setting ({loc_name}): {loc_desc}. {set_str} {lighting_str} "
+                f"Setting ({loc_name}): {loc_desc}. {set_str} {lighting_str} {tod_lock_str} "
                 f"Establishing architectural perspective, consistent room geometry, natural depth and textures. "
                 f"Strictly NO people, NO silhouettes, NO text, NO labels, NO subtitles, NO watermarks, NO logos."
             )
@@ -477,7 +482,9 @@ class KeyframeComposer:
             where = position_text(mark) if mark else "in frame"
             postures_map = blk.get("postures") if isinstance(blk.get("postures"), dict) else {}
             post_lbl = str(postures_map.get(cid) or "").strip()
-            if post_lbl:
+            if post_lbl == "seated":
+                where = f"{where}, strictly seated upright in the chair/armchair (never standing)"
+            elif post_lbl:
                 where = f"{where}, {post_lbl} posture"
             m_side = str((mark or {}).get("side") or "").lower() if isinstance(mark, dict) else ""
             if m_side == "left":
@@ -592,13 +599,18 @@ class KeyframeComposer:
         anchors_dir: Path,
         view_gate: bool = False,
         cinema_v2: bool = False,
+        posture: str = "",
     ) -> Optional[Path]:
         if not char_info:
             return None
         f_low = (framing or "").lower()
+        p_low = str(posture or "").strip().lower()
         group: Optional[str] = None
         if "profile" in f_low:
             group = "profile"
+        elif p_low == "seated":
+            # Never pass a standing full_body turnaround for a seated character (causes standing posture hallucination)
+            group = "three_quarter"
         elif "ots" in f_low or "over-the-shoulder" in f_low or "over the shoulder" in f_low:
             group = "three_quarter"
         elif "wide" in f_low or (cinema_v2 and any(k in f_low for k in ("two-shot", "two shot", "cowboy", "establishing"))):
@@ -878,19 +890,31 @@ class KeyframeComposer:
             else:
                 kept_ids, dropped_ids = still_kept, still_dropped
                 _note_dropped(shot, kf_key, kept_ids, dropped_ids, still_cap)
+                post_by_cid = (raw_shot_blk.get("postures") or {}) if isinstance(raw_shot_blk, dict) else {}
                 for cid in kept_ids:
                     c_info = char_map.get(cid)
-                    cp = cls._resolve_character_ref(c_info, framing, anchors_dir, view_gate_on, cinema_v2_on)
+                    cp = cls._resolve_character_ref(
+                        c_info, framing, anchors_dir, view_gate_on, cinema_v2_on, posture=str(post_by_cid.get(cid) or "")
+                    )
                     if cp and cp not in refs:
                         refs.append(cp)
                 if not refs and not empty_scene:
-                    cp = cls._resolve_character_ref(primary_char, framing, anchors_dir, view_gate_on, cinema_v2_on)
+                    cp = cls._resolve_character_ref(
+                        primary_char,
+                        framing,
+                        anchors_dir,
+                        view_gate_on,
+                        cinema_v2_on,
+                        posture=str(post_by_cid.get(primary_cid or "") or ""),
+                    )
                     if cp:
                         refs.append(cp)
                 for cid in (edge_side if refs else {}):   # presence_edge_v1: secondary, only after the subject's ref
                     if is_extra(char_map.get(cid) or {}):
                         continue   # a crowd keeps its edge clause but never takes a person's reference slot
-                    cp = cls._resolve_character_ref(char_map.get(cid), framing, anchors_dir, view_gate_on, cinema_v2_on)
+                    cp = cls._resolve_character_ref(
+                        char_map.get(cid), framing, anchors_dir, view_gate_on, cinema_v2_on, posture=str(post_by_cid.get(cid) or "")
+                    )
                     if cp and cp not in refs:
                         refs.append(cp)
 
@@ -973,7 +997,12 @@ class KeyframeComposer:
             elif ots_shd_cid and primary_cid and ots_shd_cid != primary_cid:
                 shd_info = char_map.get(ots_shd_cid, {})
                 shd_w = ScreenplayCompiler._resolve_chapter_wardrobe(shd_info, chapter_id, shot.get("beat_id")) or ""
-                shd_desc = ScreenplayCompiler.wardrobe_sentence(shd_w) if shd_w else "matching current scene coat/shirt fabric"
+                if ((bible.get("world_rules") or {}).get("cinema_staging_v2")) is True:
+                    from muse_studio.core import cinema_staging_v2 as _cs2_ots
+
+                    shd_desc = _cs2_ots.extract_ots_back_signature(shd_info, shd_w)
+                else:
+                    shd_desc = ScreenplayCompiler.wardrobe_sentence(shd_w) if shd_w else "matching current scene coat/shirt fabric"
                 scr_pos = (raw_shot_blk.get("screen_positions") or {}) if raw_shot_blk else {}
                 tgt_side = str(scr_pos.get(primary_cid) or "screen-left")
                 shd_side = str(scr_pos.get(ots_shd_cid) or ("screen-right" if tgt_side == "screen-left" else "screen-left"))
@@ -982,7 +1011,13 @@ class KeyframeComposer:
                     refs.append(back_view)
                 opening = shot.get("opening_state")
                 postures_ots = (raw_shot_blk.get("postures") or {}) if raw_shot_blk else {}
-                tgt_post_ots = f", {postures_ots[primary_cid]} posture" if postures_ots.get(primary_cid) else ""
+                raw_tgt_post = str(postures_ots.get(primary_cid) or "").strip()
+                if raw_tgt_post == "seated":
+                    tgt_post_ots = ", strictly seated upright in the chair/armchair (never standing)"
+                elif raw_tgt_post:
+                    tgt_post_ots = f", {raw_tgt_post} posture"
+                else:
+                    tgt_post_ots = ""
                 subject_desc = (
                     f"Over-the-shoulder cinema composition: Sharp midground focus on {tgt_side} showing ONLY one visible face "
                     f"matching the primary reference portrait: {char_look} ({gaze}{tgt_post_ots}, mouth naturally closed). "

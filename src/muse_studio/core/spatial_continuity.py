@@ -33,7 +33,12 @@ _SIT_TRANSITION_RE = re.compile(
     re.I,
 )
 _SEATED_STATIC_RE = re.compile(
-    r"\b(?:seated|sitting|sits\s+(?:at|on|beside|behind|across|in)\b|perched\s+on\s+(?:the\s+)?stool)\b",
+    r"\b(?:seated|sitting|sits\s+(?:at|on|beside|behind|across|in)\b|perched\s+on\s+(?:the\s+)?stool|"
+    r"(?:upright\s+)?in\s+(?:his|her|their|the)\s+(?:[\w-]+\s+){0,3}(?:armchair|wheelchair|recliner|chair|stool|booth|seat|hospital\s+bed))\b",
+    re.I,
+)
+_CLAUSE_SPLIT_RE = re.compile(
+    r"[.;!?\n]+|\b(?:while|whereas)\b|,\s*(?:while|and)\s+(?=[A-Z])",
     re.I,
 )
 _STAND_TRANSITION_RE = re.compile(
@@ -244,7 +249,7 @@ def infer_character_posture_step(
     if not text:
         return prev_posture, False
 
-    clauses = re.split(r"[.;!?\n]+", text)
+    clauses = _CLAUSE_SPLIT_RE.split(text)
     relevant_chunks: List[str] = []
     if char_label and len(char_label) >= 2:
         pat = re.compile(rf"\b{re.escape(char_label)}\b", re.I)
@@ -299,7 +304,7 @@ def track_scene_postures(
                 continue
             b_cids_s = [str(c) for c in (b_scan.get("characters_present") or []) if str(c)]
             rel_clauses = [
-                cl for cl in re.split(r"[.;!?\n]+", blob_s)
+                cl for cl in _CLAUSE_SPLIT_RE.split(blob_s)
                 if (pat is not None and pat.search(cl)) or (len(b_cids_s) == 1 and b_cids_s[0] == cid)
             ]
             if not rel_clauses:

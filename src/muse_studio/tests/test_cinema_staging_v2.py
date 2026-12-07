@@ -1,0 +1,240 @@
+"""Unit & integration tests for `cinema_staging_v2` (zero-zoom, prop-at-rest, K2 3-plane ensemble, OTS hair/night locks, Shot/Reverse-Shot)."""
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Any, Dict, List
+
+from muse_studio.core import cinema_staging_v2 as cs2
+from muse_studio.core import cinematic_camera_v2 as cam_v2
+from muse_studio.core import spatial_continuity as sp
+from muse_studio.core.keyframe_composer import KeyframeComposer
+from muse_studio.core.screenplay_compiler import ScreenplayCompiler
+
+
+def _sample_bible() -> Dict[str, Any]:
+    return {
+        "project_title": "K2 Hospital Drama Test",
+        "world_rules": {
+            "visual_style": "cinematic photorealistic 35mm film",
+            "cinematic_camera_v2": True,
+            "spatial_continuity_v1": True,
+            "live_action_grammar_v1": True,
+            "genre_directing_v1": True,
+            "editorial_continuity_v5": True,
+            "camera_stabilize_v1": True,
+            "blocking_v1": True,
+            "causal_state_v1": True,
+            "cinema_staging_v2": True,
+        },
+        "characters": [
+            {
+                "id": "CHAR_WALTER",
+                "name": "Walter Mercer",
+                "anchor_image": "CHAR_WALTER.png",
+                "look_verbatim": "78-year-old dignified Black American man with close-cropped white hair, gold-rimmed glasses, oatmeal cardigan.",
+                "wardrobe_by_chapter": {"CH01": "Heather-oatmeal buttoned cardigan over light-blue shirt, charcoal trousers"},
+            },
+            {
+                "id": "CHAR_GAVIN",
+                "name": "Gavin Mercer",
+                "anchor_image": "CHAR_GAVIN.png",
+                "look_verbatim": "41-year-old trim Black American man with sharp faded haircut and goatee, camel wool topcoat.",
+                "wardrobe_by_chapter": {"CH01": "Camel wool topcoat over black merino turtleneck, charcoal slacks"},
+            },
+            {
+                "id": "CHAR_MIRIAM",
+                "name": "Miriam Hollis",
+                "anchor_image": "CHAR_MIRIAM.png",
+                "look_verbatim": "49-year-old Black American woman with neat salt-and-pepper twists gathered into a low scrub bun, deep-navy nursing scrubs.",
+                "wardrobe_by_chapter": {"CH01": "Deep-navy V-neck nursing scrubs over heather-gray underscrub, white sneakers"},
+            },
+            {
+                "id": "CHAR_CLAIRE",
+                "name": "Claire Vance",
+                "anchor_image": "CHAR_CLAIRE.png",
+                "look_verbatim": "38-year-old white American woman with shoulder-length blonde bob, burgundy tailored blazer.",
+                "wardrobe_by_chapter": {"CH01": "Burgundy tailored blazer over ivory blouse, black pencil skirt"},
+            },
+        ],
+        "locations": [
+            {
+                "id": "LOC_ROOM_214",
+                "name": "Sycamore Ridge Rehab Room 214 — Night",
+                "look_verbatim": "Post-acute rehab room with warm oak headboard, hospital bed, padded high-back rehab armchair beside overbed rolling tray, rain-washed window.",
+                "lighting_mood": "warm amber bedside lamp at 10:45 PM night",
+                "set_facts": [
+                    "Hospital bed stands along screen-left wall",
+                    "Padded high-back rehab armchair sits on screen-right beside window",
+                ],
+            }
+        ],
+        "props_ledger": [
+            {
+                "id": "PROP_PACKET",
+                "name": "Blue Transfer Packet",
+                "visual_description": "Blue three-page transfer packet with yellow signature flags",
+                "state_tracking": {
+                    "B001": "Laid open on the rolling tray",
+                    "B004": "Closed by Miriam and handed back under Gavin's arm",
+                },
+            }
+        ],
+    }
+
+
+def _sample_beats() -> List[Dict[str, Any]]:
+    marks = {
+        "CHAR_GAVIN": {"side": "left", "depth": "front"},
+        "CHAR_MIRIAM": {"side": "left", "depth": "mid"},
+        "CHAR_CLAIRE": {"side": "right", "depth": "front"},
+        "CHAR_WALTER": {"side": "right", "depth": "mid"},
+    }
+    cast = ["CHAR_WALTER", "CHAR_GAVIN", "CHAR_MIRIAM", "CHAR_CLAIRE"]
+    return [
+        {
+            "beat_id": "B001",
+            "scene_id": "S01",
+            "chapter_id": "CH01",
+            "location": "LOC_ROOM_214",
+            "characters_present": ["CHAR_WALTER", "CHAR_GAVIN"],
+            "scene_cast": cast,
+            "action_summary": "At 10:45 PM, amber bedside light falls across Walter Mercer upright in his rehab armchair while Gavin Mercer leans over the rolling tray beside a blue transfer packet.",
+            "dialogue": "",
+            "blocking": {"marks": marks},
+            "dramatic_intensity": 3,
+        },
+        {
+            "beat_id": "B002",
+            "scene_id": "S01",
+            "chapter_id": "CH01",
+            "location": "LOC_ROOM_214",
+            "characters_present": ["CHAR_GAVIN", "CHAR_WALTER"],
+            "scene_cast": cast,
+            "speaker": "Gavin Mercer",
+            "speaker_id": "CHAR_GAVIN",
+            "addressee": "CHAR_WALTER",
+            "dialogue": "Sign tonight, Uncle Walt, and the van moves you at seven.",
+            "action_summary": "Gavin taps beside the blue packet.",
+            "blocking": {"marks": marks},
+            "dramatic_intensity": 4,
+        },
+        {
+            "beat_id": "B003",
+            "scene_id": "S01",
+            "chapter_id": "CH01",
+            "location": "LOC_ROOM_214",
+            "characters_present": ["CHAR_WALTER", "CHAR_GAVIN"],
+            "scene_cast": cast,
+            "speaker": "Walter Mercer",
+            "speaker_id": "CHAR_WALTER",
+            "addressee": "CHAR_GAVIN",
+            "dialogue": "My head is clear, Gavin. My house isn't for sale.",
+            "action_summary": "Walter holds a scuffed tan leather cardholder against his cardigan.",
+            "is_scene_turn": True,
+            "blocking": {"marks": marks},
+            "dramatic_intensity": 5,
+        },
+        {
+            "beat_id": "B004",
+            "scene_id": "S01",
+            "chapter_id": "CH01",
+            "location": "LOC_ROOM_214",
+            "characters_present": ["CHAR_MIRIAM", "CHAR_CLAIRE"],
+            "scene_cast": cast,
+            "speaker": "Miriam Hollis",
+            "speaker_id": "CHAR_MIRIAM",
+            "addressee": "CHAR_CLAIRE",
+            "dialogue": "Visiting hours ended at nine. No midnight signatures here.",
+            "action_summary": "Miriam steps forward, rolling the tray half a foot back toward the wall. Miriam closes the blue packet on the rolling tray and extends it toward Gavin.",
+            "blocking": {"marks": marks},
+            "dramatic_intensity": 4,
+        },
+        {
+            "beat_id": "B005",
+            "scene_id": "S01",
+            "chapter_id": "CH01",
+            "location": "LOC_ROOM_214",
+            "characters_present": ["CHAR_CLAIRE", "CHAR_MIRIAM"],
+            "scene_cast": cast,
+            "speaker": "Claire Vance",
+            "speaker_id": "CHAR_CLAIRE",
+            "addressee": "CHAR_MIRIAM",
+            "dialogue": "I approved late family paperwork, Miriam. Bed 214 clears at seven.",
+            "action_summary": "Claire faces Miriam sharply.",
+            "blocking": {"marks": marks},
+            "dramatic_intensity": 4,
+        },
+    ]
+
+
+def test_compound_while_clause_keeps_walter_seated() -> None:
+    txt = "At 10:45 PM, amber bedside light falls across Walter Mercer upright in his rehab armchair while Gavin Mercer leans over the rolling tray."
+    w_pos, _ = sp.infer_character_posture_step(txt, "Walter", sp.POSTURE_STANDING)
+    g_pos, _ = sp.infer_character_posture_step(txt, "Gavin", sp.POSTURE_STANDING)
+    assert w_pos == sp.POSTURE_SEATED
+    assert g_pos == sp.POSTURE_LEANING
+
+
+def test_cinema_staging_v2_eliminates_zoom_locks_props_and_inserts_reverse_reactions(tmp_path: Path) -> None:
+    bible = _sample_bible()
+    beats = _sample_beats()
+    char_names = {
+        "CHAR_WALTER": "Walter",
+        "CHAR_GAVIN": "Gavin",
+        "CHAR_MIRIAM": "Miriam",
+        "CHAR_CLAIRE": "Claire",
+    }
+    cam_v2.plan_cinematic_coverage(beats, apply_duration_plan=True, char_names=char_names, bible=bible)
+    manifest = ScreenplayCompiler.compile_shots(bible, beats, strict_bible=False)
+    shots = manifest["shots"]
+
+    # 1. Zero zoom-in (both native & post) and zero spatial continuity defects
+    assert cs2.audit_cinema_staging_v2(shots, bible) == []
+    assert sp.audit_spatial_continuity(beats, bible) == []
+    for sh in shots:
+        assert sh["camera_motion"] == "static"
+        assert sh["post_camera_motion"] == "static"
+        assert sh.get("subpixel_move") == "static"
+        assert sh.get("lock_static_camera") is True
+        assert not sh.get("allow_post_zoom")
+        assert "dolly push-in" not in sh["compiled_prompt"].lower()
+        assert "rolling the tray" not in sh["compiled_prompt"].lower()
+        assert "at the start held by" not in sh["compiled_prompt"].lower()
+
+    # 2. Scene opener anchored with 3 characters including seated Walter (never empty room)
+    assert len(shots[0]["blocking"]["in_frame"]) == 3
+    assert "CHAR_WALTER" in shots[0]["blocking"]["in_frame"]
+    assert shots[0]["blocking"]["postures"]["CHAR_WALTER"] == "seated"
+
+    # 3. Crisp 1.8s reverse reaction cut inserted after high-stakes dialogue
+    rx_shots = [s for s in shots if s.get("continuity_role") == "reverse_reaction_cut"]
+    assert len(rx_shots) >= 1
+    assert rx_shots[0]["target_trim_duration_s"] == 1.8
+
+    # 4. Night location plate lock & OTS foreground back-of-head hair/garment lock
+    plates = KeyframeComposer.plan_missing_location_plates(bible, tmp_path / "assets/setups", manifest=manifest)
+    assert len(plates) == 1
+    assert "pitch-dark rain-washed night glass" in plates[0].prompt
+    assert "strictly NO daylight" in plates[0].prompt
+
+    miriam_ots_sig = cs2.extract_ots_back_signature(bible["characters"][2], "Deep-navy V-neck nursing scrubs")
+    assert "salt-and-pepper twists" in miriam_ots_sig.lower()
+    assert "deep-navy v-neck nursing scrubs" in miriam_ots_sig.lower()
+
+
+def test_seated_character_never_resolves_standing_full_body_turnaround(tmp_path: Path) -> None:
+    anchors = tmp_path / "anchors"
+    anchors.mkdir()
+    fb = anchors / "CHAR_WALTER__full_body.png"
+    tq = anchors / "CHAR_WALTER__three_quarter.png"
+    fb.write_bytes(b"x" * 20000)
+    tq.write_bytes(b"y" * 20000)
+    c_info = {
+        "id": "CHAR_WALTER",
+        "anchor_image": "CHAR_WALTER.png",
+        "turnaround_images": {"full_body": str(fb), "three_quarter": str(tq)},
+    }
+    standing_ref = KeyframeComposer._resolve_character_ref(c_info, "Wide Shot", anchors, cinema_v2=True, posture="standing")
+    seated_ref = KeyframeComposer._resolve_character_ref(c_info, "Wide Shot", anchors, cinema_v2=True, posture="seated")
+    assert standing_ref == fb
+    assert seated_ref == tq

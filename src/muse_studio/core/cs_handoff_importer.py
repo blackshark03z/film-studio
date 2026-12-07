@@ -240,6 +240,7 @@ def import_fs_handoff_project(
         "camera_stabilize_v1": True,
         "cinematic_camera_v2": True,
         "spatial_continuity_v1": True,
+        "cinema_staging_v2": False,
         "scene_boundary_v1": True,
         "live_action_grammar_v1": True,
         "editorial_continuity_v5": True,
@@ -600,14 +601,17 @@ def import_fs_handoff_project(
                     "prop_tilt_up_to_face_reveal",
                 )
             )
-            if mode_be == "SILENT_ACTION" or (
+            if str(be.get("continuity_role") or "") == "reverse_reaction_cut":
+                cand_trim = float(be.get("target_trim_duration_s") or 1.8)
+            elif mode_be == "SILENT_ACTION" or (
                 is_native_reveal and mode_be not in ("NATIVE_DIALOGUE", "NATIVE_OFFSCREEN_VO", "HYBRID_VO")
             ):
                 est_s = float(be.get("estimated_screen_s") or (dur_f - 0.5))
                 cand_trim = min(dur_f - 0.5, max(est_s, dur_f - 1.0))
             else:
                 cand_trim = float(be.get("needed_duration_s") or trim_f)
-            be["target_trim_duration_s"] = round(min(max_trim_allowed, max(2.5, cand_trim)), 2)
+            min_trim = 1.6 if str(be.get("continuity_role") or "") == "reverse_reaction_cut" else 2.5
+            be["target_trim_duration_s"] = round(min(max_trim_allowed, max(min_trim, cand_trim)), 2)
 
     compiled = ScreenplayCompiler.compile_shots(story_bible, fs_beats, strict_bible=False)
     beat_by_id = {b["beat_id"]: b for b in fs_beats}
@@ -617,7 +621,11 @@ def import_fs_handoff_project(
             continue
         if isinstance(shot.get("blocking"), dict) and isinstance(src_b.get("blocking"), dict):
             merged_blk = dict(src_b["blocking"])
+            src_tier = merged_blk.get("tier")
             merged_blk.update(shot["blocking"])
+            if story_bible.get("world_rules", {}).get("cinema_staging_v2") is True and src_tier == "wide" and len(src_b["blocking"].get("in_frame") or []) >= 3:
+                merged_blk["tier"] = "wide"
+                merged_blk["in_frame"] = list(src_b["blocking"]["in_frame"])
             shot["blocking"] = merged_blk
         elif src_b.get("blocking") is not None:
             shot["blocking"] = src_b["blocking"]
@@ -625,6 +633,7 @@ def import_fs_handoff_project(
         for k_copy in (
             "scene_id",
             "canonical_setup_slot",
+            "canonical_kf_override",
             "camera_angle",
             "post_camera_motion",
             "foreground_element",

@@ -1048,6 +1048,13 @@ def assign_flow_duration_and_model(beats: List[Dict[str, Any]]) -> None:
         mode = str(b.get("audio_mode") or "").strip().upper()
         act_words = len(re.findall(r"\S+", str(b.get("action_summary") or "")))
 
+        if role == "reverse_reaction_cut":
+            b["duration_s"] = 4
+            b["flow_model_hint"] = "veo_lite"
+            b["needed_duration_s"] = 1.8
+            b["target_trim_duration_s"] = 1.8
+            continue
+
         if words > 0:
             eff_pre_s = 0.25 if (bool(b.get("pre_action_synthetic")) and words <= 4) else pre_action_s
             concise_micro = (
@@ -2915,10 +2922,13 @@ def plan_cinematic_coverage(
             prev_scene_last_beat = sc_beats[-1]
 
     if bible is not None:
+        from . import cinema_staging_v2 as _cs2
         from . import live_action_grammar as _lag
 
         if _lag.enabled(bible):
             _lag.apply_live_action_cinematography_pass(beats, bible, char_names=char_names)
+        if _cs2.enabled(bible):
+            _cs2.apply_cinema_staging_v2_pass(beats, bible, char_names=char_names)
 
     if apply_duration_plan:
         assign_flow_duration_and_model(beats)
@@ -2938,6 +2948,7 @@ def run_vidstab_two_pass(
     raw_in_dur: float,
     work_dir: Path,
     sid: str,
+    no_zoom: bool = False,
 ) -> Path:
     """2-Pass FFmpeg `vidstabdetect` + `vidstabtransform` bicubic fluid-head stabilization.
 
@@ -2968,6 +2979,8 @@ def run_vidstab_two_pass(
     if r1.returncode != 0 or not trf_path.is_file():
         return raw_clip
 
+    zoom_opts = "optzoom=0:zoom=0.0" if no_zoom else "optzoom=1:zoom=2.0"
+
     def _run_transform(use_nv: bool) -> int:
         cmd_transform = [
             "ffmpeg",
@@ -2979,7 +2992,7 @@ def run_vidstab_two_pass(
             "-i",
             str(raw_clip),
             "-vf",
-            f"vidstabtransform=input='{trf_esc}':smoothing=28:optzoom=1:zoom=2.0:interpol=bicubic:crop=black",
+            f"vidstabtransform=input='{trf_esc}':smoothing=28:{zoom_opts}:interpol=bicubic:crop=black",
             "-an",
             *mezzanine_video_encode_args(use_nvenc=use_nv),
             str(out_clip),

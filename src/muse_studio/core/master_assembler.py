@@ -2675,8 +2675,11 @@ class MasterAssembler:
                 icm_sh = sh.get("intentional_camera_motion")
                 native_3d_sh = isinstance(icm_sh, dict) and icm_sh.get("native_3d") is True
                 do_stab = _cam_v2_mod.should_stabilize_raw(q_ent, sh)
+                cinema_staging_v2_on = wr_cfg.get("cinema_staging_v2") is True
                 move_name = _cam_v2_mod.canonical_move(sh.get("post_camera_motion"))
-                if (
+                if cinema_staging_v2_on or bool(sh.get("lock_static_camera")) or str(sh.get("subpixel_move") or "").lower() == "static":
+                    move_name = "static"
+                elif (
                     editorial_v5_on
                     and move_name == "static"
                     and "subpixel_move" not in sh
@@ -2696,7 +2699,12 @@ class MasterAssembler:
                         move_name = "axial_cut_in"
                     else:
                         move_name = _cam_v2_mod.assign_motivated_subpixel_move(sh, idx=jb_idx)
-                do_subpx = (not bool(sh.get("allow_camera_motion"))) and (not native_3d_sh) and (move_name != "static")
+                do_subpx = (
+                    (not cinema_staging_v2_on)
+                    and (not bool(sh.get("allow_camera_motion")))
+                    and (not native_3d_sh)
+                    and (move_name != "static")
+                )
                 if not do_stab and not do_subpx:
                     return None
 
@@ -2759,6 +2767,7 @@ class MasterAssembler:
                             raw_in_dur=cur_in_dur,
                             work_dir=cam_v2_dir,
                             sid=s_id,
+                            no_zoom=cinema_staging_v2_on,
                         )
                         if stab_res != cur_src and stab_res.is_file():
                             cur_src = stab_res

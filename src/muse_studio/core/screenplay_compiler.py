@@ -1468,6 +1468,7 @@ class ScreenplayCompiler:
         wording_on = (bible.get("world_rules") or {}).get("wording_lint_v1") is True   # default OFF
         speech_only_on = (bible.get("world_rules") or {}).get("dialogue_speech_only_v1") is True   # default OFF
         cam_stab_on = (bible.get("world_rules") or {}).get("camera_stabilize_v1") is True   # default OFF
+        cinema_staging_v2_on = (bible.get("world_rules") or {}).get("cinema_staging_v2") is True   # default OFF
         ambience_on = _ambience.enabled(bible)   # ambience_lint_v1 (default OFF)
         g1_carry = _g1.emotion_carry(bible, beats) if _g1.enabled(bible) else {}   # gap_g1_v1 (default OFF)
         g1_weather = _g1.scene_weather_map(bible, beats) if _g1.enabled(bible) else None
@@ -1751,6 +1752,15 @@ class ScreenplayCompiler:
                     char_map=char_map,
                     has_enter=bool((blk or {}).get("enter_side")),
                 )
+            _is_any_insert_shot = bool(
+                is_prop_insert or state_insert or face_free_insert or "insert" in framing.lower()
+            )
+            if cinema_staging_v2_on and not _is_any_insert_shot:
+                from muse_studio.core import cinema_staging_v2 as _cs2_sc
+
+                action_safe = _cs2_sc.sanitize_character_shot_prop_physics(action_safe)
+                if pre_text:
+                    pre_text = _cs2_sc.sanitize_character_shot_prop_physics(pre_text)
             combined_beat_text = f"{action_safe} {dialogue or ''} {narration or ''}" + (f" {pre_text}" if pre_text else "")
             cs_matched: List[str] = []
             prop_beat_id = _causal.effective_prop_beat_id(b)
@@ -1863,10 +1873,11 @@ class ScreenplayCompiler:
 
             lighting_directive = (b.get("lighting_directive") or "").strip() or None
             look_room_grammar = (b.get("look_room_grammar") or "").strip() or None
-            if b.get("lock_static_camera") is True:
+            if cinema_staging_v2_on or b.get("lock_static_camera") is True:
                 raw_cam_motion = "static"
                 is_static_motion = True
                 allow_camera_motion = False
+                force_native_cam = False
             elif (
                 (editorial_v5_on or live_grammar_on or cinema_v2_on)
                 and _eff_action_cast
@@ -1952,6 +1963,13 @@ class ScreenplayCompiler:
                     causal_warnings.append(
                         f"{w['code']} ({beat_id}): {w['entity']} " + (w.get("message") or (
                             f"carried '{w['carried']}' -> '{w.get('authored') or w.get('reset')}'")))
+            if cinema_staging_v2_on and not _is_any_insert_shot:
+                from muse_studio.core import cinema_staging_v2 as _cs2_sc
+
+                prop_notes = _cs2_sc.PROP_AT_REST_VIDEO_CLAUSE
+                if b.get("canonical_kf_override"):
+                    kf_state_in = ""
+                    kf_context = ""
             # The authored opening state is held in frame, so a visible hand in it needs the guard too;
             # a "hands hidden" opening must not demand both hands visible.
             opening_hands_hidden = bool(opening_state and cls.HANDS_HIDDEN_RE.search(opening_state))
@@ -2699,9 +2717,17 @@ class ScreenplayCompiler:
             if prop_state_carried: # D2: a prop gone since an earlier beat must not reuse a keyframe drawn with it
                 ctx_parts.append("ps_" + hashlib.sha256(prop_state_carried.encode("utf-8")).hexdigest()[:8])
             ctx_suffix = ("__" + "__".join(ctx_parts)) if ctx_parts else ""
-            kf_key = f"{loc_id}__{framing_slug}__{cast_slug}{ctx_suffix}__{prop_tag}"
+            if cinema_staging_v2_on and b.get("canonical_kf_override") and not _is_any_insert_shot:
+                kf_key = str(b["canonical_kf_override"]).strip()
+            else:
+                kf_key = f"{loc_id}__{framing_slug}__{cast_slug}{ctx_suffix}__{prop_tag}"
             rekey = None
-            if keyframes_map and shot_id not in keyframes_map and kf_key not in keyframes_map:
+            if (
+                not (cinema_staging_v2_on and b.get("canonical_kf_override"))
+                and keyframes_map
+                and shot_id not in keyframes_map
+                and kf_key not in keyframes_map
+            ):
                 # D2: the carried prop state moved this shot's key (either way). An approved still under the OTHER key
                 # was drawn for a different prop state, so it is not bound (no silent reuse) but it is reported (no
                 # silent loss): KEY_PROP_STATE_REKEY.
@@ -2790,6 +2816,8 @@ class ScreenplayCompiler:
                         f"{_causal.TREATMENT_POST_LOCKED} ({beat_id}): beat post_camera_motion "
                         f"'{post_cam_motion}' overridden to static by treatment rule '{locked_rule}'")
                 post_cam_motion = "static"
+            if cinema_staging_v2_on:
+                post_cam_motion = "static"
 
             cam_base = f"Controlled {raw_cam_motion}" if allow_camera_motion else "Locked-off static tripod"
             angle_label = camera_angle or ("angled three-quarter perspective" if cinematic_cam_on else "eye-level")
@@ -2836,7 +2864,8 @@ class ScreenplayCompiler:
                 "lighting_mood": lighting_mood,
                 "is_flashback": is_flashback,
                 **({"speed_factor": float(b["speed_factor"])} if b.get("speed_factor") is not None else {}),
-                **({"allow_post_zoom": True} if b.get("allow_post_zoom") is True else {}),
+                **({"allow_post_zoom": True} if (b.get("allow_post_zoom") is True and not cinema_staging_v2_on) else {}),
+                **({"canonical_kf_override": str(b["canonical_kf_override"])} if b.get("canonical_kf_override") else {}),
                 **({"voiceover_path": str(b["voiceover_path"])} if b.get("voiceover_path") else {}),
                 "color_mood": color_mood,
                 "transition_in": transition_in,
@@ -2887,9 +2916,11 @@ class ScreenplayCompiler:
                 shots[-1]["look_room_grammar"] = look_room_grammar
             if b.get("live_archetype"):
                 shots[-1]["live_archetype"] = str(b["live_archetype"])
-            if b.get("lock_static_camera") is True:
+            if cinema_staging_v2_on or b.get("lock_static_camera") is True:
                 shots[-1]["lock_static_camera"] = True
-            if b.get("subpixel_move"):
+            if cinema_staging_v2_on:
+                shots[-1]["subpixel_move"] = "static"
+            elif b.get("subpixel_move"):
                 shots[-1]["subpixel_move"] = str(b["subpixel_move"])
             for k_kul in (
                 "kuleshov_role",
@@ -2977,10 +3008,13 @@ class ScreenplayCompiler:
             if gen is not None:
                 shots[-1]["generability"] = gen
             if blk:
-                if (cinematic_cam_on or spatial_cont_on) and isinstance(b.get("blocking"), dict):
+                if (cinematic_cam_on or spatial_cont_on or cinema_staging_v2_on) and isinstance(b.get("blocking"), dict):
                     for _bk_extra in ("spatial_anchor", "screen_positions", "z_depth", "postures", "scene_cast"):
                         if b["blocking"].get(_bk_extra) is not None and _bk_extra not in blk:
                             blk[_bk_extra] = b["blocking"][_bk_extra]
+                    if cinema_staging_v2_on and b["blocking"].get("tier") == "wide" and len(b["blocking"].get("in_frame") or []) >= 3:
+                        blk["tier"] = "wide"
+                        blk["in_frame"] = list(b["blocking"]["in_frame"])
                 shots[-1]["blocking"] = blk
                 if insert_at_rest:
                     shots[-1]["prop_at_rest"] = True   # WP-O: the still and the video both keep every hand out
