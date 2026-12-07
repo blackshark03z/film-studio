@@ -475,8 +475,19 @@ class KeyframeComposer:
                 look = f"{look.rstrip('.')}. {ScreenplayCompiler.wardrobe_sentence(w)}" if w else look
             mark = (blk.get("marks") or {}).get(cid)
             where = position_text(mark) if mark else "in frame"
+            postures_map = blk.get("postures") if isinstance(blk.get("postures"), dict) else {}
+            post_lbl = str(postures_map.get(cid) or "").strip()
+            if post_lbl:
+                where = f"{where}, {post_lbl} posture"
+            m_side = str((mark or {}).get("side") or "").lower() if isinstance(mark, dict) else ""
+            if m_side == "left":
+                char_gaze = "looking screen-right"
+            elif m_side == "right":
+                char_gaze = "looking screen-left"
+            else:
+                char_gaze = str(c.get("axis_gaze") or "")
             ident = "matches their identity reference" if i < max_refs else "drawn from this description only"
-            parts.append(f"{look.rstrip('.')} ({c.get('axis_gaze', '')}), {where}, {ident}")
+            parts.append(f"{look.rstrip('.')} ({char_gaze}), {where}, {ident}")
         opening = shot.get("opening_state")
         return (f"Group shot, {len(parts)} people, each on their own mark, nobody else in frame: "
                 + "; ".join(parts) + "." + (f" Opening state: {opening.rstrip('.')}." if opening else "")
@@ -970,9 +981,11 @@ class KeyframeComposer:
                 if back_view is not None and back_view not in refs and len(refs) < 3:
                     refs.append(back_view)
                 opening = shot.get("opening_state")
+                postures_ots = (raw_shot_blk.get("postures") or {}) if raw_shot_blk else {}
+                tgt_post_ots = f", {postures_ots[primary_cid]} posture" if postures_ots.get(primary_cid) else ""
                 subject_desc = (
                     f"Over-the-shoulder cinema composition: Sharp midground focus on {tgt_side} showing ONLY one visible face "
-                    f"matching the primary reference portrait: {char_look} ({gaze}, mouth naturally closed). "
+                    f"matching the primary reference portrait: {char_look} ({gaze}{tgt_post_ots}, mouth naturally closed). "
                     f"Extreme foreground {shd_side}: soft-focus back of head and shoulder seen strictly from behind with face and lips "
                     f"turned completely away from camera ({shd_desc})."
                     + (f" Opening state: {opening.rstrip('.')}." if opening else "")
@@ -1007,10 +1020,13 @@ class KeyframeComposer:
                     right_gaze = right.get("axis_gaze", "looking screen-left")
                 left_look = _look_with_wardrobe(left_id, left)
                 right_look = _look_with_wardrobe(right_id, right)
+                postures_two = (raw_shot_blk.get("postures") or {}) if raw_shot_blk else {}
+                l_post_s = f", {postures_two[left_id]} posture" if postures_two.get(left_id) else ""
+                r_post_s = f", {postures_two[right_id]} posture" if postures_two.get(right_id) else ""
                 subject_desc = (
                     f"Two characters in frame facing each other across the space: "
-                    f"Screen-left: {left_look} ({left_gaze}). "
-                    f"Screen-right: {right_look} ({right_gaze})."
+                    f"Screen-left: {left_look} ({left_gaze}{l_post_s}). "
+                    f"Screen-right: {right_look} ({right_gaze}{r_post_s})."
                 )
                 # The video prompt holds the authored opening state, so the first frame must show it too.
                 opening = shot.get("opening_state")
@@ -1025,8 +1041,10 @@ class KeyframeComposer:
             else:
                 # The authored opening state of the beat wins over the generic neutral pose.
                 opening = shot.get("opening_state")
-                pose = f"{gaze}. Opening state: {opening.rstrip('.')}." if opening else (
-                    f"{gaze}, eyes open, mouth closed, natural expressive composure."
+                postures_one = (raw_shot_blk.get("postures") or {}) if raw_shot_blk else {}
+                one_post_s = f" ({postures_one[primary_cid]} posture)" if (primary_cid and postures_one.get(primary_cid)) else ""
+                pose = f"{gaze}{one_post_s}. Opening state: {opening.rstrip('.')}." if opening else (
+                    f"{gaze}{one_post_s}, eyes open, mouth closed, natural expressive composure."
                 )
                 subject_desc = (
                     f"{'Main character' if edge_side else 'Single character'} matching the reference image exactly: "
