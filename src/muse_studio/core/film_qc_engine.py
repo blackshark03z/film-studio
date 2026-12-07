@@ -483,7 +483,7 @@ class FilmQCEngine:
             errors.append("INVENTED_SPEECH: Shot không có thoại nhưng prompt lại ra lệnh nói.")
 
         # Khóa an toàn giải phẫu bàn tay (bỏ qua nếu tay được khóa rõ là nằm ngoài khung hình)
-        hands_hidden = ("out of frame" in p_lower) or ("below frame" in p_lower)
+        hands_hidden = ("out of frame" in p_lower) or ("below frame" in p_lower) or ("hands stay hidden" in p_lower)
         hand_keywords = ["hand", "finger", "phone", "badge", "hold", "touch", "pocket", "grip", "clipboard", "tablet", "throttle"]
         if any(w in p_lower for w in hand_keywords):
             hazardous_actions = ["tap screen", "type on", "flick finger", "intertwined fingers"]

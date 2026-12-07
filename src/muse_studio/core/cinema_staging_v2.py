@@ -841,6 +841,7 @@ def apply_cinema_staging_v2_pass(
                     use_listener_rev = (
                         has_spoken_dlg
                         and partner_cid
+                        and f"OTS_{partner_cid}_OVER_{spk_cid}" != prev_canon_slot
                         and (
                             (on_lip_run >= 2 and not is_turn and spk_cid in spoken_on_camera_in_scene)
                             or f"OTS_{spk_cid}_OVER_{partner_cid}" == prev_canon_slot
@@ -1048,6 +1049,18 @@ def apply_cinema_staging_v2_pass(
                         lip_visibility="offscreen_speaker",
                         on_camera_listener=lst_lead,
                     )
+                elif dep_now and len(dep_now) >= 2 and f"SINGLE_50MM_{spk_cid}_{spk_side.upper()}" != prev_canon_slot:
+                    # Parting line right before a 2-person `character_exit` doorway two-shot: punch in to a 50mm single
+                    # on the speaker so the cut to the 35mm doorway exit two-shot has a crisp 2-rung pull-back!
+                    _, slot_chosen = _stage_bank_cluster_shot(
+                        b, blk,
+                        bank_cids=[spk_cid],
+                        bank_side=spk_side,
+                        primary_cid=spk_cid,
+                        postures=postures,
+                        char_names=char_names,
+                        lip_visibility="on_camera" if has_spoken_dlg else "none",
+                    )
                 elif nxt_same_bank and (postures.get(spk_cid) == _spatial.POSTURE_SEATED or is_turn):
                     # Speaker 1 of a 2-beat same-bank run takes the 50mm single so Speaker 2 pulls out cleanly to the 35mm 2-ally bank shot!
                     _, slot_chosen = _stage_bank_cluster_shot(
@@ -1131,11 +1144,12 @@ def apply_cinema_staging_v2_pass(
                 rx_blk: Dict[str, Any] = {}
                 rx_partner = partner_cid if partner_cid in opp_bank else opp_bank[0]
                 rx_side = screen_sides.get(rx_partner, _spatial.opposite_side(spk_side))
-                if len(on_stage) <= 3 and rx_partner != spk_cid:
+                rx_shd = own_bank[0] if own_bank else spk_cid
+                if len(on_stage) <= 3 and len(opp_bank) == 1 and rx_partner != rx_shd:
                     _, rx_slot = _stage_ots_shot(
                         rx, rx_blk,
                         target_cid=rx_partner,
-                        shoulder_cid=spk_cid,
+                        shoulder_cid=rx_shd,
                         side_by_cid=screen_sides,
                         postures=postures,
                         char_names=char_names,

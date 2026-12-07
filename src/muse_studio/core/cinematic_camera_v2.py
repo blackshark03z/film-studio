@@ -1054,6 +1054,12 @@ def assign_flow_duration_and_model(beats: List[Dict[str, Any]]) -> None:
             b["needed_duration_s"] = 1.8
             b["target_trim_duration_s"] = 1.8
             continue
+        if role in ("character_entrance", "character_exit"):
+            b["duration_s"] = 4
+            b["flow_model_hint"] = "veo_lite"
+            b["needed_duration_s"] = 2.5
+            b["target_trim_duration_s"] = 2.5
+            continue
 
         if words > 0:
             eff_pre_s = 0.25 if (bool(b.get("pre_action_synthetic")) and words <= 4) else pre_action_s

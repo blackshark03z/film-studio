@@ -304,16 +304,17 @@ def import_fs_handoff_project(
     locations: List[Dict[str, Any]] = []
     for loc in payload.get("locations") or []:
         lid = str(loc["id"])
-        locations.append(
-            {
-                "id": lid,
-                "name": str(loc["name"]),
-                "look_verbatim": str(loc.get("look_verbatim") or loc.get("description") or lid),
-                "ambient_sound": str(loc.get("ambient_sound") or "quiet interior room tone"),
-                "lighting_mood": str(loc.get("lighting_mood") or "cinematic_natural"),
-                "anchor_image": f"{lid}.png",
-            }
-        )
+        loc_rec: Dict[str, Any] = {
+            "id": lid,
+            "name": str(loc["name"]),
+            "look_verbatim": str(loc.get("look_verbatim") or loc.get("description") or lid),
+            "ambient_sound": str(loc.get("ambient_sound") or "quiet interior room tone"),
+            "lighting_mood": str(loc.get("lighting_mood") or "cinematic_natural"),
+            "anchor_image": f"{lid}.png",
+        }
+        if loc.get("set_facts"):
+            loc_rec["set_facts"] = list(loc["set_facts"])
+        locations.append(loc_rec)
 
     props_ledger: List[Dict[str, Any]] = []
     for p in payload.get("props") or []:
@@ -604,6 +605,8 @@ def import_fs_handoff_project(
             )
             if str(be.get("continuity_role") or "") == "reverse_reaction_cut":
                 cand_trim = float(be.get("target_trim_duration_s") or 1.8)
+            elif str(be.get("continuity_role") or "") in ("character_entrance", "character_exit"):
+                cand_trim = float(be.get("target_trim_duration_s") or 2.5)
             elif mode_be == "SILENT_ACTION" or (
                 is_native_reveal and mode_be not in ("NATIVE_DIALOGUE", "NATIVE_OFFSCREEN_VO", "HYBRID_VO")
             ):
