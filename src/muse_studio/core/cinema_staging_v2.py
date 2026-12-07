@@ -146,15 +146,22 @@ def extract_ots_back_signature(char_info: Optional[Mapping[str, Any]], wardrobe:
         wbc = char_info.get("wardrobe_by_chapter")
         if isinstance(wbc, Mapping) and wbc:
             cloth = str(next(iter(wbc.values())) or "").strip()
-    # Keep only upper-body garment cues (coats, scrubs, blazers, shirts, cardigans) relevant to an OTS shoulder
+    # Keep only upper-body garment cues (coats, scrubs, blazers, shirts, cardigans) relevant to a BACK OTS shoulder;
+    # strip front-only face/chest accessories (glasses, lanyards, keycards, badges, lapel pins) so they never render on a back!
     if cloth:
         upper_parts = [
             p.strip()
             for p in cloth.split(",")
-            if not re.search(r"\b(?:shoes?|boots?|sneakers?|pumps?|socks?|slacks|trousers|skirt|pants)\b", p, re.I)
+            if not re.search(
+                r"\b(?:shoes?|boots?|sneakers?|pumps?|socks?|slacks|trousers|skirt|pants|glasses|lanyard|keycard|badge|pin|reel)\b",
+                p,
+                re.I,
+            )
         ]
         if upper_parts:
             cloth = ", ".join(upper_parts[:2])
+        else:
+            cloth = ""
     bits: List[str] = []
     if demo:
         bits.append(demo)

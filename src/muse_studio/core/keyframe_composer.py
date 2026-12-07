@@ -1005,7 +1005,10 @@ class KeyframeComposer:
                     shd_desc = ScreenplayCompiler.wardrobe_sentence(shd_w) if shd_w else "matching current scene coat/shirt fabric"
                 scr_pos = (raw_shot_blk.get("screen_positions") or {}) if raw_shot_blk else {}
                 tgt_side = str(scr_pos.get(primary_cid) or "screen-left")
-                shd_side = str(scr_pos.get(ots_shd_cid) or ("screen-right" if tgt_side == "screen-left" else "screen-left"))
+                if ((bible.get("world_rules") or {}).get("cinema_staging_v2")) is True:
+                    shd_side = "screen-right" if tgt_side == "screen-left" else "screen-left"
+                else:
+                    shd_side = str(scr_pos.get(ots_shd_cid) or ("screen-right" if tgt_side == "screen-left" else "screen-left"))
                 back_view = cls._find_view_file(shd_info, "back_ots", anchors_dir, view_gate_on)
                 if back_view is not None and back_view not in refs and len(refs) < 3:
                     refs.append(back_view)
@@ -1143,6 +1146,18 @@ class KeyframeComposer:
                     kf_cinema_notes.append("Readable exposure on faces, motivated key light.")
             elif shot.get("is_flashback"):
                 kf_cinema_notes.append("Lighting: warm nostalgic golden-hour flashback tones.")
+            cinema_staging_v2_kf = ((bible.get("world_rules") or {}).get("cinema_staging_v2")) is True
+            if cinema_staging_v2_kf and loc_obj:
+                from muse_studio.core import cinema_staging_v2 as _cs2_kf_tod
+
+                kf_tod_lock = _cs2_kf_tod.infer_location_time_of_day_lock(loc_obj, bible, manifest)
+                if kf_tod_lock:
+                    kf_cinema_notes.append(kf_tod_lock)
+                if any(r.name.endswith("__master_plate.png") for r in refs):
+                    kf_cinema_notes.append(
+                        "Set continuity lock: match the exact room architecture, wall/counter materials, furniture style, "
+                        "and dark nighttime window lighting of the attached master location plate reference."
+                    )
             if shot.get("prop_state_carried"):  # D2: a prop already gone must not be drawn again
                 kf_cinema_notes.append(f"Continuity: {str(shot['prop_state_carried']).rstrip('.')}; do not draw it.")
             if cinema_v2_on and not (state_insert or is_prop_insert or rest_insert or empty_scene or authored_insert):
@@ -1191,10 +1206,14 @@ class KeyframeComposer:
             # blank_sign_v1 (AP1 S501): a sign / screen / paper without a story text stays blank, never gibberish letters
             blank_sign = (_kf_text.CLAUSE if blank_sign_on and _kf_text.needs_clause(shot, loc_desc, set_str) else "")
             sc_clause = ""
-            if sc_locks is not None:   # one "Continuity lock" sentence; an insert / empty set gets no wardrobe
+            if sc_locks is not None and not (
+                cinema_staging_v2_kf and not (is_prop_insert or state_insert or authored_insert)
+            ):   # one "Continuity lock" sentence; suppressed on cinema_staging_v2 character KFs so off-screen props never glue onto backs/laps
                 sc_clause = _sc.still_clause(shot, bible, sc_locks.get(str(shot.get("shot_id"))), people=not (
                     state_insert or rest_insert or empty_scene or (authored_insert and not insert_hand)),
                     beats=sc_beats.get(str(shot.get("shot_id"))))
+            if cinema_staging_v2_kf and not (is_prop_insert or state_insert or authored_insert):
+                scene_context = "Props & hands: keep hands empty and out of frame; no handheld boxes, folders, or cards attached to bodies."
             prompt = (
                 f"16:9 widescreen cinematic film still, {framing_p}, {visual_style}. {kf_cinema_str} {ref_label} "
                 f"{setting_clause} {set_str} "
