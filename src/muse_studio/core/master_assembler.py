@@ -3811,6 +3811,9 @@ class MasterAssembler:
             for pat in ("dlg_*.wav", "pre_*.wav", "post_*.wav", "vo_lane_*.wav", "dialogue_stem.wav"):
                 for fp in list(aud_d.glob(pat)):
                     _unlink(fp)
+            if remove_norm_clips:
+                for fp in list(aud_d.rglob("*.wav")):
+                    _unlink(fp)
         norm_d = wdir / "normalized_clips"
         if norm_d.is_dir():
             for sub_name in ("_dissolve", "_cam_v2"):
@@ -3820,6 +3823,6 @@ class MasterAssembler:
                         if fp.is_file():
                             _unlink(fp)
             if remove_norm_clips:
-                for fp in list(norm_d.glob("norm_*.mp4*")):
+                for fp in list(norm_d.glob("*.mp4*")):
                     _unlink(fp)
         return {"freed_bytes": freed, "freed_mib": round(freed / (1024 * 1024), 2), "removed_files": removed}

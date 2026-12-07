@@ -845,6 +845,12 @@ def sanitize_carried_prop_description(desc: str, state_note: str = "") -> str:
     return re.sub(r"\s{2,}", " ", out).strip()
 
 
+_SEMICOLON_MULTI_ACTOR_BODY_RE = re.compile(
+    r"^\s*[A-Z][a-zA-Z\-]+(?:\s+[A-Z][a-zA-Z\-]+)?\s+(?:immediately\s+|quickly\s+|suddenly\s+|abruptly\s+|swiftly\s+|quietly\s+)?"
+    r"(?:rises?|stands?(?:\s+up)?|steps?|walks?|strides?|crosses|kneels?|rushes|lunges?|turns?|lifts?|braces?)\b",
+)
+
+
 def sanitize_semicolon_secondary_clause(
     action_text: str,
     *,
@@ -852,11 +858,11 @@ def sanitize_semicolon_secondary_clause(
     char_map: Optional[Mapping[str, Mapping[str, Any]]] = None,
     has_exit: bool = False,
 ) -> str:
-    """Strip semicolon-appended secondary clauses driven by `off_frame` cast or unscheduled exits (`SHOT_070_CH03`).
+    """Strip semicolon-appended secondary clauses driven by `off_frame` cast, exits, or 2nd-actor body surges.
 
-    Example: `"Spencer steps into the open roll-up freight doorway calling sharply across the yard; Colton gives Micah
-    one brief uneasy glance and walks swiftly back inside."` -> keeps only Spencer's single continuous beat so the
-    generator does not jump-cut at frame 3 to cover Colton's reaction/exit.
+    Fixes `SHOT_070_CH03` (off-frame Colton exit) and `SHOT_135_CH07` (`"Preston steps quietly into the timber
+    backstage wing carrying the walnut wooden cello case; Curtis immediately rises, bracing his stiff knee protectively
+    in front of Lila."` -> two whole-body actor movements in one shot merged Preston onto Curtis at 5.0s).
     """
     if not action_text or ";" not in action_text:
         return action_text
@@ -882,6 +888,11 @@ def sanitize_semicolon_secondary_clause(
             break
     if not drop_tail and not has_exit and _SEMICOLON_EXIT_CLAUSE_RE.search(tail):
         drop_tail = True
+    if not drop_tail and _SEMICOLON_MULTI_ACTOR_BODY_RE.search(tail):
+        head_lead = re.match(r"^\s*([A-Z][a-zA-Z\-]+)\b", head.strip())
+        tail_lead = re.match(r"^\s*([A-Z][a-zA-Z\-]+)\b", tail.strip())
+        if tail_lead and (not head_lead or head_lead.group(1).lower() != tail_lead.group(1).lower()):
+            drop_tail = True
     if not drop_tail:
         return action_text
     out = head.strip()
