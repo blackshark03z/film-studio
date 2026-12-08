@@ -671,6 +671,14 @@ def test_master_anchored_crops_doorway_side_85mm_bokeh_and_open_plan_station_loc
     assert "forest-green clinical binder" in b015_kf.prompt.lower()
     assert "rain-washed" not in b015_kf.prompt.lower()
 
+    # 8. Video `compiled_prompt` also honors `bank_setting_overrides`, `Nighttime exposure lock`, macro prop insert isolation, and closed-mouth `HYBRID_VO`!
+    assert "strictly no armchair" in b002_shot["compiled_prompt"].lower()
+    assert "nighttime exposure lock:" in b002_shot["compiled_prompt"].lower()
+    assert "zero camera zoom-out" in b015_shot["compiled_prompt"].lower()
+    assert "glass-doored" not in b015_shot["compiled_prompt"].lower()
+    assert "any mouth movement" not in b023_shot["compiled_prompt"].lower()
+    assert "zero mouth opening" in b023_shot["compiled_prompt"].lower()
+
     # `Resident Property Cabinet B` title-case label is scrubbed from prompts under `blank_sign_v1`
     b023_shot = next(s for s in shots if s.get("beat_id") == "B023")
     b023_kf = kfs_wave1b[b023_shot["keyframe_key"]]

@@ -1663,6 +1663,10 @@ class ScreenplayCompiler:
             pre_s, pre_text = cls.pre_action_plan(b, request_10s or editorial_v5_on or flow_dur_on)
             action_raw = b.get("action_summary") or "Character maintains composed presence in the scene."
             action_safe = action_raw if source_action else cls.sanitize_hand_action(action_raw)
+            if cinema_staging_v2_on and (bible.get("world_rules") or {}).get("blank_sign_v1") is True:
+                from muse_studio.core import sequence_continuity as _seq_sc_act
+
+                action_safe = _seq_sc_act.scrub_named_set_signage(action_safe)
             if wording_on and cls._BLOOD_LOOK_RE.search(action_safe):
                 action_safe = cls.lint_wording(action_safe)
                 causal_warnings.append(f"WORDING_REWRITTEN ({beat_id}): blood-like eye wording became '{cls.TEARS_WORDING}'")
@@ -2311,7 +2315,7 @@ class ScreenplayCompiler:
                         subject_block = f"Subject: {char_desc_punct}{persona_cue} {subject_block}"
                         off_line += f" {heard_by} listens silently with lips resting closed."
                 elif is_offscreen_vo:
-                    off_line = ". Any characters visible in frame keep their mouths completely closed with zero lip movement."
+                    off_line = ". Any characters visible in frame keep their mouths completely closed with zero mouth opening and zero lip movement."
                 else:
                     off_line = ""
                 gaze_tag = "" if empty_scene else f", {locked_gaze}"
@@ -2364,18 +2368,45 @@ class ScreenplayCompiler:
                 if cinema_staging_v2_on:
                     _role_dlg = str(b.get("continuity_role") or "")
                     _open_corr_dlg = bool((blk or {}).get("open_plan_corridor"))
+                    _plate_dlg = str((blk or {}).get("plate") or "")
+                    _b_ov_dlg = (
+                        str((loc_info.get("bank_setting_overrides") or {}).get(_plate_dlg.split("_", 1)[1]) or "").strip()
+                        if _plate_dlg in ("side_left", "side_right") and isinstance(loc_info.get("bank_setting_overrides"), dict)
+                        else ""
+                    )
+                    _is_night_dlg = str(b.get("time_of_day") or "").strip().upper() in ("NIGHT", "LATE_NIGHT", "MIDNIGHT", "EVENING")
+                    _night_vid_dlg = (
+                        " Nighttime exposure lock: maintain dim warm-and-slate indoor night lighting throughout the entire take; strictly zero daylight and zero bright daytime windows."
+                        if _is_night_dlg
+                        else ""
+                    )
+                    _custom_set_dlg = ""
                     if _role_dlg in ("character_entrance", "character_exit"):
-                        _corr_set_dlg = (
+                        _custom_set_dlg = (
                             "Setting: Windowless interior hospital elevator corridor with smooth cream walls and recessed night fixtures; strictly no wooden bedroom doorframes, no exterior rainy windows, and no beds, armchairs, or station counters in frame."
                             if _open_corr_dlg
                             else "Setting: Wood-trimmed interior doorway threshold opening onto a windowless cream interior hallway corridor at night; strictly no exterior rainy windows, no outdoor trees, and no beds, armchairs, or station counters in frame."
                         )
-                        prompt = prompt.replace(f"Setting ({loc_name}): {loc_desc}. {set_facts_str}", _corr_set_dlg, 1)
                     elif _role_dlg == "tight_closeup":
-                        _cu_set_dlg = "Setting: Soft out-of-focus interior night bokeh backdrop; strictly no beds, armchairs, counters, windows, or other people in frame."
-                        prompt = prompt.replace(f"Setting ({loc_name}): {loc_desc}. {set_facts_str}", _cu_set_dlg, 1)
+                        _custom_set_dlg = "Setting: Soft out-of-focus interior night bokeh backdrop; strictly no beds, armchairs, counters, windows, or other people in frame."
+                    elif kf_staging.is_insert_item(b):
+                        _surf_dlg = str(loc_info.get("insert_surface_override") or "").strip() or "Tight macro tabletop surface only under steady interior lighting"
+                        _custom_set_dlg = f"Setting: {_surf_dlg.rstrip('.')} (strictly hold exact macro framing and object scale of image 1; zero camera zoom-out, zero pan, and zero wider room view)."
+                    elif _b_ov_dlg:
+                        if (bible.get("world_rules") or {}).get("blank_sign_v1") is True:
+                            from muse_studio.core import sequence_continuity as _seq_sc_bov
+
+                            _b_ov_dlg = _seq_sc_bov.scrub_named_set_signage(_b_ov_dlg)
+                        _custom_set_dlg = (
+                            f"Setting: {_b_ov_dlg.rstrip('.')} (hold exact background wall, lighting, and half-room framing of image 1; "
+                            f"strictly zero camera pull-back and zero room morph).{_night_vid_dlg}"
+                        )
+                    if _custom_set_dlg:
+                        prompt = prompt.replace(f"Setting ({loc_name}): {loc_desc}. {set_facts_str}", _custom_set_dlg, 1)
                     else:
                         prompt = prompt.replace(f"Setting ({loc_name}):", "Setting:", 1)
+                        if _night_vid_dlg:
+                            prompt = prompt.replace(f"Setting: {loc_desc}.", f"Setting: {loc_desc}.{_night_vid_dlg}", 1)
                 gd_neg_tail = f" {gd_clauses['negative_guard']}" if gd_clauses.get("negative_guard") else ""
                 if gd_neg_tail:
                     prompt = f"{prompt}{gd_neg_tail}"
@@ -2386,13 +2417,12 @@ class ScreenplayCompiler:
                         six_rest = f"{six_rest}{gd_neg_tail}"
                     _dlg_scene_str = f"Setting ({loc_name}): {loc_desc}. {set_facts_str} Visual style: {visual_style}."
                     if cinema_staging_v2_on:
-                        _role_dlg6 = str(b.get("continuity_role") or "")
-                        if _role_dlg6 in ("character_entrance", "character_exit"):
-                            _dlg_scene_str = f"{_corr_set_dlg} Visual style: {visual_style}."
-                        elif _role_dlg6 == "tight_closeup":
-                            _dlg_scene_str = f"{_cu_set_dlg} Visual style: {visual_style}."
+                        if _custom_set_dlg:
+                            _dlg_scene_str = f"{_custom_set_dlg} Visual style: {visual_style}."
                         else:
                             _dlg_scene_str = _dlg_scene_str.replace(f"Setting ({loc_name}):", "Setting:", 1)
+                            if _night_vid_dlg:
+                                _dlg_scene_str = _dlg_scene_str.replace(f"Setting: {loc_desc}.", f"Setting: {loc_desc}.{_night_vid_dlg}", 1)
                     six = {
                         "Characters": f"{subject_block} {prop_notes} {cast_clause}",
                         "Scene": _dlg_scene_str,
@@ -2584,9 +2614,13 @@ class ScreenplayCompiler:
                 else:
                     opening = f"Image 1 is the exact first frame of the shot, {framing_p}, {locked_gaze}. "
                     silence_clause = (
-                        "No words and no speech sound; any mouth movement stays silent."
-                        if mouth_action
-                        else "Lips remain completely closed, no speaking, no lip movement."
+                        "Lips remain completely closed and still throughout; zero speaking, zero mouth opening, and zero lip movement."
+                        if cinema_staging_v2_on
+                        else (
+                            "No words and no speech sound; any mouth movement stays silent."
+                            if mouth_action
+                            else "Lips remain completely closed, no speaking, no lip movement."
+                        )
                     )
                     hold_clause = (
                         f"Hold the exact opening state of image 1: {opening_state.rstrip('.')}."
@@ -2654,18 +2688,45 @@ class ScreenplayCompiler:
                 if cinema_staging_v2_on:
                     _role_sil = str(b.get("continuity_role") or "")
                     _open_corr_sil = bool((blk or {}).get("open_plan_corridor"))
+                    _plate_sil = str((blk or {}).get("plate") or "")
+                    _b_ov_sil = (
+                        str((loc_info.get("bank_setting_overrides") or {}).get(_plate_sil.split("_", 1)[1]) or "").strip()
+                        if _plate_sil in ("side_left", "side_right") and isinstance(loc_info.get("bank_setting_overrides"), dict)
+                        else ""
+                    )
+                    _is_night_sil = str(b.get("time_of_day") or "").strip().upper() in ("NIGHT", "LATE_NIGHT", "MIDNIGHT", "EVENING")
+                    _night_vid_sil = (
+                        " Nighttime exposure lock: maintain dim warm-and-slate indoor night lighting throughout the entire take; strictly zero daylight and zero bright daytime windows."
+                        if _is_night_sil
+                        else ""
+                    )
+                    _custom_set_sil = ""
                     if _role_sil in ("character_entrance", "character_exit"):
-                        _corr_set_sil = (
+                        _custom_set_sil = (
                             "Setting: Windowless interior hospital elevator corridor with smooth cream walls and recessed night fixtures; strictly no wooden bedroom doorframes, no exterior rainy windows, and no beds, armchairs, or station counters in frame."
                             if _open_corr_sil
                             else "Setting: Wood-trimmed interior doorway threshold opening onto a windowless cream interior hallway corridor at night; strictly no exterior rainy windows, no outdoor trees, and no beds, armchairs, or station counters in frame."
                         )
-                        prompt = prompt.replace(f"Setting ({loc_name}): {loc_desc}. {set_facts_str}", _corr_set_sil, 1)
                     elif _role_sil == "tight_closeup":
-                        _cu_set_sil = "Setting: Soft out-of-focus interior night bokeh backdrop; strictly no beds, armchairs, counters, windows, or other people in frame."
-                        prompt = prompt.replace(f"Setting ({loc_name}): {loc_desc}. {set_facts_str}", _cu_set_sil, 1)
+                        _custom_set_sil = "Setting: Soft out-of-focus interior night bokeh backdrop; strictly no beds, armchairs, counters, windows, or other people in frame."
+                    elif kf_staging.is_insert_item(b):
+                        _surf_sil = str(loc_info.get("insert_surface_override") or "").strip() or "Tight macro tabletop surface only under steady interior lighting"
+                        _custom_set_sil = f"Setting: {_surf_sil.rstrip('.')} (strictly hold exact macro framing and object scale of image 1; zero camera zoom-out, zero pan, and zero wider room view)."
+                    elif _b_ov_sil:
+                        if (bible.get("world_rules") or {}).get("blank_sign_v1") is True:
+                            from muse_studio.core import sequence_continuity as _seq_sc_bov_s
+
+                            _b_ov_sil = _seq_sc_bov_s.scrub_named_set_signage(_b_ov_sil)
+                        _custom_set_sil = (
+                            f"Setting: {_b_ov_sil.rstrip('.')} (hold exact background wall, lighting, and half-room framing of image 1; "
+                            f"strictly zero camera pull-back and zero room morph).{_night_vid_sil}"
+                        )
+                    if _custom_set_sil:
+                        prompt = prompt.replace(f"Setting ({loc_name}): {loc_desc}. {set_facts_str}", _custom_set_sil, 1)
                     else:
                         prompt = prompt.replace(f"Setting ({loc_name}):", "Setting:", 1)
+                        if _night_vid_sil:
+                            prompt = prompt.replace(f"Setting: {loc_desc}.", f"Setting: {loc_desc}.{_night_vid_sil}", 1)
                 gd_neg_tail = f" {gd_clauses['negative_guard']}" if gd_clauses.get("negative_guard") else ""
                 if gd_neg_tail:
                     prompt = f"{prompt}{gd_neg_tail}"
@@ -2676,13 +2737,12 @@ class ScreenplayCompiler:
                         six_rest = f"{six_rest}{gd_neg_tail}"
                     _sil_scene_str = f"Setting ({loc_name}): {loc_desc}. {set_facts_str} Visual style: {visual_style}."
                     if cinema_staging_v2_on:
-                        _role_sil6 = str(b.get("continuity_role") or "")
-                        if _role_sil6 in ("character_entrance", "character_exit"):
-                            _sil_scene_str = f"{_corr_set_sil} Visual style: {visual_style}."
-                        elif _role_sil6 == "tight_closeup":
-                            _sil_scene_str = f"{_cu_set_sil} Visual style: {visual_style}."
+                        if _custom_set_sil:
+                            _sil_scene_str = f"{_custom_set_sil} Visual style: {visual_style}."
                         else:
                             _sil_scene_str = _sil_scene_str.replace(f"Setting ({loc_name}):", "Setting:", 1)
+                            if _night_vid_sil:
+                                _sil_scene_str = _sil_scene_str.replace(f"Setting: {loc_desc}.", f"Setting: {loc_desc}.{_night_vid_sil}", 1)
                     six = {
                         "Characters": f"{subject} {cast_clause}",
                         "Scene": _sil_scene_str,
