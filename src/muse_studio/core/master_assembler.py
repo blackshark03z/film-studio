@@ -2450,7 +2450,7 @@ class MasterAssembler:
                 static_full_ins = bool(
                     ins_w is not None
                     and s.get("lock_static_camera")
-                    and isinstance(story_bible, Mapping)
+                    and isinstance(story_bible, dict)
                     and ((story_bible.get("world_rules") or {}).get("cinema_staging_v2") is True)
                 )
                 if static_full_ins:
