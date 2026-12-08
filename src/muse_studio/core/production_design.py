@@ -612,13 +612,13 @@ def synthesize_role_aftermath_action(
     if arch == ARCHETYPE_NURSES_STATION and len(in_frame) == 1 and is_nurse:
         if continuity_role == "scene_aftermath_wide":
             return (
-                f"Standing behind the inner dark-slate nursing counter workstation, {nm} closes the forest-green MAR "
-                "ring binder flat onto the blotter with one calm decisive motion, rests her hand firmly over its closed "
-                "cover, and turns her shoulders slightly toward the Wing B patient-room corridor with composed resolve "
-                "(strictly zero idle head-nodding at the empty room; all background shelves remain closed and motionless)."
+                f"Standing behind the inner dark-slate nursing counter workstation, {nm} rests her palm decisively "
+                "over the verified MAR chart page on the blotter, glances across to cross-check the glowing dark-mode "
+                "clinical EHR telemetry monitor, and turns her shoulders toward the Wing B patient-room corridor ready "
+                "for midnight rounds (strictly zero idle head-nodding at the empty room; all background wall panels remain closed and motionless)."
             )
         return (
-            f"Standing behind the inner dark-slate nursing counter workstation, {nm} glances down across the open "
+            f"Standing behind the inner dark-slate nursing counter workstation, {nm} traces her gaze down across the open "
             "forest-green MAR chart page to verify the recorded six-A.M. hold line, then lifts her steady gaze to check "
             "the glowing dark-mode clinical EHR waveform monitor beside her "
             "(strictly zero idle head-nodding; all background wall storage panels remain closed and motionless)."
@@ -939,33 +939,36 @@ def render_verified_readable_inserts(
             draw.rounded_rectangle([104, ry - 20, 238, ry + 20], radius=10, fill=(128, 136, 142), outline=(66, 72, 78), width=3)
 
         # Warm night-lamp parchment clinical chart sheet (low-glare exposure matched to night interior grade)
-        draw.rectangle([216, 92, 1796, 988], fill=(196, 190, 176), outline=(144, 138, 126), width=3)
-        # Forest-green clinical header bar
-        draw.rectangle([216, 92, 1796, 188], fill=(22, 58, 42))
-        draw.text((256, 112), "MEDICATION ADMINISTRATION RECORD (MAR) — NIGHT SHIFT AUDIT", fill=(232, 235, 228), font=f_hdr)
-        draw.text((256, 150), f"FACILITY CLINICAL CHART  |  REF: {sid}  |  VERIFIED RECORD", fill=(168, 196, 180), font=f_meta)
+        draw.rectangle([216, 92, 1796, 988], fill=(196, 189, 173), outline=(136, 129, 116), width=3)
+        # Punched 3-ring binder holes + subtle recessed ring shadows on left margin
+        for ry in (240, 540, 840):
+            draw.ellipse([226, ry - 15, 252, ry + 15], fill=(32, 38, 42), outline=(112, 106, 96), width=2)
+        # Forest-green clinical header bar (strictly diegetic clinical text — NEVER leak internal shot ID `sid`!)
+        draw.rectangle([264, 92, 1796, 188], fill=(22, 56, 40))
+        draw.text((288, 112), "MEDICATION ADMINISTRATION RECORD (MAR) — NIGHT SHIFT AUDIT", fill=(232, 235, 226), font=f_hdr)
+        draw.text((288, 150), "FACILITY CLINICAL CHART  |  UNIT: WING B TELEMETRY  |  VERIFIED RECORD", fill=(168, 196, 180), font=f_meta)
 
         # Split `sp["text"]` by `|` into structured clinical rows so every single token is crystal clear and exact
         segments = [seg.strip() for seg in sp["text"].split("|") if seg.strip()]
         y_cur = 228
         for idx_s, seg in enumerate(segments):
             is_alert = any(k in seg.upper() for k in ("0 MG", "NONE", "ONLY", "30 / 30", "30/30"))
-            box_fill = (182, 196, 185) if is_alert else (188, 182, 168)
-            border_col = (32, 92, 62) if is_alert else (138, 132, 120)
-            draw.rounded_rectangle([256, y_cur, 1756, y_cur + 126], radius=10, fill=box_fill, outline=border_col, width=3)
+            box_fill = (180, 193, 181) if is_alert else (188, 181, 166)
+            border_col = (34, 88, 60) if is_alert else (136, 129, 116)
+            draw.rounded_rectangle([276, y_cur, 1756, y_cur + 126], radius=8, fill=box_fill, outline=border_col, width=3)
             if ":" in seg:
                 k_part, v_part = seg.split(":", 1)
-                draw.text((288, y_cur + 20), k_part.strip().upper() + ":", fill=(46, 56, 52), font=f_lbl)
-                draw.text((288, y_cur + 62), v_part.strip(), fill=(14, 34, 24) if is_alert else (20, 24, 26), font=f_val)
+                draw.text((306, y_cur + 20), k_part.strip().upper() + ":", fill=(46, 56, 52), font=f_lbl)
+                draw.text((306, y_cur + 62), v_part.strip(), fill=(14, 34, 24) if is_alert else (20, 24, 26), font=f_val)
             else:
-                draw.text((288, y_cur + 44), seg, fill=(16, 26, 20), font=f_val)
+                draw.text((306, y_cur + 44), seg, fill=(16, 26, 20), font=f_val)
             y_cur += 154
 
         # Ruled clinical verification footer (non-gibberish structured grid lines)
         foot_y = max(y_cur + 18, 865)
-        draw.line([(256, foot_y), (1756, foot_y)], fill=(134, 128, 118), width=2)
+        draw.line([(276, foot_y), (1756, foot_y)], fill=(130, 124, 114), width=2)
         draw.text(
-            (256, foot_y + 18),
+            (276, foot_y + 18),
             "CHART STATUS: ACTIVE INPATIENT HOLD  —  ZERO HIGH-RISK SEDATIVES  —  FULL COGNITIVE CAPACITY",
             fill=(38, 58, 48),
             font=f_sub,
@@ -974,20 +977,27 @@ def render_verified_readable_inserts(
 
         out_png = _ri.asset_path(project_dir, sid)
         out_png.parent.mkdir(parents=True, exist_ok=True)
-        # Apply diegetic 35mm night-shift desk-lamp vignette + subtle organic film/paper grain (`L077`)
+        # Apply diegetic 35mm night-shift desk-lamp cone, binder-gutter crease shadow & organic film/paper grain (`L077`)
         import numpy as np
 
         arr = np.asarray(img, dtype=np.float32)
         yy, xx = np.mgrid[0 : arr.shape[0], 0 : arr.shape[1]]
-        # Warm task-lamp key from upper-left (x=32%, y=22%), gentle peripheral falloff matching S02 practical lamp
-        dist2 = ((xx - arr.shape[1] * 0.34) / (arr.shape[1] * 0.78)) ** 2 + (
-            (yy - arr.shape[0] * 0.28) / (arr.shape[0] * 0.78)
+        # Warm 3200K task-lamp key from upper-left (x=30%, y=22%), realistic peripheral falloff + cool ambient shadow
+        dist2 = ((xx - arr.shape[1] * 0.30) / (arr.shape[1] * 0.72)) ** 2 + (
+            (yy - arr.shape[0] * 0.22) / (arr.shape[0] * 0.72)
         ) ** 2
-        vignette = np.clip(1.04 - 0.24 * dist2, 0.72, 1.04)[:, :, None]
-        warm_tint = np.array([1.02, 0.99, 0.94], dtype=np.float32)[None, None, :]
+        vignette = np.clip(1.06 - 0.34 * dist2, 0.58, 1.06)[:, :, None]
+        # Inner binder spine gutter crease shading along left page margin (x=216..278)
+        gutter = np.where((xx >= 216) & (xx < 278), 0.80 + 0.20 * ((xx - 216.0) / 62.0), 1.0).astype(np.float32)[:, :, None]
+        warm_cone = np.clip(1.0 - 0.55 * dist2, 0.0, 1.0)[:, :, None]
+        tint = warm_cone * np.array([1.04, 0.99, 0.91], dtype=np.float32)[None, None, :] + (1.0 - warm_cone) * np.array(
+            [0.93, 0.96, 1.02], dtype=np.float32
+        )[None, None, :]
         rng_ins = np.random.default_rng(19214)
-        grain = rng_ins.normal(0.0, 2.2, size=arr.shape).astype(np.float32)
-        graded = np.clip(arr * vignette * warm_tint + grain, 0, 255).astype(np.uint8)
+        # Fine horizontal paper-fiber micro-texture + 35mm luminance grain
+        fiber = rng_ins.normal(0.0, 1.4, size=(arr.shape[0], arr.shape[1] // 2 + 1, 1)).repeat(2, axis=1)[:, : arr.shape[1], :]
+        grain_luma = rng_ins.normal(0.0, 3.6, size=(arr.shape[0], arr.shape[1], 1)).astype(np.float32)
+        graded = np.clip(arr * vignette * gutter * tint + fiber + grain_luma, 0, 255).astype(np.uint8)
         Image.fromarray(graded, mode="RGB").save(out_png, format="PNG")
         digest = _ri.sha256_file(out_png)
         _ri.save_record(

@@ -2975,7 +2975,13 @@ class ScreenplayCompiler:
                         sec_p = anchors_dir / Path(sec_anchor).name
                         if sec_p.exists() and str(sec_p) != str(resolved_first_frame) and str(sec_p) not in extra_refs:
                             extra_refs.append(str(sec_p))
-            if anchors_dir:
+            _suppress_ots_plate_v = False
+            if _ots_shd_ref and cinema_staging_v2_on:
+                from muse_studio.core import production_design as _pd_vid
+
+                if _pd_vid.detect_location_archetype(loc_map.get(loc_id)) == _pd_vid.ARCHETYPE_NURSES_STATION:
+                    _suppress_ots_plate_v = True
+            if anchors_dir and not _suppress_ots_plate_v:
                 setups_dir_v = anchors_dir.parent / "setups"
                 plate_cand = setups_dir_v / f"{loc_id}__master_plate.png"
                 if lg_variant:  # location_graph_v1: the time-variant plate when drawn, else the master
