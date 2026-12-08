@@ -462,6 +462,8 @@ class FilmQCEngine:
                 and side
                 and prev_side
                 and side != prev_side
+                and str(shot.get("continuity_role") or "") != "character_exit"
+                and str(prev_shot.get("continuity_role") or "") != "character_exit"
             ):
                 errors.append(
                     f"AXIS_JUMP_180: Nhân vật {shot.get('primary_character_id')} đổi phía màn hình giữa 2 shot liên tiếp (screen-{prev_side} -> screen-{side})."
