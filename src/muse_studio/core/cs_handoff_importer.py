@@ -256,6 +256,7 @@ def import_fs_handoff_project(
         "character_state_v1": True,
         "foley_on_action_v1": True,
         "blank_sign_v1": True,
+        "insert_still_v1": True,
         "gap_g3_v1": True,
         "sdh_v1": True,
         "name_tag_text_only_v1": True,
@@ -301,6 +302,26 @@ def import_fs_handoff_project(
             }
         )
 
+    loc_env_by_id: Dict[str, str] = {}
+    scenes_by_id_pre = {str(sc["scene_id"]): sc for sc in (payload.get("scenes") or []) if sc.get("scene_id")}
+    for sc in payload.get("scenes") or []:
+        s_lid = str(sc.get("location_id") or "").strip()
+        ie_raw = str(sc.get("int_ext") or sc.get("heading") or "").strip().upper()
+        if s_lid and s_lid not in loc_env_by_id:
+            if ie_raw.startswith("INT"):
+                loc_env_by_id[s_lid] = "interior"
+            elif ie_raw.startswith("EXT"):
+                loc_env_by_id[s_lid] = "exterior"
+    for b_pre in payload.get("beats") or []:
+        b_lid = str(b_pre.get("location_id") or "").strip()
+        sc_pre = scenes_by_id_pre.get(str(b_pre.get("scene_id") or ""), {})
+        ie_raw = str(sc_pre.get("int_ext") or sc_pre.get("heading") or "").strip().upper()
+        if b_lid and b_lid not in loc_env_by_id:
+            if ie_raw.startswith("INT"):
+                loc_env_by_id[b_lid] = "interior"
+            elif ie_raw.startswith("EXT"):
+                loc_env_by_id[b_lid] = "exterior"
+
     locations: List[Dict[str, Any]] = []
     for loc in payload.get("locations") or []:
         lid = str(loc["id"])
@@ -312,6 +333,9 @@ def import_fs_handoff_project(
             "lighting_mood": str(loc.get("lighting_mood") or "cinematic_natural"),
             "anchor_image": f"{lid}.png",
         }
+        env_t = str(loc.get("environment_type") or loc_env_by_id.get(lid) or "").strip()
+        if env_t:
+            loc_rec["environment_type"] = env_t
         if loc.get("set_facts"):
             loc_rec["set_facts"] = list(loc["set_facts"])
         locations.append(loc_rec)

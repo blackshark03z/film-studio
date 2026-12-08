@@ -677,7 +677,8 @@ class KeyframeComposer:
         edge_on = blocking_on and _edge_enabled(bible)   # presence_edge_v1: the CURRENT flag, not a stale manifest key
         causal_on = ((bible.get("world_rules") or {}).get("causal_state_v1")) is True
         still_scope_on = still_scope.enabled(bible)
-        insert_on = ((bible.get("world_rules") or {}).get("insert_still_v1")) is True   # default OFF: authored inserts keep the old path
+        cinema_staging_v2_kf = ((bible.get("world_rules") or {}).get("cinema_staging_v2")) is True
+        insert_on = ((bible.get("world_rules") or {}).get("insert_still_v1")) is True or cinema_staging_v2_kf
         blank_sign_on = ((bible.get("world_rules") or {}).get("blank_sign_v1")) is True  # default OFF: no blank-sign clause
         view_gate_on = ((bible.get("world_rules") or {}).get("view_gate_v1")) is True  # default OFF: any codex view is a ref
         cinema_v2_on = ((bible.get("world_rules") or {}).get("cinematic_camera_v2")) is True
@@ -1049,6 +1050,20 @@ class KeyframeComposer:
                 )
                 return re.sub(r"\s{2,}", " ", cleaned).replace(" ,", ",").replace("..", ".").strip()
 
+            def _strip_hidden_footwear(desc_txt: str) -> str:
+                cleaned = re.sub(
+                    r"(?:,\s*(?:and\s+|with\s+)?|\s+(?:and|with)\s+)"
+                    r"(?:a\s+pair\s+of\s+|her\s+|his\s+|their\s+)?"
+                    r"(?:(?!and\b|with\b|over\b|under\b|wearing\b|scrubs?\b|shirts?\b|tees?\b|trousers\b|slacks\b|pants\b|coats?\b|blazers?\b|jackets?\b|cardigans?\b|sweaters?\b|turtlenecks?\b|skirts?\b|dresses\b)[\w-]+\s+){0,5}"
+                    r"(?:sneakers|clogs|loafers|oxfords|boots|pumps|heels|slippers|sandals|shoes|footwear|grip\s+socks|socks)\b",
+                    "",
+                    desc_txt,
+                    flags=re.I,
+                )
+                return re.sub(r"\s{2,}", " ", cleaned).replace(" ,", ",").replace(",.", ".").replace("..", ".").strip(" ,")
+
+            hide_footwear_kf = cinema_staging_v2_kf and str((raw_shot_blk or {}).get("tier") or "") != "wide"
+
             char_look = primary_char.get("look_verbatim", "")
             if wardrobe:
                 w_eff = wardrobe
@@ -1057,6 +1072,8 @@ class KeyframeComposer:
                 char_look = f"{char_look.rstrip('.')}. {ScreenplayCompiler.wardrobe_sentence(w_eff)}"
             if is_exit_role:
                 char_look = _strip_front_chest_badges_for_rear(char_look)
+            if hide_footwear_kf:
+                char_look = _strip_hidden_footwear(char_look)
 
             scene_context = f"Scene context: {shot.get('action_summary', '')}"
             # causal_state_v1: the still is the frame before the action (state_in), never the action's result
@@ -1105,7 +1122,9 @@ class KeyframeComposer:
                     )
             elif authored_insert:
                 opening = shot.get("opening_state")
-                opening_s = f" Opening state: {opening.rstrip('.')}." if opening else ""
+                if not opening and cinema_staging_v2_kf:
+                    opening = shot.get("action_summary")
+                opening_s = f" Opening state: {str(opening).rstrip('.')}." if opening else ""
                 if insert_hand:
                     hand_reference_note = (
                         "Use Image 1 only to match the hand's skin tone and the sleeve. " if hand_appearance_ref else "")
@@ -1121,6 +1140,11 @@ class KeyframeComposer:
                         "object and the surface it rests on are in frame: no people, no figures, no hands, no faces, no "
                         f"heads, no eyes and no gaze.{opening_s}"
                     )
+                    if cinema_staging_v2_kf:
+                        scene_context = (
+                            "Macro tabletop prop isolation: show ONLY the stationary object resting flat on the counter "
+                            "or tabletop surface filling the frame; strictly zero people, hands, bodies, chairs, or wider room view."
+                        )
             elif ots_shd_cid and primary_cid and ots_shd_cid != primary_cid:
                 shd_info = char_map.get(ots_shd_cid, {})
                 shd_w = ScreenplayCompiler._resolve_chapter_wardrobe(shd_info, chapter_id, shot.get("beat_id")) or ""
@@ -1168,7 +1192,11 @@ class KeyframeComposer:
                         lk_b = str(c_b.get("look_verbatim") or "")
                         w_b = ScreenplayCompiler._resolve_chapter_wardrobe(c_b, chapter_id, shot.get("beat_id")) or ""
                         out_lk = f"{lk_b.rstrip('.')}. {ScreenplayCompiler.wardrobe_sentence(w_b)}" if w_b else lk_b
-                    return _strip_front_chest_badges_for_rear(out_lk) if is_exit_role else out_lk
+                    if is_exit_role:
+                        out_lk = _strip_front_chest_badges_for_rear(out_lk)
+                    if hide_footwear_kf:
+                        out_lk = _strip_hidden_footwear(out_lk)
+                    return out_lk
 
                 b_side = str(blk.get("bank_side") or "left")
                 opp_gaze = "looking screen-right" if b_side == "left" else "looking screen-left"
@@ -1223,7 +1251,8 @@ class KeyframeComposer:
                         return char_look
                     look = c.get("look_verbatim", "")
                     w = ScreenplayCompiler._resolve_chapter_wardrobe(c, chapter_id, shot.get("beat_id")) or ""
-                    return f"{look.rstrip('.')}. {ScreenplayCompiler.wardrobe_sentence(w)}" if w else look
+                    out_w = f"{look.rstrip('.')}. {ScreenplayCompiler.wardrobe_sentence(w)}" if w else look
+                    return _strip_hidden_footwear(out_w) if hide_footwear_kf else out_w
 
                 if blk_pair_sides is not None:
                     left_id, right_id = blk_pair_sides
@@ -1372,11 +1401,18 @@ class KeyframeComposer:
                     kf_cinema_notes.append("Readable exposure on faces, motivated key light.")
             elif shot.get("is_flashback"):
                 kf_cinema_notes.append("Lighting: warm nostalgic golden-hour flashback tones.")
-            cinema_staging_v2_kf = ((bible.get("world_rules") or {}).get("cinema_staging_v2")) is True
             if cinema_staging_v2_kf and loc_obj:
                 from muse_studio.core import cinema_staging_v2 as _cs2_kf_tod
 
-                kf_tod_lock = _cs2_kf_tod.infer_location_time_of_day_lock(loc_obj, bible, manifest)
+                if authored_insert or is_tight_closeup_role:
+                    kf_tod_lock = ""
+                elif is_threshold_role and not is_ext_kf:
+                    kf_tod_lock = (
+                        "Indoor night corridor lighting lock: warm low-key recessed ceiling fixtures and hallway sconces "
+                        "on solid windowless cream interior walls (strictly zero exterior windows, zero outdoor pine trees, and zero daylight)."
+                    )
+                else:
+                    kf_tod_lock = _cs2_kf_tod.infer_location_time_of_day_lock(loc_obj, bible, manifest)
                 if kf_tod_lock:
                     kf_cinema_notes.append(kf_tod_lock)
                 if any(r.name.endswith("__master_plate.png") for r in refs):
@@ -1462,7 +1498,19 @@ class KeyframeComposer:
             ref_label = ref_pack.label_sentence(packed) if pack_on else ""
             if authored_insert:   # the layout facts and the full set description describe the wide, not the detail
                 set_str = ""
-                setting_clause = f"Surface, material and light only, never the wider set: {loc_desc}."
+                if cinema_staging_v2_kf:
+                    surf_ov = str(loc_info.get("insert_surface_override") or "").strip()
+                    setting_clause = (
+                        f"Setting: {surf_ov.rstrip('.')}."
+                        if surf_ov
+                        else (
+                            f"Setting: Tight macro tabletop surface only under {s_light_mood or 'soft interior lighting'} "
+                            "(close surface material and practical light only; strictly NO wide room architecture, NO racks, "
+                            "NO cabinets, NO chairs, and NO windows in frame)."
+                        )
+                    )
+                else:
+                    setting_clause = f"Surface, material and light only, never the wider set: {loc_desc}."
             elif is_tight_closeup_role:
                 set_str = ""
                 setting_clause = (
@@ -1483,6 +1531,18 @@ class KeyframeComposer:
                         "(warm low-key practical hallway sconces, strictly NO exterior rainy windows, NO outdoor pine trees, "
                         "NO hospital beds, NO padded armchairs, and NO desks or nursing counters in frame)."
                     )
+            elif (
+                cinema_staging_v2_kf
+                and blk is not None
+                and blk.get("plate") in ("side_left", "side_right")
+                and isinstance(loc_info.get("bank_setting_overrides"), dict)
+                and loc_info["bank_setting_overrides"].get(str(blk["plate"]).split("_", 1)[1])
+            ):
+                b_ov = str(loc_info["bank_setting_overrides"][str(blk["plate"]).split("_", 1)[1]]).strip()
+                if seq_cont_on and blank_sign_on:
+                    b_ov = _seq_kf.scrub_named_set_signage(b_ov)
+                set_str = ""
+                setting_clause = f"Setting: {b_ov.rstrip('.')}."
             else:
                 setting_clause = f"Setting: {loc_desc}."
             # blank_sign_v1 (AP1 S501): a sign / screen / paper without a story text stays blank, never gibberish letters

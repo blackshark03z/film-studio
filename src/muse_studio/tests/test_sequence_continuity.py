@@ -427,13 +427,25 @@ def test_master_anchored_crops_doorway_side_85mm_bokeh_and_open_plan_station_loc
         "left": "standing together on the left side of the hospital bed between the left doorway curtain and oak headboard",
         "right": "positioned on the right side of the room beside the padded green armchair and rainy window",
     }
+    bible["locations"][0]["bank_setting_overrides"] = {
+        "left": (
+            "Left half of a quiet hospital room at night showing ONLY the screen-left doorway privacy curtain, "
+            "cream wall with mounted call-bell console, warm oak headboard, and left white pillow edge of the hospital bed "
+            "(strictly NO armchair and NO rainy window anywhere in frame)"
+        ),
+        "right": "Right half of a quiet hospital room at night showing the padded green rehab armchair beside the rainy window",
+    }
+    for c_obj_fw in bible["characters"]:
+        if c_obj_fw["id"] == "CHAR_MIRIAM":
+            c_obj_fw["wardrobe_by_chapter"] = {"CH01": "Teal clinical scrubs over gray long-sleeve tee, and dark navy supportive nursing clogs"}
     bible["locations"].append(
         {
             "id": "LOC_NURSES_STATION",
             "name": "Wing B Curved Night Nurses' Station",
+            "environment_type": "interior",
             "look_verbatim": (
                 "Curved maple-and-slate nursing counter under soft recessed night lighting, green Medication Administration "
-                "Record binders, glass-doored Resident Property Cabinet B along the rear alcove wall."
+                "Record binders, round wall clock, glass-doored Resident Property Cabinet B along the rear alcove wall."
             ),
             "lighting_mood": "soft recessed night-shift lighting at 11:05 PM",
             "set_facts": [
@@ -443,6 +455,13 @@ def test_master_anchored_crops_doorway_side_85mm_bokeh_and_open_plan_station_loc
             "bank_zone_locks": {
                 "left": "standing BEHIND the inner staff workspace side of the curved counter in front of the green binder rack",
                 "right": "standing OUTSIDE on the front visitor corridor side of the right counter wing",
+            },
+            "bank_setting_overrides": {
+                "left": (
+                    "Left inner staff wing of a curved maple-and-slate night nursing counter with forest-green chart binders "
+                    "on a three-tier rack and smooth gray-wood curved rear alcove (strictly NO wall clock and NO glass cabinet in this left half)"
+                ),
+                "right": "Right outer visitor wing of a curved maple-and-slate night nursing counter with dual brass desk lamps",
             },
         }
     )
@@ -477,6 +496,18 @@ def test_master_anchored_crops_doorway_side_85mm_bokeh_and_open_plan_station_loc
             "addressee": "CHAR_ORTIZ",
             "dialogue": "Bed 214 is scheduled for morning discharge, Doctor.",
             "action_summary": "Claire addresses Dr. Ortiz across the counter.",
+        },
+        {
+            "beat_id": "B015",
+            "scene_id": "S02",
+            "chapter_id": "CH01",
+            "time_of_day": "NIGHT",
+            "location": "LOC_NURSES_STATION",
+            "characters_present": [],
+            "framing": "Static Prop Insert",
+            "dialogue": "",
+            "opening_state": "A hard-sided forest-green clinical binder lies open flat on the dark slate countertop under warm desk light.",
+            "action_summary": "Static prop insert of the open forest-green clinical binder resting flat on the slate counter.",
         },
         {
             "beat_id": "B016",
@@ -618,6 +649,27 @@ def test_master_anchored_crops_doorway_side_85mm_bokeh_and_open_plan_station_loc
     assert any("LOC_NURSES_STATION__side_left_b50_" in Path(r).name for r in b021_kf.reference_images)
     assert "standing BEHIND the inner staff workspace side" in b021_kf.prompt
     assert "standing OUTSIDE on the front visitor corridor side" in b021_kf.prompt
+
+    # 6. `bank_setting_overrides` suppress opposite-bank armchairs/clocks on `side_left` child stills while leaving wide Masters untouched!
+    assert "armchair" in kfs_wave1a[s01_master_key].prompt.lower()
+    assert "strictly no armchair" in b002_kf_1b.prompt.lower()
+    assert "padded high-back" not in b002_kf_1b.prompt.lower()
+    b023_shot = next(s for s in shots if s.get("beat_id") == "B023")
+    b023_kf = kfs_wave1b[b023_shot["keyframe_key"]]
+    assert "strictly no wall clock" in b023_kf.prompt.lower()
+    assert "nursing clogs" not in b023_kf.prompt.lower()
+    assert "nursing clogs" in kfs_wave1a[shots[next(i for i, s in enumerate(shots) if s["shot_id"] == s02_master_sid)]["keyframe_key"]].prompt.lower()
+
+    # 7. Threshold entrance still (`s01_ent`) suppresses `rain-washed night glass` tod_lock; Static Prop Insert (`B015`) routes through `authored_insert`!
+    s01_ent_kf = kfs_wave1b[s01_ent["keyframe_key"]]
+    assert "rain-washed night glass" not in s01_ent_kf.prompt.lower()
+    assert "indoor night corridor lighting lock:" in s01_ent_kf.prompt.lower()
+    b015_shot = next(s for s in shots if s.get("beat_id") == "B015")
+    b015_kf = kfs_wave1b[b015_shot["keyframe_key"]]
+    assert "extreme close-up insert:" in b015_kf.prompt.lower()
+    assert "an empty scene:" not in b015_kf.prompt.lower()
+    assert "forest-green clinical binder" in b015_kf.prompt.lower()
+    assert "rain-washed" not in b015_kf.prompt.lower()
 
     # `Resident Property Cabinet B` title-case label is scrubbed from prompts under `blank_sign_v1`
     b023_shot = next(s for s in shots if s.get("beat_id") == "B023")
