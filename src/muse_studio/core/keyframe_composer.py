@@ -1228,7 +1228,14 @@ class KeyframeComposer:
                 b_side = str(blk.get("bank_side") or "left")
                 opp_gaze = "looking screen-right" if b_side == "left" else "looking screen-left"
                 postures_sb = (raw_shot_blk.get("postures") or {}) if raw_shot_blk else {}
-                c_a, c_b = chars_for_still[0], chars_for_still[1]
+                m_bank_ord = (
+                    (scene_master_info.get(_seq_kf._shot_scene_key(shot)) or {}).get("banks", {}).get(b_side) or []
+                )
+                pair_ord = sorted(
+                    chars_for_still[:2],
+                    key=lambda c: (m_bank_ord.index(c) if c in m_bank_ord else (0 if postures_sb.get(c) != "seated" else 1)),
+                )
+                c_a, c_b = pair_ord[0], pair_ord[1]
                 p_a = (
                     "strictly seated upright in the padded armchair (never standing)"
                     if postures_sb.get(c_a) == "seated"
@@ -1287,10 +1294,10 @@ class KeyframeComposer:
                     bank_zone_note = f" ({z_locks_kf[b_side]})" if z_locks_kf.get(b_side) else ""
                     subject_desc = (
                         f"Same-bank two-person cinema composition on the screen-{b_side} half of the room{bank_zone_note} — two allies "
-                        f"positioned side-by-side BOTH {opp_gaze} across the room toward their off-screen interlocutor "
-                        f"(do NOT face each other; mouth naturally closed): "
-                        f"Figure 1: {_bank_look(c_a)} ({opp_gaze}, {p_a}). "
-                        f"Figure 2: {_bank_look(c_b)} ({opp_gaze}, {p_b})."
+                        f"positioned side-by-side preserving the EXACT left-to-right person order of the attached setup reference, "
+                        f"BOTH {opp_gaze} across the room toward their off-screen interlocutor (do NOT swap left/right positions; mouth naturally closed): "
+                        f"Left figure (strictly on the LEFT side of the pair): {_bank_look(c_a)} ({opp_gaze}, {p_a}). "
+                        f"Right figure (strictly on the RIGHT side of the pair): {_bank_look(c_b)} ({opp_gaze}, {p_b})."
                         + (f" Opening state: {opening.rstrip('.')}." if opening else "")
                     )
             elif blk is not None and (
