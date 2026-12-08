@@ -154,3 +154,15 @@ Every compiler, keyframe planner, gateway bridge (`Muse` and `Google Flow v2`), 
 - **defect**: `_build_canonical_kf_override` truncated `slot_slug[:44]` without including full `slot_name` in `pw_bits`, so appending `_P1`/`_P2` for keyframe fatigue rotation on `>= 44`-char ensemble slots produced identical `cand_kf` strings and hung in `while cand_kf == prev_kf_override`.
 - **defect class**: `compiler-termination-and-key-uniqueness`
 - **new check**: Hash `f"slot:{raw_slug}"` into `pw_bits` whenever `len(raw_slug) > 44` + cap `v_bump <= 32` (`test_long_ensemble_slot_name_kf_override_never_collides_on_pbump`).
+
+### L092 `HH:MM` timestamp colon-splitting in `render_verified_readable_inserts` (`SHOT_057, 113, 120`) — status: `VERIFIED`
+- **film / shot**: `tunnel_road_full_cinema_v1` / `SHOT_057_CH02`, `SHOT_113_CH04`, `SHOT_120_CH04` (caught by visual gate `2c733b7e`)
+- **defect**: `seg.split(":", 1)` split `HH:MM` clock timestamps (`PRINTED TUE 14:` / `10`, `10:` / `14 AM`, `22:` / `18`) across label/value typography rows.
+- **defect class**: `diegetic-insert-typography`
+- **new check**: Split labels strictly via `re.split(r"(?<!\d):\s+", seg, maxsplit=1)` with `len(label) <= 28` so `\d:\d` clock times stay intact on a single bold line.
+
+### L093 Two-Stage Design-Still Dependency Barrier (`master_plate` & `turnaround` before `lane-design plan` scene keyframes) — status: `VERIFIED`
+- **film / shot**: `tunnel_road_full_cinema_v1` / `LOC_CONF_ROOM` (`S05, S07, S12, S13`) & `LOC_REHAB_GYM` (`S14`)
+- **defect**: `KeyframeComposer` attaches `LOC_*__master_plate.png` (and 2-bank `side_left`/`side_right` crops) to scene keyframe `extra_refs` only when `plate_path.exists()`. Planning and sending scene keyframes before foundation master plates exist on disk omits the room reference plate from all downstream keyframes of new locations.
+- **defect class**: `design-still-dependency-ordering`
+- **new check**: Always render & visually gate Stage 4A foundation stills (`turnarounds` + `LOC_*__master_plate` + restaged `S02` stills) first, generate 2-bank crop plates, and re-run `lane-design plan` before dispatching Stage 4B scene keyframes.

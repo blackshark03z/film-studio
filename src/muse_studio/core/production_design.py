@@ -1253,8 +1253,9 @@ def render_verified_readable_inserts(
             box_fill = theme["alert_fill"] if is_alert else neutral_fill
             border_col = theme["alert_border"] if is_alert else (136, 129, 116)
             draw.rounded_rectangle([row_x0, y_cur, 1756, y_cur + 126], radius=8, fill=box_fill, outline=border_col, width=3)
-            if ":" in seg:
-                k_part, v_part = seg.split(":", 1)
+            label_split = re.split(r"(?<!\d):\s+", seg, maxsplit=1)
+            if len(label_split) == 2 and len(label_split[0].strip()) <= 28:
+                k_part, v_part = label_split
                 draw.text((row_x0 + 28, y_cur + 20), k_part.strip().upper() + ":", fill=(46, 52, 50), font=f_lbl)
                 draw.text((row_x0 + 28, y_cur + 62), v_part.strip(), fill=(16, 28, 24), font=f_val)
             else:

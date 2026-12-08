@@ -495,6 +495,15 @@ def test_cross_film_generic_no_pilot_leaks_and_tod_adaptation() -> None:
     assert pd._classify_insert_document_theme(norm_log, {})["kind"] == "property_log"
     assert pd._classify_insert_document_theme("$18,500 | EMT SCHOLARSHIP", {})["kind"] == "cashier_check"
     assert pd._classify_insert_document_theme("USPS OAKLAND ROUTE 19 | TUNNEL RD", {})["kind"] == "incident_carbon"
+    # L092: Clock timestamps (`14:10`, `10:14 AM`, `22:18`) must NEVER split into label/value pairs on `:`
+    import re as _re_ins
+
+    for ts_seg in ("PRINTED TUE 14:10 — MAIL & UTILITY HOLD", "ISSUED FRI NOV 28 10:14 AM", "NOV 14, 2014 — 22:18"):
+        assert len(_re_ins.split(r"(?<!\d):\s+", ts_seg, maxsplit=1)) == 1
+    assert _re_ins.split(r"(?<!\d):\s+", "LOG ENTRY: 22:20 OPENED: C. VANCE", maxsplit=1) == [
+        "LOG ENTRY",
+        "22:20 OPENED: C. VANCE",
+    ]
 
 
 def test_gate_3b_defensive_bg_trim_not_clobbered_by_auto_settle(tmp_path: Path) -> None:
