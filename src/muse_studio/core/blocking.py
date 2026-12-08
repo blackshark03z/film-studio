@@ -646,10 +646,16 @@ def shot_blocking(state: Mapping[str, Any], beat: Mapping[str, Any], *, framing:
                     ) if rest else ""
             cast_clause = f"Blocking: {lead}{edge_clause}{tail}"
         else:
-            away = "; ".join(f"{short_look(char_map.get(c))} {position_text(marks[c])}" for c in off if c in marks)
             nobody = "nobody else" if walkers else "nobody"
-            cast_clause = (f"Blocking: {lead}The others in the scene stay off-frame on their marks ({away}); "
-                           f"{nobody} walks into frame.")
+            if beat.get("canonical_setup_slot") or bk_in.get("same_bank_cluster") is not None:
+                cast_clause = (
+                    f"Blocking: {lead}All other scene characters stay completely out of frame; "
+                    f"{nobody} walks into frame."
+                )
+            else:
+                away = "; ".join(f"{short_look(char_map.get(c))} {position_text(marks[c])}" for c in off if c in marks)
+                cast_clause = (f"Blocking: {lead}The others in the scene stay off-frame on their marks ({away}); "
+                               f"{nobody} walks into frame.")
     # tight / ots / insert / nobody else present: the legacy clause stands (solo lock only where it is true)
 
     out = {

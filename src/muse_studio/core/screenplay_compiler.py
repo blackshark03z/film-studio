@@ -2302,10 +2302,10 @@ class ScreenplayCompiler:
                         if oc in (blk.get("in_frame") or []) and other_desc:
                             listener = f"In frame: {other_desc.rstrip('.')}. "
                     subject_block = f"{listener}{pname} speaks from off screen and is never shown."
-                    off_line = " No one in frame mouths the line."
+                    off_line = " No one in frame mouths the line; every visible person in frame keeps lips firmly closed with zero mouth movement."
                     if listen_cast:
                         subject_block = f"Subject: {char_desc_punct}{persona_cue} {subject_block}"
-                        off_line += f" {heard_by} listens with lips resting closed."
+                        off_line += f" {heard_by} listens silently with lips resting closed."
                 elif is_offscreen_vo:
                     off_line = ". Any characters visible in frame keep their mouths completely closed with zero lip movement."
                 else:
@@ -2551,7 +2551,7 @@ class ScreenplayCompiler:
                     cast_clause = "Keep all faces out of frame for the entire take."
                 elif empty_scene:
                     opening = f"Image 1 is the exact first frame of the shot, {framing_p}. "
-                    subject = f"Subject: the stationary detail shown in image 1. {prop_notes}" if (cinema_staging_v2_on and "insert" in framing_p.lower()) else f"Subject: the empty setting itself. {prop_notes}"
+                    subject = "Subject: the stationary detail shown in image 1." if (cinema_staging_v2_on and "insert" in framing_p.lower()) else f"Subject: the empty setting itself. {prop_notes}"
                     hold = f"Hold the exact opening state of image 1: {opening_state.rstrip('.')}. " if opening_state else ""
                     if cinema_staging_v2_on and "insert" in framing_p.lower():
                         timeline = (

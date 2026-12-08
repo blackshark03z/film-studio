@@ -289,6 +289,11 @@ def test_four_person_scene_compiles_with_motivated_entrance_exit_2bank_plates_an
     assert "open three-quarter facial clarity" not in ext_kf.prompt.lower()
     assert "zero lanyards, straps, or id badges" in ext_kf.prompt.lower()
 
+    # 6. Video prompts on single-bank & exit shots NEVER leak physical descriptions of off-frame characters
+    assert "78-year-old" not in b005_shot["compiled_prompt"].lower()
+    assert "78-year-old" not in ext_shots[0]["compiled_prompt"].lower()
+    assert "off-frame cast stays out of frame:" not in b005_shot["compiled_prompt"].lower()
+
 
 def test_sequence_continuity_gate_catches_foreground_swap_unmotivated_teleport_and_empty_master_plate() -> None:
     bible = _four_person_hospital_bible()

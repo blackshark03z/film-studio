@@ -569,6 +569,10 @@ def apply_cinema_staging_v2_pass(
                     blk_f["marks"][c_in] = copy.deepcopy(init_marks[c_in])
             blk_f["screen_positions"] = {c: f"screen-{screen_sides.get(c, 'left')}" for c in all_sc_cast}
             blk_f["postures"] = dict(postures_map)
+            blk_f.pop("spatial_anchor", None)
+            if not allow_step:
+                for _walk_k in ("enters", "enter_side", "exits", "exit_side"):
+                    blk_f.pop(_walk_k, None)
             if beat_obj.get("ots_shoulder_cid"):
                 blk_f["ots_shoulder_cid"] = str(beat_obj["ots_shoulder_cid"])
             else:
@@ -600,16 +604,23 @@ def apply_cinema_staging_v2_pass(
                     chapter_id=str(beat_obj.get("chapter_id") or chapter_id_sc),
                     plate=plate_f,
                 )
-                beat_obj["action_summary"] = sanitize_video_action_for_in_frame(
-                    str(beat_obj.get("action_summary") or ""),
-                    in_frame=in_f,
-                    all_scene_cast=all_sc_cast,
-                    bible_char_map=bible_char_map,
-                    char_names=char_names,
-                    primary_cid=str(beat_obj.get("primary_character_id") or in_f[0]),
-                    postures=postures_map,
-                    allow_threshold_step=allow_step,
-                )
+                has_sp_dlg = bool(str(beat_obj.get("dialogue") or "").strip()) and not bool(beat_obj.get("offscreen_narrator"))
+                if str(beat_obj.get("continuity_role") or "") == "scene_establish" and not has_sp_dlg:
+                    beat_obj["action_summary"] = (
+                        "All visible characters hold calm, grounded eye contact on their established marks under steady "
+                        "ambient lighting with natural subtle breathing and zero object handling."
+                    )
+                else:
+                    beat_obj["action_summary"] = sanitize_video_action_for_in_frame(
+                        str(beat_obj.get("action_summary") or ""),
+                        in_frame=in_f,
+                        all_scene_cast=all_sc_cast,
+                        bible_char_map=bible_char_map,
+                        char_names=char_names,
+                        primary_cid=str(beat_obj.get("primary_character_id") or in_f[0]),
+                        postures=postures_map,
+                        allow_threshold_step=allow_step,
+                    )
                 if not allow_step:
                     beat_obj.pop("scene_entry_motivate", None)
                     beat_obj.pop("scene_exit_motivate", None)
