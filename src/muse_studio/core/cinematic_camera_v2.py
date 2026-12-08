@@ -1054,11 +1054,21 @@ def assign_flow_duration_and_model(beats: List[Dict[str, Any]]) -> None:
             b["needed_duration_s"] = 1.8
             b["target_trim_duration_s"] = 1.8
             continue
-        if role in ("character_entrance", "character_exit"):
+        if role in ("character_entrance", "character_cross", "character_exit"):
+            trim_loco = 2.6 if role == "character_cross" else 2.5
             b["duration_s"] = 4
             b["flow_model_hint"] = "veo_lite"
-            b["needed_duration_s"] = 2.5
-            b["target_trim_duration_s"] = 2.5
+            b["needed_duration_s"] = trim_loco
+            b["target_trim_duration_s"] = trim_loco
+            continue
+        if isinstance(b.get("readable_insert"), Mapping) and words == 0:
+            hold_ri = float(b["readable_insert"].get("hold_s") or 4.5)
+            at_ri = float(b["readable_insert"].get("at_s") or 0.2)
+            need_ri = round(at_ri + hold_ri + 0.35, 2)
+            b["duration_s"] = 10 if need_ri > 7.5 else 8
+            b["flow_model_hint"] = "veo_lite"
+            b["needed_duration_s"] = need_ri
+            b["target_trim_duration_s"] = need_ri
             continue
 
         if words > 0:

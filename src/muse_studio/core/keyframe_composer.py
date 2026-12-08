@@ -1322,8 +1322,8 @@ class KeyframeComposer:
                 elif is_tight_closeup_role:
                     subject_desc = (
                         f"Tight 85mm f/1.8 cinema close-up portrait (ONLY this single character's face and upper collar in frame — "
-                        f"head and upper collar fill 70% of vertical frame height against a soft creamy out-of-focus bokeh backdrop; "
-                        f"strictly NO waist-up crop, NO surrounding beds, armchairs, counters, windows, or other people visible): "
+                        f"head and upper collar fill 70% of vertical frame height against an out-of-focus matte indoor room wall; "
+                        f"strictly NO waist-up crop, NO circular outdoor street-light bokeh orbs, NO surrounding beds, armchairs, counters, windows, or other people visible): "
                         f"{char_look}. Pose & gaze: {gaze}, eyes open, mouth naturally closed."
                         + (f" Opening state: {opening.rstrip('.')}." if opening else "")
                     )
@@ -1479,8 +1479,8 @@ class KeyframeComposer:
                 elif is_tight_closeup_role:
                     kf_cinema_notes.append(
                         "Tight 85mm close-up lens isolation: frame from upper collar to crown of head (head fills 70% of frame height) "
-                        "with ultra-shallow f/1.8 depth of field melting the background into smooth warm-and-slate bokeh; "
-                        "strictly NO waist-up crop and NO background furniture."
+                        "with shallow f/1.8 depth of field blurring the indoor room wall behind; "
+                        "strictly NO waist-up crop, NO background furniture, and NO circular outdoor street-light bokeh orbs."
                     )
                 elif "close" not in f_low_v2:
                     kf_cinema_notes.append(
@@ -1513,9 +1513,15 @@ class KeyframeComposer:
                     setting_clause = f"Surface, material and light only, never the wider set: {loc_desc}."
             elif is_tight_closeup_role:
                 set_str = ""
+                cu_wall_ov = str(loc_info.get("interior_closeup_backdrop") or "").strip()
                 setting_clause = (
-                    "Setting: Soft out-of-focus interior night bokeh backdrop in warm amber and cool slate-blue tones "
-                    "(strictly NO hospital beds, NO armchairs, NO desks or counters, NO windows, and NO other people in frame)."
+                    f"Setting: {cu_wall_ov.rstrip('.')}."
+                    if cu_wall_ov
+                    else (
+                        "Setting: Out-of-focus matte indoor room wall under soft practical interior lamp light "
+                        "(strictly flat indoor wall blur; NO circular outdoor street-light bokeh orbs, NO city traffic lights, "
+                        "NO hospital beds, NO armchairs, NO desks or counters, NO windows, and NO other people in frame)."
+                    )
                 )
             elif is_threshold_role and not is_ext_kf:
                 set_str = ""
@@ -1545,8 +1551,12 @@ class KeyframeComposer:
                 setting_clause = f"Setting: {b_ov.rstrip('.')}."
             else:
                 setting_clause = f"Setting: {loc_desc}."
-            # blank_sign_v1 (AP1 S501): a sign / screen / paper without a story text stays blank, never gibberish letters
-            blank_sign = (_kf_text.CLAUSE if blank_sign_on and _kf_text.needs_clause(shot, loc_desc, set_str) else "")
+            # blank_sign_v1 (AP1 S501): a sign / screen / paper without a story text stays free of gibberish letters
+            blank_sign = (
+                (_kf_text.DRESSING_CLAUSE if cinema_staging_v2_kf else _kf_text.CLAUSE)
+                if blank_sign_on and _kf_text.needs_clause(shot, loc_desc, set_str)
+                else ""
+            )
             sc_clause = ""
             if sc_locks is not None and not (
                 cinema_staging_v2_kf and not (is_prop_insert or state_insert or authored_insert)
@@ -1555,7 +1565,10 @@ class KeyframeComposer:
                     state_insert or rest_insert or empty_scene or (authored_insert and not insert_hand)),
                     beats=sc_beats.get(str(shot.get("shot_id"))))
             if cinema_staging_v2_kf and not (is_prop_insert or state_insert or authored_insert):
-                scene_context = "Props & hands: keep hands empty and out of frame; no handheld boxes, folders, or cards attached to bodies."
+                scene_context = str(
+                    shot.get("anchored_prop_context")
+                    or "Posture & hands: natural grounded occupational poise with calm hands settled at rest."
+                )
             prompt = (
                 f"16:9 widescreen cinematic film still, {framing_p}, {visual_style}. {kf_cinema_str} {ref_label} "
                 f"{setting_clause} {set_str} "

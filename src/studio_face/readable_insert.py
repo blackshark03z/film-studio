@@ -195,21 +195,30 @@ def insert_prompt(text: str, *, look: str = "") -> str:
     )
 
 
-def ken_burns_chain(png_index: int, t0: float, t1: float, size: Tuple[int, int] = SIZE, fps: int = FPS) -> str:
+def ken_burns_chain(
+    png_index: int,
+    t0: float,
+    t1: float,
+    size: Tuple[int, int] = SIZE,
+    fps: int = FPS,
+    *,
+    static_frame: bool = False,
+) -> str:
     """ffmpeg filter chains turning input ``png_index`` (a looped still read at ``fps``) into ``[insv]``: the still
-    composed at double size (no zoompan jitter), a slow push-in over the window, faded in and out, shifted to start at
-    ``t0``. The reviewed page is never cropped: it is fitted whole inside the area still in frame at the END of the
-    push-in, over a blurred fill of itself (the drawn PNG is not always 16:9)."""
+    composed at double size (no zoompan jitter), a slow push-in over the window (or zero zoom when ``static_frame`` is
+    True), faded in and out, shifted to start at ``t0``. The reviewed page is never cropped: it is fitted whole inside
+    the area still in frame at the END of the window, over a blurred fill of itself."""
     w, h = size
     n = max(1, int(round((t1 - t0) * fps)))
-    safe_w, safe_h = (int(w * 2 / ZOOM_END) // 2) * 2 - 4, (int(h * 2 / ZOOM_END) // 2) * 2 - 4
+    z_end = 1.0 if static_frame else ZOOM_END
+    safe_w, safe_h = (int(w * 2 / z_end) // 2) * 2 - 4, (int(h * 2 / z_end) // 2) * 2 - 4
     return (
         f"[{png_index}:v]split[insa][insb];"
         f"[insa]scale={w // 8}:{h // 8}:force_original_aspect_ratio=increase,crop={w // 8}:{h // 8},boxblur=6:2,"
         f"scale={w * 2}:{h * 2},eq=brightness=-0.15[insbg];"
         f"[insb]scale={safe_w}:{safe_h}:force_original_aspect_ratio=decrease:force_divisible_by=2[insfg];"
         f"[insbg][insfg]overlay=(W-w)/2:(H-h)/2,setsar=1,"
-        f"zoompan=z='1+{ZOOM_END - 1:.3f}*on/{n}':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d=1:s={w}x{h}:fps={fps},"
+        f"zoompan=z='1+{z_end - 1:.3f}*on/{n}':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d=1:s={w}x{h}:fps={fps},"
         f"format=rgba,fade=in:st=0:d={FADE_S}:alpha=1,fade=out:st={max(0.0, t1 - t0 - FADE_S):.2f}:d={FADE_S}:alpha=1,"
         f"setpts=PTS+{t0:.3f}/TB[insv]"
     )

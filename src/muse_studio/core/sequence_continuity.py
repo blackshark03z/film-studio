@@ -114,13 +114,16 @@ def _human_label(cid: str, char_names: Optional[Mapping[str, str]], char_map: Op
 def _infer_seated_furniture_side(loc_obj: Optional[Mapping[str, Any]]) -> Optional[str]:
     if not isinstance(loc_obj, Mapping):
         return None
-    for fact in (loc_obj.get("set_facts") or []):
-        f_low = str(fact or "").lower()
-        if any(w in f_low for w in _SEATED_FURNITURE_WORDS):
-            if "screen-right" in f_low or "screen right" in f_low:
-                return "right"
-            if "screen-left" in f_low or "screen left" in f_low:
-                return "left"
+    facts = [str(f or "").lower() for f in (loc_obj.get("set_facts") or []) if str(f or "").strip()]
+    # Prefer dedicated seating furniture (armchair, chair, wheelchair, sofa, bench, stool) before a bed
+    chair_words = tuple(w for w in _SEATED_FURNITURE_WORDS if w != "bed")
+    for words_group in (chair_words, ("bed",)):
+        for f_low in facts:
+            if any(re.search(rf"\b{re.escape(w)}s?\b", f_low) for w in words_group):
+                if "screen-right" in f_low or "screen right" in f_low:
+                    return "right"
+                if "screen-left" in f_low or "screen left" in f_low:
+                    return "left"
     return None
 
 
@@ -289,8 +292,8 @@ def partition_scene_banks(
                             p_col = (min(u_cid, v_cid), max(u_cid, v_cid))
                             co_bank_weights[p_col] = co_bank_weights.get(p_col, 0.0) + 3.5
                     m_opp = re.search(
-                        rf"\b(?:faces?|confronts?|stares?\s+at|looks?\s+at)\s+"
-                        rf"(?:(?:his|her|their|uncle|aunt|nurse|dr\.?|mr\.?|mrs\.?|ms\.?)\s+)?{v_pat}\b[^.!?]{{0,35}}\bacross\b",
+                        rf"\b(?:facing|faces?|confronts?|stares?\s+at|looks?\s+at|across\s+(?:the\s+[\w-]+\s+)?from)\s+"
+                        rf"(?:(?:his|her|their|uncle|aunt|nurse|dr\.?|mr\.?|mrs\.?|ms\.?)\s+)?{v_pat}\b",
                         sent,
                         re.I,
                     )
@@ -299,9 +302,23 @@ def partition_scene_banks(
                         u_opp = [u for u in all_cast if u != v_cid and _match_char_in_text(prefix_o, u, char_map, None)]
                         if not u_opp and spk and spk in all_cast and spk != v_cid:
                             u_opp = [spk]
-                        for u_cid in u_opp[:1]:
+                        for u_cid in u_opp:
                             p_opp = (min(u_cid, v_cid), max(u_cid, v_cid))
-                            weights[p_opp] = weights.get(p_opp, 0.0) + 3.0
+                            weights[p_opp] = weights.get(p_opp, 0.0) + 3.5
+                # Detect co-subject pair "<CharA> and <CharB> stand/sit/remain behind/beside/by/at ..."
+                present_in_sent = [c for c in all_cast if _match_char_in_text(sent, c, char_map, None)]
+                if len(present_in_sent) >= 2:
+                    for i_p in range(len(present_in_sent) - 1):
+                        ca_p, cb_p = present_in_sent[i_p], present_in_sent[i_p + 1]
+                        pa_t, pb_t = char_tok_patterns.get(ca_p), char_tok_patterns.get(cb_p)
+                        if pa_t and pb_t and re.search(
+                            rf"\b{pa_t}\b(?:\s+\w+)?\s+and\s+(?:(?:dr\.?|mr\.?|mrs\.?|ms\.?|nurse)\s+)?{pb_t}\b\s+"
+                            r"(?:stand|stands|standing|sit|sits|sitting|remain|wait|work)\b",
+                            sent,
+                            re.I,
+                        ):
+                            p_ab = (min(ca_p, cb_p), max(ca_p, cb_p))
+                            co_bank_weights[p_ab] = co_bank_weights.get(p_ab, 0.0) + 4.0
 
         if not spk or spk not in all_cast or bool(b.get("offscreen_narrator")):
             continue
@@ -346,6 +363,16 @@ def partition_scene_banks(
                     if cp_s in all_cast:
                         pinned_side[cp_s] = sd_norm
     prose_side_bonus: Dict[str, Dict[str, float]] = {c: {"left": 0.0, "right": 0.0} for c in all_cast}
+    loc_blob = f"{(loc_obj or {}).get('name') or ''} {(loc_obj or {}).get('look_verbatim') or ''}".lower()
+    is_nursing_counter_loc = bool(re.search(r"\b(?:nurses?'?\s+station|nursing\s+station|nursing\s+counter)\b", loc_blob))
+    if is_nursing_counter_loc:
+        for c_occ in all_cast:
+            c_meta = char_map.get(c_occ) or {}
+            r_blob = f"{c_meta.get('role') or ''} {c_meta.get('name') or ''} {c_meta.get('look_verbatim') or ''}".lower()
+            if any(k in r_blob for k in ("physician", "hospitalist", "doctor", "dr.", "nurse", "rn", "scrubs")):
+                prose_side_bonus[c_occ]["left"] += 2.2
+            elif any(k in r_blob for k in ("admissions", "director", "nephew", "visitor", "attorney")):
+                prose_side_bonus[c_occ]["right"] += 2.2
     for b_vote in scene_beats:
         act_v = str(b_vote.get("action_summary") or "")
         if not act_v:
@@ -666,21 +693,23 @@ def make_threshold_entrance_beat(
         )
     else:
         ent["camera_angle"] = (
-            f"50mm locked-off waist-up doorway threshold setup on screen-{door_side} framing {nm} stepping calmly inward "
-            f"across the open wood-trimmed doorframe with a windowless cream hallway wall directly behind, looking screen-{opp}"
+            f"50mm locked-off waist-up doorway threshold setup on screen-{door_side} framing {nm} pushing open the "
+            f"wooden room door by its brushed-metal lever handle and stepping inward across the wood-trimmed doorway "
+            f"threshold with a windowless cream hallway wall directly behind, looking screen-{opp}"
         )
         ent["opening_state"] = (
-            f"{nm} framed waist-up inside the screen-{door_side} open wood-trimmed doorway threshold with a windowless "
-            f"cream interior hallway wall behind, facing screen-{opp}, mouth closed, hands relaxed out of frame."
+            f"{nm} framed waist-up at the screen-{door_side} wood-trimmed doorway threshold with one hand on the "
+            f"wooden room door's brushed-metal lever handle as the door opens inward from a windowless cream interior "
+            f"hallway wall behind, facing screen-{opp}, mouth closed."
         )
         ent["action_summary"] = (
-            f"From the screen-{door_side} open wooden doorway threshold, {nm} takes one calm grounded step inward and "
-            f"settles with level eye contact looking screen-{opp}."
+            f"At the screen-{door_side} wooden room doorway, {nm} pushes the door open inward, steps cleanly across "
+            f"the threshold into the room, and looks screen-{opp} with composed focus."
         )
     ent["duration_s"] = 4
-    ent["target_trim_duration_s"] = 2.5
-    ent["needed_duration_s"] = 2.5
-    ent["estimated_screen_s"] = 2.5
+    ent["target_trim_duration_s"] = 2.4
+    ent["needed_duration_s"] = 2.4
+    ent["estimated_screen_s"] = 2.4
     ent["camera_motion"] = "static"
     ent["camera_move"] = "static"
     ent["post_camera_motion"] = "static"
@@ -698,6 +727,98 @@ def make_threshold_entrance_beat(
         "same_bank_cluster": len(cids) >= 2,
     }
     return ent
+
+
+def make_floor_crossing_beat(
+    template_beat: Mapping[str, Any],
+    entering_cids: Sequence[str],
+    dest_allies: Sequence[str],
+    floorplan: SceneFloorplan,
+    postures: Mapping[str, str],
+    char_map: Mapping[str, Mapping[str, Any]],
+    char_names: Optional[Mapping[str, str]],
+    *,
+    loc_obj: Optional[Mapping[str, Any]] = None,
+) -> Dict[str, Any]:
+    """Synthesize Phase-2 room floor crossing shot (`character_cross`) walking from `door_side` up beside `dest_allies`."""
+    crs = copy.deepcopy(dict(template_beat))
+    base_bid = str(template_beat.get("beat_id") or "B000")
+    crs["beat_id"] = f"{base_bid}_CRS"
+    crs.pop("shot_id", None)
+    crs.pop("scene_card_overlay", None)
+
+    lead = str(entering_cids[0])
+    target_side = floorplan.side_by_cid.get(lead, "right")
+    door_side = infer_doorway_side(loc_obj) or _spatial.opposite_side(target_side)
+    opp_target = _spatial.opposite_side(target_side)
+    allies = [str(c) for c in dest_allies if c and str(c) != lead][:2]
+    in_frame = [lead, *allies][:3]
+
+    nm = _human_label(lead, char_names, char_map)
+    ally_lead = allies[0] if allies else ""
+    ally_nm = _human_label(ally_lead, char_names, char_map) if ally_lead else "the target mark"
+    ally_seated = bool(ally_lead and postures.get(ally_lead) == _spatial.POSTURE_SEATED)
+    ally_clause = (
+        f"{ally_nm} sits upright in the padded armchair on screen-{target_side}"
+        if ally_seated
+        else (f"{ally_nm} stands on mark on screen-{target_side}" if ally_lead else f"the screen-{target_side} mark")
+    )
+
+    crs["dialogue"] = ""
+    crs["narration"] = ""
+    crs["voiceover_text"] = ""
+    crs["voiceover_utt_ids"] = []
+    crs["dialogue_utterances"] = []
+    crs["speaker"] = ""
+    crs["speaker_id"] = ""
+    crs["addressee"] = None
+    crs["offscreen_narrator"] = False
+    crs["audio_mode"] = "SILENT_ACTION"
+    crs["is_scene_turn"] = False
+    crs["characters_present"] = list(in_frame)
+    crs["primary_character_id"] = lead
+    crs["ots_shoulder_cid"] = ""
+    for _stale_c in ("on_camera_listener", "foreground_element", "spatial_anchor", "kf_context", "prop_continuity", "prop_state_carried"):
+        crs.pop(_stale_c, None)
+    crs["lip_visibility"] = "none"
+    crs["lead_face_required"] = False
+    crs["framing"] = "Medium Wide Shot" if len(in_frame) >= 2 else "Medium Shot"
+    crs["lens_mm"] = 35
+    crs["continuity_role"] = "character_cross"
+    crs["shot_craft"] = "room_floor_approach"
+    crs["camera_craft_v4"] = "establishing_wide_master"
+    crs["gaze"] = f"looking screen-{target_side}" if door_side != target_side else f"looking screen-{opp_target}"
+    crs["camera_angle"] = (
+        f"35mm locked-off medium-wide room approach on the screen-{target_side} zone framing {nm} walking across the "
+        f"floor from screen-{door_side} to stop protectively beside {ally_nm} while {ally_clause}"
+    )
+    crs["opening_state"] = (
+        f"On the screen-{target_side} half of the room, {ally_clause}; {nm} enters from the screen-{door_side} frame "
+        f"edge in mid-stride walking briskly across the floor toward {ally_nm}, mouths closed."
+    )
+    crs["action_summary"] = (
+        f"{nm} walks briskly across the room floor with measured footsteps from screen-{door_side} and comes to a "
+        f"grounded halt immediately beside {ally_nm} on screen-{target_side}, turning to face screen-{opp_target}."
+    )
+    crs["duration_s"] = 4
+    crs["target_trim_duration_s"] = 2.6
+    crs["needed_duration_s"] = 2.6
+    crs["estimated_screen_s"] = 2.6
+    crs["camera_motion"] = "static"
+    crs["camera_move"] = "static"
+    crs["post_camera_motion"] = "static"
+    crs["subpixel_move"] = "static"
+    crs["lock_static_camera"] = True
+    crs["blocking"] = {
+        "tier": "two" if len(in_frame) >= 2 else "medium",
+        "in_frame": list(in_frame),
+        "plate": f"side_{target_side}",
+        "bank_side": target_side,
+        "door_side": door_side,
+        "same_bank_cluster": len(in_frame) >= 2,
+        "z_depth": {c: "mid" for c in in_frame},
+    }
+    return crs
 
 
 def make_threshold_exit_beat(
@@ -861,8 +982,8 @@ def detect_pair_transition_issues(prev_shot: Mapping[str, Any], curr_shot: Mappi
         and set(in_a) != set(in_b)
         and tier_a not in ("wide", "insert")
         and tier_b not in ("wide", "insert")
-        and role_a not in ("character_entrance", "character_exit")
-        and role_b not in ("character_entrance", "character_exit")
+        and role_a not in ("character_entrance", "character_cross", "character_exit")
+        and role_b not in ("character_entrance", "character_cross", "character_exit")
         and not bool(blk_a.get("same_bank_cluster"))
         and not bool(blk_b.get("same_bank_cluster"))
     ):
@@ -974,7 +1095,7 @@ def audit_sequence_continuity(
                 # Full-room `master` plate is illegal when on-stage characters are excluded from `in_frame`!
                 plate_now = str(blk.get("plate") or "master")
                 off_on_stage = [c for c in on_stage if c not in in_f and c not in departed]
-                if plate_now == "master" and off_on_stage and role not in ("character_entrance", "character_exit"):
+                if plate_now == "master" and off_on_stage and role not in ("character_entrance", "character_cross", "character_exit"):
                     findings.append(
                         {
                             "code": "SEQ_EMPTY_MASTER_PLATE_BEHIND_OCCUPIED_ROOM",

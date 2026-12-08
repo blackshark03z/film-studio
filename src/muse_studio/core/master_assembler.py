@@ -2458,7 +2458,14 @@ class MasterAssembler:
                         "-framerate", str(_ri.FPS), "-loop", "1", "-t", f"{ins_w[1] - ins_w[0]:.3f}",
                         "-i", str(ins_png),
                     ])
-                    filter_chains.append(_ri.ken_burns_chain(i_idx, ins_w[0], ins_w[1]))
+                    filter_chains.append(
+                        _ri.ken_burns_chain(
+                            i_idx,
+                            ins_w[0],
+                            ins_w[1],
+                            static_frame=bool(s.get("lock_static_camera")),
+                        )
+                    )
                     filter_chains.append(
                         f"{v_cur}[insv]overlay=0:0:eof_action=pass:"
                         f"enable='between(t,{ins_w[0]:.3f},{ins_w[1]:.3f})'[vins]"
@@ -3044,7 +3051,7 @@ class MasterAssembler:
             _foley_tasks: List[Tuple[int, str, float, float, Path, float]] = []
             for idx_j, (job_j, seg_d_j) in enumerate(zip(norm_jobs, norm_durs)):
                 seg_st_j = _cur_c - ov_in[idx_j]
-                act_j = str(job_j["shot"].get("action_summary") or "")
+                act_j = f"{job_j['shot'].get('pre_action') or ''} {job_j['shot'].get('action_summary') or ''}".strip()
                 if CinemaAudioEngine.foley_kinds_for_text(act_j):
                     _foley_tasks.append((idx_j, act_j, seg_st_j, seg_d_j, job_j["raw_clip"], job_j["trim_in"]))
                 _cur_c = seg_st_j + seg_d_j
@@ -3117,7 +3124,7 @@ class MasterAssembler:
             score_segments.append((seg_start, actual_seg_dur, CinemaAudioEngine.infer_segment_mood(s)))
 
             # Foley: only ACTION events of the shot's own action text; logged per shot.
-            action_text = str(s.get("action_summary") or "")
+            action_text = f"{s.get('pre_action') or ''} {s.get('action_summary') or ''}".strip()
             fired = CinemaAudioEngine.foley_kinds_for_text(action_text)
             foley_log[sid] = fired
             if foley_action_on and fired:

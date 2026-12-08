@@ -275,6 +275,13 @@ def import_fs_handoff_project(
     }
     if extra_world_rules:
         world_rules.update(extra_world_rules)
+    if world_rules.get("cinema_staging_v2") is True:
+        if not (extra_world_rules and "addressee_v1" in extra_world_rules):
+            world_rules["addressee_v1"] = True
+        if not (extra_world_rules and "readable_insert_v1" in extra_world_rules):
+            world_rules["readable_insert_v1"] = True
+        if not (extra_world_rules and "sequence_continuity_v1" in extra_world_rules):
+            world_rules["sequence_continuity_v1"] = True
     if flow_native_all is False:
         world_rules["flow_native_all_v1"] = False
     native_vo_on = bool(world_rules.get("flow_native_all_v1"))
@@ -524,7 +531,15 @@ def import_fs_handoff_project(
             "audio_mode": audio_mode,
             "action_summary": act_text,
             "pre_action": pre_act_text,
-            "pre_action_s": float(b.get("pre_action_s") or 0.0),
+            "pre_action_s": (
+                float(b["pre_action_s"])
+                if b.get("pre_action_s")
+                else (
+                    round(min(0.85, max(0.55, 0.45 + 0.05 * len(pre_act_text.split()))), 2)
+                    if (pre_act_text and audio_mode == "NATIVE_DIALOGUE" and world_rules.get("cinema_staging_v2") is True)
+                    else 0.0
+                )
+            ),
             "duration_s": int(b.get("duration_s") or 10),
             "target_trim_duration_s": float(b["target_trim_duration_s"])
             if b.get("target_trim_duration_s") is not None
@@ -629,7 +644,7 @@ def import_fs_handoff_project(
             )
             if str(be.get("continuity_role") or "") == "reverse_reaction_cut":
                 cand_trim = float(be.get("target_trim_duration_s") or 1.8)
-            elif str(be.get("continuity_role") or "") in ("character_entrance", "character_exit"):
+            elif str(be.get("continuity_role") or "") in ("character_entrance", "character_cross", "character_exit"):
                 cand_trim = float(be.get("target_trim_duration_s") or 2.5)
             elif mode_be == "SILENT_ACTION" or (
                 is_native_reveal and mode_be not in ("NATIVE_DIALOGUE", "NATIVE_OFFSCREEN_VO", "HYBRID_VO")
@@ -638,7 +653,11 @@ def import_fs_handoff_project(
                 cand_trim = min(dur_f - 0.5, max(est_s, dur_f - 1.0))
             else:
                 cand_trim = float(be.get("needed_duration_s") or trim_f)
-            min_trim = 1.6 if str(be.get("continuity_role") or "") == "reverse_reaction_cut" else 2.5
+            min_trim = (
+                1.6
+                if str(be.get("continuity_role") or "") in ("reverse_reaction_cut", "character_entrance", "character_cross", "character_exit")
+                else 2.5
+            )
             be["target_trim_duration_s"] = round(min(max_trim_allowed, max(min_trim, cand_trim)), 2)
 
     compiled = ScreenplayCompiler.compile_shots(story_bible, fs_beats, strict_bible=False)
@@ -695,6 +714,9 @@ def import_fs_handoff_project(
             "kuleshov_role",
             "continuity_link_in",
             "continuity_link_out",
+            "anchored_prop_context",
+            "readable_insert",
+            "addressee",
         ):
             if src_b.get(k_copy) is not None and not shot.get(k_copy):
                 shot[k_copy] = src_b[k_copy]
@@ -725,6 +747,11 @@ def import_fs_handoff_project(
             shot["offscreen_narrator"] = bool(src_b.get("offscreen_narrator", False))
         if src_b.get("dialogue_utterances") and not shot.get("dialogue_utterances"):
             shot["dialogue_utterances"] = src_b["dialogue_utterances"]
+
+    if world_rules.get("cinema_staging_v2") is True and world_rules.get("readable_insert_v1") is True:
+        from muse_studio.core import production_design as _pd_imp
+
+        _pd_imp.render_verified_readable_inserts(project_dir, story_bible, compiled)
 
     ratings = _preprod.rate_manifest(compiled, story_bible)
     for shot in compiled.get("shots") or []:

@@ -347,7 +347,17 @@ class ScreenplayCompiler:
             else:
                 dur_f = float(dur)
         if trim is not None:
-            is_micro = bool(beat.get("decomposed_from") or beat.get("micro_cut_v1") or beat.get("still_prop_insert_v1"))
+            is_micro = bool(
+                beat.get("decomposed_from")
+                or beat.get("micro_cut_v1")
+                or beat.get("still_prop_insert_v1")
+                or str(beat.get("continuity_role") or "") in (
+                    "reverse_reaction_cut",
+                    "character_entrance",
+                    "character_cross",
+                    "character_exit",
+                )
+            )
             min_trim = 0.8 if is_micro else cls.BEAT_TRIM_MIN_S
             max_trim = max(cls.BEAT_TRIM_MAX_S, dur_f) if (use_flow and dur_f is not None and dur_f > 10.0) else cls.BEAT_TRIM_MAX_S
             if isinstance(trim, bool) or not isinstance(trim, (int, float)) or not (
@@ -401,7 +411,13 @@ class ScreenplayCompiler:
             limit = duration - cls.BEAT_TRIM_TAIL_S if explicit_dur is not None else duration
             trim = trim_raw if trim_raw is not None and 0.0 < trim_raw <= limit else min(cls.SHORT_SILENT_TRIM_S, duration)
         else:
-            lo = cls.BEAT_TRIM_MIN_S if explicit_dur is not None else cls.LONG_TRIM_OVERRIDE_MIN_S
+            is_punct = str(beat.get("continuity_role") or "") in (
+                "reverse_reaction_cut",
+                "character_entrance",
+                "character_cross",
+                "character_exit",
+            )
+            lo = 0.8 if is_punct else (cls.BEAT_TRIM_MIN_S if explicit_dur is not None else cls.LONG_TRIM_OVERRIDE_MIN_S)
             hi_bound = max(cls.BEAT_TRIM_MAX_S, duration) if duration > 10.0 else min(cls.BEAT_TRIM_MAX_S, duration - cls.BEAT_TRIM_TAIL_S)
             ok = trim_raw is not None and lo <= trim_raw <= hi_bound
             trim = trim_raw if ok else min(cls.LONG_SILENT_TRIM_S, max(cls.BEAT_TRIM_MIN_S, duration - cls.BEAT_TRIM_TAIL_S))
@@ -518,7 +534,13 @@ class ScreenplayCompiler:
             limit = cls.SHORT_USE_CLIP_S - cls.BEAT_TRIM_TAIL_S if explicit_dur is not None else cls.SHORT_USE_CLIP_S
             trim = trim_raw if trim_raw is not None and 0.0 < trim_raw <= limit else cls.SHORT_SILENT_TRIM_S
         else:
-            lo = cls.BEAT_TRIM_MIN_S if explicit_dur is not None else cls.LONG_TRIM_OVERRIDE_MIN_S
+            is_punct_s = str(beat.get("continuity_role") or "") in (
+                "reverse_reaction_cut",
+                "character_entrance",
+                "character_cross",
+                "character_exit",
+            )
+            lo = 0.8 if is_punct_s else (cls.BEAT_TRIM_MIN_S if explicit_dur is not None else cls.LONG_TRIM_OVERRIDE_MIN_S)
             ok = trim_raw is not None and lo <= trim_raw <= min(cls.BEAT_TRIM_MAX_S, duration - cls.BEAT_TRIM_TAIL_S)
             trim = trim_raw if ok else cls.LONG_SILENT_TRIM_S
         return duration, trim, short_use
@@ -1684,6 +1706,8 @@ class ScreenplayCompiler:
                     char_map=char_map, loc=loc_info, empty=empty_scene, cast_cap=cast_cap,
                     presence_edge=edge_on, insert=bool(state_insert or source_action or is_prop_insert or face_free_insert
                                 or "insert" in framing.lower()))
+                if isinstance((b.get("blocking") or {}).get("barrier_slots"), dict):
+                    blk["barrier_slots"] = dict(b["blocking"]["barrier_slots"])
                 set_facts_str = ("Set layout lock: " + "; ".join(blk["set_facts"]) + ".") if blk["set_facts"] else ""
                 if blk.get("cast_dropped"):  # the routed model's cast cap trimmed this wide: name who is out
                     cap_dropped.append((shot_id, blk))
@@ -2315,7 +2339,11 @@ class ScreenplayCompiler:
                         subject_block = f"Subject: {char_desc_punct}{persona_cue} {subject_block}"
                         off_line += f" {heard_by} listens silently with lips resting closed."
                 elif is_offscreen_vo:
-                    off_line = ". Any characters visible in frame keep their mouths completely closed with zero mouth opening and zero lip movement."
+                    off_line = (
+                        ". Any characters visible in frame keep their mouths completely closed with zero mouth opening and zero lip movement."
+                        if cinema_staging_v2_on
+                        else ". Any characters visible in frame keep their mouths completely closed with zero lip movement."
+                    )
                 else:
                     off_line = ""
                 gaze_tag = "" if empty_scene else f", {locked_gaze}"
@@ -2388,7 +2416,13 @@ class ScreenplayCompiler:
                             else "Setting: Wood-trimmed interior doorway threshold opening onto a windowless cream interior hallway corridor at night; strictly no exterior rainy windows, no outdoor trees, and no beds, armchairs, or station counters in frame."
                         )
                     elif _role_dlg == "tight_closeup":
-                        _custom_set_dlg = "Setting: Soft out-of-focus interior night bokeh backdrop; strictly no beds, armchairs, counters, windows, or other people in frame."
+                        _cu_bg_dlg = str(loc_info.get("interior_closeup_backdrop") or "").strip() or (
+                            "Out-of-focus matte indoor room wall under soft practical interior lighting"
+                        )
+                        _custom_set_dlg = (
+                            f"Setting: {_cu_bg_dlg.rstrip('.')}; strictly no beds, armchairs, counters, windows, "
+                            "outdoor street-light bokeh, or other people in frame."
+                        )
                     elif kf_staging.is_insert_item(b):
                         _surf_dlg = str(loc_info.get("insert_surface_override") or "").strip() or "Tight macro tabletop surface only under steady interior lighting"
                         _custom_set_dlg = f"Setting: {_surf_dlg.rstrip('.')} (strictly hold exact macro framing and object scale of image 1; zero camera zoom-out, zero pan, and zero wider room view)."
@@ -2708,7 +2742,13 @@ class ScreenplayCompiler:
                             else "Setting: Wood-trimmed interior doorway threshold opening onto a windowless cream interior hallway corridor at night; strictly no exterior rainy windows, no outdoor trees, and no beds, armchairs, or station counters in frame."
                         )
                     elif _role_sil == "tight_closeup":
-                        _custom_set_sil = "Setting: Soft out-of-focus interior night bokeh backdrop; strictly no beds, armchairs, counters, windows, or other people in frame."
+                        _cu_bg_sil = str(loc_info.get("interior_closeup_backdrop") or "").strip() or (
+                            "Out-of-focus matte indoor room wall under soft practical interior lighting"
+                        )
+                        _custom_set_sil = (
+                            f"Setting: {_cu_bg_sil.rstrip('.')}; strictly no beds, armchairs, counters, windows, "
+                            "outdoor street-light bokeh, or other people in frame."
+                        )
                     elif kf_staging.is_insert_item(b):
                         _surf_sil = str(loc_info.get("insert_surface_override") or "").strip() or "Tight macro tabletop surface only under steady interior lighting"
                         _custom_set_sil = f"Setting: {_surf_sil.rstrip('.')} (strictly hold exact macro framing and object scale of image 1; zero camera zoom-out, zero pan, and zero wider room view)."
@@ -3070,6 +3110,8 @@ class ScreenplayCompiler:
                 shots[-1]["flow_model_hint"] = str(b["flow_model_hint"])
             if b.get("continuity_role"):
                 shots[-1]["continuity_role"] = str(b["continuity_role"])
+            if b.get("anchored_prop_context"):
+                shots[-1]["anchored_prop_context"] = str(b["anchored_prop_context"])
             if b.get("shot_craft"):
                 shots[-1]["shot_craft"] = str(b["shot_craft"])
             if b.get("camera_craft_v4"):

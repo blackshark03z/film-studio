@@ -3255,16 +3255,25 @@ class FilmQCEngine:
             trim_in = 0.0
             trim_out = hold if shot_spec.get("short_use") and hold is not None and duration > hold + 0.5 else duration
         elif has_dialogue and speech_end_s is not None:
-            head_pad = 0.14 if editorial_v5_qc else 0.25
+            cinema_v2_qc = isinstance(world_rules, dict) and world_rules.get("cinema_staging_v2") is True
+            head_pad = 0.14 if editorial_v5_qc else (0.18 if cinema_v2_qc else 0.25)
             is_anchor_finale = bool(
                 shot_spec.get("is_climax_closeup")
                 or shot_spec.get("is_scene_turn")
                 or str(shot_spec.get("transition_out") or "cut").strip().lower() not in ("", "cut")
             )
-            tail_pad = (0.55 if is_anchor_finale else 0.28) if editorial_v5_qc else 0.60
+            tail_pad = (
+                (0.55 if is_anchor_finale else 0.28)
+                if editorial_v5_qc
+                else ((0.50 if is_anchor_finale else 0.34) if cinema_v2_qc else 0.60)
+            )
             trim_in = max(0.0, round((speech_start_s or 0.0) - head_pad, 2))
             if keeps_business:
-                trim_in = 0.0   # business before the line: the kept window opens with the business (pre-speech window)
+                if cinema_v2_qc and speech_start_s is not None:
+                    lead_allow = min(float(pre_action_s or 0.75), 0.85)
+                    trim_in = max(0.0, round(float(speech_start_s) - lead_allow, 2))
+                else:
+                    trim_in = 0.0   # business before the line: the kept window opens with the business (pre-speech window)
             trim_out = min(duration, round(speech_end_s + tail_pad, 2))
             if defensive_trim_out_s is not None:
                 trim_out = min(trim_out, defensive_trim_out_s)

@@ -30,6 +30,11 @@ ROW_REVIEW = 8          # letter-like components in one row: the S501 gibberish 
 STORY_TEXT_FIELDS = ("insert_text", "super_text", "title_card", "on_screen_text")
 CLAUSE = ("Every sign, shop lettering, screen, paper, poster, label or book spine in frame is blank or an abstract "
           "unreadable pattern: never render letters, words or digits on any surface.")
+DRESSING_CLAUSE = (
+    "Labels, binder spines and papers show realistic color tabs and faint ruled layout lines without large readable "
+    "words; screens and monitors display dark clinical waveform graphs and soft interface panels without legible "
+    "letters or digits."
+)
 
 _SURFACE_RE = re.compile(
     r"\b(?:signs?|signage|banners?|posters?|lettering|letters?|lettered|screens?|monitors?|billboards?|papers?|notes?|"

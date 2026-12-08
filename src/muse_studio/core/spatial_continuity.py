@@ -544,15 +544,22 @@ def audit_spatial_continuity(
             sp_c = str(scr_pos.get(cid) or "").lower().replace("screen-", "")
             return sp_c if sp_c in ("left", "right") else ""
 
-        # 1) Eyeline vs screen-side polarity check
+        # 1) Eyeline vs screen-side polarity check (exempt locomotion threshold/cross shots & intra-bank ally turns)
         gaze = str(item.get("gaze") or "").strip().lower()
         look_room = str(item.get("look_room_grammar") or "").strip().lower()
+        cont_role = str(item.get("continuity_role") or "").strip().lower()
+        exempt_polarity = cont_role in (
+            "character_entrance",
+            "character_cross",
+            "character_exit",
+            "intra_bank_dialogue",
+        )
         focus_cid = str(
             item.get("on_camera_listener")
             or item.get("primary_character_id")
             or (in_frame[0] if in_frame else "")
         ).strip()
-        if focus_cid and in_frame and len(present) >= 2 and look_room != "short_sided_tension":
+        if focus_cid and in_frame and len(present) >= 2 and look_room != "short_sided_tension" and not exempt_polarity:
             f_side = _side_of_char(focus_cid)
             if f_side == "right" and "screen-right" in gaze:
                 findings.append(
