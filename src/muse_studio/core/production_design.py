@@ -229,9 +229,19 @@ def detect_location_archetype(loc: Optional[Mapping[str, Any]]) -> str:
     explicit = str(loc.get("domain_archetype") or "").strip()
     if explicit:
         return explicit
-    blob = f"{loc.get('name') or ''} {loc.get('look_verbatim') or ''} {' '.join(str(x) for x in (loc.get('set_facts') or []))}"
+    # Check primary location name FIRST so neighbor references in set_facts (e.g. "15 paces from the nurses' station")
+    # never misclassify a patient room as a nurses' station!
+    name_txt = str(loc.get("name") or "").strip()
     for arch, pat in _ARCHETYPE_PATTERNS:
-        if pat.search(blob):
+        if pat.search(name_txt):
+            return arch
+    look_txt = str(loc.get("look_verbatim") or "").strip()
+    for arch, pat in _ARCHETYPE_PATTERNS:
+        if pat.search(look_txt):
+            return arch
+    facts_txt = " ".join(str(x) for x in (loc.get("set_facts") or []))
+    for arch, pat in _ARCHETYPE_PATTERNS:
+        if pat.search(facts_txt):
             return arch
     return ARCHETYPE_GENERIC_INTERIOR
 
@@ -264,8 +274,15 @@ def enrich_location_record(loc: Dict[str, Any]) -> None:
         if not has_rich_gear:
             loc["look_verbatim"] = f"{look.rstrip('. ')}. {append_txt}" if look else append_txt
 
-    if spec.get("set_facts") and not loc.get("set_facts"):
-        loc["set_facts"] = list(spec["set_facts"])
+    if spec.get("set_facts"):
+        existing_facts = [str(x).strip() for x in (loc.get("set_facts") or []) if str(x).strip()]
+        has_directional = any(
+            re.search(r"\bscreen[- ](?:left|right)\b", f_item, re.I) for f_item in existing_facts
+        )
+        if not existing_facts:
+            loc["set_facts"] = list(spec["set_facts"])
+        elif not has_directional:
+            loc["set_facts"] = [*spec["set_facts"], *existing_facts]
     if spec.get("bank_zone_locks") and not isinstance(loc.get("bank_zone_locks"), dict):
         loc["bank_zone_locks"] = dict(spec["bank_zone_locks"])
     if spec.get("bank_setting_overrides") and not isinstance(loc.get("bank_setting_overrides"), dict):

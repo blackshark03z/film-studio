@@ -80,8 +80,12 @@ def _raw_hospital_bible_and_beats():
                 "id": "LOC_ROOM_214",
                 "name": "Sycamore Ridge Rehab Room 214",
                 "environment_type": "interior",
-                "look_verbatim": "Private night-time rehab hospital room with a wooden entry door on the left, adjustable hospital bed, and high-back armchair by a rain-streaked night window.",
+                "look_verbatim": "Private night-time rehab hospital room with an adjustable hospital bed and high-back armchair by a rain-streaked night window.",
                 "lighting_mood": "dim warm amber bedside lamp against dark night rain at 10:50 PM",
+                "set_facts": [
+                    "Walter sits upright in the high-back rehab armchair with a walker parked within reach.",
+                    "The corridor door opens directly onto Wing B fifteen paces from the nurses' station.",
+                ],
             },
             {
                 "id": "LOC_NURSES_STATION",
