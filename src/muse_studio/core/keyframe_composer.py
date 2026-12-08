@@ -1058,7 +1058,43 @@ class KeyframeComposer:
                 if isinstance(loc_info.get("bank_zone_locks"), dict)
                 else {}
             )
-            if loc_id and not pack_on:
+            ots_view_kf: Dict[str, Any] = {}
+            if cinema_staging_v2_kf and ots_shd_cid and primary_cid and ots_shd_cid != primary_cid:
+                from muse_studio.core import production_design as _pd_ots
+
+                marks_ots = (raw_shot_blk.get("marks") or {}) if isinstance(raw_shot_blk, dict) else {}
+                b_left_ots = [c for c, m in marks_ots.items() if isinstance(m, dict) and str(m.get("side") or "") == "left"]
+                b_right_ots = [c for c, m in marks_ots.items() if isinstance(m, dict) and str(m.get("side") or "") == "right"]
+                for _oc in (primary_cid, ots_shd_cid):
+                    if _oc not in b_left_ots and _oc not in b_right_ots:
+                        _g_oc = str((char_map.get(_oc) or {}).get("axis_gaze") or "").lower()
+                        if "screen-left" in _g_oc:
+                            b_right_ots.append(_oc)
+                        else:
+                            b_left_ots.append(_oc)
+                post_ots_map = (raw_shot_blk.get("postures") or {}) if isinstance(raw_shot_blk, dict) else {}
+                slots_ots = _pd_ots.build_scene_3d_slots(
+                    loc_info,
+                    b_left_ots,
+                    b_right_ots,
+                    post_ots_map,
+                    char_map,
+                    bible.get("props_ledger") or [],
+                    shot,
+                )
+                ots_view_kf = _pd_ots.resolve_ots_camera_view(loc_info, primary_cid, ots_shd_cid, slots_ots)
+                if ots_view_kf.get("suppress_lateral_master_plate"):
+                    refs = [
+                        r
+                        for r in refs
+                        if not (
+                            r.name.endswith("__master_plate.png")
+                            or "__master_anchor_" in r.name
+                            or "__side_left_" in r.name
+                            or "__side_right_" in r.name
+                        )
+                    ]
+            if loc_id and not pack_on and not ots_view_kf.get("suppress_lateral_master_plate"):
                 plate_path = tod_plate or blk_plate or (
                     setups_dir / f"{loc_id}__master_plate.png")  # location_graph_v1: the time-variant plate first
                 if authored_insert or is_threshold_role or is_tight_closeup_role:   # D22 + threshold/closeup isolation: never copy room furniture/chairs into inserts, corridor cuts, or 85mm bokeh portraits
@@ -1201,12 +1237,24 @@ class KeyframeComposer:
                     tgt_post_ots = ""
                 tgt_side_key = tgt_side.replace("screen-", "").strip()
                 shd_side_key = shd_side.replace("screen-", "").strip()
-                tgt_zone_ots = f", {z_locks_kf[tgt_side_key]}" if z_locks_kf.get(tgt_side_key) else ""
-                shd_zone_ots = f"; spatial zone: {z_locks_kf[shd_side_key]}" if z_locks_kf.get(shd_side_key) else ""
+                if ots_view_kf:
+                    t_zl = str(ots_view_kf.get("target_world_zone_lock") or "").strip()
+                    s_zl = str(ots_view_kf.get("shoulder_world_zone_lock") or "").strip()
+                    tgt_zone_ots = f", {t_zl}" if t_zl else ""
+                    shd_zone_ots = f"; spatial zone: {s_zl}" if s_zl else ""
+                    cam_ots_lead = (
+                        f"{ots_view_kf['camera_clause']}; {ots_view_kf['z1_barrier_clause']}. "
+                        if ots_view_kf.get("camera_clause")
+                        else ""
+                    )
+                else:
+                    tgt_zone_ots = f", {z_locks_kf[tgt_side_key]}" if z_locks_kf.get(tgt_side_key) else ""
+                    shd_zone_ots = f"; spatial zone: {z_locks_kf[shd_side_key]}" if z_locks_kf.get(shd_side_key) else ""
+                    cam_ots_lead = ""
                 subject_desc = (
-                    f"Over-the-shoulder cinema composition: Sharp midground focus on {tgt_side} showing ONLY one visible face "
+                    f"Over-the-shoulder cinema composition: {cam_ots_lead}Sharp midground focus on {tgt_side} (`Z2`) showing ONLY one visible face "
                     f"matching the primary reference portrait: {char_look} ({gaze}{tgt_post_ots}{tgt_zone_ots}, mouth naturally closed). "
-                    f"Extreme foreground {shd_side}: soft-focus upper back of head and shoulder ONLY at frame edge, seen strictly from behind "
+                    f"Extreme foreground {shd_side} (`Z0`): soft-focus upper back of head and shoulder ONLY at frame edge, seen strictly from behind "
                     f"with face, lips, hands, lower body, and footwear completely outside the frame ({shd_desc}{shd_zone_ots})."
                     + (f" Opening state: {opening.rstrip('.')}." if opening else "")
                 )
@@ -1382,14 +1430,31 @@ class KeyframeComposer:
                         + (f" Opening state: {opening.rstrip('.')}." if opening else "")
                     )
                 elif is_tight_closeup_role:
+                    from muse_studio.core import production_design as _pd_cu
+
+                    asym_cu = _pd_cu.infer_wearer_asymmetry_lock(primary_char) if cinema_staging_v2_kf else ""
+                    asym_cu_s = f" {asym_cu.capitalize()}." if asym_cu else ""
+                    raw_cu_post = str(postures_one.get(primary_cid or "") or "standing").strip().lower()
+                    cu_post_lock = (
+                        "seated upright in the armchair"
+                        if raw_cu_post == "seated"
+                        else "standing upright on both feet (strictly upright standing shoulders and collar; NO seated posture, NO chair back, and NO table or desk surface under elbows)"
+                    )
                     subject_desc = (
                         f"Tight 85mm f/1.8 cinema close-up portrait (ONLY this single character's face and upper collar in frame — "
-                        f"head and upper collar fill 70% of vertical frame height against an out-of-focus matte indoor room wall; "
-                        f"strictly NO waist-up crop, NO circular outdoor street-light bokeh orbs, NO surrounding beds, armchairs, counters, windows, or other people visible): "
-                        f"{char_look}. Pose & gaze: {gaze}, eyes open, mouth naturally closed."
+                        f"head and upper collar fill 68% of vertical frame height against an out-of-focus matte indoor room wall; "
+                        f"strictly NO horizontal table/desk surface, NO chair back, NO circular outdoor street-light bokeh orbs, NO surrounding beds, armchairs, counters, windows, or other people visible): "
+                        f"{char_look}. Pose, posture & gaze: {cu_post_lock}, {gaze}, eyes open, mouth naturally closed.{asym_cu_s}"
                         + (f" Opening state: {opening.rstrip('.')}." if opening else "")
                     )
                 else:
+                    from muse_studio.core import production_design as _pd_single
+
+                    asym_1 = _pd_single.infer_wearer_asymmetry_lock(primary_char) if cinema_staging_v2_kf else ""
+                    asym_1_s = f" {asym_1.capitalize()}." if asym_1 else ""
+                    raw_1_post = str(postures_one.get(primary_cid or "") or "").strip().lower()
+                    if raw_1_post and raw_1_post != "seated":
+                        one_post_s = f" (standing upright on both feet — strictly NO seated chair or table under elbows)"
                     pose = f"{gaze}{one_post_s}. Opening state: {opening.rstrip('.')}." if opening else (
                         f"{gaze}{one_post_s}, eyes open, mouth closed, natural expressive composure."
                     )
@@ -1403,7 +1468,7 @@ class KeyframeComposer:
                         zone_1_note += " All other areas of the room stand completely empty and unoccupied."
                     subject_desc = (
                         f"{'Main character' if edge_side else 'Single character'} matching the reference image exactly: "
-                        f"{char_look}. Pose & gaze: {pose}{zone_1_note}"
+                        f"{char_look}. Pose & gaze: {pose}{zone_1_note}{asym_1_s}"
                     )
                     if edge_side and blk.get("edge_clause"):   # presence_edge_v1: the neighbour stays partly in frame
                         subject_desc += f" {blk['edge_clause']}"
@@ -1599,6 +1664,12 @@ class KeyframeComposer:
                         "(warm low-key practical hallway sconces, strictly NO exterior rainy windows, NO outdoor pine trees, "
                         "NO hospital beds, NO padded armchairs, and NO desks or nursing counters in frame)."
                     )
+            elif ots_view_kf.get("z3_backdrop"):
+                z3_ov = str(ots_view_kf["z3_backdrop"]).strip()
+                if seq_cont_on and blank_sign_on:
+                    z3_ov = _seq_kf.scrub_named_set_signage(z3_ov)
+                set_str = ""
+                setting_clause = f"Setting: {z3_ov.rstrip('.')}."
             elif (
                 cinema_staging_v2_kf
                 and blk is not None

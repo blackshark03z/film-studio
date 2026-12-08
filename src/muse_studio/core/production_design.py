@@ -43,11 +43,13 @@ ARCHETYPE_GENERIC_INTERIOR = "generic_interior"
 class BarrierSlot:
     cid: str
     side: str
+    world_zone_id: str
     barrier_id: str
     barrier_relation: str
     elevation_cm: int
     landmark_phrase: str
     posture_anchor: str
+    wearer_asymmetry_lock: str = ""
 
 
 _ARCHETYPE_PATTERNS: Tuple[Tuple[str, re.Pattern[str]], ...] = (
@@ -137,8 +139,48 @@ _ARCHETYPE_SPECS: Dict[str, Dict[str, Any]] = {
             "bokeh orbs, NO city traffic lights, NO windows, and NO counters in frame)"
         ),
         "barrier_id": "nursing_counter",
+        "left_zone_id": "staff_well",
+        "right_zone_id": "visitor_corridor",
         "left_relation": "behind_inner_counter",
         "right_relation": "outside_visitor_counter",
+        "ots_sightlines": {
+            "staff_well->visitor_corridor": {
+                "camera_clause": (
+                    "Camera positioned INSIDE the concave inner clinical staff workstation well immediately behind the "
+                    "foreground staff member's shoulder, looking OUTWARD across the horizontal dark-slate counter top "
+                    "toward the visitor corridor"
+                ),
+                "z1_barrier_clause": (
+                    "the flat inner dark-slate desk blotter and black clinical keyboard edge sit in front of the "
+                    "foreground staff shoulder (`Z1`), separating the inner staff well from the outer visitor corridor "
+                    "(strictly NO convex wood outer counter facade facing camera and NO visitor hand-sanitizer beside the foreground staff shoulder)"
+                ),
+                "z3_backdrop": (
+                    "Outer visitor corridor sightline beyond the dark-slate nursing counter rim — smooth windowless "
+                    "cream hospital hallway alcove wall with warm recessed night sconces behind the visitor "
+                    "(strictly NO inner staff EHR computer monitors, NO tiered green staff wall binder racks, NO swinging "
+                    "glass cabinets, and NO convex outer counter wall in front of the foreground staff shoulder)"
+                ),
+            },
+            "visitor_corridor->staff_well": {
+                "camera_clause": (
+                    "Camera positioned OUTSIDE on the visitor corridor floor immediately behind the foreground visitor's "
+                    "shoulder, looking INWARD across the curved maple-and-dark-slate nursing counter rim into the inner "
+                    "clinical staff workstation well"
+                ),
+                "z1_barrier_clause": (
+                    "the curved maple outer counter fascia and dark-slate counter rim (`Z1`) separate the foreground "
+                    "visitor in the corridor from the staff member standing INSIDE behind the workstation blotter"
+                ),
+                "z3_backdrop": (
+                    "Inner clinical staff workstation well behind the dark-slate nursing counter — dual glowing dark-mode "
+                    "clinical EHR waveform monitors, corded multi-line hospital desk phone, tiered forest-green clinical "
+                    "binder organizers, open green MAR ring binder flat on the counter blotter, and warm low-glare desk "
+                    "task lamps against a recessed cream station wall with closed flush storage panels "
+                    "(strictly NO operable swinging glass-doored cabinets, NO exterior windows, and NO hospital beds)"
+                ),
+            },
+        },
     },
     ARCHETYPE_PATIENT_ROOM: {
         "dressing_append": (
@@ -193,6 +235,8 @@ _ARCHETYPE_SPECS: Dict[str, Dict[str, Any]] = {
             "NO downtown traffic lights, NO beds, and NO chairs in frame)"
         ),
         "barrier_id": "hospital_bed",
+        "left_zone_id": "near_bedside_lane",
+        "right_zone_id": "armchair_window_zone",
         "left_relation": "in_front_of_near_bed_rail",
         "right_relation": "armchair_window_zone",
     },
@@ -304,6 +348,53 @@ def enrich_story_bible_production_design(story_bible: Optional[Dict[str, Any]]) 
             enrich_location_record(loc)
 
 
+def infer_wearer_asymmetry_lock(char_obj: Optional[Mapping[str, Any]]) -> str:
+    """Extract wearer-anatomical garment asymmetry (e.g. wearer-left ID badge reel) so stills never mirror it."""
+    look = f"{(char_obj or {}).get('look_verbatim') or ''} {(char_obj or {}).get('key_costume') or ''}".lower()
+    if "badge" in look or "lanyard" in look:
+        if "right lapel" in look or "right chest" in look:
+            return "asymmetric wardrobe handedness lock: ID badge sits strictly on wearer's anatomical RIGHT chest/lapel (never horizontally mirrored)"
+        return "asymmetric wardrobe handedness lock: ID badge sits strictly on wearer's anatomical LEFT chest/lapel (never horizontally mirrored)"
+    return ""
+
+
+_UNPINNED_FIXTURE_RE = re.compile(
+    r"\b(?:where\s+)?(?:a\s+|an\s+|the\s+)?(?:tall\s+|rear\s+|far\s+)?(?:glass-doored|glass\s+door|hinged-door|swinging-door)\s+"
+    r"(?:storage\s+|supply\s+|medication\s+|medicine\s+)?(?:cabinet|cupboard|locker)s?(?:\s+stands?|\s+sits?)?\b",
+    re.I,
+)
+
+
+def sanitize_fixture_affordances(text: str, *, allow_portal_door: bool = False) -> str:
+    """Replace unauthored operable cabinet/door affordance phrases with closed-flush static fixture locks (`L073`)."""
+    raw = str(text or "").strip()
+    if not raw:
+        return ""
+    cleaned = _UNPINNED_FIXTURE_RE.sub(
+        "flush closed wall storage panels (all cabinet panels remain completely shut and motionless)",
+        raw,
+    )
+    if not allow_portal_door:
+        cleaned = re.sub(
+            r"\b(?:cabinet|cupboard|locker)\s+doors?\s+(?:ajar|open|opening|swinging)\b",
+            "closed flush cabinet panels",
+            cleaned,
+            flags=re.I,
+        )
+    return re.sub(r"\s{2,}", " ", cleaned).strip()
+
+
+def infer_role_default_carried_prop(
+    char_obj: Optional[Mapping[str, Any]],
+    arch: str,
+) -> str:
+    """Determine if a character carries a persistent occupational hand prop across an entire scene (`PropCustodyLedger`)."""
+    role_blob = f"{(char_obj or {}).get('role') or ''} {(char_obj or {}).get('look_verbatim') or ''}".lower()
+    if arch == ARCHETYPE_PATIENT_ROOM and any(k in role_blob for k in ("nurse", "rn", "charge")):
+        return "a slim clinical chart clipboard held steadily against her left forearm at waist height"
+    return ""
+
+
 def _occupational_hand_poise(
     cid: str,
     char_obj: Optional[Mapping[str, Any]],
@@ -313,7 +404,7 @@ def _occupational_hand_poise(
     props_ledger: Sequence[Mapping[str, Any]],
     beat: Optional[Mapping[str, Any]] = None,
 ) -> str:
-    """Return a safe, natural `AT_REST_ANCHORED` hand/body posture phrase for a character on mark."""
+    """Return a safe, natural `AT_REST_ANCHORED` hand/body posture phrase keyed by character custody (never inventing props by screen side)."""
     role_blob = f"{(char_obj or {}).get('role') or ''} {(char_obj or {}).get('look_verbatim') or ''}".lower()
     holders = (beat or {}).get("prop_holders") if isinstance((beat or {}).get("prop_holders"), Mapping) else {}
     held_prop_names: List[str] = []
@@ -337,20 +428,25 @@ def _occupational_hand_poise(
                 return f"both hands resting calmly over the {short_p.lower()} on his lap"
         return "forearms and hands resting calmly along the padded armrests"
 
+    if held_prop_names:
+        return f"standing upright with {held_prop_names[0]} held stationary at waist level"
+
+    carried_default = infer_role_default_carried_prop(char_obj, arch)
+    if carried_default:
+        return f"standing upright with {carried_default}"
+
     if arch == ARCHETYPE_NURSES_STATION:
         if side == "left":
             if any(k in role_blob for k in ("physician", "doctor", "hospitalist", "md")):
-                return "forearms resting poised on the dark-slate counter flanking the open forest-green clinical ring binder"
+                return "standing behind the inner workstation counter with forearms resting poised flanking the open forest-green clinical ring binder"
             if any(k in role_blob for k in ("nurse", "rn", "charge")):
-                return "standing behind the workstation beside the glowing clinical monitor with one hand resting lightly on the chart blotter"
-            return "standing poised behind the counter workstation with hands resting lightly on the counter surface"
+                return "standing behind the inner workstation counter beside the glowing clinical monitor with one hand resting lightly on the open forest-green MAR binder blotter"
+            return "standing poised behind the inner counter workstation with hands resting lightly on the counter surface"
         if any(k in role_blob for k in ("director", "admissions", "administrator", "coordinator")):
-            return "standing poised on the visitor side of the counter with one hand resting lightly on a closed clinical intake folder at the counter rim"
-        return "standing on the visitor side of the counter with hands settled calmly at his coat sides"
+            return "standing poised on the outer visitor corridor side of the counter with hands settled calmly along the counter rim"
+        return "standing on the outer visitor corridor side of the counter with hands settled calmly at his coat sides"
 
     if arch == ARCHETYPE_PATIENT_ROOM:
-        if side == "right" and any(k in role_blob for k in ("nurse", "rn", "physician", "doctor")):
-            return "standing beside the armchair and vitals stand with hands poised calmly on a slim clinical chart clipboard at waist height"
         if any(k in role_blob for k in ("director", "admissions", "administrator")):
             return "standing poised in the near bedside lane with hands clasped calmly at waist height"
         return (
@@ -358,9 +454,7 @@ def _occupational_hand_poise(
             "(strictly remaining standing upright on his feet, never sitting down on the bed)"
         )
 
-    if held_prop_names:
-        return f"hands resting poised with {held_prop_names[0]} held stationary at waist level"
-    return "natural grounded posture with calm poised hands settled at rest"
+    return "natural grounded upright posture with calm poised hands settled at rest"
 
 
 def build_scene_3d_slots(
@@ -378,13 +472,20 @@ def build_scene_3d_slots(
     barrier_id = str(spec.get("barrier_id") or "room_axis")
     left_rel = str(spec.get("left_relation") or "left_bank_zone")
     right_rel = str(spec.get("right_relation") or "right_bank_zone")
+    left_zone_id = str(spec.get("left_zone_id") or "left_world_zone")
+    right_zone_id = str(spec.get("right_zone_id") or "right_world_zone")
 
     slots: Dict[str, BarrierSlot] = {}
-    for side, bank, rel in (("left", bank_left, left_rel), ("right", bank_right, right_rel)):
+    for side, bank, rel, w_zone in (
+        ("left", bank_left, left_rel, left_zone_id),
+        ("right", bank_right, right_rel, right_zone_id),
+    ):
         for idx, cid in enumerate(bank):
             post = str(postures.get(cid) or "standing")
             elev = 115 if post == "seated" else 172
-            poise = _occupational_hand_poise(cid, char_map.get(cid), post, arch, side, props_ledger, beat)
+            c_obj = char_map.get(cid)
+            poise = _occupational_hand_poise(cid, c_obj, post, arch, side, props_ledger, beat)
+            asym = infer_wearer_asymmetry_lock(c_obj)
 
             if arch == ARCHETYPE_PATIENT_ROOM:
                 if side == "left":
@@ -448,13 +549,94 @@ def build_scene_3d_slots(
             slots[cid] = BarrierSlot(
                 cid=cid,
                 side=side,
+                world_zone_id=w_zone,
                 barrier_id=barrier_id,
                 barrier_relation="seated_armchair" if post == "seated" else rel,
                 elevation_cm=elev,
                 landmark_phrase=lm,
                 posture_anchor=poise,
+                wearer_asymmetry_lock=asym,
             )
     return slots
+
+
+def resolve_ots_camera_view(
+    loc_obj: Optional[Mapping[str, Any]],
+    target_cid: str,
+    shoulder_cid: str,
+    slots: Mapping[str, BarrierSlot],
+) -> Dict[str, Any]:
+    """Compute true 3D `ShotView` (`camera_clause`, `z1_barrier_clause`, `z3_backdrop`, world zone locks) for an OTS setup.
+
+    Fixes `L071`: never derives physical world zones from projected OTS screen edges (`tgt_side` / `shd_side`).
+    """
+    arch = detect_location_archetype(loc_obj)
+    spec = _ARCHETYPE_SPECS.get(arch) or {}
+    z_locks = (loc_obj or {}).get("bank_zone_locks") if isinstance((loc_obj or {}).get("bank_zone_locks"), Mapping) else {}
+    t_slot = slots.get(target_cid)
+    s_slot = slots.get(shoulder_cid)
+    t_world_side = t_slot.side if t_slot else ""
+    s_world_side = s_slot.side if s_slot else ""
+    t_zone_txt = str((z_locks or {}).get(t_world_side) or (t_slot.landmark_phrase if t_slot else ""))
+    s_zone_txt = str((z_locks or {}).get(s_world_side) or (s_slot.landmark_phrase if s_slot else ""))
+
+    sightlines = spec.get("ots_sightlines") if isinstance(spec.get("ots_sightlines"), Mapping) else {}
+    sl_key = f"{s_slot.world_zone_id if s_slot else ''}->{t_slot.world_zone_id if t_slot else ''}"
+    sl_spec = sightlines.get(sl_key) if isinstance(sightlines.get(sl_key), Mapping) else {}
+    return {
+        "target_world_zone_id": t_slot.world_zone_id if t_slot else "",
+        "shoulder_world_zone_id": s_slot.world_zone_id if s_slot else "",
+        "target_world_zone_lock": t_zone_txt,
+        "shoulder_world_zone_lock": s_zone_txt,
+        "camera_clause": str(sl_spec.get("camera_clause") or ""),
+        "z1_barrier_clause": str(sl_spec.get("z1_barrier_clause") or ""),
+        "z3_backdrop": str(sl_spec.get("z3_backdrop") or ""),
+        "suppress_lateral_master_plate": bool(sl_spec),
+    }
+
+
+def synthesize_role_aftermath_action(
+    primary_cid: str,
+    char_obj: Optional[Mapping[str, Any]],
+    loc_obj: Optional[Mapping[str, Any]],
+    continuity_role: str,
+    in_frame: Sequence[str],
+    has_vo: bool = False,
+) -> str:
+    """Synthesize a motivated, low-risk occupational `RoleActionChain` completion for solo/aftermath beats (`L074`)."""
+    arch = detect_location_archetype(loc_obj)
+    nm = str((char_obj or {}).get("name") or primary_cid).split()[0]
+    role_blob = f"{(char_obj or {}).get('role') or ''} {(char_obj or {}).get('look_verbatim') or ''}".lower()
+    is_nurse = any(k in role_blob for k in ("nurse", "rn", "charge"))
+
+    if arch == ARCHETYPE_NURSES_STATION and len(in_frame) == 1 and is_nurse:
+        if continuity_role == "scene_aftermath_wide":
+            return (
+                f"Standing behind the inner dark-slate nursing counter workstation, {nm} closes the forest-green MAR "
+                "ring binder flat onto the blotter with one calm decisive motion, rests her hand firmly over its closed "
+                "cover, and turns her shoulders slightly toward the Wing B patient-room corridor with composed resolve "
+                "(strictly zero idle head-nodding at the empty room; all background shelves remain closed and motionless)."
+            )
+        return (
+            f"Standing behind the inner dark-slate nursing counter workstation, {nm} glances down across the open "
+            "forest-green MAR chart page to verify the recorded six-A.M. hold line, then lifts her steady gaze to check "
+            "the glowing dark-mode clinical EHR waveform monitor beside her "
+            "(strictly zero idle head-nodding; all background wall storage panels remain closed and motionless)."
+        )
+
+    if arch == ARCHETYPE_PATIENT_ROOM and is_nurse and continuity_role == "scene_aftermath_wide":
+        return (
+            f"Beside the rehab armchair in the quiet amber lamp glow of Room 214, {nm} glances down to verify the "
+            "bedside vitals monitor readout with her clinical clipboard held steadily against her left forearm while "
+            "Walter rests calmly upright in his armchair (strictly zero frozen staring or idle nodding)."
+        )
+
+    if has_vo:
+        return (
+            f"{nm} holds calm, attentive focus on the task surface ahead before lifting a resolute gaze "
+            "(strictly zero repetitive head-nodding)."
+        )
+    return ""
 
 
 def surface_props_clause_for_plate(
@@ -519,11 +701,29 @@ def compose_anchored_prop_context(
         if sl is None:
             continue
         nm = str((char_names or {}).get(cid) or cid)
+        carried_prop = infer_role_default_carried_prop(None, detect_location_archetype(loc_obj))
+        _ = carried_prop
         if continuity_role == "character_cross" and primary_cid and cid == primary_cid:
-            parts.append(
-                f"{nm}: stepping briskly mid-stride across the open room floor from the doorway side with hands "
-                "poised cleanly at waist height (not yet settled beside the destination chair or counter)"
-            )
+            # Preserve any held occupational prop from `sl.posture_anchor` across the crossing (`PropCustodyLedger` L075)!
+            if "clipboard" in sl.posture_anchor.lower():
+                parts.append(
+                    f"{nm}: stepping briskly mid-stride across the open room floor from the doorway side with a slim "
+                    "clinical chart clipboard held steadily against her left forearm at waist height "
+                    "(not yet settled beside the destination chair)"
+                )
+            else:
+                parts.append(
+                    f"{nm}: stepping briskly mid-stride across the open room floor from the doorway side with hands "
+                    "poised cleanly at waist height (not yet settled beside the destination chair or counter)"
+                )
+        elif continuity_role == "character_entrance" and primary_cid and cid == primary_cid:
+            if "clipboard" in sl.posture_anchor.lower():
+                parts.append(
+                    f"{nm}: stepping inward across the doorway threshold with a slim clinical chart clipboard held "
+                    "steadily against her left forearm at waist height"
+                )
+            else:
+                parts.append(f"{nm}: {sl.posture_anchor}")
         else:
             parts.append(f"{nm}: {sl.posture_anchor}")
     surf = surface_props_clause_for_plate(loc_obj, plate, in_frame, props_ledger)
@@ -774,7 +974,21 @@ def render_verified_readable_inserts(
 
         out_png = _ri.asset_path(project_dir, sid)
         out_png.parent.mkdir(parents=True, exist_ok=True)
-        img.save(out_png, format="PNG")
+        # Apply diegetic 35mm night-shift desk-lamp vignette + subtle organic film/paper grain (`L077`)
+        import numpy as np
+
+        arr = np.asarray(img, dtype=np.float32)
+        yy, xx = np.mgrid[0 : arr.shape[0], 0 : arr.shape[1]]
+        # Warm task-lamp key from upper-left (x=32%, y=22%), gentle peripheral falloff matching S02 practical lamp
+        dist2 = ((xx - arr.shape[1] * 0.34) / (arr.shape[1] * 0.78)) ** 2 + (
+            (yy - arr.shape[0] * 0.28) / (arr.shape[0] * 0.78)
+        ) ** 2
+        vignette = np.clip(1.04 - 0.24 * dist2, 0.72, 1.04)[:, :, None]
+        warm_tint = np.array([1.02, 0.99, 0.94], dtype=np.float32)[None, None, :]
+        rng_ins = np.random.default_rng(19214)
+        grain = rng_ins.normal(0.0, 2.2, size=arr.shape).astype(np.float32)
+        graded = np.clip(arr * vignette * warm_tint + grain, 0, 255).astype(np.uint8)
+        Image.fromarray(graded, mode="RGB").save(out_png, format="PNG")
         digest = _ri.sha256_file(out_png)
         _ri.save_record(
             project_dir,

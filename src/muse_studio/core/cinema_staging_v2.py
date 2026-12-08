@@ -814,7 +814,7 @@ def apply_cinema_staging_v2_pass(
                     beat_obj,
                 )
                 role_f = str(beat_obj.get("continuity_role") or "")
-                if role_f not in ("character_entrance", "character_exit"):
+                if role_f != "character_exit":
                     beat_obj["anchored_prop_context"] = _pd.compose_anchored_prop_context(
                         in_f,
                         beat_slots_now,
@@ -828,6 +828,8 @@ def apply_cinema_staging_v2_pass(
                     )
 
                 has_sp_dlg = bool(str(beat_obj.get("dialogue") or "").strip()) and not bool(beat_obj.get("offscreen_narrator"))
+                has_vo_f = bool(str(beat_obj.get("voiceover_text") or "").strip()) or bool(beat_obj.get("offscreen_narrator"))
+                prim_f_cid = str(beat_obj.get("primary_character_id") or in_f[0])
                 if role_f == "scene_establish" and not has_sp_dlg:
                     beat_obj["action_summary"] = (
                         "All visible characters hold grounded, lived-in poise on their established 3D room marks "
@@ -835,15 +837,55 @@ def apply_cinema_staging_v2_pass(
                         "(strictly zero sitting down onto beds or chairs) while every seated character remains seated."
                     )
                 else:
-                    beat_obj["action_summary"] = sanitize_video_action_for_in_frame(
+                    san_act = sanitize_video_action_for_in_frame(
                         str(beat_obj.get("action_summary") or ""),
                         in_frame=in_f,
                         all_scene_cast=all_sc_cast,
                         bible_char_map=bible_char_map,
                         char_names=char_names,
-                        primary_cid=str(beat_obj.get("primary_character_id") or in_f[0]),
+                        primary_cid=prim_f_cid,
                         postures=postures_map,
                         allow_threshold_step=allow_step,
+                    )
+                    san_act = _pd.sanitize_fixture_affordances(
+                        san_act,
+                        allow_portal_door=(role_f in ("character_entrance", "character_exit")),
+                    )
+                    is_solo_or_aftermath = (
+                        not has_sp_dlg
+                        and role_f not in ("character_entrance", "character_cross", "character_exit", "reverse_reaction_cut")
+                        and (role_f == "scene_aftermath_wide" or len(in_f) == 1)
+                    )
+                    if is_solo_or_aftermath:
+                        role_task_act = _pd.synthesize_role_aftermath_action(
+                            prim_f_cid,
+                            bible_char_map.get(prim_f_cid),
+                            loc_obj_sc,
+                            role_f,
+                            in_f,
+                            has_vo=has_vo_f,
+                        )
+                        if role_task_act and (
+                            "grounded occupational poise" in san_act.lower()
+                            or "stands composed on mark" in san_act.lower()
+                            or "closed flush wall storage" in san_act.lower()
+                            or not san_act.strip()
+                        ):
+                            san_act = role_task_act
+                        if not has_vo_f:
+                            # Cap silent solo/aftermath holds to <= 5.0s so video diffusion never invents idle nodding or cabinet openings (`L073`/`L074`)
+                            cur_trim_s = float(beat_obj.get("target_trim_duration_s") or beat_obj.get("duration_s") or 5.0)
+                            if cur_trim_s > 5.0:
+                                beat_obj["target_trim_duration_s"] = 4.8
+                                beat_obj["needed_duration_s"] = 4.8
+                                beat_obj["estimated_screen_s"] = 4.8
+                            if int(beat_obj.get("duration_s") or 6) > 6:
+                                beat_obj["duration_s"] = 6
+                    beat_obj["action_summary"] = san_act
+                if beat_obj.get("opening_state"):
+                    beat_obj["opening_state"] = _pd.sanitize_fixture_affordances(
+                        str(beat_obj["opening_state"]),
+                        allow_portal_door=(role_f in ("character_entrance", "character_exit")),
                     )
                 if not allow_step:
                     beat_obj.pop("scene_entry_motivate", None)
@@ -1888,6 +1930,43 @@ def audit_cinema_staging_v2(
                         ),
                     }
                 )
+        # Gate 7: Ban unpinned operable background door/cabinet affordance triggers on non-portal shots (`L073`)
+        if role not in ("character_entrance", "character_exit") and _pd._UNPINNED_FIXTURE_RE.search(
+            f"{sh.get('action_summary') or ''} {sh.get('opening_state') or ''}"
+        ):
+            findings.append(
+                {
+                    "code": "CS2_UNPINNED_ARTICULATED_FIXTURE",
+                    "severity": "HARD",
+                    "shot_id": sid,
+                    "detail": "Unpinned operable glass-doored/hinged background cabinet leaked into non-portal shot prose.",
+                }
+            )
+        # Gate 8: PropCustodyLedger continuity — occupational hand prop cannot pop in mid-scene after empty-handed entrance/cross (`L075`)
+        if idx_sh > 0 and role not in ("character_entrance", "character_cross", "character_exit"):
+            prev_sh_c = shots[idx_sh - 1]
+            if (
+                str(prev_sh_c.get("scene_id") or "") == str(sh.get("scene_id") or "")
+                and str(prev_sh_c.get("continuity_role") or "") in ("character_entrance", "character_cross")
+            ):
+                mover_c = str(prev_sh_c.get("primary_character_id") or "")
+                prev_prop_ctx = str(prev_sh_c.get("anchored_prop_context") or "").lower()
+                curr_prop_ctx = str(sh.get("anchored_prop_context") or "").lower()
+                if (
+                    mover_c
+                    and mover_c in _seq._shot_in_frame(sh)
+                    and "clipboard" in curr_prop_ctx
+                    and "clipboard" not in prev_prop_ctx
+                    and "picks up" not in str(sh.get("action_summary") or "").lower()
+                ):
+                    findings.append(
+                        {
+                            "code": "CS2_PROP_CUSTODY_POP_IN",
+                            "severity": "HARD",
+                            "shot_id": sid,
+                            "detail": f"{mover_c} acquired a clipboard in {sid} immediately after empty-handed {prev_sh_c.get('shot_id')}.",
+                        }
+                    )
         if str(sh.get("dialogue") or "").strip() and str(sh.get("lip_visibility") or "on_camera") == "on_camera":
             on_lip_count += 1
 

@@ -1219,6 +1219,163 @@ class FilmQCEngine:
                 FilmQCEngine._FLOW_CACHE[fl_key] = dict(res_flow)
         return res_flow
 
+    _YUNET_BG_DET: Any = None
+    _YUNET_BG_LOCK = threading.Lock()
+
+    @classmethod
+    def _get_yunet_bg_detector(cls, w: int = 384, h: int = 216) -> Any:
+        with cls._YUNET_BG_LOCK:
+            if cls._YUNET_BG_DET is not None:
+                return cls._YUNET_BG_DET
+            model_root = os.environ.get("FILM_PIPELINE_MODELS") or str(
+                Path.home() / "AppData" / "Local" / "film_pipeline" / "models"
+            )
+            yp = Path(model_root) / "face_detection_yunet_2023mar.onnx"
+            if yp.is_file() and hasattr(cv2, "FaceDetectorYN"):
+                try:
+                    cls._YUNET_BG_DET = cv2.FaceDetectorYN.create(str(yp), "", (w, h), 0.55, 0.3, 20)
+                except Exception:
+                    cls._YUNET_BG_DET = False
+            else:
+                cls._YUNET_BG_DET = False
+            return cls._YUNET_BG_DET
+
+    @classmethod
+    def analyze_unattended_background_motion(
+        cls,
+        clip_path: Path,
+        shot_spec: Dict[str, Any],
+        *,
+        face_boxes: Optional[List[Dict[str, Any]]] = None,
+        drift_px: float = 0.0,
+        max_t: Optional[float] = None,
+    ) -> Dict[str, Any]:
+        """Gate 3B (`L073`): Detect self-opening background cabinet doors or window strobes outside occupied actor columns."""
+        role = str(shot_spec.get("continuity_role") or "")
+        if (
+            shot_spec.get("allow_camera_motion") is True
+            or drift_px > 24.0
+            or role in ("character_entrance", "character_cross", "character_exit", "prop_detail", "tight_closeup")
+            or bool(shot_spec.get("cutaway_type") == "prop_insert")
+        ):
+            return {"triggered": False, "reason": "exempt"}
+
+        cap = cv2.VideoCapture(str(clip_path))
+        if not cap.isOpened():
+            return {"triggered": False, "reason": "unopened"}
+        fps = cap.get(cv2.CAP_PROP_FPS) or 24.0
+        if fps <= 0:
+            fps = 24.0
+        step = max(1, int(round(fps / 6.0)))
+        W, H = 384, 216
+        GX, GY = 6, 4
+        cw, ch = W // GX, H // GY
+
+        raw_frames: List[np.ndarray] = []
+        frames: List[np.ndarray] = []
+        ts: List[float] = []
+        idx = 0
+        try:
+            while cap.grab():
+                t_cur = idx / float(fps)
+                if max_t is not None and t_cur > float(max_t):
+                    break
+                if idx % step == 0:
+                    ok, bgr = cap.retrieve()
+                    if ok and bgr is not None:
+                        sm_u8 = cv2.resize(bgr, (W, H), interpolation=cv2.INTER_AREA)
+                        raw_frames.append(sm_u8)
+                        frames.append(cv2.GaussianBlur(sm_u8, (5, 5), 0).astype(np.float32))
+                        ts.append(round(t_cur, 2))
+                idx += 1
+        finally:
+            cap.release()
+
+        if len(frames) < 7:
+            return {"triggered": False, "reason": "short"}
+
+        occupied_cols = set()
+        det = cls._get_yunet_bg_detector(W, H)
+        if det:
+            with cls._YUNET_BG_LOCK:
+                for sample_u8 in (raw_frames[1], raw_frames[len(raw_frames) // 2], raw_frames[-2]):
+                    try:
+                        _, faces = det.detect(sample_u8)
+                    except Exception:
+                        faces = None
+                    if faces is not None:
+                        for row in faces:
+                            fx, fw = float(row[0]) / W, float(row[2]) / W
+                            cx = fx + 0.5 * fw
+                            hw = max(1.8 * fw, 0.12)
+                            for gx in range(GX):
+                                if (gx + 1) / GX >= (cx - hw) and (gx / GX) <= (cx + hw):
+                                    occupied_cols.add(gx)
+
+        for fb in face_boxes or ():
+            if not isinstance(fb, dict):
+                continue
+            fx = float(fb.get("x_norm") or 0.0)
+            fw = float(fb.get("w_norm") or 0.0)
+            cx = fx + 0.5 * fw
+            hw = max(1.8 * fw, 0.12)
+            for gx in range(GX):
+                if (gx + 1) / GX >= (cx - hw) and (gx / GX) <= (cx + hw):
+                    occupied_cols.add(gx)
+
+        blk = shot_spec.get("blocking") if isinstance(shot_spec.get("blocking"), dict) else {}
+        ots_cid = str(shot_spec.get("ots_shoulder_cid") or "")
+        if ots_cid:
+            scr_pos = blk.get("screen_positions") if isinstance(blk.get("screen_positions"), dict) else {}
+            prim = str(shot_spec.get("primary_character_id") or "")
+            tgt_s = str((scr_pos or {}).get(prim) or "")
+            if "left" in tgt_s:
+                occupied_cols.update({4, 5})
+            elif "right" in tgt_s:
+                occupied_cols.update({0, 1})
+
+        in_f = blk.get("in_frame") if isinstance(blk.get("in_frame"), list) else (shot_spec.get("characters_present") or [])
+        if not occupied_cols and len(in_f) == 1:
+            marks = blk.get("marks") if isinstance(blk.get("marks"), dict) else {}
+            c0 = str(in_f[0])
+            m0 = marks.get(c0) if isinstance(marks.get(c0), dict) else {}
+            sd = str((m0 or {}).get("side") or blk.get("bank_side") or "")
+            occupied_cols.update({0, 1, 2} if sd == "left" else {3, 4, 5})
+
+        ref = frames[1]
+        events: Dict[int, List[Tuple[float, float, float]]] = {}
+        for fi in range(5, len(frames)):
+            cur = frames[fi]
+            grid = [
+                [
+                    float(np.mean(np.abs(cur[gy * ch : (gy + 1) * ch, gx * cw : (gx + 1) * cw] - ref[gy * ch : (gy + 1) * ch, gx * cw : (gx + 1) * cw])))
+                    for gx in range(GX)
+                ]
+                for gy in range(GY)
+            ]
+            boundary_vals = [grid[0][0], grid[0][5], grid[3][0], grid[3][5]]
+            if sorted(boundary_vals)[1] > 7.5:
+                continue
+            for gx in range(GX):
+                if gx in occupied_cols:
+                    continue
+                upper_max = max(grid[0][gx], grid[1][gx])
+                lower_base = grid[3][gx]
+                if upper_max >= 17.5 and lower_base <= 8.0 and (upper_max / max(1.8, lower_base)) >= 3.0:
+                    events.setdefault(gx, []).append((ts[fi], round(upper_max, 1), round(lower_base, 1)))
+
+        confirmed = {f"col_{k}": v for k, v in events.items() if len(v) >= 3}
+        if not confirmed:
+            return {"triggered": False, "occupied_cols": sorted(occupied_cols)}
+        first_anom_s = min(v[0][0] for v in confirmed.values())
+        summary = {k: {"start_s": v[0][0], "end_s": v[-1][0], "peak_upper_diff": max(x[1] for x in v), "frames": len(v)} for k, v in confirmed.items()}
+        return {
+            "triggered": True,
+            "first_anom_s": round(first_anom_s, 2),
+            "occupied_cols": sorted(occupied_cols),
+            "confirmed": summary,
+        }
+
     @staticmethod
     def generate_qc_strip(
         clip_path: Path,
@@ -3373,6 +3530,43 @@ class FilmQCEngine:
             elif not has_dialogue and trim_in == 0.0 and duration >= trim_out + shave:
                 trim_in = shave
                 trim_out = round(min(duration, trim_out + shave), 2)
+
+        # Gate 3D (`L073`): Unattended Background Fixture / Window Anomaly Detection inside `[0 .. trim_out]`
+        if (
+            (isinstance(world_rules, dict) and world_rules.get("cinema_staging_v2") is True)
+            or shot_spec.get("lock_static_camera") is True
+        ) and not (shot_spec.get("allow_camera_motion") is True):
+            try:
+                fboxes_qc = (metrics.get("actor_consistency") or {}).get("face_boxes") if isinstance(metrics.get("actor_consistency"), dict) else None
+                drift_qc = float((metrics.get("optical_flow") or {}).get("camera_drift_px", 0.0)) if isinstance(metrics.get("optical_flow"), dict) else 0.0
+                bg_anom = cls.analyze_unattended_background_motion(
+                    clip_path,
+                    shot_spec,
+                    face_boxes=fboxes_qc,
+                    drift_px=drift_qc,
+                    max_t=trim_out,
+                )
+                metrics["unattended_bg_motion"] = bg_anom
+                if bg_anom.get("triggered"):
+                    t_anom = float(bg_anom.get("first_anom_s") or 0.0)
+                    cand_bg_out = round(max(0.0, t_anom - 0.15), 2)
+                    need_min_bg = float(shot_spec.get("needed_duration_s") or shot_spec.get("target_trim_duration_s") or min_duration_s or 2.0)
+                    can_def_trim = (
+                        (has_dialogue and speech_end_s is not None and cand_bg_out >= float(speech_end_s) + 0.25 and (cand_bg_out - trim_in) >= 1.5)
+                        or (not has_dialogue and (cand_bg_out - trim_in) >= max(1.2, need_min_bg * 0.72))
+                    )
+                    if can_def_trim and cand_bg_out < trim_out:
+                        trim_out = cand_bg_out
+                        defensive_trim_out_s = cand_bg_out if defensive_trim_out_s is None else min(defensive_trim_out_s, cand_bg_out)
+                        warnings.append(
+                            f"DEFENSIVE_BG_TRIM_APPLIED: Phát hiện vật thể/ánh sáng nền tự chuyển động tại {t_anom:.2f}s, cắt bảo vệ tại {trim_out:.2f}s."
+                        )
+                    else:
+                        defects.append(
+                            f"DEFECT_UNATTENDED_BACKGROUND_MOTION: Vật thể nền/cửa tủ/cửa sổ tự chuyển động không người tác động tại {t_anom:.2f}s ({bg_anom.get('confirmed')})."
+                        )
+            except Exception as bge:
+                metrics["unattended_bg_motion_error"] = str(bge)
 
         early_cut_s = motion_res.get("early_transition_cut_s")
         if staging_kind != "source_action" and not keeps_business and early_cut_s is not None and (

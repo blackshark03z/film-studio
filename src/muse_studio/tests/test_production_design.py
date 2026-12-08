@@ -4,6 +4,7 @@ from __future__ import annotations
 from pathlib import Path
 import numpy as np
 from PIL import Image
+import pytest
 
 from muse_studio.core import cinema_staging_v2 as cs2
 from muse_studio.core import cinematic_camera_v2 as cam_v2
@@ -345,3 +346,112 @@ def test_3d_barrier_lock_three_phase_locomotion_lived_in_set_dressing_and_zero_z
     tampered[2]["transition_in"] = "fade_in"
     tampered_codes = {f["code"] for f in cs2.audit_cinema_staging_v2(tampered, bible)}
     assert "CS2_MID_SCENE_FADE_BLACK_LEAK" in tampered_codes
+
+    # 10. L071: OTS over inner-staff (`CHAR_ORTIZ`) looking OUT at visitor (`CHAR_CLAIRE`) preserves true world zones & camera sightline!
+    ots_pr_low = ots_kf.prompt.lower()
+    assert "camera positioned inside the concave inner clinical staff workstation well" in ots_pr_low
+    assert "no visitor hand-sanitizer beside the foreground staff shoulder" in ots_pr_low
+    assert "outer visitor corridor sightline" in ots_pr_low
+    # Lateral side-view `master_plate.png` is stripped on asymmetric counter OTS so Ortiz never projects onto the outer visitor rim!
+    assert not any(r.name.endswith("__master_plate.png") for r in ots_kf.reference_images)
+
+    # 11. L075: PropCustodyLedger — Nurse Miriam carries her clinical clipboard continuously from `character_entrance` -> `character_cross` -> `B004`!
+    assert "clipboard" in shots[ent_idx].get("anchored_prop_context", "").lower()
+    assert "clipboard" in shots[crs_idx].get("anchored_prop_context", "").lower()
+    assert "clipboard" in shots[b004_idx].get("anchored_prop_context", "").lower()
+
+
+def test_gate3b_unattended_fixture_detector_and_flow_v2_effective_request_preflight(tmp_path: Path) -> None:
+    import cv2
+    from muse_studio.core.film_qc_engine import FilmQCEngine
+    from muse_studio.core import flow_film_bridge as ffb
+
+    # A. Gate 3B (`L073`): Synthetic static room clip with actor on left (`x=15..30%`) + self-opening upper-right cabinet (`x=72..88%, y=8..42%`) at t >= 1.5s
+    W, H, FPS = 384, 216, 24
+    bad_mp4 = tmp_path / "cabinet_opens.mp4"
+    clean_mp4 = tmp_path / "cabinet_stays_closed.mp4"
+    fourcc = cv2.VideoWriter_fourcc(*"mp4v")
+
+    for out_p, open_cabinet in ((bad_mp4, True), (clean_mp4, False)):
+        vw = cv2.VideoWriter(str(out_p), fourcc, FPS, (W, H))
+        base = np.full((H, W, 3), (62, 68, 74), dtype=np.uint8)
+        # Closed dark cabinet on upper right (col_4)
+        base[18:95, 260:318] = (34, 38, 42)
+        for f_i in range(FPS * 4):
+            fr = base.copy()
+            # Actor subtle speaking motion on left (`x=65..115`, `col_1`)
+            mouth_shift = (f_i % 5) * 4
+            fr[55:195, 65:115] = (110 + mouth_shift, 95, 88)
+            if open_cabinet and f_i >= int(1.5 * FPS):
+                # Self-opening cabinet door reveals bright interior shelves while lower floor stays stationary!
+                fr[18:95, 260:318] = (186, 194, 202)
+            vw.write(fr)
+        vw.release()
+
+    shot_spec = {
+        "shot_id": "SHOT_029_TEST",
+        "continuity_role": "bank_single",
+        "framing": "Medium Close-up",
+        "allow_camera_motion": False,
+        "lock_static_camera": True,
+        "blocking": {"in_frame": ["CHAR_MIRIAM"], "marks": {"CHAR_MIRIAM": {"side": "left"}}},
+    }
+    fboxes = [{"x_norm": 0.20, "y_norm": 0.30, "w_norm": 0.08, "h_norm": 0.14}]
+    res_bad = FilmQCEngine.analyze_unattended_background_motion(bad_mp4, shot_spec, face_boxes=fboxes)
+    res_clean = FilmQCEngine.analyze_unattended_background_motion(clean_mp4, shot_spec, face_boxes=fboxes)
+    assert res_bad["triggered"] is True and "col_4" in res_bad["confirmed"]
+    assert res_clean["triggered"] is False
+
+    # B. Flow v2 (`L076`): Model-aware duration bounds, plain hair color matching, shared-surname safety, & timed speech capacity preflight
+    with pytest.raises(ValueError, match="4..8s only"):
+        ffb.snap_duration_for_bridge(10, model="veo-3.1-lite")
+    assert ffb.snap_duration_for_bridge(5, lane="hybrid_saver", has_dialogue=False, model="veo-3.1-lite") == 6
+
+    bible_flow = {
+        "narrator_voice_profile": "a composed 40-year-old female clinical narrator",
+        "characters": [
+            {
+                "id": "CHAR_WALTER",
+                "name": "Walter Mercer",
+                "age": 60,
+                "gender": "male",
+                "role": "retired carrier",
+                "look_verbatim": "A 60-year-old man with brown hair wearing a heather-tan cardigan sweater over a blue oxford shirt and dark trousers",
+            },
+            {
+                "id": "CHAR_GAVIN",
+                "name": "Gavin Mercer",
+                "age": 60,
+                "gender": "male",
+                "role": "nephew executive",
+                "look_verbatim": "A 60-year-old man with brown hair wearing a camel wool overcoat over a charcoal turtleneck sweater and tailored slacks",
+            },
+        ],
+    }
+    id_to_vis, _ = ffb._build_char_visual_map(bible_flow)
+    assert "with brown hair" in id_to_vis["CHAR_WALTER"]
+    assert id_to_vis["CHAR_WALTER"].lower() != id_to_vis["CHAR_GAVIN"].lower()
+
+    over_shot = {
+        "shot_id": "SHOT_FLOW_OVER",
+        "audio_mode": "NATIVE_DIALOGUE",
+        "speaker_id": "CHAR_GAVIN",
+        "addressee": "CHAR_WALTER",
+        "pre_action_s": 1.0,
+        "dialogue": "Uncle Walter you really need to sign every single page of this transfer agreement tonight before seven tomorrow morning.",
+        "blocking": {"in_frame": ["CHAR_GAVIN", "CHAR_WALTER"]},
+    }
+    eff_prompt = ffb.build_flow_cinema_prompt(over_shot, story_bible=bible_flow, duration_s=6)
+    flow_findings = ffb.validate_flow_effective_request(
+        over_shot, model="veo-3.1-lite", duration_s=6, effective_prompt=eff_prompt, story_bible=bible_flow
+    )
+    assert any(f["code"] == "FLOW_SPEECH_DURATION_OVERFLOW" for f in flow_findings)
+
+    vo_shot = {
+        "shot_id": "SHOT_FLOW_VO",
+        "audio_mode": "NATIVE_OFFSCREEN_VO",
+        "voiceover_text": "Six A.M. came quiet.",
+        "blocking": {"in_frame": ["CHAR_WALTER"]},
+    }
+    vo_prompt = ffb.build_flow_cinema_prompt(vo_shot, story_bible=bible_flow, duration_s=4)
+    assert "composed 40-year-old female clinical narrator" in vo_prompt

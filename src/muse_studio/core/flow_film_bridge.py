@@ -165,13 +165,21 @@ def snap_duration_for_bridge(
     lane: str = "hybrid_saver",
     has_dialogue: bool = False,
     exact_duration_required: bool = False,
+    model: str = "",
 ) -> int:
-    """Validate duration in `3..15s` and snap `5->6` / `7->8` on `hybrid_saver` when no dialogue needs exact length."""
+    """Validate duration in `3..15s` (or `[4, 8]s` when `model` is Veo 3.1 Lite) and snap `5->6` / `7->8` safely (`L076`)."""
     if isinstance(duration_s, bool):
         raise ValueError(f"Invalid boolean duration_s={duration_s!r}")
-    dur = int(round(float(duration_s)))
-    if dur < 3 or dur > 15:
-        raise ValueError(f"Unsupported shot duration_s={dur}: must be within 3..15s")
+    raw_f = float(duration_s)
+    if raw_f < 3.0 - 1e-6 or raw_f > 15.0 + 1e-6:
+        raise ValueError(f"Unsupported shot duration_s={duration_s!r}: must be within 3..15s before rounding")
+    if exact_duration_required and abs(raw_f - round(raw_f)) > 1e-3:
+        raise ValueError(f"Exact integer duration required on Flow lane, got fractional duration_s={duration_s!r}")
+    dur = int(round(raw_f))
+    model_low = str(model or "").strip().lower()
+    is_veo_lite = "veo-3.1-lite" in model_low or "veo_3_1" in model_low or "veo 3.1" in model_low
+    if is_veo_lite and (dur < 4 or dur > 8):
+        raise ValueError(f"Model {model!r} supports 4..8s only, got duration_s={dur}s")
     lane_key = str(lane or "hybrid_saver").strip().lower()
     if lane_key == "hybrid_saver" and not has_dialogue and not exact_duration_required:
         if dur == 5:
@@ -182,14 +190,15 @@ def snap_duration_for_bridge(
 
 
 def _build_char_visual_map(story_bible: Mapping[str, Any] | None) -> tuple[dict[str, str], list[tuple[re.Pattern[str], str]]]:
-    """Build character ID -> concise visual role anchor (zero proper names) to prevent Veo celebrity-name false blocks."""
+    """Build character ID -> unique concise visual role anchor (zero proper names) for Flow `max_refs=0` lanes (`L076`)."""
     if not isinstance(story_bible, Mapping):
         return {}, []
     chars = story_bible.get("characters")
     if not isinstance(chars, list) or not chars:
         return {}, []
     id_to_vis: dict[str, str] = {}
-    token_pairs: list[tuple[str, str]] = []
+    raw_tokens_by_cid: dict[str, list[str]] = {}
+    used_labels: dict[str, str] = {}
     for ch in chars:
         if not isinstance(ch, Mapping):
             continue
@@ -197,32 +206,64 @@ def _build_char_visual_map(story_bible: Mapping[str, Any] | None) -> tuple[dict[
         if not cid:
             continue
         age = ch.get("age")
+        valid_age = isinstance(age, (int, float)) and not isinstance(age, bool) and int(age) > 0
         gender = str(ch.get("gender") or "").strip().lower()
         noun = "woman" if gender in ("female", "woman") else ("man" if gender in ("male", "man") else "person")
         look = str(ch.get("look_verbatim") or ch.get("look") or "").strip()
-        # Extract wearing clause if available for crisp wardrobe anchor
         wear_m = re.search(r"\bwearing\s+([^.,;]+)", look, re.I)
-        hair_m = re.search(r"\b([a-z-]+(?:gray|blonde|brown|white|black|silver|sandy|chestnut)[a-z-]*\s+hair)\b", look, re.I)
-        age_part = f"{int(age)}-year-old " if isinstance(age, (int, float)) and int(age) > 0 else ""
+        # Fixed `L076`: `[a-z-]*` matches plain hair colors ("brown hair", "black hair") AND compound ("silver-gray hair")
+        hair_m = re.search(
+            r"\b((?:(?:short|long|shoulder-length|cropped|tidy|neatly\s+trimmed|wavy|curly)\s+)?"
+            r"[a-z-]*(?:gray|grey|blonde|blond|brown|white|black|silver|sandy|chestnut|auburn|red)[a-z-]*\s+hair)\b",
+            look,
+            re.I,
+        )
+        age_part = f"{int(age)}-year-old " if valid_age else ""
         hair_part = f" with {hair_m.group(1).lower()}" if hair_m else ""
-        wear_part = f" in {wear_m.group(1).strip()}" if wear_m else ""
+        wear_raw = wear_m.group(1).strip() if wear_m else ""
+        wear_part = f" in {wear_raw}" if wear_raw else ""
         vis_label = f"the {age_part}{noun}{hair_part}{wear_part}".strip()
-        # Cap length cleanly
-        if len(vis_label) > 95:
-            vis_label = f"the {age_part}{noun}{hair_part}".strip()
+        if len(vis_label) > 95 and wear_raw:
+            # Proportionally trim wardrobe tokens instead of discarding wardrobe completely!
+            short_wear = " ".join(wear_raw.split()[:5]).rstrip(",;")
+            vis_label = f"the {age_part}{noun}{hair_part} in {short_wear}".strip()
+        if vis_label.lower() in used_labels:
+            role_hint = " ".join(str(ch.get("role") or "").strip().lower().split()[:2])
+            if role_hint and role_hint not in vis_label.lower():
+                vis_label = f"{vis_label} ({role_hint})"
+            else:
+                vis_label = f"{vis_label} [{cid.lower().replace('char_', '')}]"
+        used_labels[vis_label.lower()] = cid
         id_to_vis[cid] = vis_label
-        token_pairs.append((cid, vis_label))
+
+        c_toks = [cid]
         full_name = str(ch.get("name") or "").strip()
         if full_name:
-            token_pairs.append((full_name, vis_label))
+            c_toks.append(full_name)
             for part in full_name.split():
-                if len(part) >= 3:
-                    token_pairs.append((part, vis_label))
-        for al in ch.get("aliases") or []:
-            al_s = str(al or "").strip()
-            if len(al_s) >= 3 and al_s.lower() not in {"chief", "deputy", "coach", "sir", "ma'am"}:
-                token_pairs.append((al_s, vis_label))
-    # Longest tokens first so "Franklyn Olson" matches before "Franklyn"
+                if len(part) >= 3 and part.lower().rstrip(".") not in {"will", "may", "can", "art", "pat", "dr", "mr", "ms", "mrs", "nurse"}:
+                    c_toks.append(part)
+        aliases_val = ch.get("aliases")
+        if isinstance(aliases_val, (list, tuple)):
+            for al in aliases_val:
+                al_s = str(al or "").strip()
+                if len(al_s) >= 3 and al_s.lower() not in {"chief", "deputy", "coach", "sir", "ma'am", "doctor", "nurse"}:
+                    c_toks.append(al_s)
+        raw_tokens_by_cid[cid] = c_toks
+
+    # Exclude shared surname/token collisions across multiple characters so a shared family surname never resolves to the wrong person!
+    tok_owners: dict[str, set[str]] = {}
+    for cid, tlist in raw_tokens_by_cid.items():
+        for t in tlist:
+            tok_owners.setdefault(t.lower(), set()).add(cid)
+
+    token_pairs: list[tuple[str, str]] = []
+    for cid, tlist in raw_tokens_by_cid.items():
+        for t in tlist:
+            owners = tok_owners.get(t.lower(), set())
+            if len(owners) == 1 or t == cid or " " in t.strip():
+                token_pairs.append((t, id_to_vis[cid]))
+
     seen_tok: set[str] = set()
     compiled_subs: list[tuple[re.Pattern[str], str]] = []
     for raw_tok, repl in sorted(token_pairs, key=lambda kv: -len(kv[0])):
@@ -230,20 +271,27 @@ def _build_char_visual_map(story_bible: Mapping[str, Any] | None) -> tuple[dict[
         if k_low in seen_tok:
             continue
         seen_tok.add(k_low)
-        compiled_subs.append((re.compile(rf"\b{re.escape(raw_tok)}\b"), repl))
+        compiled_subs.append((re.compile(rf"\b{re.escape(raw_tok)}\b", re.I), repl))
     return id_to_vis, compiled_subs
 
 
 def _sanitize_outside_quotes(text: str, subs: Sequence[tuple[re.Pattern[str], str]]) -> str:
-    """Replace proper character names/IDs ONLY outside double-quoted spoken dialogue spans."""
+    """Replace proper character names/IDs simultaneously in a single pass ONLY outside double-quoted dialogue spans."""
     if not text or not subs:
         return text
+    tok_to_repl: list[tuple[re.Pattern[str], str]] = list(subs)
+    master_pat = re.compile("|".join(f"(?P<g{i}>{p.pattern})" for i, (p, _) in enumerate(tok_to_repl)), re.I)
+
+    def _repl_match(m: re.Match[str]) -> str:
+        for i, (_, r_txt) in enumerate(tok_to_repl):
+            if m.group(f"g{i}") is not None:
+                return r_txt
+        return m.group(0)
+
     parts = re.split(r'("[^"]*")', text)
     for idx in range(0, len(parts), 2):
-        seg = parts[idx]
-        for pat, repl in subs:
-            seg = pat.sub(repl, seg)
-        seg = re.sub(r"\b(?:Chief|Deputy|Chair|Coach|Mr\.|Ms\.|Mrs\.)\s+the\b", "the", seg)
+        seg = master_pat.sub(_repl_match, parts[idx])
+        seg = re.sub(r"\b(?:Chief|Deputy|Chair|Coach|Mr\.|Ms\.|Mrs\.|Dr\.|Nurse)\s+the\b", "the", seg, flags=re.I)
         parts[idx] = seg
     return "".join(parts)
 
@@ -418,10 +466,16 @@ def build_flow_cinema_prompt(
         or ("offscreen_speaker" if (shot.get("on_camera_listener") or src_b.get("on_camera_listener")) else "on_camera")
     ).strip().lower()
 
-    if audio_mode == "NATIVE_OFFSCREEN_VO" or bool(shot.get("offscreen_narrator")):
+    is_off_vo_flag = shot.get("offscreen_narrator") is True
+    if audio_mode == "NATIVE_OFFSCREEN_VO" or is_off_vo_flag:
         spoken_text = vo_text or dlg_text
+        nar_prof = str(
+            ((story_bible or {}).get("narrator_voice_profile") if isinstance(story_bible, Mapping) else "")
+            or (((story_bible or {}).get("world_rules") or {}).get("narrator_voice_profile") if isinstance(story_bible, Mapping) else "")
+            or "a calm, weathered 55-year-old American narrator in a steady warm measured voice"
+        ).strip()
         audio_clause = (
-            f'Off-screen voiceover by a calm, weathered 55-year-old American male narrator in a steady warm baritone voice says: '
+            f'Off-screen voiceover by {nar_prof} says: '
             f'"{spoken_text}". Any visible characters in frame keep their mouths completely closed with zero lip movement. '
             f"Strictly no subtitles, no closed captions, and no burned-in text on screen."
         )
@@ -462,16 +516,23 @@ def build_flow_cinema_prompt(
             )
         else:
             toward = f" toward {addr_vis}" if addr_vis and addr_id != spk_id else ""
+            spk_lead = (spk_vis[:1].upper() + spk_vis[1:]) if spk_vis else "The speaker"
             audio_clause = (
-                f'{pre_lead}{spk_vis.capitalize()} speaks clearly in natural American English{toward}: "{dlg_text}". '
+                f'{pre_lead}{spk_lead} speaks clearly in natural English{toward}: "{dlg_text}". '
                 f"Only the speaker moves their lips; any listener keeps their mouth closed. "
                 f"Strictly no subtitles, no closed captions, and no burned-in text on screen."
             )
     else:
+        planned_base_s = float(shot.get("target_trim_duration_s") or shot.get("duration_s") or src_b.get("duration_s") or dur)
+        snapped_tail_note = (
+            f" [{max(1, dur - 1)}-{dur}s] Calm occupational settle on mark holding steady eyeline with zero idle head-nodding."
+            if dur >= planned_base_s + 0.9 and in_frame
+            else ""
+        )
         if not in_frame:
             audio_clause = "Empty architectural/prop shot with zero people and no speech."
         else:
-            audio_clause = "All visible characters keep their mouths completely closed, no speaking."
+            audio_clause = f"All visible characters keep their mouths completely closed, no speaking.{snapped_tail_note}"
 
     prop_cont_raw = str(shot.get("prop_continuity") or src_b.get("prop_continuity") or "").strip()
     prop_cont_clean = ""
@@ -590,6 +651,116 @@ def build_flow_cinema_prompt(
         f"Ambient sound: {amb_sound}, no background music. Photorealistic 35mm cinema film, natural film grain, zero on-screen text or watermarks."
     )
     return " ".join(p for p in pieces if p).strip()
+
+
+def estimate_required_speech_duration_s(
+    shot: Mapping[str, Any],
+    *,
+    words_per_sec: float = 2.4,
+    handle_s: float = 0.85,
+) -> float:
+    """Compute timed performance duration `pre_action_s + speech_words / words_per_sec + handle_s` (`L076`)."""
+    dlg = str(shot.get("dialogue") or shot.get("voiceover_text") or "").strip()
+    if not dlg:
+        return 0.0
+    words = [w for w in re.split(r"\s+", dlg) if w]
+    try:
+        pre_s = max(0.0, float(shot.get("pre_action_s") or 0.0))
+    except (TypeError, ValueError):
+        pre_s = 0.0
+    return round(pre_s + (len(words) / max(1.0, float(words_per_sec))) + float(handle_s), 2)
+
+
+def validate_flow_effective_request(
+    shot: Mapping[str, Any],
+    *,
+    model: str,
+    duration_s: int,
+    effective_prompt: str,
+    story_bible: Mapping[str, Any] | None = None,
+) -> list[dict[str, str]]:
+    """Stage 5 Effective Provider Request Preflight for Google Flow v2 (`L076`)."""
+    findings: list[dict[str, str]] = []
+    sid = str(shot.get("shot_id") or "UNKNOWN")
+    m_low = str(model or "").strip().lower()
+    is_veo = "veo-3.1-lite" in m_low or "veo_3_1" in m_low or "veo 3.1" in m_low
+
+    if is_veo and (duration_s < 4 or duration_s > 8):
+        findings.append(
+            {
+                "code": "FLOW_VEO_DURATION_OUT_OF_RANGE",
+                "severity": "HARD",
+                "shot_id": sid,
+                "detail": f"Model {model!r} supports 4..8s only; effective request asked for {duration_s}s.",
+            }
+        )
+    elif duration_s < 3 or duration_s > 15:
+        findings.append(
+            {
+                "code": "FLOW_OMNI_DURATION_OUT_OF_RANGE",
+                "severity": "HARD",
+                "shot_id": sid,
+                "detail": f"Flow duration must be 3..15s; got {duration_s}s.",
+            }
+        )
+
+    req_s = estimate_required_speech_duration_s(shot)
+    if req_s > float(duration_s) + 0.15:
+        findings.append(
+            {
+                "code": "FLOW_SPEECH_DURATION_OVERFLOW",
+                "severity": "HARD",
+                "shot_id": sid,
+                "detail": f"Spoken line requires ~{req_s:.2f}s with handles, exceeding {model!r} {duration_s}s clip budget.",
+            }
+        )
+
+    dlg = str(shot.get("dialogue") or shot.get("voiceover_text") or "").strip()
+    if dlg and f'"{dlg}"' not in effective_prompt:
+        findings.append(
+            {
+                "code": "FLOW_QUOTED_DIALOGUE_MUTATED",
+                "severity": "HARD",
+                "shot_id": sid,
+                "detail": "Exact spoken dialogue span was altered or lost in post-bridge Flow prompt.",
+            }
+        )
+
+    if isinstance(story_bible, Mapping):
+        id_to_vis, _ = _build_char_visual_map(story_bible)
+        vals_low = [v.lower() for v in id_to_vis.values()]
+        if len(vals_low) != len(set(vals_low)):
+            findings.append(
+                {
+                    "code": "FLOW_VISUAL_LABEL_COLLISION",
+                    "severity": "HARD",
+                    "shot_id": sid,
+                    "detail": f"Colliding character visual descriptors on max_refs=0 lane: {id_to_vis}",
+                }
+            )
+    return findings
+
+
+def plan_flow_endpoint_frames(
+    shot: Mapping[str, Any],
+    next_shot: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Recommend `first_frame` + optional `last_frame` endpoint pairing on Flow (`character_cross`, `binder_close`, `static_fixture`)."""
+    first_kf = str(shot.get("first_frame_path") or shot.get("keyframe_path") or "").strip()
+    explicit_end = str(shot.get("last_frame_path") or shot.get("end_frame_path") or "").strip()
+    role = str(shot.get("continuity_role") or "").strip()
+    if explicit_end:
+        return {"first_frame": first_kf, "last_frame": explicit_end, "endpoint_mode": "authored_start_end"}
+    if (
+        role == "character_cross"
+        and isinstance(next_shot, Mapping)
+        and str(next_shot.get("scene_id") or "") == str(shot.get("scene_id") or "")
+        and set((shot.get("blocking") or {}).get("in_frame") or []) == set((next_shot.get("blocking") or {}).get("in_frame") or [])
+    ):
+        nxt_kf = str(next_shot.get("first_frame_path") or next_shot.get("keyframe_path") or "").strip()
+        if nxt_kf:
+            return {"first_frame": first_kf, "last_frame": nxt_kf, "endpoint_mode": "cross_arrival_pinned"}
+    return {"first_frame": first_kf, "last_frame": "", "endpoint_mode": "start_only"}
 
 
 def resolve_shot_prompt(
