@@ -351,7 +351,10 @@ def _occupational_hand_poise(
             return "standing beside the armchair and vitals stand with hands poised calmly on a slim clinical chart clipboard at waist height"
         if any(k in role_blob for k in ("director", "admissions", "administrator")):
             return "standing poised in the near bedside lane with hands clasped calmly at waist height"
-        return "standing in the near bedside lane leaning slightly forward with one hand resting calmly on the near bed rail"
+        return (
+            "standing upright on both feet in the near bedside floor lane with arms settled calmly at his coat sides "
+            "(strictly remaining standing upright on his feet, never sitting down on the bed)"
+        )
 
     if held_prop_names:
         return f"hands resting poised with {held_prop_names[0]} held stationary at waist level"

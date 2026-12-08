@@ -703,8 +703,9 @@ def make_threshold_entrance_beat(
             f"hallway wall behind, facing screen-{opp}, mouth closed."
         )
         ent["action_summary"] = (
-            f"At the screen-{door_side} wooden room doorway, {nm} pushes the door open inward, steps cleanly across "
-            f"the threshold into the room, and looks screen-{opp} with composed focus."
+            f"Starting from the open screen-{door_side} wooden room doorway in Image 1, {nm} pushes the door open wider "
+            f"so it stays wide open behind (strictly DO NOT pull or close the door), releases the handle, and steps "
+            f"cleanly forward across the threshold into the room looking screen-{opp} with composed focus."
         )
     ent["duration_s"] = 4
     ent["target_trim_duration_s"] = 2.4

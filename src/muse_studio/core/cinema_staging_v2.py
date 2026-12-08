@@ -175,7 +175,10 @@ def sanitize_video_action_for_in_frame(
             if not s_trimmed or len(s_trimmed.split()) < 4 or off_pat.search(s_trimmed):
                 continue
             s = s_trimmed
-        if not allow_threshold_step and _CAMERA_BREAKING_LOCOMOTION_RE.search(s):
+        if not allow_threshold_step and (
+            _CAMERA_BREAKING_LOCOMOTION_RE.search(s)
+            or re.search(r"\b(?:buttons?|unbuttons?|zips?|unzips?|threshold|doorway|sits?\s+down)\b", s, re.I)
+        ):
             continue
         kept_sentences.append(s)
 
@@ -828,7 +831,8 @@ def apply_cinema_staging_v2_pass(
                 if role_f == "scene_establish" and not has_sp_dlg:
                     beat_obj["action_summary"] = (
                         "All visible characters hold grounded, lived-in poise on their established 3D room marks "
-                        "under steady practical lighting with natural subtle breathing and calm eye contact."
+                        "under steady practical lighting — every standing character remains upright on both feet "
+                        "(strictly zero sitting down onto beds or chairs) while every seated character remains seated."
                     )
                 else:
                     beat_obj["action_summary"] = sanitize_video_action_for_in_frame(
