@@ -1524,7 +1524,7 @@ def apply_cinema_staging_v2_pass(
                     and on_lip_run >= 2
                     and not is_turn
                     and spk_cid in spoken_on_camera_in_scene
-                    and opp_bank
+                    and len(opp_bank) == 1
                     and lst_lead
                 ):
                     if prev_canon_slot.startswith(cand_opp_cluster) and len(opp_bank) >= 2:
