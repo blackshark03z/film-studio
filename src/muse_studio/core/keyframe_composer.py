@@ -929,12 +929,24 @@ class KeyframeComposer:
                     if plate_path not in refs:
                         refs.append(plate_path)
 
+            def _strip_front_chest_badges_for_rear(desc_txt: str) -> str:
+                cleaned = re.sub(
+                    r",?\s*(?:and\s+)?(?:a\s+|an\s+|her\s+|his\s+)?(?:[\w-]+\s+){0,3}"
+                    r"(?:lanyard(?:\s+keycard)?|keycard|id\s+badge(?:\s+reel)?|badge(?:\s+reel)?)\b",
+                    "",
+                    desc_txt,
+                    flags=re.I,
+                )
+                return re.sub(r"\s{2,}", " ", cleaned).replace(" ,", ",").replace("..", ".").strip()
+
             char_look = primary_char.get("look_verbatim", "")
             if wardrobe:
                 w_eff = wardrobe
                 if is_threshold_role and "stethoscope" in char_look.lower() and "stethoscope" not in w_eff.lower():
                     w_eff = f"{w_eff.rstrip('.')}, black stethoscope draped at coat collar"
                 char_look = f"{char_look.rstrip('.')}. {ScreenplayCompiler.wardrobe_sentence(w_eff)}"
+            if is_exit_role:
+                char_look = _strip_front_chest_badges_for_rear(char_look)
 
             scene_context = f"Scene context: {shot.get('action_summary', '')}"
             # causal_state_v1: the still is the frame before the action (state_in), never the action's result
@@ -1037,10 +1049,12 @@ class KeyframeComposer:
                 def _bank_look(cid_b: str) -> str:
                     c_b = char_map.get(cid_b, {})
                     if cid_b == primary_cid and wardrobe:
-                        return char_look
-                    lk_b = str(c_b.get("look_verbatim") or "")
-                    w_b = ScreenplayCompiler._resolve_chapter_wardrobe(c_b, chapter_id, shot.get("beat_id")) or ""
-                    return f"{lk_b.rstrip('.')}. {ScreenplayCompiler.wardrobe_sentence(w_b)}" if w_b else lk_b
+                        out_lk = char_look
+                    else:
+                        lk_b = str(c_b.get("look_verbatim") or "")
+                        w_b = ScreenplayCompiler._resolve_chapter_wardrobe(c_b, chapter_id, shot.get("beat_id")) or ""
+                        out_lk = f"{lk_b.rstrip('.')}. {ScreenplayCompiler.wardrobe_sentence(w_b)}" if w_b else lk_b
+                    return _strip_front_chest_badges_for_rear(out_lk) if is_exit_role else out_lk
 
                 b_side = str(blk.get("bank_side") or "left")
                 opp_gaze = "looking screen-right" if b_side == "left" else "looking screen-left"
@@ -1060,8 +1074,9 @@ class KeyframeComposer:
                 if str(shot.get("continuity_role") or "") == "character_exit":
                     subject_desc = (
                         f"Corridor departure two-shot (ONLY these exact two characters in frame — strictly NO foreground shoulder, "
-                        f"NO third person, and NO room chairs/beds): both seen in three-quarter rear-side departure profile walking "
-                        f"outward side-by-side away from the room down the dimly lit night hallway corridor toward screen-{b_side} "
+                        f"NO third person, NO room chairs/beds, and clean smooth garment backs with zero lanyards, straps, or ID badges on their backs): "
+                        f"both seen in three-quarter rear-side departure profile walking outward side-by-side away from the room "
+                        f"down the dimly lit night hallway corridor toward screen-{b_side} "
                         f"(turned away from the room behind them, looking screen-{b_side} down the corridor): "
                         f"Figure 1: {_bank_look(c_a)} ({p_a}). "
                         f"Figure 2: {_bank_look(c_b)} ({p_b})."
@@ -1133,7 +1148,8 @@ class KeyframeComposer:
                     ex_side_1 = str((raw_shot_blk or {}).get("bank_side") or "right")
                     subject_desc = (
                         f"Corridor departure single (ONLY this single character in frame — strictly NO foreground shoulder, "
-                        f"NO OTS partner, and NO other people or silhouettes anywhere in frame): {char_look}. "
+                        f"NO OTS partner, NO other people or silhouettes anywhere in frame, and clean smooth garment back with zero "
+                        f"lanyards, straps, or ID badges on the back): {char_look}. "
                         f"Pose & direction: seen waist-up in three-quarter rear-side departure profile (looking screen-{ex_side_1}) "
                         f"stepping outward through the open doorway and walking away down the dimly lit night hallway corridor."
                         + (f" Opening state: {opening.rstrip('.')}." if opening else "")

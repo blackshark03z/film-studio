@@ -287,6 +287,7 @@ def test_four_person_scene_compiles_with_motivated_entrance_exit_2bank_plates_an
         assert "foreground back shoulder" not in th_kf.prompt.lower()
     assert "three-quarter rear-side departure profile" in ext_kf.prompt.lower()
     assert "open three-quarter facial clarity" not in ext_kf.prompt.lower()
+    assert "zero lanyards, straps, or id badges" in ext_kf.prompt.lower()
 
 
 def test_sequence_continuity_gate_catches_foreground_swap_unmotivated_teleport_and_empty_master_plate() -> None:
