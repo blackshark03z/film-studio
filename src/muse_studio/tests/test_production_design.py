@@ -335,3 +335,13 @@ def test_3d_barrier_lock_three_phase_locomotion_lived_in_set_dressing_and_zero_z
     assert ri.verified_asset(proj, ins_sid, ins_sp) is not None
     chain_static = ri.ken_burns_chain(1, 0.2, 4.4, static_frame=True)
     assert "zoompan=z='1+0.000*on/" in chain_static
+    chain_full = ri.ken_burns_chain(1, 0.0, 5.5, static_frame=True, full_clip=True)
+    assert "fade=t=in" not in chain_full and "fade=t=out" not in chain_full
+
+    # 9. Single-beat partial recompile of a mid-scene beat (`B006`) never injects `fade_in`, and Gate 6 catches mid-scene blackouts
+    partial_b006 = ScreenplayCompiler.compile_shots(bible, [beats[5]], strict_bible=False, anchors_dir=dirs["anchors"])
+    assert partial_b006["shots"][0]["transition_in"] == "cut"
+    tampered = [dict(s) for s in shots]
+    tampered[2]["transition_in"] = "fade_in"
+    tampered_codes = {f["code"] for f in cs2.audit_cinema_staging_v2(tampered, bible)}
+    assert "CS2_MID_SCENE_FADE_BLACK_LEAK" in tampered_codes

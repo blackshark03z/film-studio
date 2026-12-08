@@ -1860,6 +1860,34 @@ def audit_cinema_staging_v2(
                         "detail": "Dynamic prop holder transition leaked into character shot prompt.",
                     }
                 )
+        # Gate 6: Ban mid-scene fade-to-black / fade-in blackouts inside a continuous scene
+        if idx_sh > 0:
+            prev_sh = shots[idx_sh - 1]
+            same_sc = (
+                bool(str(sh.get("scene_id") or "").strip())
+                and str(sh.get("scene_id") or "").strip() == str(prev_sh.get("scene_id") or "").strip()
+                and str(sh.get("chapter_id") or "") == str(prev_sh.get("chapter_id") or "")
+                and not bool(sh.get("is_flashback"))
+                and not bool(prev_sh.get("is_flashback"))
+            )
+            _black_words = {
+                "fade", "fade_in", "fadein", "fade_from_black", "fade_out",
+                "fadeout", "fade_to_black", "fade_through_black", "dip_to_black", "dip_black_fast",
+            }
+            t_in_k = re.sub(r"[\s\-]+", "_", str(sh.get("transition_in") or "cut").strip().lower())
+            t_out_prev_k = re.sub(r"[\s\-]+", "_", str(prev_sh.get("transition_out") or "cut").strip().lower())
+            if same_sc and (t_in_k in _black_words or t_out_prev_k in _black_words):
+                findings.append(
+                    {
+                        "code": "CS2_MID_SCENE_FADE_BLACK_LEAK",
+                        "severity": "HARD",
+                        "shot_id": sid,
+                        "detail": (
+                            f"Mid-scene blackout transition ({prev_sh.get('shot_id')} out='{t_out_prev_k}' -> "
+                            f"{sid} in='{t_in_k}') inside continuous scene {sh.get('scene_id')}."
+                        ),
+                    }
+                )
         if str(sh.get("dialogue") or "").strip() and str(sh.get("lip_visibility") or "on_camera") == "on_camera":
             on_lip_count += 1
 

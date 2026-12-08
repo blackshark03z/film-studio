@@ -1907,8 +1907,16 @@ class ScreenplayCompiler:
             color_mood = b.get("color_mood") or (
                 "warm_flashback" if is_flashback else loc_info.get("color_mood", "cinematic_neutral")
             )
+            _bid_num_m = re.search(r"(\d+)", str(b.get("beat_id") or ""))
+            _is_later_single_beat = (
+                len(beats) == 1
+                and (
+                    int(b.get("shot_index") or b.get("_shot_index") or 1) > 1
+                    or (bool(_bid_num_m) and int(_bid_num_m.group(1)) > 1)
+                )
+            )
             transition_in = b.get("transition_in") or (
-                "dissolve" if is_flashback else ("fade_in" if idx == 1 else "cut")
+                "dissolve" if is_flashback else ("fade_in" if (idx == 1 and not _is_later_single_beat) else "cut")
             )
 
             lighting_directive = (b.get("lighting_directive") or "").strip() or None
