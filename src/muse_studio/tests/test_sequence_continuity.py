@@ -269,7 +269,8 @@ def test_four_person_scene_compiles_with_motivated_entrance_exit_2bank_plates_an
     b012_idx = next(i for i, s in enumerate(shots) if s.get("beat_id") == "B012")
     assert ext_idx < b012_idx
 
-    # 5. KeyframeComposer renders `same_bank_cluster` with side-by-side same-eyeline composition and bank-zone lock
+    # 5. KeyframeComposer renders `same_bank_cluster` with side-by-side same-eyeline composition and bank-zone lock,
+    #    while `character_entrance` / `character_exit` isolate the doorway/corridor threshold with zero room furniture plate!
     planned_kfs = KeyframeComposer.plan_missing_scene_keyframes(bible, manifest, proj)
     kf_by_key = {item.kf_id: item for item in planned_kfs}
     b005_kf = kf_by_key[b005_shot["keyframe_key"]]
@@ -277,6 +278,15 @@ def test_four_person_scene_compiles_with_motivated_entrance_exit_2bank_plates_an
     assert "do NOT face each other" in b005_kf.prompt
     assert "Bank-zone spatial lock:" in b005_kf.prompt
     assert any("__side_left_" in Path(r).name for r in b005_kf.reference_images)
+
+    ent_kf = kf_by_key[ent_shots[0]["keyframe_key"]]
+    ext_kf = kf_by_key[ext_shots[0]["keyframe_key"]]
+    for th_kf in (ent_kf, ext_kf):
+        assert not any("plate.png" in Path(r).name for r in th_kf.reference_images)
+        assert "rehab armchair" not in th_kf.prompt.lower()
+        assert "foreground back shoulder" not in th_kf.prompt.lower()
+    assert "three-quarter rear-side departure profile" in ext_kf.prompt.lower()
+    assert "open three-quarter facial clarity" not in ext_kf.prompt.lower()
 
 
 def test_sequence_continuity_gate_catches_foreground_swap_unmotivated_teleport_and_empty_master_plate() -> None:

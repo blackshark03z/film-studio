@@ -1622,7 +1622,12 @@ class ScreenplayCompiler:
             voice_prof = voice_char.get("voice_profile", "calm, natural measured English voice")
             # Ưu tiên hướng nhìn DOP dàn dựng riêng theo cảnh (b["gaze"]), fallback về axis_gaze mặc định của nhân vật
             locked_gaze = b.get("gaze") or primary_char.get("axis_gaze") or "looking screen-right"
-            if (cinematic_cam_on or (bible.get("world_rules") or {}).get("spatial_continuity_v1") is True) and not empty_scene and str(b.get("look_room_grammar") or "").strip() != "short_sided_tension":
+            if (
+                (cinematic_cam_on or (bible.get("world_rules") or {}).get("spatial_continuity_v1") is True)
+                and not empty_scene
+                and str(b.get("look_room_grammar") or "").strip() != "short_sided_tension"
+                and str(b.get("continuity_role") or "") != "character_exit"
+            ):
                 _blk_pre = blk_states[idx - 1] if blk_states is not None else (b.get("blocking") if isinstance(b.get("blocking"), dict) else {})
                 _pres_pre = list((_blk_pre or {}).get("present") or b.get("scene_cast") or frame_chars or [])
                 if len(_pres_pre) >= 2:
@@ -2353,7 +2358,14 @@ class ScreenplayCompiler:
                     f"No new lettering. No on-screen text, subtitles, watermarks, or logos.{lens_guard}"
                 ).strip()
                 if cinema_staging_v2_on:
-                    prompt = prompt.replace(f"Setting ({loc_name}):", "Setting:", 1)
+                    if str(b.get("continuity_role") or "") in ("character_entrance", "character_exit"):
+                        prompt = prompt.replace(
+                            f"Setting ({loc_name}): {loc_desc}. {set_facts_str}",
+                            "Setting: Wood-trimmed interior doorway threshold opening onto a softly lit quiet hallway corridor at night; strictly no beds, armchairs, or station counters in frame.",
+                            1,
+                        )
+                    else:
+                        prompt = prompt.replace(f"Setting ({loc_name}):", "Setting:", 1)
                 gd_neg_tail = f" {gd_clauses['negative_guard']}" if gd_clauses.get("negative_guard") else ""
                 if gd_neg_tail:
                     prompt = f"{prompt}{gd_neg_tail}"
@@ -2624,7 +2636,14 @@ class ScreenplayCompiler:
                     f"No new lettering. No on-screen text, subtitles, watermarks, or logos.{lens_guard}"
                 ).strip()
                 if cinema_staging_v2_on:
-                    prompt = prompt.replace(f"Setting ({loc_name}):", "Setting:", 1)
+                    if str(b.get("continuity_role") or "") in ("character_entrance", "character_exit"):
+                        prompt = prompt.replace(
+                            f"Setting ({loc_name}): {loc_desc}. {set_facts_str}",
+                            "Setting: Wood-trimmed interior doorway threshold opening onto a softly lit quiet hallway corridor at night; strictly no beds, armchairs, or station counters in frame.",
+                            1,
+                        )
+                    else:
+                        prompt = prompt.replace(f"Setting ({loc_name}):", "Setting:", 1)
                 gd_neg_tail = f" {gd_clauses['negative_guard']}" if gd_clauses.get("negative_guard") else ""
                 if gd_neg_tail:
                     prompt = f"{prompt}{gd_neg_tail}"
@@ -2826,6 +2845,8 @@ class ScreenplayCompiler:
                 if lg_variant:  # location_graph_v1: the time-variant plate when drawn, else the master
                     lg_plate = _lgraph.variant_plate_path(setups_dir_v, loc_id, lg_variant)
                     plate_cand = lg_plate if lg_plate.exists() else plate_cand
+                elif cinema_staging_v2_on and blk and str(blk.get("plate") or "") == "detail":
+                    plate_cand = setups_dir_v / f"{loc_id}__detail_plate.png"
                 elif cinema_staging_v2_on and blk and str(blk.get("plate") or "") in ("side_left", "side_right"):
                     from muse_studio.core import plate_gate as _pg_vid
 

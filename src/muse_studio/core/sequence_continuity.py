@@ -540,31 +540,32 @@ def make_threshold_entrance_beat(
     ent["characters_present"] = list(cids)
     ent["primary_character_id"] = lead
     ent["ots_shoulder_cid"] = ""
-    ent.pop("on_camera_listener", None)
+    for _stale_k in ("on_camera_listener", "foreground_element", "spatial_anchor", "kf_context", "prop_continuity", "prop_state_carried"):
+        ent.pop(_stale_k, None)
     ent["lip_visibility"] = "none"
     ent["lead_face_required"] = True
-    ent["framing"] = "Medium Wide Shot"
-    ent["lens_mm"] = 35
+    ent["framing"] = "Medium Shot" if len(cids) == 1 else "Medium Two-Shot"
+    ent["lens_mm"] = 50 if len(cids) == 1 else 35
     ent["continuity_role"] = "character_entrance"
     ent["shot_craft"] = "arrival_eyeline_bridge"
     ent["camera_craft_v4"] = "arrival_eyeline_bridge"
     ent["gaze"] = f"looking screen-{opp}"
     ent["camera_angle"] = (
-        f"35mm locked-off interior doorway threshold setup framing {nm} stepping calmly through the open doorway "
-        f"on screen-{side} and looking screen-{opp} into the room"
+        f"50mm locked-off waist-up doorway threshold setup framing {nm} stepping calmly across the open wood-trimmed "
+        f"doorframe with the dim hallway corridor wall directly behind and looking screen-{opp}"
     )
     ent["opening_state"] = (
-        f"{nm} stands poised at the open interior doorway threshold on screen-{side}, facing screen-{opp} into the room, "
-        "mouth closed, hands relaxed at sides."
+        f"{nm} framed waist-up inside the open wood-trimmed doorway threshold with the dim hallway wall behind, "
+        f"facing screen-{opp}, mouth closed, hands relaxed out of frame."
     )
     ent["action_summary"] = (
-        f"From the open doorway threshold, {nm} takes one calm grounded step inward onto mark and settles with level "
-        f"eye contact looking screen-{opp} into the room."
+        f"From the open wooden doorway threshold, {nm} takes one calm grounded step inward and settles with level "
+        f"eye contact looking screen-{opp}."
     )
-    ent["duration_s"] = 6
-    ent["target_trim_duration_s"] = 2.4
-    ent["needed_duration_s"] = 2.4
-    ent["estimated_screen_s"] = 2.4
+    ent["duration_s"] = 4
+    ent["target_trim_duration_s"] = 2.5
+    ent["needed_duration_s"] = 2.5
+    ent["estimated_screen_s"] = 2.5
     ent["camera_motion"] = "static"
     ent["camera_move"] = "static"
     ent["post_camera_motion"] = "static"
@@ -575,7 +576,7 @@ def make_threshold_entrance_beat(
         "in_frame": list(cids),
         "enters": list(cids),
         "enter_side": {c: floorplan.side_by_cid.get(c, side) for c in cids},
-        "plate": f"side_{side}",
+        "plate": "detail",
         "bank_side": side,
         "same_bank_cluster": len(cids) >= 2,
     }
@@ -619,31 +620,32 @@ def make_threshold_exit_beat(
     ex["characters_present"] = list(cids)
     ex["primary_character_id"] = lead
     ex["ots_shoulder_cid"] = ""
-    ex.pop("on_camera_listener", None)
+    for _stale_x in ("on_camera_listener", "foreground_element", "spatial_anchor", "kf_context", "prop_continuity", "prop_state_carried"):
+        ex.pop(_stale_x, None)
     ex["lip_visibility"] = "none"
     ex["lead_face_required"] = False
-    ex["framing"] = "Medium Wide Shot" if len(cids) == 1 else "Medium Two-Shot"
-    ex["lens_mm"] = 35
+    ex["framing"] = "Medium Shot" if len(cids) == 1 else "Medium Two-Shot"
+    ex["lens_mm"] = 50 if len(cids) == 1 else 35
     ex["continuity_role"] = "character_exit"
     ex["shot_craft"] = "departure_hold_lingering"
     ex["camera_craft_v4"] = "departure_hold_lingering"
     ex["gaze"] = f"looking screen-{side}"
     ex["camera_angle"] = (
-        f"35mm locked-off doorway/corridor threshold exit angle on screen-{side} framing {names} turning toward the open "
-        "exit doorway into the dim corridor"
+        f"{'50mm' if len(cids) == 1 else '35mm'} locked-off hallway corridor departure setup looking out through the open "
+        f"doorway framing {names} in three-quarter rear-side profile walking away down the dim night corridor toward screen-{side}"
     )
     ex["opening_state"] = (
-        f"{names} positioned beside the open doorway/corridor threshold on screen-{side}, angled three-quarters toward "
-        "the hallway exit, mouths closed, hands relaxed."
+        f"{names} seen in three-quarter rear-side departure profile stepping outward through the open wooden doorway "
+        f"and facing away down the dim night hallway corridor toward screen-{side}, mouths closed, hands out of frame."
     )
     ex["action_summary"] = (
-        f"{names} {verb_turn} calmly away toward the open corridor threshold and {verb_step} two unhurried steps outward "
-        "toward the dim hallway exit while the camera remains completely stationary."
+        f"{names} {verb_step} two unhurried steps outward away from the doorway down the dimly lit night hallway corridor "
+        f"toward screen-{side} while the camera remains completely stationary."
     )
-    ex["duration_s"] = 6
-    ex["target_trim_duration_s"] = 2.4
-    ex["needed_duration_s"] = 2.4
-    ex["estimated_screen_s"] = 2.4
+    ex["duration_s"] = 4
+    ex["target_trim_duration_s"] = 2.5
+    ex["needed_duration_s"] = 2.5
+    ex["estimated_screen_s"] = 2.5
     ex["camera_motion"] = "static"
     ex["camera_move"] = "static"
     ex["post_camera_motion"] = "static"
@@ -654,7 +656,7 @@ def make_threshold_exit_beat(
         "in_frame": list(cids),
         "exits": list(cids),
         "exit_side": {c: floorplan.side_by_cid.get(c, side) for c in cids},
-        "plate": f"side_{side}",
+        "plate": "detail",
         "bank_side": side,
         "same_bank_cluster": len(cids) >= 2,
     }
