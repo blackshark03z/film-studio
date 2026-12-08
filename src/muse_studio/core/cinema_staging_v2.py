@@ -214,7 +214,7 @@ def extract_ots_back_signature(char_info: Optional[Mapping[str, Any]], wardrobe:
             p.strip()
             for p in cloth.split(",")
             if not re.search(
-                r"\b(?:shoes?|boots?|sneakers?|pumps?|socks?|slacks|trousers|skirt|pants|glasses|lanyard|keycard|badge|pin|reel)\b",
+                r"\b(?:shoes?|boots?|sneakers?|clogs?|loafers?|oxfords?|sandals?|slippers?|heels?|footwear|pumps?|socks?|slacks|trousers|skirt|pants|glasses|lanyard|keycard|badge|pin|reel)\b",
                 p,
                 re.I,
             )
@@ -226,7 +226,9 @@ def extract_ots_back_signature(char_info: Optional[Mapping[str, Any]], wardrobe:
     if hair:
         bits.append(f"back of head showing {hair}")
     if cloth:
-        bits.append(f"wearing {cloth}")
+        bits.append(
+            f"wearing {cloth} (strictly preserve this exact upper-shoulder garment color with zero color bleed from the midground character; upper shoulder & back of head ONLY — strictly no lower body, footwear, hands, or lap objects in frame)"
+        )
     if not bits:
         nm = str(char_info.get("name") or char_info.get("id") or "partner").strip()
         return f"{nm} seen strictly from behind, matching scene hair and upper garment"
@@ -817,6 +819,9 @@ def apply_cinema_staging_v2_pass(
                         plate_f,
                         props_ledger_all,
                         disp_names_sc,
+                        ots_shoulder_cid=str(beat_obj.get("ots_shoulder_cid") or ""),
+                        continuity_role=role_f,
+                        primary_cid=str(beat_obj.get("primary_character_id") or ""),
                     )
 
                 has_sp_dlg = bool(str(beat_obj.get("dialogue") or "").strip()) and not bool(beat_obj.get("offscreen_narrator"))
@@ -857,6 +862,7 @@ def apply_cinema_staging_v2_pass(
             expanded_beats.append(beat_obj)
 
         for loc_i, b in enumerate(sc_beats):
+            orig_b_pres_set = {str(x) for x in (b.get("characters_present") or []) if x}
             postures = dict(postures_per_beat[loc_i]) if loc_i < len(postures_per_beat) else {}
             for sc_s in seated_cids:
                 if postures.get(sc_s) in (None, "", _spatial.POSTURE_LEANING):
@@ -1624,7 +1630,8 @@ def apply_cinema_staging_v2_pass(
                 rx_partner = partner_cid if partner_cid in opp_bank else opp_bank[0]
                 rx_side = screen_sides.get(rx_partner, _spatial.opposite_side(spk_side))
                 rx_shd = spk_cid if spk_cid in own_bank else (own_bank[0] if own_bank else spk_cid)
-                if len(on_stage) <= 3 and rx_partner != rx_shd:
+                opp_co_present = [c for c in opp_bank if c in orig_b_pres_set]
+                if len(opp_co_present) <= 1 and len(on_stage) <= 3 and rx_partner != rx_shd:
                     rx_ots_base = f"OTS_{rx_partner}_OVER_{rx_shd}"
                     _, rx_slot = _stage_ots_shot(
                         rx, rx_blk,
@@ -1640,8 +1647,7 @@ def apply_cinema_staging_v2_pass(
                     rx_fam = rx_ots_base
                 else:
                     rx_ord = sorted(opp_bank[:2], key=lambda c: (0 if postures.get(c) == _spatial.POSTURE_SEATED else 1, c))
-                    rx_cl_base = f"BANK_{rx_side.upper()}_CLUSTER_{'_'.join(rx_ord)}"
-                    _, rx_slot = _stage_bank_cluster_shot(
+                    _, _ = _stage_bank_cluster_shot(
                         rx, rx_blk,
                         bank_cids=opp_bank[:2],
                         bank_side=rx_side,
@@ -1650,15 +1656,24 @@ def apply_cinema_staging_v2_pass(
                         char_names=char_names,
                         lip_visibility="none",
                         barrier_slots=beat_slots,
-                        tier_variant=_next_tier_for_base(rx_cl_base),
+                        tier_variant=1,
                     )
-                    rx_fam = rx_cl_base
+                    rx_slot = f"RX_50MM_BANK_{rx_side.upper()}_{'_'.join(rx_ord)}"
+                    rx_fam = rx_slot
                 rx_names = " and ".join(_human_label(c_rx, char_names) for c_rx in (opp_bank[:2] if len(opp_bank) >= 2 else [rx_partner]))
                 rx_verb = "hold" if len(opp_bank) >= 2 else "holds"
-                rx["action_summary"] = (
-                    f"{rx_names} {rx_verb} steady eye contact across the room in tense silence, absorbing the words with "
-                    "subtle jaw tension and composed expression, lips resting completely closed."
-                )
+                if nxt_has_arrival:
+                    door_cue_sd = _seq.infer_doorway_side(loc_obj_sc) or rx_side
+                    turn_verb = "shift their gaze" if len(opp_bank) >= 2 else "shifts gaze"
+                    rx["action_summary"] = (
+                        f"{rx_names} {rx_verb} tense silence on mark absorbing the words, then {turn_verb} sharply "
+                        f"toward the screen-{door_cue_sd} room doorway as the door latch clicks softly, lips closed."
+                    )
+                else:
+                    rx["action_summary"] = (
+                        f"{rx_names} {rx_verb} steady eye contact across the room in tense silence, absorbing the words with "
+                        "subtle jaw tension and composed expression, lips resting completely closed."
+                    )
                 rx["continuity_role"] = "reverse_reaction_cut"
                 rx["blocking"] = rx_blk
                 _finalize_and_append(rx, rx_slot, postures, base_slot_family=rx_fam)

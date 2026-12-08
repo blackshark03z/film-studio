@@ -314,6 +314,16 @@ def test_3d_barrier_lock_three_phase_locomotion_lived_in_set_dressing_and_zero_z
         assert "keep hands empty and out of frame" not in kf_it.prompt.lower()
         assert "warm amber and cool slate-blue tones" not in kf_it.prompt.lower()
 
+    # 7b. Co-bank reaction preservation (`B003_RX`), `character_cross` T0 mid-stride start-of-walk, & OTS clog/prop hygiene
+    rx_shot = next(s for s in shots if s.get("beat_id") == "B003_RX")
+    assert set(rx_shot["blocking"]["in_frame"]) == {"CHAR_GAVIN", "CHAR_CLAIRE"}
+    crs_kf = kfs[shots[crs_idx]["keyframe_key"]]
+    assert "start of walk across open floor" in crs_kf.prompt.lower()
+    assert "not yet settled beside" in shots[crs_idx].get("anchored_prop_context", "").lower()
+    ots_kf = kfs[b008_shot["keyframe_key"]]
+    assert "clogs" not in ots_kf.prompt.lower()
+    assert "dr. ortiz:" not in b008_shot.get("anchored_prop_context", "").lower()
+
     # 8. Deterministic high-DPI `readable_insert` PNG + verified provenance + ZERO zoom (`static_frame=True` -> `z='1+0.000*...'`)
     rendered_ins = pd.render_verified_readable_inserts(proj, bible, manifest)
     assert len(rendered_ins) == 1

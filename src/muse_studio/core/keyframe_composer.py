@@ -1179,8 +1179,8 @@ class KeyframeComposer:
                 subject_desc = (
                     f"Over-the-shoulder cinema composition: Sharp midground focus on {tgt_side} showing ONLY one visible face "
                     f"matching the primary reference portrait: {char_look} ({gaze}{tgt_post_ots}{tgt_zone_ots}, mouth naturally closed). "
-                    f"Extreme foreground {shd_side}: soft-focus back of head and shoulder seen strictly from behind with face and lips "
-                    f"turned completely away from camera ({shd_desc}{shd_zone_ots})."
+                    f"Extreme foreground {shd_side}: soft-focus upper back of head and shoulder ONLY at frame edge, seen strictly from behind "
+                    f"with face, lips, hands, lower body, and footwear completely outside the frame ({shd_desc}{shd_zone_ots})."
                     + (f" Opening state: {opening.rstrip('.')}." if opening else "")
                 )
             elif blk is not None and blk.get("same_bank_cluster") is True and len(chars_for_still) >= 2:
@@ -1226,6 +1226,33 @@ class KeyframeComposer:
                         f"(turned away from the room behind them, looking screen-{b_side} down the corridor): "
                         f"Figure 1: {_bank_look(c_a)} ({p_a}). "
                         f"Figure 2: {_bank_look(c_b)} ({p_b})."
+                        + (f" Opening state: {opening.rstrip('.')}." if opening else "")
+                    )
+                elif str(shot.get("continuity_role") or "") == "character_cross":
+                    door_sd = str((raw_shot_blk or {}).get("door_side") or ("left" if b_side == "right" else "right"))
+                    walker_cid = primary_cid if primary_cid in chars_for_still else c_a
+                    ally_cid = c_b if walker_cid == c_a else c_a
+                    p_ally = (
+                        "strictly seated upright in the padded armchair (never standing)"
+                        if postures_sb.get(ally_cid) == "seated"
+                        else f"{postures_sb.get(ally_cid, 'standing')} on mark"
+                    )
+                    bank_zone_note = f" ({z_locks_kf[b_side]})" if z_locks_kf.get(b_side) else ""
+                    subject_desc = (
+                        f"Room-floor approach two-person cinema composition{bank_zone_note} — START OF WALK across open floor: "
+                        f"Far screen-{door_sd} floor edge (leftmost 10%-24% of frame, well separated by ~2 meters of open polished hospital floor "
+                        f"from the chair and rolling tray): {_bank_look(walker_cid)} caught in active mid-stride walking profile facing screen-{b_side} "
+                        f"(one leg stepping forward across the open floor toward screen-{b_side}, NOT yet standing beside the chair or behind the tray, mouth closed). "
+                        f"Far screen-{b_side} (rightmost 68%-88% of frame): {_bank_look(ally_cid)} ({p_ally}, looking screen-{door_sd} toward the approaching figure, mouth closed)."
+                        + (f" Opening state: {opening.rstrip('.')}." if opening else "")
+                    )
+                elif str(shot.get("continuity_role") or "") == "intra_bank_dialogue":
+                    bank_zone_note = f" ({z_locks_kf[b_side]})" if z_locks_kf.get(b_side) else ""
+                    subject_desc = (
+                        f"Intra-bank two-person ally exchange on the screen-{b_side} half of the room{bank_zone_note} — two co-bank allies "
+                        f"positioned side-by-side on their established marks turning their heads slightly toward each other in quiet exchange (mouths closed): "
+                        f"Figure 1: {_bank_look(c_a)} ({p_a}, head angled slightly toward partner). "
+                        f"Figure 2: {_bank_look(c_b)} ({p_b}, head angled slightly toward partner)."
                         + (f" Opening state: {opening.rstrip('.')}." if opening else "")
                     )
                 else:

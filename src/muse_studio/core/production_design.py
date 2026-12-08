@@ -499,15 +499,28 @@ def compose_anchored_prop_context(
     plate: str,
     props_ledger: Sequence[Mapping[str, Any]],
     char_names: Optional[Mapping[str, str]] = None,
+    *,
+    ots_shoulder_cid: str = "",
+    continuity_role: str = "",
+    primary_cid: str = "",
 ) -> str:
     """Build the `anchored_prop_context` sentence replacing empty-handed mannequin instructions."""
     parts: List[str] = []
     for cid in in_frame:
+        if ots_shoulder_cid and cid == ots_shoulder_cid:
+            # Foreground OTS shoulder is an upper-shoulder/back-of-head crop only; never emit hand/lap props for it.
+            continue
         sl = slots.get(cid)
         if sl is None:
             continue
         nm = str((char_names or {}).get(cid) or cid)
-        parts.append(f"{nm}: {sl.posture_anchor}")
+        if continuity_role == "character_cross" and primary_cid and cid == primary_cid:
+            parts.append(
+                f"{nm}: stepping briskly mid-stride across the open room floor from the doorway side with hands "
+                "poised cleanly at waist height (not yet settled beside the destination chair or counter)"
+            )
+        else:
+            parts.append(f"{nm}: {sl.posture_anchor}")
     surf = surface_props_clause_for_plate(loc_obj, plate, in_frame, props_ledger)
     body = "; ".join(parts)
     if surf and body:
