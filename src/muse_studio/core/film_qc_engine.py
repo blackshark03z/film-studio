@@ -1065,7 +1065,7 @@ class FilmQCEngine:
         ok, first = cap.read()
         if not ok or first is None:
             cap.release()
-            return {"valid": False, "camera_drift_px": 0.0, "nod_range_pct": 0.0, "shake_range_pct": 0.0}
+            return {"valid": False, "camera_drift_px": 0.0, "camera_zoom_pct": 0.0, "nod_range_pct": 0.0, "shake_range_pct": 0.0}
 
         h, w = first.shape[:2]
         fps = cap.get(cv2.CAP_PROP_FPS) or 24.0
@@ -1082,7 +1082,14 @@ class FilmQCEngine:
         pts = cv2.goodFeaturesToTrack(g0_flow[: int(flow_h * top_frac)], 140, 0.01, min_dist)
         if pts is None or len(pts) < 8:
             cap.release()
-            return {"valid": True, "camera_drift_px": 0.0, "nod_range_pct": 0.0, "shake_range_pct": 0.0, "frames": 1}
+            return {"valid": True, "camera_drift_px": 0.0, "camera_zoom_pct": 0.0, "nod_range_pct": 0.0, "shake_range_pct": 0.0, "frames": 1}
+
+        border_mask = np.ones((flow_h, flow_w), dtype=np.uint8) * 255
+        border_mask[int(flow_h * 0.20) :, int(flow_w * 0.24) : int(flow_w * 0.76)] = 0
+        b_pts = cv2.goodFeaturesToTrack(g0_flow, 180, 0.008, max(5, min_dist), mask=border_mask)
+        cum_zoom_scale = 1.0
+        b_prev = g0_flow
+        b_stride = 0
 
         cw = max(64, int(w * 0.22))
         ch = max(48, int(h * 0.22))
@@ -1107,6 +1114,26 @@ class FilmQCEngine:
             g = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
             corner_pairs.append((g[0:ch, 0:cw].copy(), g[0:ch, w - cw : w].copy()))
             g_flow = cv2.resize(g, (flow_w, flow_h), interpolation=cv2.INTER_AREA) if scale_half else g
+            b_stride += 1
+            if b_pts is not None and len(b_pts) >= 12 and (b_stride % 3 == 0):
+                bp1, bst, _ = cv2.calcOpticalFlowPyrLK(b_prev, g_flow, b_pts, None, winSize=(19, 19), maxLevel=3)
+                if bp1 is not None and bst is not None and int((bst.ravel() == 1).sum()) >= 10:
+                    bgood = bst.ravel() == 1
+                    M_z, _ = cv2.estimateAffinePartial2D(
+                        b_pts[bgood], bp1[bgood], method=cv2.RANSAC, ransacReprojThreshold=3.0
+                    )
+                    if M_z is not None:
+                        s_step = float(np.hypot(M_z[0, 0], M_z[1, 0]))
+                        if 0.85 <= s_step <= 1.20:
+                            cum_zoom_scale *= s_step
+                    b_pts = (
+                        bp1[bgood].reshape(-1, 1, 2)
+                        if int(bgood.sum()) >= 24
+                        else cv2.goodFeaturesToTrack(g_flow, 180, 0.008, max(5, min_dist), mask=border_mask)
+                    )
+                else:
+                    b_pts = cv2.goodFeaturesToTrack(g_flow, 180, 0.008, max(5, min_dist), mask=border_mask)
+                b_prev = g_flow
 
             p1, st, _ = cv2.calcOpticalFlowPyrLK(prev, g_flow, p0, None, winSize=lk_win, maxLevel=2)
             if p1 is None or st is None:
@@ -1180,6 +1207,7 @@ class FilmQCEngine:
             "valid": True,
             "frames": len(cy_arr),
             "camera_drift_px": round(drift_px, 2),
+            "camera_zoom_pct": round((cum_zoom_scale - 1.0) * 100.0, 2),
             "nod_range_pct": round(ry, 2),
             "shake_range_pct": round(rx, 2),
         }
@@ -3000,6 +3028,15 @@ class FilmQCEngine:
             ):
                 defects.append(
                     f"DEFECT_CAMERA_DRIFT: Camera tự lia/trôi nền quá ngưỡng khóa máy ({flow_res['camera_drift_px']}px > 28px)."
+                )
+            if (
+                abs(float(flow_res.get("camera_zoom_pct", 0.0))) > 14.0
+                and (shot_spec.get("allow_camera_motion") is not True)
+                and (not native_3d_cam)
+                and str(shot_spec.get("continuity_role") or "") != "character_exit"
+            ):
+                defects.append(
+                    f"DEFECT_CAMERA_DRIFT: Camera tự zoom xuyên tâm quá ngưỡng khóa tĩnh ({flow_res['camera_zoom_pct']:+.1f}% > 14%)."
                 )
             if not has_dialogue and not has_body_motion_verb and (
                 flow_res.get("nod_range_pct", 0.0) > 25.0 or flow_res.get("shake_range_pct", 0.0) > 25.0

@@ -2447,6 +2447,14 @@ class MasterAssembler:
                 # the readable insert goes UNDER the tag and the card: a card logged in super_log stays visible
                 ins_sp = _ri.spec(s)
                 ins_w = _ri.window(ins_sp, clip_dur) if ins_sp else None
+                static_full_ins = bool(
+                    ins_w is not None
+                    and s.get("lock_static_camera")
+                    and isinstance(story_bible, Mapping)
+                    and ((story_bible.get("world_rules") or {}).get("cinema_staging_v2") is True)
+                )
+                if static_full_ins:
+                    ins_w = (0.0, round(float(clip_dur), 3))
                 ins_png = norm_dir / f"insert_{sid}.png"
                 ins_sha = _ri.verified_copy(insert_project, sid, ins_sp, ins_png) if ins_w else None
                 if ins_sha is not None:
@@ -2464,6 +2472,7 @@ class MasterAssembler:
                             ins_w[0],
                             ins_w[1],
                             static_frame=bool(s.get("lock_static_camera")),
+                            full_clip=static_full_ins,
                         )
                     )
                     filter_chains.append(

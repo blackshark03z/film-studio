@@ -156,9 +156,10 @@ _ARCHETYPE_SPECS: Dict[str, Dict[str, Any]] = {
         ],
         "bank_zone_locks": {
             "left": (
-                "standing together in the near foreground camera-side floor lane directly IN FRONT OF the hospital "
-                "bed's near side rail and oak headboard on screen-left (strictly on the near camera side of the bed, "
-                "NEVER behind the far bed rail or behind the overbed table)"
+                "standing together in the unobstructed near camera-side floor lane directly IN FRONT OF the hospital "
+                "bed's near side and warm oak headboard on screen-left (the entire hospital bed, white pillow, and headboard "
+                "sit strictly IN THE BACKGROUND BEHIND their backs; NEVER behind the far bed rail and strictly NO metal "
+                "bed rail or footboard in the foreground in front of their waists or chests)"
             ),
             "right": (
                 "positioned on screen-right at the padded high-back rehab armchair beside the rolling overbed tray "
@@ -167,11 +168,12 @@ _ARCHETYPE_SPECS: Dict[str, Dict[str, Any]] = {
         },
         "bank_setting_overrides": {
             "left": (
-                "Left bedside half of a dim night-time hospital patient room showing the near camera-side floor lane "
-                "directly in front of the adjustable hospital bed's warm oak headboard and raised near side rail, "
+                "Left bedside half of a dim night-time hospital patient room showing the unobstructed foreground floor lane "
+                "with the hospital bed's white pillow and warm oak headboard receding IN THE BACKGROUND behind the actors, "
                 "cream headwall with wall-mounted nurse-call handset, medical headwall outlet strip, and folded "
                 "privacy curtain near the left doorway under warm low-key night lamp spill "
-                "(strictly NO rehab armchair, NO parked walker, and NO wide right-side window wall in frame)"
+                "(strictly NO metal bed rail in the foreground in front of the actors, NO rehab armchair, NO parked walker, "
+                "and NO wide right-side window wall in frame)"
             ),
             "right": (
                 "Right armchair half of a dim night-time hospital patient room showing the high-back padded rehab "
@@ -390,14 +392,14 @@ def build_scene_3d_slots(
                         lm = "seated upright on screen-left in the padded bedside chair"
                     elif idx == 0:
                         lm = (
-                            "standing on screen-left in the near camera-side floor lane directly in front of the "
-                            "hospital bed's near side rail and oak headboard (strictly downstage in front of the bed)"
+                            "standing on screen-left in the unobstructed near camera-side floor lane directly in front of the "
+                            "hospital bed's near edge and oak headboard (bed strictly behind his back; zero foreground bed rail)"
                         )
                     else:
                         lm = (
                             "standing on screen-left immediately beside her co-bank partner in the SAME near camera-side "
-                            "floor lane directly in front of the hospital bed's near rail (strictly downstage in front "
-                            "of the bed, NEVER behind the far bed rail or behind the overbed table)"
+                            "floor lane directly in front of the hospital bed's near edge (bed strictly behind her back; "
+                            "NEVER behind the far bed rail and zero foreground bed rail)"
                         )
                 else:
                     if post == "seated":
@@ -726,46 +728,46 @@ def render_verified_readable_inserts(
         if not sid:
             continue
 
-        img = Image.new("RGB", _ri.SIZE, (24, 30, 34))
+        img = Image.new("RGB", _ri.SIZE, (16, 21, 25))
         draw = ImageDraw.Draw(img)
 
-        # Dark slate counter tabletop + forest-green clinical binder cover border
-        draw.rectangle([90, 62, 1830, 1018], fill=(24, 62, 46), outline=(14, 38, 28), width=5)
+        # Night-graded dark slate counter tabletop + deep forest-green clinical binder cover border (~95 mean Y matching S02)
+        draw.rectangle([90, 62, 1830, 1018], fill=(18, 48, 36), outline=(10, 28, 20), width=5)
         # Metallic 3-ring binder spine on left
-        draw.rectangle([118, 62, 198, 1018], fill=(46, 54, 58))
+        draw.rectangle([118, 62, 198, 1018], fill=(36, 42, 46))
         for ry in (240, 540, 840):
-            draw.rounded_rectangle([104, ry - 20, 238, ry + 20], radius=10, fill=(168, 176, 182), outline=(88, 96, 102), width=3)
+            draw.rounded_rectangle([104, ry - 20, 238, ry + 20], radius=10, fill=(128, 136, 142), outline=(66, 72, 78), width=3)
 
-        # Warm off-white clinical chart sheet under warm desk task-lamp gradient
-        draw.rectangle([216, 92, 1796, 988], fill=(244, 241, 232), outline=(198, 194, 182), width=3)
+        # Warm night-lamp parchment clinical chart sheet (low-glare exposure matched to night interior grade)
+        draw.rectangle([216, 92, 1796, 988], fill=(196, 190, 176), outline=(144, 138, 126), width=3)
         # Forest-green clinical header bar
-        draw.rectangle([216, 92, 1796, 188], fill=(27, 74, 54))
-        draw.text((256, 112), "MEDICATION ADMINISTRATION RECORD (MAR) — NIGHT SHIFT AUDIT", fill=(245, 247, 244), font=f_hdr)
-        draw.text((256, 150), f"FACILITY CLINICAL CHART  |  REF: {sid}  |  VERIFIED RECORD", fill=(188, 218, 202), font=f_meta)
+        draw.rectangle([216, 92, 1796, 188], fill=(22, 58, 42))
+        draw.text((256, 112), "MEDICATION ADMINISTRATION RECORD (MAR) — NIGHT SHIFT AUDIT", fill=(232, 235, 228), font=f_hdr)
+        draw.text((256, 150), f"FACILITY CLINICAL CHART  |  REF: {sid}  |  VERIFIED RECORD", fill=(168, 196, 180), font=f_meta)
 
         # Split `sp["text"]` by `|` into structured clinical rows so every single token is crystal clear and exact
         segments = [seg.strip() for seg in sp["text"].split("|") if seg.strip()]
         y_cur = 228
         for idx_s, seg in enumerate(segments):
             is_alert = any(k in seg.upper() for k in ("0 MG", "NONE", "ONLY", "30 / 30", "30/30"))
-            box_fill = (232, 243, 236) if is_alert else (238, 235, 226)
-            border_col = (38, 108, 72) if is_alert else (180, 176, 166)
+            box_fill = (182, 196, 185) if is_alert else (188, 182, 168)
+            border_col = (32, 92, 62) if is_alert else (138, 132, 120)
             draw.rounded_rectangle([256, y_cur, 1756, y_cur + 126], radius=10, fill=box_fill, outline=border_col, width=3)
             if ":" in seg:
                 k_part, v_part = seg.split(":", 1)
-                draw.text((288, y_cur + 20), k_part.strip().upper() + ":", fill=(66, 78, 74), font=f_lbl)
-                draw.text((288, y_cur + 62), v_part.strip(), fill=(18, 42, 30) if is_alert else (24, 28, 30), font=f_val)
+                draw.text((288, y_cur + 20), k_part.strip().upper() + ":", fill=(46, 56, 52), font=f_lbl)
+                draw.text((288, y_cur + 62), v_part.strip(), fill=(14, 34, 24) if is_alert else (20, 24, 26), font=f_val)
             else:
-                draw.text((288, y_cur + 44), seg, fill=(20, 32, 26), font=f_val)
+                draw.text((288, y_cur + 44), seg, fill=(16, 26, 20), font=f_val)
             y_cur += 154
 
         # Ruled clinical verification footer (non-gibberish structured grid lines)
         foot_y = max(y_cur + 18, 865)
-        draw.line([(256, foot_y), (1756, foot_y)], fill=(172, 168, 158), width=2)
+        draw.line([(256, foot_y), (1756, foot_y)], fill=(134, 128, 118), width=2)
         draw.text(
             (256, foot_y + 18),
             "CHART STATUS: ACTIVE INPATIENT HOLD  —  ZERO HIGH-RISK SEDATIVES  —  FULL COGNITIVE CAPACITY",
-            fill=(52, 74, 62),
+            fill=(38, 58, 48),
             font=f_sub,
         )
         _ = film_title

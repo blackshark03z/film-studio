@@ -889,6 +889,33 @@ class KeyframeComposer:
                         mcrop = _pg_kf.ensure_scene_master_crop(setups_dir, minfo["file"], sk_now, b_side_now)
                         if mcrop is not None:
                             blk_plate = mcrop
+                    # If an earlier 35mm same_bank_cluster setup of the EXACT same co-bank pair is already promoted in this scene,
+                    # condition 50mm variants on that verified pair setup so furniture depth (e.g. bed behind backs) never flips!
+                    if (
+                        cinema_staging_v2_kf
+                        and blk.get("same_bank_cluster") is True
+                        and len(chars_for_still) == 2
+                        and str(shot.get("continuity_role") or "") in ("same_bank_cluster", "intra_bank_dialogue", "reverse_reaction_cut")
+                    ):
+                        for sh_prev in manifest.get("shots", []):
+                            if not isinstance(sh_prev, dict) or sh_prev.get("shot_id") == shot.get("shot_id"):
+                                if isinstance(sh_prev, dict) and sh_prev.get("shot_id") == shot.get("shot_id"):
+                                    break
+                                continue
+                            if _seq_kf._shot_scene_key(sh_prev) != sk_now:
+                                continue
+                            p_blk = sh_prev.get("blocking") if isinstance(sh_prev.get("blocking"), dict) else {}
+                            if (
+                                p_blk.get("same_bank_cluster") is True
+                                and p_blk.get("plate") == blk.get("plate")
+                                and set(p_blk.get("in_frame") or []) == set(chars_for_still)
+                                and str(sh_prev.get("continuity_role") or "") == "same_bank_cluster"
+                                and sh_prev.get("keyframe_key") != kf_key
+                            ):
+                                cand_prev_kf = setups_dir / f"KF_{sh_prev.get('shot_id')}.png"
+                                if cand_prev_kf.is_file() and cand_prev_kf.stat().st_size >= BatchPackager.MIN_IMAGE_BYTES:
+                                    blk_plate = cand_prev_kf
+                                    break
             if blk is not None:  # blocking v2: a wide group shot with 3+ in frame gets 3 identity refs
                 ots_filtered_shot = (
                     {**shot, "blocking": {**blk, "in_frame": chars_for_still}}
@@ -1250,9 +1277,10 @@ class KeyframeComposer:
                     bank_zone_note = f" ({z_locks_kf[b_side]})" if z_locks_kf.get(b_side) else ""
                     subject_desc = (
                         f"Intra-bank two-person ally exchange on the screen-{b_side} half of the room{bank_zone_note} — two co-bank allies "
-                        f"positioned side-by-side on their established marks turning their heads slightly toward each other in quiet exchange (mouths closed): "
-                        f"Figure 1: {_bank_look(c_a)} ({p_a}, head angled slightly toward partner). "
-                        f"Figure 2: {_bank_look(c_b)} ({p_b}, head angled slightly toward partner)."
+                        f"standing/seated side-by-side on their established marks BOTH turning their heads in 3/4 profile to look directly "
+                        f"AT EACH OTHER in mutual eye contact (strictly facing each other, NOT staring forward or off-screen; mouths closed): "
+                        f"Left figure (screen-left of pair): {_bank_look(c_a)} ({p_a}, head turned right looking directly at right partner). "
+                        f"Right figure (screen-right of pair): {_bank_look(c_b)} ({p_b}, head turned left looking directly back at left partner)."
                         + (f" Opening state: {opening.rstrip('.')}." if opening else "")
                     )
                 else:

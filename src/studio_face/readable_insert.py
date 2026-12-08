@@ -203,12 +203,17 @@ def ken_burns_chain(
     fps: int = FPS,
     *,
     static_frame: bool = False,
+    full_clip: bool = False,
 ) -> str:
     """ffmpeg filter chains turning input ``png_index`` (a looped still read at ``fps``) into ``[insv]``: the still
     composed at double size (no zoompan jitter), a slow push-in over the window (or zero zoom when ``static_frame`` is
-    True), faded in and out, shifted to start at ``t0``. The reviewed page is never cropped: it is fitted whole inside
-    the area still in frame at the END of the window, over a blurred fill of itself."""
+    True), faded in and out (or full-clip cut-to-cut when ``static_frame`` and ``full_clip`` are True), shifted to start at ``t0``."""
     w, h = size
+    if static_frame and full_clip:
+        return (
+            f"[{png_index}:v]scale={w}:{h}:force_original_aspect_ratio=increase,crop={w}:{h},"
+            f"setsar=1,fps={fps},format=rgba,setpts=PTS+{t0:.3f}/TB[insv]"
+        )
     n = max(1, int(round((t1 - t0) * fps)))
     z_end = 1.0 if static_frame else ZOOM_END
     safe_w, safe_h = (int(w * 2 / z_end) // 2) * 2 - 4, (int(h * 2 / z_end) // 2) * 2 - 4
