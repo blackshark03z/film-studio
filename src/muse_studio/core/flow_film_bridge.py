@@ -811,12 +811,20 @@ def resolve_shot_keyframe(shot: Mapping[str, Any], project_dir: Path) -> Path | 
     return None
 
 
-def resolve_shot_end_frame(shot: Mapping[str, Any], project_dir: Path) -> Path | None:
-    """Resolve optional end frame for `shot`, if explicitly specified and present on disk."""
-    for field in ("end_keyframe_path", "last_frame_path"):
+def resolve_shot_end_frame(
+    shot: Mapping[str, Any],
+    project_dir: Path,
+    *,
+    next_shot: Mapping[str, Any] | None = None,
+) -> Path | None:
+    """Resolve optional end frame for `shot` (unifying `end_frame_path`, `end_keyframe_path`, `last_frame_path`, and `plan_flow_endpoint_frames`)."""
+    for field in ("end_frame_path", "end_keyframe_path", "last_frame_path"):
         hit = _resolve_candidate_path(shot.get(field), project_dir)
         if hit is not None:
             return hit
+    ep = plan_flow_endpoint_frames(shot, next_shot)
+    if ep.get("last_frame"):
+        return _resolve_candidate_path(ep["last_frame"], project_dir)
     return None
 
 
@@ -1746,7 +1754,7 @@ def prepare_bridge_jobs(
     unsettled_by_id: dict[str, dict[str, Any]] = {}
     skipped: list[dict[str, Any]] = []
 
-    for shot in shots:
+    for idx_sh, shot in enumerate(shots):
         if not isinstance(shot, Mapping):
             continue
         sid = str(shot.get("shot_id") or shot.get("id") or "").strip()
@@ -1776,12 +1784,33 @@ def prepare_bridge_jobs(
             skipped.append({"shot_id": sid, "reason": f"ALREADY_{status_now}", "video_path": str(clip_mp4)})
             continue
 
+        discovered = _discover_attempt_files(project_dir, sid)
+        effective_item_lane = lane_key
+        if lane_key == "hybrid_saver":
+            f_low = str(shot.get("framing") or "").strip().lower()
+            is_tight_closeup = f_low in ("close-up", "closeup", "extreme close-up", "ecu", "cu")
+            had_prior_reject = status_now in ("QC_REJECTED", "FAILED")
+            if not had_prior_reject and discovered:
+                for _, tp, _ in discovered:
+                    if tp.is_file():
+                        try:
+                            td = json.loads(tp.read_text(encoding="utf-8"))
+                            if str(td.get("result") or "").upper().startswith("FLOW_FAILED"):
+                                had_prior_reject = True
+                                break
+                        except (OSError, ValueError):
+                            pass
+            if is_tight_closeup or had_prior_reject:
+                effective_item_lane = "paid_omni"
+
+        eff_flow_model = "veo-3.1-lite" if effective_item_lane in ("relaxed_free", "lite", "hybrid_saver") else "omni-1.2-flash"
         raw_dur = shot.get("duration_s", 8)
         has_dialogue = _shot_has_native_dialogue(shot)
         exact_req = bool(shot.get("exact_duration_required", False))
         snapped_dur = snap_duration_for_bridge(
             raw_dur,
-            lane=lane_key,
+            lane=effective_item_lane,
+            model=eff_flow_model,
             has_dialogue=has_dialogue,
             exact_duration_required=exact_req,
         )
@@ -1795,14 +1824,25 @@ def prepare_bridge_jobs(
         )
         if not prompt_text:
             raise ValueError(f"Shot {sid!r} has no compiled_prompt / video_prompt / prompt")
+        flow_pf_errs = validate_flow_effective_request(
+            shot,
+            model=eff_flow_model,
+            duration_s=snapped_dur,
+            effective_prompt=prompt_text,
+            story_bible=story_bible,
+        )
+        hard_flow_errs = [e for e in flow_pf_errs if e.get("severity") == "HARD"]
+        if hard_flow_errs:
+            raise ValueError(f"Flow effective request preflight failed for {sid!r}: {hard_flow_errs}")
+
         keyframe = resolve_shot_keyframe(shot, project_dir)
         if keyframe is None:
             raise FileNotFoundError(
                 f"Start keyframe not found for shot {sid!r} (checked keyframe_path, KEYFRAMES/{sid}.png, first_frame_path)"
             )
-        end_frame = resolve_shot_end_frame(shot, project_dir)
+        nxt_shot_obj = shots[idx_sh + 1] if (idx_sh + 1) < len(shots) else None
+        end_frame = resolve_shot_end_frame(shot, project_dir, next_shot=nxt_shot_obj)
 
-        discovered = _discover_attempt_files(project_dir, sid)
         next_att = max((n for n, _, _ in discovered), default=0) + 1
         attempt_mp4 = attempts_dir / f"{sid}_att{next_att}.mp4"
         prompt_file = prompts_dir / f"{sid}_att{next_att}.txt"
@@ -1896,24 +1936,6 @@ def prepare_bridge_jobs(
                 })
                 meta_by_id[sid] = common_meta
                 continue
-
-        effective_item_lane = lane_key
-        if lane_key == "hybrid_saver":
-            f_low = str(shot.get("framing") or "").strip().lower()
-            is_tight_closeup = f_low in ("close-up", "closeup", "extreme close-up", "ecu", "cu")
-            had_prior_reject = status_now in ("QC_REJECTED", "FAILED")
-            if not had_prior_reject and discovered:
-                for _, tp, _ in discovered:
-                    if tp.is_file():
-                        try:
-                            td = json.loads(tp.read_text(encoding="utf-8"))
-                            if str(td.get("result") or "").upper().startswith("FLOW_FAILED"):
-                                had_prior_reject = True
-                                break
-                        except (OSError, ValueError):
-                            pass
-            if is_tight_closeup or had_prior_reject:
-                effective_item_lane = "paid_omni"
 
         item = FlowQueueItem(
             job_id=sid,

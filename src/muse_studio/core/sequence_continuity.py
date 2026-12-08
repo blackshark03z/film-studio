@@ -171,7 +171,7 @@ def scrub_named_set_signage(text: str) -> str:
     """Replace title-case cabinet/binder labels in location prose with generic visual nouns so stills stay free of wall signs."""
     if not text:
         return ""
-    out = _NAMED_CABINET_SIGN_RE.sub("glass-doored storage cabinet", str(text))
+    out = _NAMED_CABINET_SIGN_RE.sub("closed flush wall storage panel", str(text))
     out = _NAMED_BINDER_RECORD_RE.sub("clinical chart", out)
     return out
 

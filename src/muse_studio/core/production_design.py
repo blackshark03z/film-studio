@@ -31,6 +31,7 @@ from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 ARCHETYPE_NURSES_STATION = "hospital_nurses_station"
 ARCHETYPE_PATIENT_ROOM = "hospital_patient_room"
 ARCHETYPE_HOSPITAL_CORRIDOR = "hospital_corridor"
+ARCHETYPE_REHAB_GYM = "physical_therapy_rehab_gym"
 ARCHETYPE_CONFERENCE_ROOM = "conference_room"
 ARCHETYPE_OFFICE_ADMIN = "office_admin"
 ARCHETYPE_DINER_CAFE = "diner_cafe"
@@ -66,6 +67,10 @@ _ARCHETYPE_PATTERNS: Tuple[Tuple[str, re.Pattern[str]], ...] = (
         re.compile(r"\b(?:hospital\s+corridor|elevator\s+hall|medical\s+hallway|clinic\s+corridor|wing\s+[a-z]\s+hall)\b", re.I),
     ),
     (
+        ARCHETYPE_REHAB_GYM,
+        re.compile(r"\b(?:physical\s+therapy|parallel[- ]bar|rehab(?:ilitation)?\s+gym|therapy\s+bay|pt\s+gym)\b", re.I),
+    ),
+    (
         ARCHETYPE_CONFERENCE_ROOM,
         re.compile(r"\b(?:conference\s+room|boardroom|hearing\s+room|mediation\s+room)\b", re.I),
     ),
@@ -91,16 +96,16 @@ _ARCHETYPE_PATTERNS: Tuple[Tuple[str, re.Pattern[str]], ...] = (
 _ARCHETYPE_SPECS: Dict[str, Dict[str, Any]] = {
     ARCHETYPE_NURSES_STATION: {
         "dressing_append": (
-            "Lived-in clinical night-shift workstation details: curved dark-slate and warm maple nursing counter "
+            "Lived-in clinical workstation details: curved dark-slate and warm maple nursing counter "
             "equipped with dual glowing dark-mode clinical EHR computer monitors showing abstract teal vital waveform "
             "graphs, black keyboards and mice, a corded multi-line hospital desk phone, a recessed amber-and-blue "
             "call-light console strip, tiered acrylic chart organizers filled with color-tabbed clinical ring binders, "
             "stacked intake clipboards, a brushed-steel pen cup, a pump hand-sanitizer dispenser, and warm low-glare "
-            "desk task lamps under dimmed night-shift ceiling coves."
+            "desk task lamps under recessed clinical ceiling coves."
         ),
         "set_facts": [
             "Inner clinical staff workstation behind the curved dark-slate counter stands on screen-left with dual glowing dark-mode EHR monitors, corded desk phone, and tiered color-tabbed binder racks",
-            "Outer visitor corridor floor along the curved counter rim stands on screen-right with pen cup, hand-sanitizer pump, and smooth recessed night-shift alcove wall behind",
+            "Outer visitor corridor floor along the curved counter rim stands on screen-right with pen cup, hand-sanitizer pump, and smooth recessed station alcove wall behind",
         ],
         "bank_zone_locks": {
             "left": (
@@ -114,18 +119,19 @@ _ARCHETYPE_SPECS: Dict[str, Dict[str, Any]] = {
         },
         "bank_setting_overrides": {
             "left": (
-                "Left inner staff workstation behind a curved dark-slate night-shift hospital nursing counter — dual "
+                "Left inner staff workstation behind a curved dark-slate hospital nursing counter — dual "
                 "glowing dark-mode clinical computer monitors displaying soft teal vital waveform graphs, black keyboard "
                 "and mouse, corded multi-line desk phone, tiered chart organizers with forest-green and color-tabbed "
                 "clinical ring binders, open green clinical ring binder on the counter blotter, and warm low-glare desk "
-                "task lamps against a smooth recessed cream-and-wood station alcove under dim night-shift cove lighting "
-                "(strictly NO empty hotel counter, NO exterior windows, NO outdoor trees, and NO hospital beds in frame)"
+                "task lamps with the rear dark-framed exterior window behind the workstation and the curved counter "
+                "sweeping open toward the right hallway corridor "
+                "(strictly NO empty hotel counter, NO operable swinging glass-doored cabinets, and NO hospital beds in frame)"
             ),
             "right": (
-                "Right outer visitor side of a curved dark-slate and maple night-shift hospital nursing counter — "
+                "Right outer visitor side of a curved dark-slate and maple hospital nursing counter — "
                 "counter rim with clinical chart blotter, brushed-steel pen cup, pump hand-sanitizer dispenser, and "
-                "windowless cream hospital corridor alcove wall with warm recessed night sconces behind "
-                "(strictly NO exterior windows, NO outdoor pine trees, and NO hospital beds in frame)"
+                "hospital corridor alcove wall with warm recessed sconces and corridor windows behind "
+                "(strictly NO hospital beds and NO operable swinging glass-doored cabinets in frame)"
             ),
         },
         "insert_surface_override": (
@@ -134,7 +140,7 @@ _ARCHETYPE_SPECS: Dict[str, Dict[str, Any]] = {
             "NO chairs, and NO windows in frame)"
         ),
         "interior_closeup_backdrop": (
-            "Out-of-focus matte cream hospital station alcove wall with soft warm recessed night-shift cove wash and "
+            "Out-of-focus matte cream hospital station alcove wall with soft warm recessed cove wash and "
             "subtle clinical workstation rim light (strictly flat indoor wall blur; NO circular outdoor street-light "
             "bokeh orbs, NO city traffic lights, NO windows, and NO counters in frame)"
         ),
@@ -176,8 +182,8 @@ _ARCHETYPE_SPECS: Dict[str, Dict[str, Any]] = {
                     "Inner clinical staff workstation well behind the dark-slate nursing counter — dual glowing dark-mode "
                     "clinical EHR waveform monitors, corded multi-line hospital desk phone, tiered forest-green clinical "
                     "binder organizers, open green MAR ring binder flat on the counter blotter, and warm low-glare desk "
-                    "task lamps against a recessed cream station wall with closed flush storage panels "
-                    "(strictly NO operable swinging glass-doored cabinets, NO exterior windows, and NO hospital beds)"
+                    "task lamps in front of the rear station window and recessed wall with closed flush storage panels "
+                    "(strictly NO operable swinging glass-doored cabinets and NO hospital beds)"
                 ),
             },
         },
@@ -255,16 +261,98 @@ _ARCHETYPE_SPECS: Dict[str, Dict[str, Any]] = {
     },
     ARCHETYPE_CONFERENCE_ROOM: {
         "dressing_append": (
-            "Lived-in conference table details: leather legal pads, capped pens, water carafes and glasses, "
-            "and color-tabbed briefing binders arranged neatly along the table."
+            "Lived-in rehabilitation oversight conference room details: long walnut conference table with six upholstered "
+            "slate-gray chairs, leather legal blotter pads, capped pens, stainless water carafe and clear tumblers, "
+            "color-tabbed administrative briefing folders, matte acoustic wall paneling with a framed rights poster "
+            "(ruled layout lines only, no large text), and tall east-facing courtyard windows."
+        ),
+        "set_facts": [
+            "Inner wall side of the long walnut conference table stands on screen-left with upholstered slate chairs, leather blotter pads, and matte acoustic wall paneling behind",
+            "Window side of the long walnut conference table stands on screen-right with upholstered slate chairs, water carafe, briefing folders, and tall east-facing courtyard windows behind",
+        ],
+        "bank_zone_locks": {
+            "left": (
+                "positioned along the inner acoustic-wall side of the long walnut conference table with leather legal "
+                "pad and color-tabbed folders resting stationary on the tabletop"
+            ),
+            "right": (
+                "positioned along the opposite window side of the long walnut conference table before the tall "
+                "east-facing courtyard windows"
+            ),
+        },
+        "bank_setting_overrides": {
+            "left": (
+                "Left inner-wall half of a rehabilitation conference room along a long walnut conference table — "
+                "upholstered slate-gray chairs, leather legal pads, capped pens, and color-tabbed folders on the walnut "
+                "tabletop against warm matte cream-and-walnut acoustic wall paneling "
+                "(strictly NO hospital beds, NO nursing station counters, and NO operable glass cabinets in frame)"
+            ),
+            "right": (
+                "Right courtyard-window half of a rehabilitation conference room along a long walnut conference table — "
+                "upholstered slate-gray chairs, stainless water carafe, clear glasses, and administrative folders on the "
+                "walnut tabletop with tall east-facing courtyard windows behind "
+                "(strictly NO hospital beds and NO operable glass cabinets in frame)"
+            ),
+        },
+        "insert_surface_override": (
+            "Macro rich walnut conference tabletop beside a leather legal pad edge and capped pen under steady overhead "
+            "interior light (strictly NO wide room architecture, NO chairs, and NO windows in frame)"
         ),
         "interior_closeup_backdrop": (
             "Out-of-focus matte indoor conference room acoustic paneling under warm recessed lighting "
             "(strictly NO outdoor city street-light bokeh)"
         ),
         "barrier_id": "conference_table",
+        "left_zone_id": "inner_table_side",
+        "right_zone_id": "window_table_side",
         "left_relation": "left_side_of_table",
         "right_relation": "right_side_of_table",
+    },
+    ARCHETYPE_REHAB_GYM: {
+        "dressing_append": (
+            "Lived-in physical therapy parallel-bar bay details: spacious warm oak therapy floor, polished stainless-steel "
+            "and ash-wood parallel walking bars anchored down the left bay, cushioned oak-and-slate wooden rest bench "
+            "along the right courtyard window wall, woven cotton gait belts hung neatly on fixed wall pegs, stacked foam "
+            "balance pads on an open low shelf, and tall east-facing courtyard windows."
+        ),
+        "set_facts": [
+            "Polished steel-and-ash parallel walking bars and wall-mounted gait-belt pegs stand on the oak therapy floor on screen-left",
+            "Cushioned wooden rest bench and tall sunlit east-facing courtyard windows overlooking green trees stand on screen-right",
+        ],
+        "bank_zone_locks": {
+            "left": (
+                "positioned at the polished steel-and-ash parallel walking bars on the warm oak physical-therapy floor"
+            ),
+            "right": (
+                "positioned beside the cushioned wooden rest bench before the tall sunlit east-facing courtyard windows"
+            ),
+        },
+        "bank_setting_overrides": {
+            "left": (
+                "Left therapy-bar zone of a spacious oak-floored physical therapy bay showing polished stainless-steel "
+                "and ash-wood parallel walking bars, woven gait belts hanging motionless on fixed wooden wall pegs, and "
+                "warm matte cream therapy-bay walls bathed in natural morning light "
+                "(strictly NO hospital beds, NO nursing counters, and NO operable glass cabinets in frame)"
+            ),
+            "right": (
+                "Right courtyard-window zone of a spacious oak-floored physical therapy bay showing a cushioned wooden "
+                "rest bench and tall sunlit east-facing courtyard windows overlooking green courtyard trees in bright "
+                "natural morning daylight (strictly NO hospital beds and NO dark nighttime glass in frame)"
+            ),
+        },
+        "insert_surface_override": (
+            "Macro warm oak physical-therapy bench surface in natural morning daylight "
+            "(strictly NO wide room architecture or windows in frame)"
+        ),
+        "interior_closeup_backdrop": (
+            "Out-of-focus warm sunlit matte cream physical-therapy bay wall and soft natural morning key light "
+            "(strictly flat indoor wall blur; NO dark night bokeh and NO hospital beds in frame)"
+        ),
+        "barrier_id": "parallel_bars",
+        "left_zone_id": "parallel_bar_lane",
+        "right_zone_id": "courtyard_bench_zone",
+        "left_relation": "at_parallel_bars",
+        "right_relation": "beside_courtyard_bench",
     },
 }
 
@@ -376,6 +464,12 @@ def sanitize_fixture_affordances(text: str, *, allow_portal_door: bool = False) 
     )
     if not allow_portal_door:
         cleaned = re.sub(
+            r"\bunlocks?\s+the\s+[^.;]*?(?:glass\s+door|cabinet|panel)[^.;]*?\band\s+opens?\s+the\b",
+            "stands at the inner counter workstation examining the open",
+            cleaned,
+            flags=re.I,
+        )
+        cleaned = re.sub(
             r"\b(?:cabinet|cupboard|locker)\s+doors?\s+(?:ajar|open|opening|swinging)\b",
             "closed flush cabinet panels",
             cleaned,
@@ -384,14 +478,30 @@ def sanitize_fixture_affordances(text: str, *, allow_portal_door: bool = False) 
     return re.sub(r"\s{2,}", " ", cleaned).strip()
 
 
+def _pronoun_possessive(char_obj: Optional[Mapping[str, Any]]) -> str:
+    """Infer possessive pronoun (`her` / `his` / `their`) dynamically from character metadata (`L087`)."""
+    g = str((char_obj or {}).get("gender") or "").strip().lower()
+    if g in ("f", "female", "woman"):
+        return "her"
+    if g in ("m", "male", "man"):
+        return "his"
+    blob = f"{(char_obj or {}).get('look_verbatim') or ''} {(char_obj or {}).get('role') or ''}".lower()
+    if re.search(r"\b(?:woman|female|mother|daughter|sister|aunt|grandmother|matriarch|she|her)\b", blob):
+        return "her"
+    if re.search(r"\b(?:man|male|father|son|brother|uncle|grandfather|patriarch|he|his)\b", blob):
+        return "his"
+    return "their"
+
+
 def infer_role_default_carried_prop(
     char_obj: Optional[Mapping[str, Any]],
     arch: str,
 ) -> str:
     """Determine if a character carries a persistent occupational hand prop across an entire scene (`PropCustodyLedger`)."""
     role_blob = f"{(char_obj or {}).get('role') or ''} {(char_obj or {}).get('look_verbatim') or ''}".lower()
+    pron = _pronoun_possessive(char_obj)
     if arch == ARCHETYPE_PATIENT_ROOM and any(k in role_blob for k in ("nurse", "rn", "charge")):
-        return "a slim clinical chart clipboard held steadily against her left forearm at waist height"
+        return f"a slim clinical chart clipboard held steadily against {pron} left forearm at waist height"
     return ""
 
 
@@ -406,6 +516,7 @@ def _occupational_hand_poise(
 ) -> str:
     """Return a safe, natural `AT_REST_ANCHORED` hand/body posture phrase keyed by character custody (never inventing props by screen side)."""
     role_blob = f"{(char_obj or {}).get('role') or ''} {(char_obj or {}).get('look_verbatim') or ''}".lower()
+    pron = _pronoun_possessive(char_obj)
     holders = (beat or {}).get("prop_holders") if isinstance((beat or {}).get("prop_holders"), Mapping) else {}
     held_prop_names: List[str] = []
     for p in props_ledger:
@@ -420,12 +531,12 @@ def _occupational_hand_poise(
 
     if posture == "seated":
         if held_prop_names:
-            return f"both hands resting calmly over {held_prop_names[0]} on his lap"
+            return f"both hands resting calmly over {held_prop_names[0]} on {pron} lap"
         for p in props_ledger:
             p_blob = f"{p.get('name') or ''} {p.get('initial_state') or ''}".lower()
             if "lap" in p_blob or "cardholder" in p_blob or "wallet" in p_blob:
-                short_p = str(p.get("name") or "his leather cardholder").strip()
-                return f"both hands resting calmly over the {short_p.lower()} on his lap"
+                short_p = str(p.get("name") or f"{pron} leather cardholder").strip()
+                return f"both hands resting calmly over the {short_p.lower()} on {pron} lap"
         return "forearms and hands resting calmly along the padded armrests"
 
     if held_prop_names:
@@ -444,14 +555,14 @@ def _occupational_hand_poise(
             return "standing poised behind the inner counter workstation with hands resting lightly on the counter surface"
         if any(k in role_blob for k in ("director", "admissions", "administrator", "coordinator")):
             return "standing poised on the outer visitor corridor side of the counter with hands settled calmly along the counter rim"
-        return "standing on the outer visitor corridor side of the counter with hands settled calmly at his coat sides"
+        return f"standing on the outer visitor corridor side of the counter with hands settled calmly at {pron} coat sides"
 
     if arch == ARCHETYPE_PATIENT_ROOM:
         if any(k in role_blob for k in ("director", "admissions", "administrator")):
             return "standing poised in the near bedside lane with hands clasped calmly at waist height"
         return (
-            "standing upright on both feet in the near bedside floor lane with arms settled calmly at his coat sides "
-            "(strictly remaining standing upright on his feet, never sitting down on the bed)"
+            f"standing upright on both feet in the near bedside floor lane with arms settled calmly at {pron} sides "
+            "(strictly remaining standing upright on both feet, never sitting down on the bed)"
         )
 
     return "natural grounded upright posture with calm poised hands settled at rest"
@@ -591,8 +702,41 @@ def resolve_ots_camera_view(
         "camera_clause": str(sl_spec.get("camera_clause") or ""),
         "z1_barrier_clause": str(sl_spec.get("z1_barrier_clause") or ""),
         "z3_backdrop": str(sl_spec.get("z3_backdrop") or ""),
-        "suppress_lateral_master_plate": bool(sl_spec),
+        "suppress_lateral_master_plate": bool(sl_key == "staff_well->visitor_corridor"),
     }
+
+
+def adapt_prose_to_time_of_day(text: str, time_of_day: str) -> str:
+    """Adapt location/archetype setting prose so `DAWN` and `DAY` scenes never inherit `night-shift` / `night-time` tokens (`L079`)."""
+    raw = str(text or "").strip()
+    if not raw:
+        return ""
+    tod = str(time_of_day or "").strip().upper()
+    if tod in ("DAWN", "EARLY_MORNING", "SUNRISE"):
+        out = re.sub(r"\bdim(?:med)?\s+night[- ]shift\b", "early-dawn shift", raw, flags=re.I)
+        out = re.sub(r"\bnight[- ]shift\b", "early-dawn shift", out, flags=re.I)
+        out = re.sub(r"\bdim\s+night[- ]time\b", "quiet early-dawn", out, flags=re.I)
+        out = re.sub(r"\bnight[- ]time\b", "early-dawn", out, flags=re.I)
+        out = re.sub(r"\brain-streaked\s+night\b", "pale blue-amber dawn", out, flags=re.I)
+        out = re.sub(r"\brain-washed\s+night\b", "pale blue-amber dawn", out, flags=re.I)
+        out = re.sub(r"\bat\s+night\b", "at early dawn", out, flags=re.I)
+        out = re.sub(r"\brecessed\s+night\b", "recessed early-dawn", out, flags=re.I)
+        out = re.sub(r"\bunder\s+soft\s+recessed\s+night\s+lighting\b", "under soft early-dawn lighting", out, flags=re.I)
+        out = re.sub(r"\bdark\s+pines\b", "misty dawn pines", out, flags=re.I)
+        return out
+    if tod in ("DAY", "DAYTIME", "MORNING", "AFTERNOON", "NOON"):
+        out = re.sub(r"\bdim(?:med)?\s+night[- ]shift\b", "daytime clinical", raw, flags=re.I)
+        out = re.sub(r"\bnight[- ]shift\b", "daytime", out, flags=re.I)
+        out = re.sub(r"\bdim\s+night[- ]time\b", "sunlit morning", out, flags=re.I)
+        out = re.sub(r"\bnight[- ]time\b", "daytime", out, flags=re.I)
+        out = re.sub(r"\brain-streaked\s+night\b", "bright morning", out, flags=re.I)
+        out = re.sub(r"\brain-washed\s+night\b", "sunlit morning", out, flags=re.I)
+        out = re.sub(r"\bat\s+night\b", "in morning daylight", out, flags=re.I)
+        out = re.sub(r"\brecessed\s+night\b", "natural daytime", out, flags=re.I)
+        out = re.sub(r"\bunder\s+soft\s+recessed\s+night\s+lighting\b", "in warm natural morning daylight", out, flags=re.I)
+        out = re.sub(r"\bdark\s+pines\b", "sunlit courtyard trees", out, flags=re.I)
+        return out
+    return raw
 
 
 def synthesize_role_aftermath_action(
@@ -606,35 +750,49 @@ def synthesize_role_aftermath_action(
     """Synthesize a motivated, low-risk occupational `RoleActionChain` completion for solo/aftermath beats (`L074`)."""
     arch = detect_location_archetype(loc_obj)
     nm = str((char_obj or {}).get("name") or primary_cid).split()[0]
+    pron = _pronoun_possessive(char_obj)
     role_blob = f"{(char_obj or {}).get('role') or ''} {(char_obj or {}).get('look_verbatim') or ''}".lower()
     is_nurse = any(k in role_blob for k in ("nurse", "rn", "charge"))
 
     if arch == ARCHETYPE_NURSES_STATION and len(in_frame) == 1 and is_nurse:
         if continuity_role == "scene_aftermath_wide":
             return (
-                f"Standing behind the inner dark-slate nursing counter workstation, {nm} rests her palm decisively "
-                "over the verified MAR chart page on the blotter, glances across to cross-check the glowing dark-mode "
-                "clinical EHR telemetry monitor, and turns her shoulders toward the Wing B patient-room corridor ready "
-                "for midnight rounds (strictly zero idle head-nodding at the empty room; all background wall panels remain closed and motionless)."
+                f"Standing behind the inner dark-slate nursing counter workstation, {nm} rests {pron} palm decisively "
+                "over the verified clinical chart page on the blotter, glances across to cross-check the glowing dark-mode "
+                f"clinical EHR telemetry monitor, and turns {pron} shoulders toward the patient-room corridor ready "
+                "for scheduled rounds (strictly zero idle head-nodding at the empty room; all background wall panels remain closed and motionless)."
             )
         return (
-            f"Standing behind the inner dark-slate nursing counter workstation, {nm} traces her gaze down across the open "
-            "forest-green MAR chart page to verify the recorded six-A.M. hold line, then lifts her steady gaze to check "
-            "the glowing dark-mode clinical EHR waveform monitor beside her "
+            f"Standing behind the inner dark-slate nursing counter workstation, {nm} traces {pron} gaze down across the open "
+            f"clinical chart page to verify the recorded physician order line, then lifts {pron} steady gaze to check "
+            f"the glowing dark-mode clinical EHR waveform monitor beside {nm} "
             "(strictly zero idle head-nodding; all background wall storage panels remain closed and motionless)."
         )
 
     if arch == ARCHETYPE_PATIENT_ROOM and is_nurse and continuity_role == "scene_aftermath_wide":
+        co_clause = " while the patient rests calmly nearby" if len(in_frame) >= 2 else ""
         return (
-            f"Beside the rehab armchair in the quiet amber lamp glow of Room 214, {nm} glances down to verify the "
-            "bedside vitals monitor readout with her clinical clipboard held steadily against her left forearm while "
-            "Walter rests calmly upright in his armchair (strictly zero frozen staring or idle nodding)."
+            f"Beside the rehab armchair, {nm} glances down to verify the "
+            f"bedside vitals monitor readout with {pron} clinical clipboard held steadily against {pron} left forearm{co_clause} "
+            "(strictly zero frozen staring or idle nodding)."
         )
 
-    if has_vo:
+    if arch == ARCHETYPE_CONFERENCE_ROOM:
         return (
-            f"{nm} holds calm, attentive focus on the task surface ahead before lifting a resolute gaze "
-            "(strictly zero repetitive head-nodding)."
+            f"Seated poised at the walnut conference table, {nm} aligns a clinical briefing page calmly with steady "
+            "hands and lifts a composed, resolute gaze across the room (strictly zero idle head-nodding)."
+        )
+
+    if arch == ARCHETYPE_REHAB_GYM:
+        return (
+            f"In the sunlit physical-therapy bay beside the polished parallel walking bars, {nm} holds a warm, steady "
+            "gaze toward the east courtyard windows with calm posture (strictly zero idle head-nodding)."
+        )
+
+    if continuity_role in ("scene_aftermath_wide", "atmospheric_pillow") or has_vo:
+        return (
+            f"{nm} holds calm, attentive focus on the task surface ahead before lifting a resolute gaze toward the "
+            "corridor (strictly zero repetitive head-nodding)."
         )
     return ""
 
@@ -701,14 +859,13 @@ def compose_anchored_prop_context(
         if sl is None:
             continue
         nm = str((char_names or {}).get(cid) or cid)
-        carried_prop = infer_role_default_carried_prop(None, detect_location_archetype(loc_obj))
-        _ = carried_prop
+        clip_m = re.search(r"(a slim clinical chart clipboard[^.;]*)", sl.posture_anchor, re.I)
+        clip_phrase = clip_m.group(1) if clip_m else ""
         if continuity_role == "character_cross" and primary_cid and cid == primary_cid:
             # Preserve any held occupational prop from `sl.posture_anchor` across the crossing (`PropCustodyLedger` L075)!
-            if "clipboard" in sl.posture_anchor.lower():
+            if clip_phrase:
                 parts.append(
-                    f"{nm}: stepping briskly mid-stride across the open room floor from the doorway side with a slim "
-                    "clinical chart clipboard held steadily against her left forearm at waist height "
+                    f"{nm}: stepping briskly mid-stride across the open room floor from the doorway side with {clip_phrase} "
                     "(not yet settled beside the destination chair)"
                 )
             else:
@@ -717,10 +874,9 @@ def compose_anchored_prop_context(
                     "poised cleanly at waist height (not yet settled beside the destination chair or counter)"
                 )
         elif continuity_role == "character_entrance" and primary_cid and cid == primary_cid:
-            if "clipboard" in sl.posture_anchor.lower():
+            if clip_phrase:
                 parts.append(
-                    f"{nm}: stepping inward across the doorway threshold with a slim clinical chart clipboard held "
-                    "steadily against her left forearm at waist height"
+                    f"{nm}: stepping inward across the doorway threshold with {clip_phrase}"
                 )
             else:
                 parts.append(f"{nm}: {sl.posture_anchor}")
@@ -810,6 +966,134 @@ def infer_vocative_addressee(
     return None
 
 
+_INSERT_STAGE_DIR_PREFIX_RE = re.compile(
+    r"^(?:a\s+|the\s+)?(?:full[- ]frame\s+|tight\s+|macro\s+|close[- ]up\s+|static\s+)*"
+    r"(?:document\s+|prop\s+|chart\s+|page\s+)?insert(?:\s+shot)?\s+"
+    r"(?:showing|reading|contrasting|displaying|revealing|highlighting|of)\s*:?\s*",
+    re.I,
+)
+
+
+def normalize_diegetic_insert_text(raw_text: str) -> str:
+    """Strip screenplay stage-direction prefixes (`Full-frame insert showing...`) into pure diegetic document fields (`L081`)."""
+    txt = " ".join(str(raw_text or "").split()).strip()
+    if not txt:
+        return ""
+    was_contrasting = bool(re.search(r"\binsert(?:\s+shot)?\s+contrasting\b", txt, re.I))
+    txt = _INSERT_STAGE_DIR_PREFIX_RE.sub("", txt).strip().rstrip(".")
+    if was_contrasting and " | " not in txt:
+        txt = re.sub(r"\s+\bwith\b\s+", " | ", txt, count=1, flags=re.I)
+    if " | " not in txt:
+        txt = re.sub(r"\s+\band\s+log\s+entry\b\s*:?\s*", " | LOG ENTRY: ", txt, count=1, flags=re.I)
+    txt = re.sub(r"\btorn\s+seal\b", "(TAMPER SEAL TORN)", txt, flags=re.I)
+    return " ".join(txt.split()).strip()
+
+
+def _classify_insert_document_theme(text: str, shot: Mapping[str, Any]) -> Dict[str, Any]:
+    """Select authentic diegetic typography, paper/binder colors, header, and footer per document class (`L080`)."""
+    up = f"{text} {shot.get('action_summary') or ''} {shot.get('opening_state') or ''}".upper()
+    if any(k in up for k in ("TAG #", "PROPERTY", "LOG ENTRY", "TAMPER SEAL", "OPENED:")):
+        return {
+            "kind": "property_log",
+            "cover_fill": (28, 30, 35),
+            "cover_outline": (14, 15, 18),
+            "paper_fill": (202, 198, 186),
+            "hdr_fill": (34, 38, 46),
+            "hdr_title": "RESIDENT PROPERTY & VALUABLES CUSTODY LOGBOOK",
+            "hdr_meta": "CHAIN-OF-CUSTODY LEDGER  |  WING B SAFE LOCKER  |  TAMPER-SEAL AUDIT",
+            "hdr_meta_col": (182, 192, 206),
+            "alert_fill": (208, 186, 178),
+            "alert_border": (132, 46, 38),
+            "footer": "CUSTODY STATUS: TAMPER SEAL BREACH RECORDED  —  DUAL-WITNESS SIGNATURE MISSING",
+            "footer_col": (92, 36, 32),
+            "has_rings": False,
+        }
+    if any(k in up for k in ("DUPLEX", "UTILITY HOLD", "PRINTED TUE", "PRINTED THU", "TRANSFER PACKET")):
+        return {
+            "kind": "transfer_packet",
+            "cover_fill": (24, 44, 68),
+            "cover_outline": (12, 24, 40),
+            "paper_fill": (205, 208, 214),
+            "hdr_fill": (26, 52, 82),
+            "hdr_title": "FACILITY TRANSFER & AUTHORIZATION PACKET — MARGIN AUDIT",
+            "hdr_meta": "ADMINISTRATIVE FILING  |  PAGE FOOTER REVISION COMPARISON",
+            "hdr_meta_col": (172, 198, 226),
+            "alert_fill": (212, 198, 172),
+            "alert_border": (126, 78, 24),
+            "footer": "DOCUMENT AUDIT: FOOTER REVISION TIMESTAMPS MISMATCH ACROSS SIGNATURE PAGES",
+            "footer_col": (34, 54, 78),
+            "has_rings": False,
+        }
+    if any(k in up for k in ("$", "SCHOLARSHIP", "CASHIER", "CREDIT UNION", "ISSUED FRI")):
+        return {
+            "kind": "cashier_check",
+            "cover_fill": (52, 42, 30),
+            "cover_outline": (28, 22, 15),
+            "paper_fill": (218, 204, 152),
+            "hdr_fill": (58, 48, 26),
+            "hdr_title": "POSTAL EMPLOYEES CREDIT UNION — CASHIER'S CHECK CARBON",
+            "hdr_meta": "OFFICIAL REMITTANCE VOUCHER  |  BANK TELLER CARBON DUPLICATE",
+            "hdr_meta_col": (224, 210, 166),
+            "alert_fill": (224, 212, 164),
+            "alert_border": (96, 74, 24),
+            "footer": "REMITTANCE STATUS: VERIFIED DAYTIME TELLER ISSUE  —  DESIGNATED MEMORIAL SCHOLARSHIP",
+            "footer_col": (66, 52, 22),
+            "has_rings": False,
+        }
+    if any(k in up for k in ("USPS", "ROUTE 19", "TUNNEL RD", "MILE 4", "MEDIC 4", "CPR")):
+        return {
+            "kind": "incident_carbon",
+            "cover_fill": (56, 44, 32),
+            "cover_outline": (30, 22, 16),
+            "paper_fill": (208, 191, 144),
+            "hdr_fill": (46, 54, 66),
+            "hdr_title": "U.S. POSTAL SERVICE — ROADSIDE INCIDENT CARBON REPORT",
+            "hdr_meta": "OAKLAND DISTRICT DISPATCH  |  ARCHIVED FIELD CARBON COPY",
+            "hdr_meta_col": (196, 206, 218),
+            "alert_fill": (214, 198, 154),
+            "alert_border": (78, 64, 36),
+            "footer": "FIELD LOG: FIRST-RESPONDER HANDOFF VERIFIED  —  ARCHIVED CARRIER CARBON RECEIPT",
+            "footer_col": (52, 46, 32),
+            "has_rings": False,
+        }
+    if any(k in up for k in ("DISCLOSURE", "DEFERRAL", "RECUSAL", "CONFLICT")):
+        return {
+            "kind": "disclosure_form",
+            "cover_fill": (38, 44, 52),
+            "cover_outline": (20, 24, 30),
+            "paper_fill": (214, 212, 206),
+            "hdr_fill": (36, 52, 68),
+            "hdr_title": "CONFLICT DISCLOSURE & CHARGE DEFERRAL DECLARATION",
+            "hdr_meta": "NURSING ADMINISTRATION  |  VOLUNTARY ETHICS FILING  |  SIGNED RECORD",
+            "hdr_meta_col": (182, 202, 218),
+            "alert_fill": (198, 208, 214),
+            "alert_border": (48, 76, 98),
+            "footer": "FILING STATUS: VOLUNTARY CHARGE RECUSAL RECORDED  —  PATIENT ADVOCACY PRESERVED",
+            "footer_col": (38, 54, 68),
+            "has_rings": False,
+        }
+    has_sed_moca = any(k in up for k in ("OPIOID", "SEDATIVE", "MOCA"))
+    return {
+        "kind": "mar_chart",
+        "cover_fill": (18, 48, 36),
+        "cover_outline": (10, 28, 20),
+        "paper_fill": (196, 189, 173),
+        "hdr_fill": (22, 56, 40),
+        "hdr_title": "MEDICATION ADMINISTRATION RECORD (MAR) — CLINICAL AUDIT",
+        "hdr_meta": "FACILITY CLINICAL CHART  |  INPATIENT TELEMETRY AUDIT  |  VERIFIED RECORD",
+        "hdr_meta_col": (168, 196, 180),
+        "alert_fill": (180, 193, 181),
+        "alert_border": (34, 88, 60),
+        "footer": (
+            "CHART STATUS: ACTIVE INPATIENT HOLD  —  ZERO HIGH-RISK SEDATIVES  —  FULL COGNITIVE CAPACITY"
+            if has_sed_moca
+            else "CHART STATUS: VERIFIED CLINICAL RECORD  —  ACTIVE PHYSICIAN ORDER ON FILE"
+        ),
+        "footer_col": (38, 58, 48),
+        "has_rings": True,
+    }
+
+
 def attach_clinical_readable_inserts_to_beats(
     story_bible: Mapping[str, Any],
     beats: List[Dict[str, Any]],
@@ -868,6 +1152,7 @@ def attach_clinical_readable_inserts_to_beats(
                                 break
 
         if matched_text:
+            matched_text = normalize_diegetic_insert_text(matched_text)
             need_read = _ri.read_s(matched_text)
             hold_val = round(min(8.8, max(3.6, need_read + 0.35)), 2)
             host_trim = round(min(9.4, hold_val + 0.50), 2)
@@ -930,71 +1215,75 @@ def render_verified_readable_inserts(
 
         img = Image.new("RGB", _ri.SIZE, (16, 21, 25))
         draw = ImageDraw.Draw(img)
+        clean_txt = normalize_diegetic_insert_text(sp["text"])
+        if clean_txt and clean_txt != sp["text"] and isinstance(shot.get("readable_insert"), dict):
+            shot["readable_insert"]["text"] = clean_txt
+            sp = _ri.spec(shot) or sp
+        theme = _classify_insert_document_theme(sp["text"], shot)
 
-        # Night-graded dark slate counter tabletop + deep forest-green clinical binder cover border (~95 mean Y matching S02)
-        draw.rectangle([90, 62, 1830, 1018], fill=(18, 48, 36), outline=(10, 28, 20), width=5)
-        # Metallic 3-ring binder spine on left
-        draw.rectangle([118, 62, 198, 1018], fill=(36, 42, 46))
-        for ry in (240, 540, 840):
-            draw.rounded_rectangle([104, ry - 20, 238, ry + 20], radius=10, fill=(128, 136, 142), outline=(66, 72, 78), width=3)
+        draw.rectangle([90, 62, 1830, 1018], fill=theme["cover_fill"], outline=theme["cover_outline"], width=5)
+        if theme["has_rings"]:
+            draw.rectangle([118, 62, 198, 1018], fill=(36, 42, 46))
+            for ry in (240, 540, 840):
+                draw.rounded_rectangle([104, ry - 20, 238, ry + 20], radius=10, fill=(128, 136, 142), outline=(66, 72, 78), width=3)
+            page_x0, hdr_x0 = 216, 264
+        else:
+            # Hardcover spine / stitched folio binding strip on left
+            draw.rectangle([110, 62, 174, 1018], fill=(24, 28, 34))
+            page_x0, hdr_x0 = 184, 184
 
-        # Warm night-lamp parchment clinical chart sheet (low-glare exposure matched to night interior grade)
-        draw.rectangle([216, 92, 1796, 988], fill=(196, 189, 173), outline=(136, 129, 116), width=3)
-        # Punched 3-ring binder holes + subtle recessed ring shadows on left margin
-        for ry in (240, 540, 840):
-            draw.ellipse([226, ry - 15, 252, ry + 15], fill=(32, 38, 42), outline=(112, 106, 96), width=2)
-        # Forest-green clinical header bar (strictly diegetic clinical text — NEVER leak internal shot ID `sid`!)
-        draw.rectangle([264, 92, 1796, 188], fill=(22, 56, 40))
-        draw.text((288, 112), "MEDICATION ADMINISTRATION RECORD (MAR) — NIGHT SHIFT AUDIT", fill=(232, 235, 226), font=f_hdr)
-        draw.text((288, 150), "FACILITY CLINICAL CHART  |  UNIT: WING B TELEMETRY  |  VERIFIED RECORD", fill=(168, 196, 180), font=f_meta)
+        draw.rectangle([page_x0, 92, 1796, 988], fill=theme["paper_fill"], outline=(136, 129, 116), width=3)
+        if theme["has_rings"]:
+            for ry in (240, 540, 840):
+                draw.ellipse([226, ry - 15, 252, ry + 15], fill=(32, 38, 42), outline=(112, 106, 96), width=2)
+        draw.rectangle([hdr_x0, 92, 1796, 188], fill=theme["hdr_fill"])
+        draw.text((hdr_x0 + 24, 112), theme["hdr_title"], fill=(235, 236, 228), font=f_hdr)
+        draw.text((hdr_x0 + 24, 150), theme["hdr_meta"], fill=theme["hdr_meta_col"], font=f_meta)
 
-        # Split `sp["text"]` by `|` into structured clinical rows so every single token is crystal clear and exact
         segments = [seg.strip() for seg in sp["text"].split("|") if seg.strip()]
         y_cur = 228
+        row_x0 = hdr_x0 + 18
         for idx_s, seg in enumerate(segments):
-            is_alert = any(k in seg.upper() for k in ("0 MG", "NONE", "ONLY", "30 / 30", "30/30"))
-            box_fill = (180, 193, 181) if is_alert else (188, 181, 166)
-            border_col = (34, 88, 60) if is_alert else (136, 129, 116)
-            draw.rounded_rectangle([276, y_cur, 1756, y_cur + 126], radius=8, fill=box_fill, outline=border_col, width=3)
+            is_alert = any(
+                k in seg.upper()
+                for k in ("0 MG", "NONE", "ONLY", "30 / 30", "30/30", "OPENED", "TORN", "THU 21:40", "$18,500", "TUNNEL RD")
+            )
+            p_base = theme["paper_fill"]
+            neutral_fill = (max(0, p_base[0] - 10), max(0, p_base[1] - 10), max(0, p_base[2] - 10))
+            box_fill = theme["alert_fill"] if is_alert else neutral_fill
+            border_col = theme["alert_border"] if is_alert else (136, 129, 116)
+            draw.rounded_rectangle([row_x0, y_cur, 1756, y_cur + 126], radius=8, fill=box_fill, outline=border_col, width=3)
             if ":" in seg:
                 k_part, v_part = seg.split(":", 1)
-                draw.text((306, y_cur + 20), k_part.strip().upper() + ":", fill=(46, 56, 52), font=f_lbl)
-                draw.text((306, y_cur + 62), v_part.strip(), fill=(14, 34, 24) if is_alert else (20, 24, 26), font=f_val)
+                draw.text((row_x0 + 28, y_cur + 20), k_part.strip().upper() + ":", fill=(46, 52, 50), font=f_lbl)
+                draw.text((row_x0 + 28, y_cur + 62), v_part.strip(), fill=(16, 28, 24), font=f_val)
             else:
-                draw.text((306, y_cur + 44), seg, fill=(16, 26, 20), font=f_val)
+                draw.text((row_x0 + 28, y_cur + 44), seg, fill=(16, 26, 22), font=f_val)
             y_cur += 154
 
-        # Ruled clinical verification footer (non-gibberish structured grid lines)
         foot_y = max(y_cur + 18, 865)
-        draw.line([(276, foot_y), (1756, foot_y)], fill=(130, 124, 114), width=2)
-        draw.text(
-            (276, foot_y + 18),
-            "CHART STATUS: ACTIVE INPATIENT HOLD  —  ZERO HIGH-RISK SEDATIVES  —  FULL COGNITIVE CAPACITY",
-            fill=(38, 58, 48),
-            font=f_sub,
-        )
+        draw.line([(row_x0, foot_y), (1756, foot_y)], fill=(130, 124, 114), width=2)
+        draw.text((row_x0, foot_y + 18), theme["footer"], fill=theme["footer_col"], font=f_sub)
         _ = film_title
 
         out_png = _ri.asset_path(project_dir, sid)
         out_png.parent.mkdir(parents=True, exist_ok=True)
-        # Apply diegetic 35mm night-shift desk-lamp cone, binder-gutter crease shadow & organic film/paper grain (`L077`)
         import numpy as np
 
         arr = np.asarray(img, dtype=np.float32)
         yy, xx = np.mgrid[0 : arr.shape[0], 0 : arr.shape[1]]
-        # Warm 3200K task-lamp key from upper-left (x=30%, y=22%), realistic peripheral falloff + cool ambient shadow
-        dist2 = ((xx - arr.shape[1] * 0.30) / (arr.shape[1] * 0.72)) ** 2 + (
-            (yy - arr.shape[0] * 0.22) / (arr.shape[0] * 0.72)
+        tod_ins = str(shot.get("time_of_day") or "").strip().upper()
+        is_day_ins = tod_ins in ("DAWN", "DAY", "MORNING", "AFTERNOON")
+        dist2 = ((xx - arr.shape[1] * 0.32) / (arr.shape[1] * 0.76)) ** 2 + (
+            (yy - arr.shape[0] * 0.24) / (arr.shape[0] * 0.76)
         ) ** 2
-        vignette = np.clip(1.06 - 0.34 * dist2, 0.58, 1.06)[:, :, None]
-        # Inner binder spine gutter crease shading along left page margin (x=216..278)
-        gutter = np.where((xx >= 216) & (xx < 278), 0.80 + 0.20 * ((xx - 216.0) / 62.0), 1.0).astype(np.float32)[:, :, None]
+        vignette = np.clip((1.04 - 0.22 * dist2) if is_day_ins else (1.06 - 0.34 * dist2), 0.58, 1.06)[:, :, None]
+        gutter = np.where((xx >= page_x0) & (xx < page_x0 + 62), 0.80 + 0.20 * ((xx - float(page_x0)) / 62.0), 1.0).astype(np.float32)[:, :, None]
         warm_cone = np.clip(1.0 - 0.55 * dist2, 0.0, 1.0)[:, :, None]
-        tint = warm_cone * np.array([1.04, 0.99, 0.91], dtype=np.float32)[None, None, :] + (1.0 - warm_cone) * np.array(
-            [0.93, 0.96, 1.02], dtype=np.float32
-        )[None, None, :]
-        rng_ins = np.random.default_rng(19214)
-        # Fine horizontal paper-fiber micro-texture + 35mm luminance grain
+        hi_rgb = np.array([1.02, 1.00, 0.96] if is_day_ins else [1.04, 0.99, 0.91], dtype=np.float32)[None, None, :]
+        lo_rgb = np.array([0.96, 0.98, 1.01] if is_day_ins else [0.93, 0.96, 1.02], dtype=np.float32)[None, None, :]
+        tint = warm_cone * hi_rgb + (1.0 - warm_cone) * lo_rgb
+        rng_ins = np.random.default_rng(19214 + sum(ord(c) for c in sid))
         fiber = rng_ins.normal(0.0, 1.4, size=(arr.shape[0], arr.shape[1] // 2 + 1, 1)).repeat(2, axis=1)[:, : arr.shape[1], :]
         grain_luma = rng_ins.normal(0.0, 3.6, size=(arr.shape[0], arr.shape[1], 1)).astype(np.float32)
         graded = np.clip(arr * vignette * gutter * tint + fiber + grain_luma, 0, 255).astype(np.uint8)

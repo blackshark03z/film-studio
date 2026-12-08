@@ -71,46 +71,80 @@ Every compiler, keyframe planner, gateway bridge (`Muse` and `Google Flow v2`), 
 
 ---
 
-## 5. Lessons Ledger Additions (`L071`–`L076`, `film-lessons` Format)
+## 5. Lessons Ledger Additions (`L071`–`L089`, `film-lessons` Format)
 
-### L071 OTS concave/convex counter-zone inversion (`1:25`, `2:01`) — status: `CHECK_ADDED`
+### L071 OTS concave/convex counter-zone inversion (`1:25`, `2:01`) — status: `VERIFIED`
 - **film / shot**: `tunnel_road_2m_cinema_v6` / `SHOT_018, 021, 025, 027`
 - **defect**: On OTS shots over inner-staff (`Dr. Ortiz`, `Nurse Miriam`) toward visitor `Claire`, staff appeared outside on the convex visitor rim next to the hand-sanitizer pump while background shelves swapped on reverse cuts.
 - **defect class**: `spatial-barrier-topology`
-- **stage that should have caught it**: `Stage 3/4 (keyframe_composer & cinema_staging_v2)` — `keyframe_composer.py:1202-1205` indexed `bank_zone_locks` by projected OTS screen side (`tgt_side_key`/`shd_side_key`) instead of character `world_zone_id`, and attached lateral `master_plate` instead of camera-sightline `ShotView` backdrop.
-- **new check**: `resolve_ots_camera_view` (`production_design.py`) + `CS2_OTS_WORLD_ZONE_INVERTED` (`cinema_staging_v2.py`) + unit test in `test_production_design.py`.
+- **stage that should have caught it**: `Stage 3/4 (keyframe_composer, screenplay_compiler & cinema_staging_v2)` — `keyframe_composer.py` indexed `bank_zone_locks` by projected OTS screen side (`tgt_side_key`/`shd_side_key`) instead of character `world_zone_id`, and `screenplay_compiler.py` attached opposing `side_right_plate` into video `extra_refs`.
+- **new check**: `resolve_ots_camera_view` (`production_design.py`) + `_suppress_ots_plate_v` (`screenplay_compiler.py`) + `CS2_OTS_WORLD_ZONE_INVERTED` (`cinema_staging_v2.py`) + unit test in `test_production_design.py`.
 
-### L072 Tight-shot seated posture drift & horizontal badge mirror (`0:30`) — status: `CHECK_ADDED`
+### L072 Tight-shot seated posture drift & horizontal badge mirror (`0:30`) — status: `VERIFIED`
 - **film / shot**: `tunnel_road_2m_cinema_v6` / `SHOT_009_CH01`
 - **defect**: Standing Nurse Miriam appeared seated with elbows on a table and her wearer-left badge reel mirrored onto her right lapel.
 - **defect class**: `posture-and-handedness`
 - **stage that should have caught it**: `Stage 4 (keyframe_composer & still_continuity)` — `is_tight_closeup_role` omitted `standing` posture/support locks and manual horizontal mirroring inverted asymmetric costume handedness.
-- **new check**: Standing torso/no-table lock + `wearer-left` asymmetry lock in `keyframe_composer.py`, `CS2_ASYMMETRIC_MIRROR_FORBIDDEN`, and expanded `still_continuity` checks.
+- **new check**: Standing torso/no-table lock + `infer_wearer_asymmetry_lock` in `keyframe_composer.py` + `CS2_ASYMMETRIC_MIRROR_FORBIDDEN` (`cinema_staging_v2.py`).
 
-### L073 Unattended background cabinet door self-opening (`2:19`) — status: `CHECK_ADDED`
-- **film / shot**: `tunnel_road_2m_cinema_v6` / `SHOT_029_CH01`
-- **defect**: Far-right glass cabinet door (`x=83%–96%`) swung wide open by itself at `139.1s–142.8s` while global `camera_drift_px` stayed near zero.
+### L073 Unattended background cabinet door self-opening (`2:19`) — status: `VERIFIED`
+- **film / shot**: `tunnel_road_2m_cinema_v6` / `SHOT_029_CH01`, `SHOT_042_CH02`
+- **defect**: Far-right glass cabinet door (`x=83%–96%`) swung wide open by itself while global `camera_drift_px` stayed near zero; root generator traced to `sequence_continuity.scrub_named_set_signage` rewriting `"Resident Property Cabinet B"` into `"glass-doored storage cabinet"`.
 - **defect class**: `background-fixture-instability`
-- **stage that should have caught it**: `Stage 3 (FixtureAffordanceSanitizer)` & `Stage 7 (FilmQCEngine Gate 3B)` — prompt named `"glass-doored storage cabinet"` on an `8.0s` idle hold, and Gate 3 only checked global camera translation/zoom.
-- **new check**: `sanitize_fixture_affordances` (`production_design.py`) + `CS2_UNPINNED_ARTICULATED_FIXTURE` + `FilmQCEngine.analyze_unattended_background_motion` (`DEFECT_UNATTENDED_BACKGROUND_MOTION`, calibrated directly against `SHOT_029_CH01.mp4`).
+- **stage that should have caught it**: `Stage 3 (sequence_continuity & FixtureAffordanceSanitizer)` & `Stage 7 (FilmQCEngine Gate 3B)`.
+- **new check**: Fixed `scrub_named_set_signage` -> `"closed flush wall storage panel"`, `sanitize_fixture_affordances` (`production_design.py`), `CS2_UNPINNED_ARTICULATED_FIXTURE`, and `FilmQCEngine.analyze_unattended_background_motion` (`DEFECT_UNATTENDED_BACKGROUND_MOTION` wired into `lane_autopilot.py:DEFECT_MAP`).
 
-### L074 Solo aftermath frozen nodding & missing Role-Task-Action chain (`2:26`) — status: `CHECK_ADDED`
+### L074 Solo aftermath frozen nodding & missing Role-Task-Action chain (`2:26`) — status: `VERIFIED`
 - **film / shot**: `tunnel_road_2m_cinema_v6` / `SHOT_016, 029, 030`
-- **defect**: Action sanitization replaced hand/prop verbs with generic stillness (`"maintains grounded occupational poise"`), causing `13.5s` of Nurse Miriam standing alone nodding at an empty room.
+- **defect**: Action sanitization (`_PROP_ACTION_REWRITES`) replaced hand/prop verbs (`closes the binder`) with generic stillness (`"maintains grounded occupational poise"`), causing `13.5s` of Nurse Miriam standing alone nodding at an empty room.
 - **defect class**: `occupational-dramaturgy`
-- **stage that should have caught it**: `Stage 3 (production_design & cinema_staging_v2)` — lacked `RoleActionChain` per-phase occupational micro-tasks and allowed `>6s` empty solo holds.
-- **new check**: `plan_scene_role_action_and_custody` (`RoleActionChain`) + `CS2_UNMOTIVATED_SOLO_IDLE_HOLD` validator.
+- **stage that should have caught it**: `Stage 3 (production_design & cinema_staging_v2)` — lacked sanitizer-safe `RoleActionChain` per-phase occupational micro-tasks and allowed `>6s` empty solo holds.
+- **new check**: `synthesize_role_aftermath_action` (`production_design.py`) + `<= 5.0s` solo cap + `CS2_UNMOTIVATED_SOLO_IDLE_HOLD` (`cinema_staging_v2.py`).
 
-### L075 Bank-keyed occupational prop pop-in (`#05/#06 -> #07`) — status: `CHECK_ADDED`
+### L075 Bank-keyed occupational prop pop-in (`#05/#06 -> #07`) — status: `VERIFIED`
 - **film / shot**: `tunnel_road_2m_cinema_v6` / `SHOT_005, 006, 007`
 - **defect**: Miriam entered and crossed Room 214 empty-handed (`#05–#06`), then a clipboard popped into her hands in `#07`.
 - **defect class**: `prop-state`
-- **stage that should have caught it**: `Stage 3 (production_design._occupational_hand_poise)` — synthesized clipboard from `side == "right"` instead of tracking `PropCustodyLedger` from character entry.
-- **new check**: `PropCustodyLedger` continuity across `arrival -> cross -> dialogue -> aftermath` + `CS2_PROP_CUSTODY_POP_IN` validator.
+- **stage that should have caught it**: `Stage 3 (production_design._occupational_hand_poise & cinema_staging_v2)` — skipped `anchored_prop_context` on `character_entrance` and stripped held clipboard on `character_cross`.
+- **new check**: Scene-wide `PropCustodyLedger` continuity across `arrival -> cross -> dialogue -> aftermath` + `CS2_PROP_CUSTODY_POP_IN` validator.
 
-### L076 Effective Flow v2 request drift (Veo 8s speech capacity & visual label collision) — status: `CHECK_ADDED`
+### L076 Effective Flow v2 request drift (Veo 8s speech capacity & visual label collision) — status: `VERIFIED`
 - **film / module**: `flow_film_bridge.py`
-- **defect**: `snap_duration_for_bridge` ignored `veo-3.1-lite`'s `[4, 8]s` cap; `_build_char_visual_map` missed unhyphenated hair colors (`[a-z-]+`), dropped wardrobe above 95 chars, lowercased acronyms via `.capitalize()`, and hardcoded a male narrator.
+- **defect**: `snap_duration_for_bridge` ran before `effective_item_lane` routing and omitted `model="veo-3.1-lite"`; `validate_flow_effective_request` and `plan_flow_endpoint_frames` were not wired into `run_flow_bridge_for_project`.
 - **defect class**: `gateway-contract-adaptation`
-- **stage that should have caught it**: `Stage 5 (Effective Provider Request Preflight)` — checks ran only on upstream `shots_manifest.json`, not post-bridge Flow requests.
-- **new check**: Model-aware duration & timed speech capacity validator `validate_flow_effective_request`, fixed `_build_char_visual_map` uniqueness & hair/wardrobe extraction, story-bible narrator voice routing, and `plan_flow_endpoint_frames`.
+- **stage that should have caught it**: `Stage 5 (Effective Provider Request Preflight)`.
+- **new check**: Wired `effective_item_lane` -> `eff_flow_model` -> `snap_duration_for_bridge(..., model=eff_flow_model)` -> `validate_flow_effective_request` hard gate + `resolve_shot_end_frame(..., next_shot=...)` in `flow_film_bridge.py`.
+
+### L077 Internal production shot-ID leak in diegetic document insert (`SHOT_019_CH01`) — status: `VERIFIED`
+- **film / shot**: `tunnel_road_2m_cinema_v6` / `SHOT_019_CH01`
+- **defect**: `render_verified_readable_inserts` printed `REF: SHOT_019_CH01` onto the on-screen clinical chart sub-header.
+- **defect class**: `diegetic-insert-typography`
+- **new check**: Removed `sid` from on-screen headers, added 3D binder-gutter shadow + 3200K lamp cone + 35mm grain, and enforced `CS2_INSERT_STAGE_DIRECTION_LEAK` (`Gate 10`).
+
+### L078 Camera placement deletion of established room windows & `< 30°` solo axial jump-cut (`2:19`) — status: `CHECK_ADDED`
+- **film / shot**: `tunnel_road_2m_cinema_v6` / `SHOT_029_CH01 -> SHOT_030_CH01` (Owner review `2:19`)
+- **defect**: `ARCHETYPE_NURSES_STATION["bank_setting_overrides"]["left"]` banned exterior windows (`"NO exterior windows"`), deleting Scene S02's established dark rainy rear window behind the dual ECG monitors and sealing off the right exit corridor in a 90° beige corner box while cutting `< 10°` (`50mm -> 35mm` same `side_left` axis) between `#29` and `#30`.
+- **defect class**: `3d-camera-placement-and-30deg-rule`
+- **new check**: Preserved rear window & open corridor sweep in `ARCHETYPE_NURSES_STATION["bank_setting_overrides"]` + added `CS2_AXIAL_JUMPCUT_SAME_SUBJECT` (`Gate 9`, requiring distinct plate/angle or `>= 1.75x` focal ratio between consecutive solo shots).
+
+### L079 `night-shift` / `strictly NO daylight` leak into `DAWN` and `DAY` chapters (`S11–S14`) — status: `VERIFIED`
+- **film / shot**: `tunnel_road_full_cinema_v1` / `29` shots across `S11..S14` (`CH05 DAWN`, `CH06 DAY`)
+- **defect**: Multi-chapter locations (`LOC_NURSES_STATION`, `LOC_CONF_ROOM`) and hardcoded threshold prompts injected `"night-shift"` and `"dark nighttime window lighting"` into `DAWN` and `DAY` scenes, while `LOC_REHAB_GYM` fell back to `generic_interior`.
+- **defect class**: `time-of-day-lighting-continuity`
+- **new check**: Added `ARCHETYPE_REHAB_GYM`, `resolve_shot_time_of_day` (`CONTINUOUS` inheritance), `infer_shot_time_of_day_lock`, `adapt_prose_to_time_of_day`, and `CS2_TOD_LIGHTING_CONTRADICTION` (`Gate 11`).
+
+### L080–L081 Multi-document insert theme mismatch & stage-direction prefix leak (`S04, S05, S09, S10`) — status: `VERIFIED`
+- **film / shot**: `tunnel_road_full_cinema_v1` / `SHOT_043, 057, 113, 120`
+- **defect**: `must_show_evidence` summaries leaked `"Full-frame insert showing..."` into `readable_insert.text` and rendered Property Logbooks, Transfer Packets, Cashier's Checks, and USPS Incident Carbons under a green `MAR` header.
+- **defect class**: `diegetic-insert-typography`
+- **new check**: `normalize_diegetic_insert_text` + 6-theme `_classify_insert_document_theme` (`MAR`, `property_log`, `transfer_packet`, `cashier_check`, `incident_carbon`, `disclosure_form`) + `CS2_INSERT_STAGE_DIRECTION_LEAK` (`Gate 10`).
+
+### L084 Continuous same-location scene bank-polarity flip (`S12 -> S13` `AXIS_JUMP_180`) — status: `VERIFIED`
+- **film / shot**: `tunnel_road_full_cinema_v1` / `SHOT_158_CH05 -> SHOT_159_CH05` (`LOC_CONF_ROOM`)
+- **defect**: Independent per-scene Max-Cut partitioning swapped all 5 characters to opposite sides of the walnut conference table at the `S12 -> S13` continuous scene boundary.
+- **defect class**: `180-axis-continuity`
+- **new check**: Continuous same-location bank-polarity lock in `cinema_staging_v2.apply_cinema_staging_v2_pass` (`0` `AXIS_JUMP_180` across all 183 shots).
+
+### L085–L089 Dev-Audit Hardening (`Gate 3B` settle-trim clobber, cross-film generic pronouns/labels, multi-actor `occupied_cols`) — status: `VERIFIED`
+- **modules**: `film_qc_engine.py`, `production_design.py`, `cinema_staging_v2.py`
+- **fixes & checks**: Preserved `defensive_trim_out_s` after `AUTO_SETTLE_TRIM` (`test_gate_3b_defensive_bg_trim_not_clobbered_by_auto_settle`), removed all pilot-specific nouns/pronouns (`_pronoun_possessive`, `test_cross_film_generic_no_pilot_leaks_and_tod_adaptation`), and added multi-actor mark fallback in `Gate 3B` `occupied_cols`.

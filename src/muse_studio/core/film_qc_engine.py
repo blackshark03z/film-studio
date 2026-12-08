@@ -67,7 +67,7 @@ def _run_qc_subprocess(cmd: List[str], **kwargs: Any) -> subprocess.CompletedPro
 # so BUMP IT (any new string) whenever a change can alter what `evaluate_generated_clip` returns for the same clip and
 # shot: a threshold, a gate, a defect rule, the quality score, a metric, the ASR model or its normalisation. Pure
 # refactors, logging and selection-only changes (`choose_best_result`) need no bump.
-QC_ENGINE_VERSION = "2026-11-26.9"
+QC_ENGINE_VERSION = "2026-11-26.10"
 
 # --- Burned-in text (lesson L66): a take with a subtitle drawn into the picture is a QC_REJECT ---------------------
 # Native-audio dialogue takes sometimes burn the spoken line into the frame ("Msr. Quinna" typo, farmer25 S910). The
@@ -1342,12 +1342,19 @@ class FilmQCEngine:
                 occupied_cols.update({0, 1})
 
         in_f = blk.get("in_frame") if isinstance(blk.get("in_frame"), list) else (shot_spec.get("characters_present") or [])
-        if not occupied_cols and len(in_f) == 1:
-            marks = blk.get("marks") if isinstance(blk.get("marks"), dict) else {}
-            c0 = str(in_f[0])
-            m0 = marks.get(c0) if isinstance(marks.get(c0), dict) else {}
-            sd = str((m0 or {}).get("side") or blk.get("bank_side") or "")
-            occupied_cols.update({0, 1, 2} if sd == "left" else {3, 4, 5})
+        scr_pos_all = blk.get("screen_positions") if isinstance(blk.get("screen_positions"), dict) else {}
+        marks = blk.get("marks") if isinstance(blk.get("marks"), dict) else {}
+        for c_id in in_f:
+            c_str = str(c_id)
+            if ots_cid and c_str == ots_cid:
+                continue
+            sp_txt = str((scr_pos_all or {}).get(c_str) or "")
+            m0 = marks.get(c_str) if isinstance(marks.get(c_str), dict) else {}
+            sd = "left" if "left" in sp_txt else ("right" if "right" in sp_txt else str((m0 or {}).get("side") or blk.get("bank_side") or ""))
+            if sd == "left" and not (occupied_cols & {0, 1, 2}):
+                occupied_cols.update({0, 1, 2} if len(in_f) == 1 else {1, 2})
+            elif sd == "right" and not (occupied_cols & {3, 4, 5}):
+                occupied_cols.update({3, 4, 5} if len(in_f) == 1 else {3, 4})
 
         ref = frames[1]
         events: Dict[int, List[Tuple[float, float, float]]] = {}
@@ -3599,6 +3606,17 @@ class FilmQCEngine:
                 trim_out = min(duration, s_out, s_in + target_dur)
                 if s_in > 0.25:
                     warnings.append(f"AUTO_SETTLE_TRIM: Đã cắt bỏ chuyển trạng thái đầu clip [0..{s_in:.2f}s].")
+
+        # Preserve Gate 3B/3D `defensive_trim_out_s` clamp against later `early_cut_s` / `AUTO_SETTLE_TRIM` overwrites (`L085`)
+        if defensive_trim_out_s is not None and trim_out > defensive_trim_out_s:
+            trim_out = defensive_trim_out_s
+            need_min_post = float(shot_spec.get("needed_duration_s") or shot_spec.get("target_trim_duration_s") or min_duration_s or 2.0)
+            if (trim_out - trim_in) < max(1.2, need_min_post * 0.72) and not any(
+                "DEFECT_UNATTENDED_BACKGROUND_MOTION" in d for d in defects
+            ):
+                defects.append(
+                    f"DEFECT_UNATTENDED_BACKGROUND_MOTION: Sau cắt bảo vệ nền tại {defensive_trim_out_s:.2f}s cửa sổ còn lại quá ngắn ({max(0.0, trim_out - trim_in):.2f}s)."
+                )
 
         if repeat_cap_out_s is not None and trim_out > repeat_cap_out_s:
             trim_out = repeat_cap_out_s

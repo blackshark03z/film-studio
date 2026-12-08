@@ -84,7 +84,7 @@ _NIGHT_CUE_RE = re.compile(
     re.I,
 )
 _DAY_CUE_RE = re.compile(
-    r"\b(?:daylight|daytime|morning\s+sun|bright\s+sunlight|sunny\s+afternoon|midday|noon)\b",
+    r"\b(?:dawn|day|daylight|daytime|morning|sunlit|sunrise|first\s+light|morning\s+sun|bright\s+sunlight|sunny\s+afternoon|midday|noon)\b",
     re.I,
 )
 _HAIR_EXTRACT_RE = re.compile(
@@ -265,6 +265,54 @@ def infer_location_time_of_day_lock(
             "indoors by warm amber practical bedside/desk lamps and soft recessed night-shift fixtures."
         )
     return ""
+
+
+def resolve_shot_time_of_day(shot: Mapping[str, Any], manifest: Optional[Mapping[str, Any]] = None) -> str:
+    """Resolve `CONTINUOUS` / blank `time_of_day` from the closest preceding explicit scene `time_of_day` (`L079`)."""
+    tod = str(shot.get("time_of_day") or "").strip().upper()
+    if tod and tod not in ("CONTINUOUS", "SAME", "LATER"):
+        return tod
+    if isinstance(manifest, Mapping):
+        sid = str(shot.get("shot_id") or "")
+        last_explicit = ""
+        for sh in manifest.get("shots") or []:
+            if not isinstance(sh, Mapping):
+                continue
+            t_cur = str(sh.get("time_of_day") or "").strip().upper()
+            if t_cur and t_cur not in ("CONTINUOUS", "SAME", "LATER"):
+                last_explicit = t_cur
+            if sid and str(sh.get("shot_id") or "") == sid:
+                break
+        if last_explicit:
+            return last_explicit
+    return tod
+
+
+def infer_shot_time_of_day_lock(
+    shot: Mapping[str, Any],
+    loc: Mapping[str, Any],
+    story_bible: Optional[Mapping[str, Any]] = None,
+    manifest: Optional[Mapping[str, Any]] = None,
+) -> str:
+    """Return shot-specific NIGHT, DAWN, or DAY lighting lock so multi-chapter locations transition cleanly (`L079`)."""
+    tod = resolve_shot_time_of_day(shot, manifest)
+    if tod in ("DAWN", "EARLY_MORNING", "SUNRISE"):
+        return (
+            "Early-dawn lighting lock: pale cool blue-and-soft-gold early-dawn sky visible through any exterior windows "
+            "mingling indoors with warm low-glare practical lamps (strictly NO pitch-black midnight glass and NO harsh midday glare)."
+        )
+    if tod in ("DAY", "DAYTIME", "MORNING", "AFTERNOON", "NOON"):
+        return (
+            "Daytime morning sunlight lock: bright natural morning daylight streaming cleanly through exterior courtyard "
+            "windows onto warm interior surfaces (strictly NO dark nighttime windows and NO dim midnight lighting)."
+        )
+    if tod in ("NIGHT", "LATE_NIGHT", "MIDNIGHT", "EVENING"):
+        return (
+            "Nighttime lighting lock: pitch-dark rain-washed night glass at any exterior windows showing dark night "
+            "trees/sky outside (strictly NO daylight, NO bright overcast daytime sky outside windows), illuminated "
+            "indoors by warm amber practical bedside/desk lamps and soft recessed fixtures."
+        )
+    return infer_location_time_of_day_lock(loc, story_bible, manifest)
 
 
 def _human_label(cid: str, char_names: Optional[Mapping[str, str]] = None) -> str:
@@ -622,6 +670,9 @@ def apply_cinema_staging_v2_pass(
 
     expanded_beats: List[Dict[str, Any]] = []
     scene_blocking_out: Dict[str, Dict[str, Any]] = {}
+    prev_sc_loc_id = ""
+    prev_sc_chapter_id = ""
+    prev_sc_sides: Dict[str, str] = {}
 
     for sc_indices in scene_ranges:
         sc_beats = [beats[i] for i in sc_indices]
@@ -647,6 +698,29 @@ def apply_cinema_staging_v2_pass(
         }
         postures_per_beat = _spatial.track_scene_postures(sc_beats, raw_sc_cids, disp_names_sc)
         floorplan = _seq.partition_scene_banks(sc_beats, bible, postures_per_beat, scene_key=sc_key)
+        # L084: Preserve bank polarity across continuous same-location scenes (e.g. S12 -> S13 in LOC_CONF_ROOM)
+        if (
+            loc_id_sc == prev_sc_loc_id
+            and chapter_id_sc == prev_sc_chapter_id
+            and prev_sc_sides
+            and _pd.detect_location_archetype(loc_obj_sc) not in (_pd.ARCHETYPE_NURSES_STATION, _pd.ARCHETYPE_PATIENT_ROOM)
+        ):
+            shared_c = [c for c in floorplan.side_by_cid if c in prev_sc_sides]
+            keep_matches = sum(1 for c in shared_c if floorplan.side_by_cid[c] == prev_sc_sides[c])
+            flip_matches = sum(1 for c in shared_c if floorplan.side_by_cid[c] != prev_sc_sides[c])
+            if flip_matches > keep_matches:
+                import dataclasses as _dc
+
+                flipped_sides = {c: ("right" if s == "left" else "left") for c, s in floorplan.side_by_cid.items()}
+                floorplan = _dc.replace(
+                    floorplan,
+                    bank_left=list(floorplan.bank_right),
+                    bank_right=list(floorplan.bank_left),
+                    side_by_cid=flipped_sides,
+                )
+        prev_sc_loc_id = loc_id_sc
+        prev_sc_chapter_id = chapter_id_sc
+        prev_sc_sides = dict(floorplan.side_by_cid)
         all_sc_cast = [*floorplan.bank_left, *floorplan.bank_right]
         screen_sides = dict(floorplan.side_by_cid)
         seated_cids = list(floorplan.seated_cids)
@@ -783,7 +857,7 @@ def apply_cinema_staging_v2_pass(
                     bible_char_map=bible_char_map,
                     chapter_id=str(beat_obj.get("chapter_id") or chapter_id_sc),
                     plate=plate_f,
-                    on_stage_cast=on_stage,
+                    on_stage_cast=(on_stage if plate_f == "master" else None),
                 )
                 v_bump = 1
                 while cand_kf == prev_kf_override or kf_use_counts.get(cand_kf, 0) >= MAX_KEYFRAME_REUSE_PER_SCENE:
@@ -797,7 +871,7 @@ def apply_cinema_staging_v2_pass(
                         bible_char_map=bible_char_map,
                         chapter_id=str(beat_obj.get("chapter_id") or chapter_id_sc),
                         plate=plate_f,
-                        on_stage_cast=on_stage,
+                        on_stage_cast=(on_stage if plate_f == "master" else None),
                     )
                     v_bump += 1
                 kf_use_counts[cand_kf] = kf_use_counts.get(cand_kf, 0) + 1
@@ -1752,6 +1826,18 @@ def audit_cinema_staging_v2(
     kf_counts_by_scene: Dict[str, Dict[str, int]] = {}
     prev_kf_by_scene: Dict[str, str] = {}
     barrier_seen_by_scene: Dict[str, Dict[str, str]] = {}
+    _custody_scene_id = ""
+    _seen_empty_custody: Dict[str, str] = {}
+    bible_char_map: Dict[str, Mapping[str, Any]] = {
+        str(c.get("id")): c
+        for c in ((bible or {}).get("characters") or [])
+        if isinstance(c, Mapping) and c.get("id")
+    }
+    bible_loc_map: Dict[str, Mapping[str, Any]] = {
+        str(l.get("id")): l
+        for l in ((bible or {}).get("locations") or [])
+        if isinstance(l, Mapping) and l.get("id")
+    }
 
     for idx_sh, sh in enumerate(shots):
         sid = str(sh.get("shot_id") or "")
@@ -1942,31 +2028,137 @@ def audit_cinema_staging_v2(
                     "detail": "Unpinned operable glass-doored/hinged background cabinet leaked into non-portal shot prose.",
                 }
             )
-        # Gate 8: PropCustodyLedger continuity — occupational hand prop cannot pop in mid-scene after empty-handed entrance/cross (`L075`)
-        if idx_sh > 0 and role not in ("character_entrance", "character_cross", "character_exit"):
-            prev_sh_c = shots[idx_sh - 1]
-            if (
-                str(prev_sh_c.get("scene_id") or "") == str(sh.get("scene_id") or "")
-                and str(prev_sh_c.get("continuity_role") or "") in ("character_entrance", "character_cross")
-            ):
-                mover_c = str(prev_sh_c.get("primary_character_id") or "")
-                prev_prop_ctx = str(prev_sh_c.get("anchored_prop_context") or "").lower()
-                curr_prop_ctx = str(sh.get("anchored_prop_context") or "").lower()
-                if (
-                    mover_c
-                    and mover_c in _seq._shot_in_frame(sh)
-                    and "clipboard" in curr_prop_ctx
-                    and "clipboard" not in prev_prop_ctx
-                    and "picks up" not in str(sh.get("action_summary") or "").lower()
+        # Gate 8: Scene-wide PropCustodyLedger continuity — occupational hand prop cannot pop in mid-scene after empty-handed appearance (`L075`/`L089`)
+        sc_id_cur = str(sh.get("scene_id") or "")
+        if sc_id_cur != _custody_scene_id:
+            _custody_scene_id = sc_id_cur
+            _seen_empty_custody = {}
+        if not sh.get("readable_insert") and role != "character_exit":
+            curr_prop_ctx = str(sh.get("anchored_prop_context") or "").lower()
+            ots_shd_c = str(sh.get("ots_shoulder_cid") or "")
+            for c_vis in _seq._shot_in_frame(sh):
+                if ots_shd_c and c_vis == ots_shd_c:
+                    continue
+                c_nm_low = str(((bible_char_map.get(c_vis) or {}).get("name") or c_vis)).split()[0].lower()
+                m_seg = re.search(rf"\b{re.escape(c_nm_low)}\s*:\s*([^;]+)", curr_prop_ctx)
+                seg_txt = m_seg.group(1) if m_seg else curr_prop_ctx
+                prop_m = re.search(r"\b(clipboard|logbook|notepad)\b", seg_txt)
+                has_hand_prop = prop_m.group(1) if prop_m else ""
+                if not has_hand_prop and role in ("character_entrance", "character_cross"):
+                    _seen_empty_custody.setdefault(c_vis, sid)
+                elif (
+                    has_hand_prop
+                    and c_vis in _seen_empty_custody
+                    and not re.search(r"\b(?:picks?\s+up|takes?|retrieves?|opens?)\b", str(sh.get("action_summary") or ""), re.I)
                 ):
                     findings.append(
                         {
                             "code": "CS2_PROP_CUSTODY_POP_IN",
                             "severity": "HARD",
                             "shot_id": sid,
-                            "detail": f"{mover_c} acquired a clipboard in {sid} immediately after empty-handed {prev_sh_c.get('shot_id')}.",
+                            "detail": f"{c_vis} acquired '{has_hand_prop}' in {sid} after empty-handed entrance/cross {_seen_empty_custody[c_vis]}.",
                         }
                     )
+                    _seen_empty_custody.pop(c_vis, None)
+
+        # Gate 8B (`L071`/`L072`/`L074`/`L088`): Explicit OTS world-zone, asymmetric mirror, and unmotivated solo idle-hold checks
+        if sh.get("horizontal_flip") is True:
+            findings.append(
+                {
+                    "code": "CS2_ASYMMETRIC_MIRROR_FORBIDDEN",
+                    "severity": "HARD",
+                    "shot_id": sid,
+                    "detail": "Horizontal keyframe mirroring is forbidden on character shots with asymmetric garments/badges.",
+                }
+            )
+        ots_shd_chk = str(sh.get("ots_shoulder_cid") or "").strip()
+        if ots_shd_chk and _pd.detect_location_archetype(bible_loc_map.get(str(sh.get("location") or ""))) == _pd.ARCHETYPE_NURSES_STATION:
+            marks_chk = blk.get("marks") if isinstance(blk.get("marks"), Mapping) else {}
+            shd_side_w = str(((marks_chk.get(ots_shd_chk) or {}) if isinstance(marks_chk.get(ots_shd_chk), Mapping) else {}).get("side") or "")
+            open_low = f"{sh.get('opening_state') or ''} {sh.get('camera_angle') or ''}".lower()
+            shd_nm_low = str(((bible_char_map.get(ots_shd_chk) or {}).get("name") or ots_shd_chk)).split()[-1].lower()
+            if shd_side_w == "left" and f"{shd_nm_low}: standing outside on the visitor" in open_low:
+                findings.append(
+                    {
+                        "code": "CS2_OTS_WORLD_ZONE_INVERTED",
+                        "severity": "HARD",
+                        "shot_id": sid,
+                        "detail": f"Inner-well staff OTS shoulder {ots_shd_chk} inverted onto outer visitor corridor.",
+                    }
+                )
+        if (
+            not str(sh.get("dialogue") or "").strip()
+            and not str(sh.get("voiceover_text") or "").strip()
+            and not sh.get("voiceover_path")
+            and not sh.get("readable_insert")
+            and len(_seq._shot_in_frame(sh)) == 1
+            and float(sh.get("target_trim_duration_s") or sh.get("duration_s") or 0.0) > 5.8
+        ):
+            findings.append(
+                {
+                    "code": "CS2_UNMOTIVATED_SOLO_IDLE_HOLD",
+                    "severity": "HARD",
+                    "shot_id": sid,
+                    "detail": f"Silent solo shot held > 5.8s ({sh.get('target_trim_duration_s')}s) risks generative idle head-nodding.",
+                }
+            )
+        # Gate 9: Ban `< 30°` / `< 1.75x` axial jump-cuts between consecutive shots of the exact same solo subject (`L078B`)
+        if idx_sh > 0 and role not in ("character_entrance", "character_cross", "character_exit"):
+            prev_ax = shots[idx_sh - 1]
+            if (
+                str(prev_ax.get("scene_id") or "") == str(sh.get("scene_id") or "")
+                and not sh.get("readable_insert")
+                and not prev_ax.get("readable_insert")
+                and str(prev_ax.get("continuity_role") or "") not in ("character_entrance", "character_cross", "character_exit")
+            ):
+                in_c1 = _seq._shot_in_frame(sh)
+                in_c0 = _seq._shot_in_frame(prev_ax)
+                if len(in_c1) == 1 and in_c1 == in_c0:
+                    p0_ax = str(((prev_ax.get("blocking") or {}) if isinstance(prev_ax.get("blocking"), Mapping) else {}).get("plate") or "")
+                    p1_ax = str(blk.get("plate") or "")
+                    l0_ax = float(prev_ax.get("lens_mm") or 35)
+                    l1_ax = float(sh.get("lens_mm") or 35)
+                    l_ratio = max(l0_ax, l1_ax) / max(1.0, min(l0_ax, l1_ax))
+                    if p0_ax == p1_ax and l_ratio < 1.75:
+                        findings.append(
+                            {
+                                "code": "CS2_AXIAL_JUMPCUT_SAME_SUBJECT",
+                                "severity": "HARD",
+                                "shot_id": sid,
+                                "detail": f"Axial jump-cut on solo subject {in_c1[0]} ({prev_ax.get('shot_id')} {l0_ax:g}mm/{p0_ax} -> {sid} {l1_ax:g}mm/{p1_ax}, ratio={l_ratio:.2f} < 1.75).",
+                            }
+                        )
+
+        # Gate 10: Ban screenplay stage-direction prose or internal shot IDs inside `readable_insert.text` (`L077`/`L081`)
+        ri_obj = sh.get("readable_insert")
+        if isinstance(ri_obj, Mapping) and ri_obj.get("text"):
+            ri_txt = str(ri_obj.get("text") or "")
+            if _pd._INSERT_STAGE_DIR_PREFIX_RE.search(ri_txt) or re.search(r"\bSHOT_\d{3}", ri_txt):
+                findings.append(
+                    {
+                        "code": "CS2_INSERT_STAGE_DIRECTION_LEAK",
+                        "severity": "HARD",
+                        "shot_id": sid,
+                        "detail": f"Stage-direction meta-prose or shot ID leaked into readable_insert.text: {ri_txt[:80]!r}",
+                    }
+                )
+
+        # Gate 11: Ban `night-shift` / `strictly no daylight` leaks on `DAWN` or `DAY` scenes (`L079`)
+        tod_chk = resolve_shot_time_of_day(sh, {"shots": shots})
+        if tod_chk in ("DAWN", "EARLY_MORNING", "SUNRISE", "DAY", "DAYTIME", "MORNING", "AFTERNOON", "NOON"):
+            low_cp = cp.lower()
+            for bad_night_tok in ("night-shift", "nighttime exposure lock", "strictly no daylight", "dark nighttime window"):
+                if bad_night_tok in low_cp:
+                    findings.append(
+                        {
+                            "code": "CS2_TOD_LIGHTING_CONTRADICTION",
+                            "severity": "HARD",
+                            "shot_id": sid,
+                            "detail": f"Shot time_of_day='{tod_chk}' contains contradictory night token {bad_night_tok!r}.",
+                        }
+                    )
+                    break
+
         if str(sh.get("dialogue") or "").strip() and str(sh.get("lip_visibility") or "on_camera") == "on_camera":
             on_lip_count += 1
 

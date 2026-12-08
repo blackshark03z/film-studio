@@ -1343,7 +1343,7 @@ class KeyframeComposer:
                     subject_desc = (
                         f"Same-bank two-person cinema composition on the screen-{b_side} half of the room{bank_zone_note} — two allies "
                         f"positioned side-by-side preserving the EXACT left-to-right person order of the attached setup reference, "
-                        f"BOTH {opp_gaze} across the room toward their off-screen interlocutor (do NOT swap left/right positions; mouth naturally closed): "
+                        f"BOTH {opp_gaze} across the room toward their off-screen interlocutor (do NOT face each other, do NOT swap left/right positions; mouth naturally closed): "
                         f"Left figure (strictly on the LEFT side of the pair): {_bank_look(c_a)} ({opp_gaze}, {p_a}). "
                         f"Right figure (strictly on the RIGHT side of the pair): {_bank_look(c_b)} ({opp_gaze}, {p_b})."
                         + (f" Opening state: {opening.rstrip('.')}." if opening else "")
@@ -1530,22 +1530,37 @@ class KeyframeComposer:
                 kf_cinema_notes.append("Lighting: warm nostalgic golden-hour flashback tones.")
             if cinema_staging_v2_kf and loc_obj:
                 from muse_studio.core import cinema_staging_v2 as _cs2_kf_tod
+                from muse_studio.core import production_design as _pd_kf_tod
 
+                _resolved_kf_tod = _cs2_kf_tod.resolve_shot_time_of_day(shot, manifest)
+                loc_desc = _pd_kf_tod.adapt_prose_to_time_of_day(loc_desc, _resolved_kf_tod)
+                set_str = _pd_kf_tod.adapt_prose_to_time_of_day(set_str, _resolved_kf_tod)
                 if authored_insert or is_tight_closeup_role:
                     kf_tod_lock = ""
                 elif is_threshold_role and not is_ext_kf:
-                    kf_tod_lock = (
+                    kf_tod_lock = _pd_kf_tod.adapt_prose_to_time_of_day(
                         "Indoor night corridor lighting lock: warm low-key recessed ceiling fixtures and hallway sconces "
-                        "on solid windowless cream interior walls (strictly zero exterior windows, zero outdoor pine trees, and zero daylight)."
+                        "on solid windowless cream interior walls (strictly zero exterior windows, zero outdoor pine trees, and zero daylight).",
+                        _resolved_kf_tod,
                     )
+                    if _resolved_kf_tod in ("DAWN", "EARLY_MORNING", "SUNRISE", "DAY", "DAYTIME", "MORNING", "AFTERNOON", "NOON"):
+                        kf_tod_lock = (
+                            "Indoor hospital corridor lighting lock: clean recessed ceiling fixtures on solid windowless "
+                            "cream interior corridor walls (strictly zero exterior windows and zero outdoor trees)."
+                        )
                 else:
-                    kf_tod_lock = _cs2_kf_tod.infer_location_time_of_day_lock(loc_obj, bible, manifest)
+                    kf_tod_lock = _cs2_kf_tod.infer_shot_time_of_day_lock(shot, loc_obj, bible, manifest)
                 if kf_tod_lock:
                     kf_cinema_notes.append(kf_tod_lock)
                 if any(r.name.endswith("__master_plate.png") for r in refs):
+                    _win_light_phrase = (
+                        "natural time-of-day window lighting"
+                        if _resolved_kf_tod in ("DAWN", "EARLY_MORNING", "SUNRISE", "DAY", "DAYTIME", "MORNING", "AFTERNOON", "NOON")
+                        else "dark nighttime window lighting"
+                    )
                     kf_cinema_notes.append(
-                        "Set continuity lock: match the exact room architecture, wall/counter materials, furniture style, "
-                        "and dark nighttime window lighting of the attached master location plate reference."
+                        f"Set continuity lock: match the exact room architecture, wall/counter materials, furniture style, "
+                        f"and {_win_light_phrase} of the attached master location plate reference."
                     )
                 elif any("__master_anchor_" in r.name for r in refs):
                     kf_cinema_notes.append(
@@ -1684,6 +1699,13 @@ class KeyframeComposer:
                 setting_clause = f"Setting: {b_ov.rstrip('.')}."
             else:
                 setting_clause = f"Setting: {loc_desc}."
+            if cinema_staging_v2_kf:
+                from muse_studio.core import cinema_staging_v2 as _cs2_set_tod
+                from muse_studio.core import production_design as _pd_set_tod
+
+                setting_clause = _pd_set_tod.adapt_prose_to_time_of_day(
+                    setting_clause, _cs2_set_tod.resolve_shot_time_of_day(shot, manifest)
+                )
             # blank_sign_v1 (AP1 S501): a sign / screen / paper without a story text stays free of gibberish letters
             blank_sign = (
                 (_kf_text.DRESSING_CLAUSE if cinema_staging_v2_kf else _kf_text.CLAUSE)

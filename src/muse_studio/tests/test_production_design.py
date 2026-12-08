@@ -455,3 +455,84 @@ def test_gate3b_unattended_fixture_detector_and_flow_v2_effective_request_prefli
     }
     vo_prompt = ffb.build_flow_cinema_prompt(vo_shot, story_bible=bible_flow, duration_s=4)
     assert "composed 40-year-old female clinical narrator" in vo_prompt
+
+
+def test_cross_film_generic_no_pilot_leaks_and_tod_adaptation() -> None:
+    """Regression (`L087`, `L079`, `L080`, `L081`): male nurse in Pediatric Room 402 has zero pilot leaks (`Walter`, `Room 214`, `Wing B`, `six-A.M.`, `her`)."""
+    kenji = {
+        "id": "CHAR_KENJI",
+        "name": "Kenji Sato",
+        "gender": "male",
+        "role": "pediatric charge nurse",
+        "look_verbatim": "34-year-old Japanese American male nurse in teal scrubs with silver badge reel.",
+    }
+    peds_room = {
+        "id": "LOC_PEDS_402",
+        "name": "Pediatric Room 402",
+        "look_verbatim": "Bright pediatric patient room with hospital bed and armchair.",
+    }
+    carried = pd.infer_role_default_carried_prop(kenji, pd.ARCHETYPE_PATIENT_ROOM)
+    assert "his left forearm" in carried and "her " not in carried
+
+    act_room = pd.synthesize_role_aftermath_action("CHAR_KENJI", kenji, peds_room, "scene_aftermath_wide", ["CHAR_KENJI"])
+    act_station = pd.synthesize_role_aftermath_action(
+        "CHAR_KENJI", kenji, {"id": "LOC_ST", "name": "Nurses' Station"}, "scene_aftermath_wide", ["CHAR_KENJI"]
+    )
+    combined = f"{act_room} {act_station}".lower()
+    for banned in ("walter", "room 214", "wing b", "six-a.m.", " her "):
+        assert banned not in combined, f"Pilot leak {banned!r} found in: {combined}"
+
+    # L079: DAWN and DAY adaptation strips night-shift tokens
+    dawn_txt = pd.adapt_prose_to_time_of_day("Under dimmed night-shift cove lighting at night with rain-streaked night glass", "DAWN")
+    day_txt = pd.adapt_prose_to_time_of_day("Dim night-time room with dark pines at night", "DAY")
+    assert "night" not in dawn_txt.lower() and "early-dawn" in dawn_txt.lower()
+    assert "night" not in day_txt.lower() and "sunlit" in day_txt.lower()
+
+    # L080 / L081: Strip `Full-frame insert showing...` and classify distinct document themes
+    norm_log = pd.normalize_diegetic_insert_text("Full-frame insert showing TAG #214-A torn seal and log entry 22:20 OPENED: C. VANCE.")
+    assert "full-frame" not in norm_log.lower()
+    assert "TAG #214-A (TAMPER SEAL TORN) | LOG ENTRY: 22:20 OPENED: C. VANCE" == norm_log
+    assert pd._classify_insert_document_theme(norm_log, {})["kind"] == "property_log"
+    assert pd._classify_insert_document_theme("$18,500 | EMT SCHOLARSHIP", {})["kind"] == "cashier_check"
+    assert pd._classify_insert_document_theme("USPS OAKLAND ROUTE 19 | TUNNEL RD", {})["kind"] == "incident_carbon"
+
+
+def test_gate_3b_defensive_bg_trim_not_clobbered_by_auto_settle(tmp_path: Path) -> None:
+    """Regression (`L085`): `defensive_trim_out_s` from Gate 3B/3D must survive `AUTO_SETTLE_TRIM` on silent shots."""
+    import cv2
+    import numpy as np
+    from muse_studio.core.film_qc_engine import FilmQCEngine
+
+    mp4 = tmp_path / "cabinet_late.mp4"
+    fps = 24
+    vw = cv2.VideoWriter(str(mp4), cv2.VideoWriter_fourcc(*"mp4v"), fps, (640, 360))
+    rng = np.random.default_rng(123)
+    base = np.full((360, 640, 3), (56, 62, 68), dtype=np.uint8)
+    # Subtle natural actor breathing motion on left (`x=80..220`) throughout `[0..5s]` so clip is not flagged frozen
+    for fi in range(5 * fps):
+        frm = base.copy()
+        shift_y = int(2 * np.sin(fi * 0.25))
+        cv2.rectangle(frm, (90, 110 + shift_y), (210, 340), (110, 95, 85), -1)
+        # Self-opening bright cabinet door in upper-right (`x=440..560, y=30..160`, lower floor stationary!) from `3.1s..5.0s`
+        if fi >= int(3.1 * fps):
+            cv2.rectangle(frm, (445, 32), (558, 158), (215, 220, 225), -1)
+        frm = np.clip(frm.astype(np.int16) + rng.integers(-2, 3, size=frm.shape), 0, 255).astype(np.uint8)
+        vw.write(frm)
+    vw.release()
+
+    shot_spec = {
+        "shot_id": "SHOT_CAB_TEST",
+        "audio_mode": "SILENT_ACTION",
+        "continuity_role": "bank_single",
+        "lock_static_camera": True,
+        "duration_s": 5.0,
+        "target_trim_duration_s": 3.5,
+        "needed_duration_s": 3.5,
+        "characters_present": ["CHAR_NURSE"],
+        "blocking": {"in_frame": ["CHAR_NURSE"], "bank_side": "left", "marks": {"CHAR_NURSE": {"side": "left"}}},
+    }
+    res = FilmQCEngine.evaluate_generated_clip(mp4, shot_spec, min_duration_s=2.0)
+    tw = res["metrics"]["trim_window"]
+    assert tw["defensive_trim_out_s"] is not None and tw["defensive_trim_out_s"] <= 3.10
+    assert tw["trim_out_s"] <= tw["defensive_trim_out_s"]
+

@@ -329,13 +329,16 @@ def import_fs_handoff_project(
             elif ie_raw.startswith("EXT"):
                 loc_env_by_id[b_lid] = "exterior"
 
+    from muse_studio.core import production_design as _pd_loc_san
+
     locations: List[Dict[str, Any]] = []
     for loc in payload.get("locations") or []:
         lid = str(loc["id"])
+        raw_look = str(loc.get("look_verbatim") or loc.get("description") or lid)
         loc_rec: Dict[str, Any] = {
             "id": lid,
             "name": str(loc["name"]),
-            "look_verbatim": str(loc.get("look_verbatim") or loc.get("description") or lid),
+            "look_verbatim": _pd_loc_san.sanitize_fixture_affordances(raw_look),
             "ambient_sound": str(loc.get("ambient_sound") or "quiet interior room tone"),
             "lighting_mood": str(loc.get("lighting_mood") or "cinematic_natural"),
             "anchor_image": f"{lid}.png",
@@ -344,7 +347,7 @@ def import_fs_handoff_project(
         if env_t:
             loc_rec["environment_type"] = env_t
         if loc.get("set_facts"):
-            loc_rec["set_facts"] = list(loc["set_facts"])
+            loc_rec["set_facts"] = [_pd_loc_san.sanitize_fixture_affordances(str(f)) for f in loc["set_facts"]]
         locations.append(loc_rec)
 
     props_ledger: List[Dict[str, Any]] = []
@@ -398,6 +401,7 @@ def import_fs_handoff_project(
     raw_beats = payload.get("beats") or []
     fs_beats: List[Dict[str, Any]] = []
     narration_items: List[Dict[str, Any]] = []
+    last_explicit_tod = "DAY"
 
     for idx_b, b in enumerate(raw_beats):
         bid = str(b["beat_id"])
@@ -487,8 +491,17 @@ def import_fs_handoff_project(
             ):
                 transition_out = "dip_black_fast"
 
-        act_text = _restage_figurative_red_action(str(b.get("action_summary") or "").strip())
-        pre_act_text = _restage_figurative_red_action(str(b.get("pre_action") or "").strip())
+        act_text = _pd_loc_san.sanitize_fixture_affordances(
+            _restage_figurative_red_action(str(b.get("action_summary") or "").strip()),
+            allow_portal_door=bool(re.search(r"\b(?:enters?|steps?\s+in|walks?\s+out|exits?|leaves?)\b", str(b.get("action_summary") or ""), re.I)),
+        )
+        pre_act_text = _pd_loc_san.sanitize_fixture_affordances(
+            _restage_figurative_red_action(str(b.get("pre_action") or "").strip())
+        )
+        raw_b_tod = str(b.get("time_of_day") or sc_obj.get("time_of_day") or "DAY").strip().upper()
+        if raw_b_tod and raw_b_tod not in ("CONTINUOUS", "SAME", "LATER"):
+            last_explicit_tod = raw_b_tod
+        resolved_b_tod = last_explicit_tod if raw_b_tod in ("CONTINUOUS", "SAME", "LATER", "") else raw_b_tod
         speed_factor: Optional[float] = None
         if audio_mode in ("SILENT_ACTION", "HYBRID_VO") and _PROCESS_KEYWORDS_RE.search(act_text):
             speed_factor = 1.35
@@ -506,7 +519,7 @@ def import_fs_handoff_project(
             "scene_id": sc_id,
             "chapter_id": str(b["chapter_id"]),
             "story_day": b.get("story_day", 1),
-            "time_of_day": str(b.get("time_of_day") or "DAY"),
+            "time_of_day": resolved_b_tod,
             "location": str(b["location_id"]),
             "characters_present": present,
             "speaker_id": beat_speaker_id,

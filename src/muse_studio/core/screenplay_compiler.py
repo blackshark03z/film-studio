@@ -2410,7 +2410,10 @@ class ScreenplayCompiler:
                         if _plate_dlg in ("side_left", "side_right") and isinstance(loc_info.get("bank_setting_overrides"), dict)
                         else ""
                     )
-                    _is_night_dlg = str(b.get("time_of_day") or "").strip().upper() in ("NIGHT", "LATE_NIGHT", "MIDNIGHT", "EVENING")
+                    from muse_studio.core import production_design as _pd_tod_dlg
+
+                    _tod_dlg = str(b.get("time_of_day") or "").strip().upper()
+                    _is_night_dlg = _tod_dlg in ("NIGHT", "LATE_NIGHT", "MIDNIGHT", "EVENING")
                     _night_vid_dlg = (
                         " Nighttime exposure lock: maintain dim warm-and-slate indoor night lighting throughout the entire take; strictly zero daylight and zero bright daytime windows."
                         if _is_night_dlg
@@ -2418,27 +2421,35 @@ class ScreenplayCompiler:
                     )
                     _custom_set_dlg = ""
                     if _role_dlg in ("character_entrance", "character_exit"):
-                        _custom_set_dlg = (
+                        _custom_set_dlg = _pd_tod_dlg.adapt_prose_to_time_of_day(
                             "Setting: Windowless interior hospital elevator corridor with smooth cream walls and recessed night fixtures; strictly no wooden bedroom doorframes, no exterior rainy windows, and no beds, armchairs, or station counters in frame."
                             if _open_corr_dlg
-                            else "Setting: Wood-trimmed interior doorway threshold opening onto a windowless cream interior hallway corridor at night; strictly no exterior rainy windows, no outdoor trees, and no beds, armchairs, or station counters in frame."
+                            else "Setting: Wood-trimmed interior doorway threshold opening onto a windowless cream interior hallway corridor at night; strictly no exterior rainy windows, no outdoor trees, and no beds, armchairs, or station counters in frame.",
+                            _tod_dlg,
                         )
                     elif _role_dlg == "tight_closeup":
-                        _cu_bg_dlg = str(loc_info.get("interior_closeup_backdrop") or "").strip() or (
-                            "Out-of-focus matte indoor room wall under soft practical interior lighting"
+                        _cu_bg_dlg = _pd_tod_dlg.adapt_prose_to_time_of_day(
+                            str(loc_info.get("interior_closeup_backdrop") or "").strip() or (
+                                "Out-of-focus matte indoor room wall under soft practical interior lighting"
+                            ),
+                            _tod_dlg,
                         )
                         _custom_set_dlg = (
                             f"Setting: {_cu_bg_dlg.rstrip('.')}; strictly no beds, armchairs, counters, windows, "
                             "outdoor street-light bokeh, or other people in frame."
                         )
                     elif kf_staging.is_insert_item(b):
-                        _surf_dlg = str(loc_info.get("insert_surface_override") or "").strip() or "Tight macro tabletop surface only under steady interior lighting"
+                        _surf_dlg = _pd_tod_dlg.adapt_prose_to_time_of_day(
+                            str(loc_info.get("insert_surface_override") or "").strip() or "Tight macro tabletop surface only under steady interior lighting",
+                            _tod_dlg,
+                        )
                         _custom_set_dlg = f"Setting: {_surf_dlg.rstrip('.')} (strictly hold exact macro framing and object scale of image 1; zero camera zoom-out, zero pan, and zero wider room view)."
                     elif _b_ov_dlg:
                         if (bible.get("world_rules") or {}).get("blank_sign_v1") is True:
                             from muse_studio.core import sequence_continuity as _seq_sc_bov
 
                             _b_ov_dlg = _seq_sc_bov.scrub_named_set_signage(_b_ov_dlg)
+                        _b_ov_dlg = _pd_tod_dlg.adapt_prose_to_time_of_day(_b_ov_dlg, _tod_dlg)
                         _custom_set_dlg = (
                             f"Setting: {_b_ov_dlg.rstrip('.')} (hold exact background wall, lighting, and half-room framing of image 1; "
                             f"strictly zero camera pull-back and zero room morph).{_night_vid_dlg}"
@@ -2446,9 +2457,11 @@ class ScreenplayCompiler:
                     if _custom_set_dlg:
                         prompt = prompt.replace(f"Setting ({loc_name}): {loc_desc}. {set_facts_str}", _custom_set_dlg, 1)
                     else:
+                        _loc_desc_dlg = _pd_tod_dlg.adapt_prose_to_time_of_day(loc_desc, _tod_dlg)
+                        prompt = prompt.replace(f"Setting ({loc_name}): {loc_desc}.", f"Setting: {_loc_desc_dlg}.", 1)
                         prompt = prompt.replace(f"Setting ({loc_name}):", "Setting:", 1)
                         if _night_vid_dlg:
-                            prompt = prompt.replace(f"Setting: {loc_desc}.", f"Setting: {loc_desc}.{_night_vid_dlg}", 1)
+                            prompt = prompt.replace(f"Setting: {_loc_desc_dlg}.", f"Setting: {_loc_desc_dlg}.{_night_vid_dlg}", 1)
                 gd_neg_tail = f" {gd_clauses['negative_guard']}" if gd_clauses.get("negative_guard") else ""
                 if gd_neg_tail:
                     prompt = f"{prompt}{gd_neg_tail}"
@@ -2736,7 +2749,10 @@ class ScreenplayCompiler:
                         if _plate_sil in ("side_left", "side_right") and isinstance(loc_info.get("bank_setting_overrides"), dict)
                         else ""
                     )
-                    _is_night_sil = str(b.get("time_of_day") or "").strip().upper() in ("NIGHT", "LATE_NIGHT", "MIDNIGHT", "EVENING")
+                    from muse_studio.core import production_design as _pd_tod_sil
+
+                    _tod_sil = str(b.get("time_of_day") or "").strip().upper()
+                    _is_night_sil = _tod_sil in ("NIGHT", "LATE_NIGHT", "MIDNIGHT", "EVENING")
                     _night_vid_sil = (
                         " Nighttime exposure lock: maintain dim warm-and-slate indoor night lighting throughout the entire take; strictly zero daylight and zero bright daytime windows."
                         if _is_night_sil
@@ -2744,27 +2760,35 @@ class ScreenplayCompiler:
                     )
                     _custom_set_sil = ""
                     if _role_sil in ("character_entrance", "character_exit"):
-                        _custom_set_sil = (
+                        _custom_set_sil = _pd_tod_sil.adapt_prose_to_time_of_day(
                             "Setting: Windowless interior hospital elevator corridor with smooth cream walls and recessed night fixtures; strictly no wooden bedroom doorframes, no exterior rainy windows, and no beds, armchairs, or station counters in frame."
                             if _open_corr_sil
-                            else "Setting: Wood-trimmed interior doorway threshold opening onto a windowless cream interior hallway corridor at night; strictly no exterior rainy windows, no outdoor trees, and no beds, armchairs, or station counters in frame."
+                            else "Setting: Wood-trimmed interior doorway threshold opening onto a windowless cream interior hallway corridor at night; strictly no exterior rainy windows, no outdoor trees, and no beds, armchairs, or station counters in frame.",
+                            _tod_sil,
                         )
                     elif _role_sil == "tight_closeup":
-                        _cu_bg_sil = str(loc_info.get("interior_closeup_backdrop") or "").strip() or (
-                            "Out-of-focus matte indoor room wall under soft practical interior lighting"
+                        _cu_bg_sil = _pd_tod_sil.adapt_prose_to_time_of_day(
+                            str(loc_info.get("interior_closeup_backdrop") or "").strip() or (
+                                "Out-of-focus matte indoor room wall under soft practical interior lighting"
+                            ),
+                            _tod_sil,
                         )
                         _custom_set_sil = (
                             f"Setting: {_cu_bg_sil.rstrip('.')}; strictly no beds, armchairs, counters, windows, "
                             "outdoor street-light bokeh, or other people in frame."
                         )
                     elif kf_staging.is_insert_item(b):
-                        _surf_sil = str(loc_info.get("insert_surface_override") or "").strip() or "Tight macro tabletop surface only under steady interior lighting"
+                        _surf_sil = _pd_tod_sil.adapt_prose_to_time_of_day(
+                            str(loc_info.get("insert_surface_override") or "").strip() or "Tight macro tabletop surface only under steady interior lighting",
+                            _tod_sil,
+                        )
                         _custom_set_sil = f"Setting: {_surf_sil.rstrip('.')} (strictly hold exact macro framing and object scale of image 1; zero camera zoom-out, zero pan, and zero wider room view)."
                     elif _b_ov_sil:
                         if (bible.get("world_rules") or {}).get("blank_sign_v1") is True:
                             from muse_studio.core import sequence_continuity as _seq_sc_bov_s
 
                             _b_ov_sil = _seq_sc_bov_s.scrub_named_set_signage(_b_ov_sil)
+                        _b_ov_sil = _pd_tod_sil.adapt_prose_to_time_of_day(_b_ov_sil, _tod_sil)
                         _custom_set_sil = (
                             f"Setting: {_b_ov_sil.rstrip('.')} (hold exact background wall, lighting, and half-room framing of image 1; "
                             f"strictly zero camera pull-back and zero room morph).{_night_vid_sil}"
@@ -2772,9 +2796,11 @@ class ScreenplayCompiler:
                     if _custom_set_sil:
                         prompt = prompt.replace(f"Setting ({loc_name}): {loc_desc}. {set_facts_str}", _custom_set_sil, 1)
                     else:
+                        _loc_desc_sil = _pd_tod_sil.adapt_prose_to_time_of_day(loc_desc, _tod_sil)
+                        prompt = prompt.replace(f"Setting ({loc_name}): {loc_desc}.", f"Setting: {_loc_desc_sil}.", 1)
                         prompt = prompt.replace(f"Setting ({loc_name}):", "Setting:", 1)
                         if _night_vid_sil:
-                            prompt = prompt.replace(f"Setting: {loc_desc}.", f"Setting: {loc_desc}.{_night_vid_sil}", 1)
+                            prompt = prompt.replace(f"Setting: {_loc_desc_sil}.", f"Setting: {_loc_desc_sil}.{_night_vid_sil}", 1)
                 gd_neg_tail = f" {gd_clauses['negative_guard']}" if gd_clauses.get("negative_guard") else ""
                 if gd_neg_tail:
                     prompt = f"{prompt}{gd_neg_tail}"
