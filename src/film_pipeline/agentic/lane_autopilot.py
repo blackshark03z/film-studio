@@ -85,6 +85,7 @@ DEFECT_MAP = {"FACE_IDENTITY_DRIFT": "IDENTITY_DRIFT", "CAMERA_DRIFT": "CAMERA_I
               # AP1 S510: a nod/shake or pull-back the prompt did not ask for is unplanned motion (prompt family);
               # the rest of film_qc_engine's codes are render glitches a fresh send may clear
               "UNLICENSED_HEAD_MOTION": "CAMERA_INSTABILITY", "FLICKER_OR_JUMPCUT": "PROVIDER_ARTEFACT",
+              "UNATTENDED_BACKGROUND_MOTION": "PROVIDER_ARTEFACT",
               **{c: "PROVIDER_ARTEFACT" for c in ("ANATOMICAL_HAND_MUTATION", "FROZEN_VIDEO", "PARTIAL_FREEZE",
                                                   "BLACK_FRAMES", "TINY_FILE", "CORRUPT_STREAM", "DURATION_SHORT",
                                                   "ASPECT_RATIO", "AUDIO_CLIPPING", "BURNED_TEXT")}}

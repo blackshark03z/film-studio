@@ -67,7 +67,7 @@ def _run_qc_subprocess(cmd: List[str], **kwargs: Any) -> subprocess.CompletedPro
 # so BUMP IT (any new string) whenever a change can alter what `evaluate_generated_clip` returns for the same clip and
 # shot: a threshold, a gate, a defect rule, the quality score, a metric, the ASR model or its normalisation. Pure
 # refactors, logging and selection-only changes (`choose_best_result`) need no bump.
-QC_ENGINE_VERSION = "2026-11-26.8"
+QC_ENGINE_VERSION = "2026-11-26.9"
 
 # --- Burned-in text (lesson L66): a take with a subtitle drawn into the picture is a QC_REJECT ---------------------
 # Native-audio dialogue takes sometimes burn the spoken line into the frame ("Msr. Quinna" typo, farmer25 S910). The
@@ -1305,7 +1305,10 @@ class FilmQCEngine:
                         faces = None
                     if faces is not None:
                         for row in faces:
-                            fx, fw = float(row[0]) / W, float(row[2]) / W
+                            fx, fy, fw, fh = float(row[0]) / W, float(row[1]) / H, float(row[2]) / W, float(row[3]) / H
+                            f_score = float(row[-1]) if len(row) >= 15 else 1.0
+                            if f_score < 0.72 or fh < 0.085 or fy > 0.58:
+                                continue
                             cx = fx + 0.5 * fw
                             hw = max(1.8 * fw, 0.12)
                             for gx in range(GX):
@@ -1316,7 +1319,11 @@ class FilmQCEngine:
             if not isinstance(fb, dict):
                 continue
             fx = float(fb.get("x_norm") or 0.0)
+            fy = float(fb.get("y_norm") or 0.0)
             fw = float(fb.get("w_norm") or 0.0)
+            fh = float(fb.get("h_norm") or 0.0)
+            if fh < 0.095 or fy > 0.58:
+                continue
             cx = fx + 0.5 * fw
             hw = max(1.8 * fw, 0.12)
             for gx in range(GX):
