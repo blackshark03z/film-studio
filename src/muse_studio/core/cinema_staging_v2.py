@@ -861,8 +861,10 @@ def apply_cinema_staging_v2_pass(
             beat_obj["blocking"] = blk_f
             expanded_beats.append(beat_obj)
 
+        authored_seen_in_scene: Set[str] = set()
         for loc_i, b in enumerate(sc_beats):
             orig_b_pres_set = {str(x) for x in (b.get("characters_present") or []) if x}
+            authored_seen_in_scene.update(orig_b_pres_set & set(on_stage))
             postures = dict(postures_per_beat[loc_i]) if loc_i < len(postures_per_beat) else {}
             for sc_s in seated_cids:
                 if postures.get(sc_s) in (None, "", _spatial.POSTURE_LEANING):
@@ -1630,7 +1632,7 @@ def apply_cinema_staging_v2_pass(
                 rx_partner = partner_cid if partner_cid in opp_bank else opp_bank[0]
                 rx_side = screen_sides.get(rx_partner, _spatial.opposite_side(spk_side))
                 rx_shd = spk_cid if spk_cid in own_bank else (own_bank[0] if own_bank else spk_cid)
-                opp_co_present = [c for c in opp_bank if c in orig_b_pres_set]
+                opp_co_present = [c for c in opp_bank if c in (authored_seen_in_scene - departed_cids)]
                 if len(opp_co_present) <= 1 and len(on_stage) <= 3 and rx_partner != rx_shd:
                     rx_ots_base = f"OTS_{rx_partner}_OVER_{rx_shd}"
                     _, rx_slot = _stage_ots_shot(
