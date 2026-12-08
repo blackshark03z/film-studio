@@ -49,6 +49,33 @@ _ALONE_OPENER_RE = re.compile(
     re.I,
 )
 _SEATED_FURNITURE_WORDS = ("armchair", "chair", "wheelchair", "recliner", "sofa", "couch", "bench", "stool", "bed")
+_DOORWAY_WORDS = (
+    "doorway",
+    "doorframe",
+    "corridor door",
+    "room door",
+    "bedroom door",
+    "ward door",
+    "office door",
+    "entrance door",
+    "hallway door",
+)
+_OPEN_PLAN_SET_WORDS = (
+    "nurses' station",
+    "nurses station",
+    "nursing counter",
+    "reception desk",
+    "curved maple",
+    "alcove",
+    "lobby",
+    "concourse",
+    "gym",
+    "therapy bay",
+)
+_NAMED_CABINET_SIGN_RE = re.compile(
+    r"\b[A-Z][A-Za-z]+\s+(?:Property|Storage|Records?|Medication|Supply|File|Evidence)\s+Cabinet(?:\s+[A-Z0-9-]+)?\b"
+)
+_NAMED_BINDER_RECORD_RE = re.compile(r"\bMedication\s+Administration\s+Record\b")
 
 
 @dataclass
@@ -95,6 +122,55 @@ def _infer_seated_furniture_side(loc_obj: Optional[Mapping[str, Any]]) -> Option
             if "screen-left" in f_low or "screen left" in f_low:
                 return "left"
     return None
+
+
+def infer_doorway_side(loc_obj: Optional[Mapping[str, Any]]) -> Optional[str]:
+    """Infer fixed screen side (`'left'` / `'right'`) of a room's entry doorway from `set_facts` or `look_verbatim`."""
+    if not isinstance(loc_obj, Mapping):
+        return None
+    clauses: List[str] = [str(f or "") for f in (loc_obj.get("set_facts") or [])]
+    look_v = str(loc_obj.get("look_verbatim") or "")
+    if look_v:
+        clauses.extend(re.split(r"[.;]", look_v))
+    for cl in clauses:
+        c_low = cl.lower()
+        if any(w in c_low for w in _DOORWAY_WORDS) or re.search(r"\b(?:doorway|doorframe|corridor\s+entrance)\b", c_low):
+            if "screen-left" in c_low or "screen left" in c_low:
+                return "left"
+            if "screen-right" in c_low or "screen right" in c_low:
+                return "right"
+    return None
+
+
+def has_interior_doorframe(loc_obj: Optional[Mapping[str, Any]]) -> bool:
+    """Return False for open-plan stations/counters/bays that have no bedroom/office door in `set_facts` or `look_verbatim`."""
+    if not isinstance(loc_obj, Mapping) or not loc_obj:
+        return True
+    blob = " ".join(
+        [
+            str(loc_obj.get("name") or ""),
+            str(loc_obj.get("look_verbatim") or ""),
+            *[str(f or "") for f in (loc_obj.get("set_facts") or [])],
+        ]
+    ).lower()
+    if not blob.strip():
+        return True
+    # Match standalone room/corridor door words while ignoring cabinet doors ("glass-doored cabinet")
+    cleaned_blob = re.sub(r"\bglass-doored\b|\bcabinet\s+doors?\b", " ", blob)
+    if any(w in cleaned_blob for w in _DOORWAY_WORDS) or re.search(r"\b(?:doorway|doorframe|wooden\s+door)\b", cleaned_blob):
+        return True
+    if any(w in cleaned_blob for w in _OPEN_PLAN_SET_WORDS):
+        return False
+    return True
+
+
+def scrub_named_set_signage(text: str) -> str:
+    """Replace title-case cabinet/binder labels in location prose with generic visual nouns so stills stay free of wall signs."""
+    if not text:
+        return ""
+    out = _NAMED_CABINET_SIGN_RE.sub("glass-doored storage cabinet", str(text))
+    out = _NAMED_BINDER_RECORD_RE.sub("clinical chart", out)
+    return out
 
 
 def partition_scene_banks(
@@ -261,6 +337,25 @@ def partition_scene_banks(
     furn_side = _infer_seated_furniture_side(loc_obj)
     if seated_cids and furn_side in ("left", "right"):
         pinned_side[seated_cids[0]] = furn_side
+    if isinstance(loc_obj, Mapping) and isinstance(loc_obj.get("bank_cast_locks"), Mapping):
+        for b_sd, c_list in loc_obj["bank_cast_locks"].items():
+            sd_norm = str(b_sd or "").strip().lower()
+            if sd_norm in ("left", "right") and isinstance(c_list, Sequence) and not isinstance(c_list, (str, bytes)):
+                for c_pin in c_list:
+                    cp_s = str(c_pin or "").strip()
+                    if cp_s in all_cast:
+                        pinned_side[cp_s] = sd_norm
+    prose_side_bonus: Dict[str, Dict[str, float]] = {c: {"left": 0.0, "right": 0.0} for c in all_cast}
+    for b_vote in scene_beats:
+        act_v = str(b_vote.get("action_summary") or "")
+        if not act_v:
+            continue
+        for c_v in all_cast:
+            if _match_char_in_text(act_v, c_v, char_map, None):
+                if re.search(r"\b(?:screen-left|left\s+(?:counter|wing|side|desk|wall|alcove))\b", act_v, re.I):
+                    prose_side_bonus[c_v]["left"] += 2.5
+                elif re.search(r"\b(?:screen-right|right\s+(?:counter|wing|side|desk|wall|window))\b", act_v, re.I):
+                    prose_side_bonus[c_v]["right"] += 2.5
 
     n = len(all_cast)
     min_left = max(1, n // 2)
@@ -308,6 +403,8 @@ def partition_scene_banks(
                         cut_w += 0.45
                     elif votes.get("right", 0) > votes.get("left", 0) and cid not in l_set:
                         cut_w += 0.45
+                p_bon = prose_side_bonus.get(cid) or {}
+                cut_w += p_bon.get("left", 0.0) if cid in l_set else p_bon.get("right", 0.0)
             if cut_w > best_score:
                 best_score = cut_w
                 best_left = l_set
@@ -513,8 +610,10 @@ def make_threshold_entrance_beat(
     floorplan: SceneFloorplan,
     char_map: Mapping[str, Mapping[str, Any]],
     char_names: Optional[Mapping[str, str]],
+    *,
+    loc_obj: Optional[Mapping[str, Any]] = None,
 ) -> Dict[str, Any]:
-    """Synthesize a clean, silent threshold entrance shot for `entering_cids` before they join their bank."""
+    """Synthesize a clean, silent threshold entrance shot for `entering_cids` aligned to the room's physical doorway side."""
     ent = copy.deepcopy(dict(template_beat))
     base_bid = str(template_beat.get("beat_id") or "B000")
     ent["beat_id"] = f"{base_bid}_ENT"
@@ -522,8 +621,10 @@ def make_threshold_entrance_beat(
     ent.pop("scene_card_overlay", None)
     cids = [str(c) for c in entering_cids[:2] if c]
     lead = cids[0]
-    side = floorplan.side_by_cid.get(lead, "left")
-    opp = _spatial.opposite_side(side)
+    bank_side = floorplan.side_by_cid.get(lead, "left")
+    door_side = infer_doorway_side(loc_obj) or bank_side
+    opp = _spatial.opposite_side(door_side)
+    open_plan = not has_interior_doorframe(loc_obj)
     nm = _human_label(lead, char_names, char_map)
 
     ent["dialogue"] = ""
@@ -550,18 +651,32 @@ def make_threshold_entrance_beat(
     ent["shot_craft"] = "arrival_eyeline_bridge"
     ent["camera_craft_v4"] = "arrival_eyeline_bridge"
     ent["gaze"] = f"looking screen-{opp}"
-    ent["camera_angle"] = (
-        f"50mm locked-off waist-up doorway threshold setup framing {nm} stepping calmly across the open wood-trimmed "
-        f"doorframe with the dim hallway corridor wall directly behind and looking screen-{opp}"
-    )
-    ent["opening_state"] = (
-        f"{nm} framed waist-up inside the open wood-trimmed doorway threshold with the dim hallway wall behind, "
-        f"facing screen-{opp}, mouth closed, hands relaxed out of frame."
-    )
-    ent["action_summary"] = (
-        f"From the open wooden doorway threshold, {nm} takes one calm grounded step inward and settles with level "
-        f"eye contact looking screen-{opp}."
-    )
+    if open_plan:
+        ent["camera_angle"] = (
+            f"50mm locked-off waist-up interior corridor approach setup framing {nm} stepping calmly inward from "
+            f"screen-{door_side} with a smooth windowless cream corridor wall behind and looking screen-{opp}"
+        )
+        ent["opening_state"] = (
+            f"{nm} framed waist-up at the screen-{door_side} interior corridor approach with a windowless cream hallway "
+            f"wall behind, facing screen-{opp}, mouth closed, hands relaxed out of frame."
+        )
+        ent["action_summary"] = (
+            f"From the screen-{door_side} interior corridor approach, {nm} takes one calm grounded step inward and "
+            f"settles with level eye contact looking screen-{opp}."
+        )
+    else:
+        ent["camera_angle"] = (
+            f"50mm locked-off waist-up doorway threshold setup on screen-{door_side} framing {nm} stepping calmly inward "
+            f"across the open wood-trimmed doorframe with a windowless cream hallway wall directly behind, looking screen-{opp}"
+        )
+        ent["opening_state"] = (
+            f"{nm} framed waist-up inside the screen-{door_side} open wood-trimmed doorway threshold with a windowless "
+            f"cream interior hallway wall behind, facing screen-{opp}, mouth closed, hands relaxed out of frame."
+        )
+        ent["action_summary"] = (
+            f"From the screen-{door_side} open wooden doorway threshold, {nm} takes one calm grounded step inward and "
+            f"settles with level eye contact looking screen-{opp}."
+        )
     ent["duration_s"] = 4
     ent["target_trim_duration_s"] = 2.5
     ent["needed_duration_s"] = 2.5
@@ -575,9 +690,11 @@ def make_threshold_entrance_beat(
         "tier": "medium",
         "in_frame": list(cids),
         "enters": list(cids),
-        "enter_side": {c: floorplan.side_by_cid.get(c, side) for c in cids},
+        "enter_side": {c: door_side for c in cids},
         "plate": "detail",
-        "bank_side": side,
+        "bank_side": door_side,
+        "door_side": door_side,
+        "open_plan_corridor": open_plan,
         "same_bank_cluster": len(cids) >= 2,
     }
     return ent
@@ -590,9 +707,10 @@ def make_threshold_exit_beat(
     char_map: Mapping[str, Mapping[str, Any]],
     char_names: Optional[Mapping[str, str]],
     *,
+    loc_obj: Optional[Mapping[str, Any]] = None,
     in_place: bool = False,
 ) -> Dict[str, Any]:
-    """Build or convert a clean silent threshold departure shot for `departing_cids` before they leave `ON_STAGE`."""
+    """Build or convert a clean silent threshold/corridor departure shot for `departing_cids` before they leave `ON_STAGE`."""
     ex = dict(template_beat) if in_place else copy.deepcopy(dict(template_beat))
     base_bid = str(template_beat.get("beat_id") or "B000")
     if not in_place:
@@ -601,9 +719,10 @@ def make_threshold_exit_beat(
         ex.pop("scene_card_overlay", None)
     cids = [str(c) for c in departing_cids[:2] if c]
     lead = cids[0]
-    side = floorplan.side_by_cid.get(lead, "right")
+    bank_side = floorplan.side_by_cid.get(lead, "right")
+    door_side = infer_doorway_side(loc_obj) or bank_side
+    open_plan = not has_interior_doorframe(loc_obj)
     names = " and ".join(_human_label(c, char_names, char_map) for c in cids)
-    verb_turn = "turn" if len(cids) >= 2 else "turns"
     verb_step = "take" if len(cids) >= 2 else "takes"
 
     ex["dialogue"] = ""
@@ -629,19 +748,33 @@ def make_threshold_exit_beat(
     ex["continuity_role"] = "character_exit"
     ex["shot_craft"] = "departure_hold_lingering"
     ex["camera_craft_v4"] = "departure_hold_lingering"
-    ex["gaze"] = f"looking screen-{side}"
-    ex["camera_angle"] = (
-        f"{'50mm' if len(cids) == 1 else '35mm'} locked-off hallway corridor departure setup looking out through the open "
-        f"doorway framing {names} in three-quarter rear-side profile walking away down the dim night corridor toward screen-{side}"
-    )
-    ex["opening_state"] = (
-        f"{names} seen in three-quarter rear-side departure profile stepping outward through the open wooden doorway "
-        f"and facing away down the dim night hallway corridor toward screen-{side}, mouths closed, hands out of frame."
-    )
-    ex["action_summary"] = (
-        f"{names} {verb_step} two unhurried steps outward away from the doorway down the dimly lit night hallway corridor "
-        f"toward screen-{side} while the camera remains completely stationary."
-    )
+    ex["gaze"] = f"looking screen-{door_side}"
+    if open_plan:
+        ex["camera_angle"] = (
+            f"{'50mm' if len(cids) == 1 else '35mm'} locked-off windowless interior elevator corridor departure setup "
+            f"framing {names} in three-quarter rear-side profile walking away down the smooth cream corridor toward screen-{door_side}"
+        )
+        ex["opening_state"] = (
+            f"{names} seen in three-quarter rear-side departure profile walking away down a windowless cream interior "
+            f"elevator corridor toward screen-{door_side}, mouths closed, hands out of frame."
+        )
+        ex["action_summary"] = (
+            f"{names} {verb_step} two unhurried steps away down the windowless interior corridor toward screen-{door_side} "
+            "while the camera remains completely stationary."
+        )
+    else:
+        ex["camera_angle"] = (
+            f"{'50mm' if len(cids) == 1 else '35mm'} locked-off windowless interior hallway departure setup looking out "
+            f"through the open wooden doorway framing {names} in three-quarter rear-side profile walking away down the cream corridor toward screen-{door_side}"
+        )
+        ex["opening_state"] = (
+            f"{names} seen in three-quarter rear-side departure profile stepping outward through the open wooden doorway "
+            f"and facing away down a windowless cream interior hallway corridor toward screen-{door_side}, mouths closed, hands out of frame."
+        )
+        ex["action_summary"] = (
+            f"{names} {verb_step} two unhurried steps outward away from the doorway down the windowless interior hallway "
+            f"corridor toward screen-{door_side} while the camera remains completely stationary."
+        )
     ex["duration_s"] = 4
     ex["target_trim_duration_s"] = 2.5
     ex["needed_duration_s"] = 2.5
@@ -655,9 +788,11 @@ def make_threshold_exit_beat(
         "tier": "two" if len(cids) >= 2 else "medium",
         "in_frame": list(cids),
         "exits": list(cids),
-        "exit_side": {c: floorplan.side_by_cid.get(c, side) for c in cids},
+        "exit_side": {c: door_side for c in cids},
         "plate": "detail",
-        "bank_side": side,
+        "bank_side": door_side,
+        "door_side": door_side,
+        "open_plan_corridor": open_plan,
         "same_bank_cluster": len(cids) >= 2,
     }
     return ex

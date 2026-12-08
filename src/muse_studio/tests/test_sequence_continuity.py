@@ -399,3 +399,232 @@ def test_sequence_continuity_gate_catches_foreground_swap_unmotivated_teleport_a
     # Also verify scene_row_review.pair_facts exposes transition_issues on SHOT_002 -> SHOT_003
     pf = srr.pair_facts(bad_shots[1], bad_shots[2])
     assert any("SEQ_FOREGROUND_SWAP_JUMPCUT" in x for x in pf.get("transition_issues", []))
+
+
+def test_master_anchored_crops_doorway_side_85mm_bokeh_and_open_plan_station_locks(tmp_path: Path) -> None:
+    import json
+    import numpy as np
+    from PIL import Image
+    from muse_studio.core import lane_plan
+
+    proj = tmp_path / "proj_v5"
+    dirs = KeyframeComposer.ensure_asset_dirs(proj)
+    rng = np.random.default_rng(7)
+
+    bible = _four_person_hospital_bible()
+    bible["world_rules"]["blank_sign_v1"] = True
+    bible["characters"].append(
+        {
+            "id": "CHAR_ORTIZ",
+            "name": "Dr. Samuel Ortiz",
+            "anchor_image": "CHAR_ORTIZ.png",
+            "axis_gaze": "looking screen-right",
+            "look_verbatim": "56-year-old Hispanic physician with glasses, open white clinical coat over green shirt, black stethoscope.",
+            "wardrobe_by_chapter": {"CH01": "Open white clinical coat over forest-green shirt"},
+        }
+    )
+    bible["locations"][0]["bank_zone_locks"] = {
+        "left": "standing together on the left side of the hospital bed between the left doorway curtain and oak headboard",
+        "right": "positioned on the right side of the room beside the padded green armchair and rainy window",
+    }
+    bible["locations"].append(
+        {
+            "id": "LOC_NURSES_STATION",
+            "name": "Wing B Curved Night Nurses' Station",
+            "look_verbatim": (
+                "Curved maple-and-slate nursing counter under soft recessed night lighting, green Medication Administration "
+                "Record binders, glass-doored Resident Property Cabinet B along the rear alcove wall."
+            ),
+            "lighting_mood": "soft recessed night-shift lighting at 11:05 PM",
+            "set_facts": [
+                "Forest-green binder chart rack and curved rear alcove stand on screen-left",
+                "Right counter wing with dual brass desk lamps and tall rainy night windows stands on screen-right",
+            ],
+            "bank_zone_locks": {
+                "left": "standing BEHIND the inner staff workspace side of the curved counter in front of the green binder rack",
+                "right": "standing OUTSIDE on the front visitor corridor side of the right counter wing",
+            },
+        }
+    )
+
+    for c_obj in bible["characters"]:
+        arr = rng.integers(35, 215, size=(360, 640, 3), dtype=np.uint8)
+        Image.fromarray(arr, mode="RGB").save(dirs["anchors"] / c_obj["anchor_image"])
+    for loc_id in ("LOC_ROOM_214", "LOC_NURSES_STATION"):
+        m_arr = rng.integers(30, 190, size=(720, 1280, 3), dtype=np.uint8)
+        Image.fromarray(m_arr, mode="RGB").save(dirs["setups"] / f"{loc_id}__master_plate.png")
+
+    beats = _four_person_lifecycle_beats() + [
+        {
+            "beat_id": "B013",
+            "scene_id": "S02",
+            "chapter_id": "CH01",
+            "time_of_day": "NIGHT",
+            "location": "LOC_NURSES_STATION",
+            "characters_present": ["CHAR_MIRIAM", "CHAR_ORTIZ", "CHAR_CLAIRE"],
+            "action_summary": "At the curved night nurses' station, Miriam and Dr. Ortiz face Claire across the counter.",
+            "dialogue": "",
+        },
+        {
+            "beat_id": "B014",
+            "scene_id": "S02",
+            "chapter_id": "CH01",
+            "time_of_day": "NIGHT",
+            "location": "LOC_NURSES_STATION",
+            "characters_present": ["CHAR_CLAIRE", "CHAR_MIRIAM", "CHAR_ORTIZ"],
+            "speaker": "Claire Vance",
+            "speaker_id": "CHAR_CLAIRE",
+            "addressee": "CHAR_ORTIZ",
+            "dialogue": "Bed 214 is scheduled for morning discharge, Doctor.",
+            "action_summary": "Claire addresses Dr. Ortiz across the counter.",
+        },
+        {
+            "beat_id": "B016",
+            "scene_id": "S02",
+            "chapter_id": "CH01",
+            "time_of_day": "NIGHT",
+            "location": "LOC_NURSES_STATION",
+            "characters_present": ["CHAR_ORTIZ", "CHAR_MIRIAM", "CHAR_CLAIRE"],
+            "speaker": "Dr. Samuel Ortiz",
+            "speaker_id": "CHAR_ORTIZ",
+            "addressee": "CHAR_CLAIRE",
+            "dialogue": "Not without a daytime bedside capacity check.",
+            "action_summary": "Dr. Ortiz answers beside Miriam behind the counter.",
+            "is_scene_turn": True,
+        },
+        {
+            "beat_id": "B018",
+            "scene_id": "S02",
+            "chapter_id": "CH01",
+            "time_of_day": "NIGHT",
+            "location": "LOC_NURSES_STATION",
+            "characters_present": ["CHAR_ORTIZ", "CHAR_MIRIAM", "CHAR_CLAIRE"],
+            "speaker": "Dr. Samuel Ortiz",
+            "speaker_id": "CHAR_ORTIZ",
+            "addressee": "CHAR_CLAIRE",
+            "dialogue": "I am placing a clinical hold until seven.",
+            "action_summary": "Dr. Ortiz logs the hold before walking toward the corridor.",
+            "scene_events": [{"type": "exit", "character_id": "CHAR_ORTIZ"}],
+        },
+        {
+            "beat_id": "B021",
+            "scene_id": "S02",
+            "chapter_id": "CH01",
+            "time_of_day": "NIGHT",
+            "location": "LOC_NURSES_STATION",
+            "characters_present": ["CHAR_MIRIAM", "CHAR_CLAIRE"],
+            "speaker": "Miriam Hollis",
+            "speaker_id": "CHAR_MIRIAM",
+            "addressee": "CHAR_CLAIRE",
+            "dialogue": "The hold stands in the chart, Claire.",
+            "action_summary": "Miriam faces Claire across the counter.",
+            "scene_events": [{"type": "exit", "character_id": "CHAR_CLAIRE"}],
+        },
+        {
+            "beat_id": "B023",
+            "scene_id": "S02",
+            "chapter_id": "CH01",
+            "time_of_day": "NIGHT",
+            "location": "LOC_NURSES_STATION",
+            "characters_present": ["CHAR_MIRIAM"],
+            "audio_mode": "HYBRID_VO",
+            "offscreen_narrator": True,
+            "speaker": "OFFSCREEN_NARRATOR",
+            "speaker_id": "NARRATOR",
+            "dialogue": "A quiet discrepancy lingered in the packet.",
+            "voiceover_text": "A quiet discrepancy lingered in the packet.",
+            "action_summary": "Alone at the station, Miriam stands behind the counter.",
+        },
+        {
+            "beat_id": "B024",
+            "scene_id": "S02",
+            "chapter_id": "CH01",
+            "time_of_day": "NIGHT",
+            "location": "LOC_NURSES_STATION",
+            "characters_present": ["CHAR_MIRIAM"],
+            "dialogue": "",
+            "action_summary": "Miriam remains quiet behind the left counter wing.",
+        },
+    ]
+
+    char_names = {
+        "CHAR_WALTER": "Walter",
+        "CHAR_GAVIN": "Gavin",
+        "CHAR_CLAIRE": "Claire",
+        "CHAR_MIRIAM": "Miriam",
+        "CHAR_ORTIZ": "Dr. Ortiz",
+    }
+    cam_v2.plan_cinematic_coverage(beats, apply_duration_plan=True, char_names=char_names, bible=bible)
+    manifest = ScreenplayCompiler.compile_shots(bible, beats, strict_bible=False, anchors_dir=dirs["anchors"])
+    shots = manifest["shots"]
+    (proj / "story_bible.json").write_text(json.dumps(bible, indent=2), encoding="utf-8")
+    (proj / "shots_manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+
+    # 1. Miriam's entrance in Room 214 aligns to the room's screen-left doorway (`looking screen-right`)
+    s01_ent = next(s for s in shots if s.get("scene_id") == "S01" and s.get("continuity_role") == "character_entrance")
+    assert s01_ent["blocking"]["door_side"] == "left"
+    assert s01_ent["gaze"] == "looking screen-right"
+
+    # 2. Any 1-person punch-in on a 2-ally bank (e.g. Claire B011 parting line or Ortiz B018 after B016_RX) uses 85mm tight_closeup bokeh (`plate == "detail"`), never a waist-up 1-person room single!
+    b011_shot = next(s for s in shots if s.get("beat_id") == "B011")
+    assert b011_shot["continuity_role"] == "tight_closeup"
+    assert b011_shot["framing"] == "Close-up"
+    assert b011_shot["lens_mm"] == 85
+    assert b011_shot["blocking"]["plate"] == "detail"
+
+    # 3. Open-plan station exits (`S02`) set `open_plan_corridor = True` and forbid wooden bedroom doors & exterior rainy windows
+    s02_exits = [s for s in shots if s.get("scene_id") == "S02" and s.get("continuity_role") == "character_exit"]
+    assert len(s02_exits) >= 1
+    for ex_s in s02_exits:
+        assert ex_s["blocking"]["open_plan_corridor"] is True
+        assert "windowless interior" in ex_s["compiled_prompt"].lower()
+        assert "rain-washed" not in ex_s["compiled_prompt"].lower()
+
+    # 4. Before Master KFs exist on disk, child bank stills use `0.50` non-overlapping bank plates (`_b50_`)!
+    lane_plan.plan(proj, ("scenes",), allow_staging=True)
+    s01_master_sid = shots[0]["shot_id"]
+    assert s01_ent["blocking"]["enter_side"] == {"CHAR_MIRIAM": "left"}
+
+    kfs_wave1a = {it.kf_id: it for it in KeyframeComposer.plan_missing_scene_keyframes(bible, manifest, proj)}
+    b002_shot = next(s for s in shots if s.get("beat_id") == "B002")
+    assert any("__side_left_b50_" in Path(r).name for r in kfs_wave1a[b002_shot["keyframe_key"]].reference_images)
+
+    # 5. Once `KF_<s01_master>` and `KF_<s02_master>` exist on disk, re-planning promotes eligible child stills to
+    #    `0.50` populated Master-Anchored Bank Crops (`S01__master_anchor_left_b50_...`), while post-departure `B021`
+    #    (where Ortiz left Bank L) falls back to empty `LOC_NURSES_STATION__side_left_b50_` + counter-side zone locks!
+    s02_master_sid = next(s["shot_id"] for s in shots if s.get("scene_id") == "S02" and s.get("continuity_role") == "scene_establish")
+    for m_sid_p in (s01_master_sid, s02_master_sid):
+        pop_arr = rng.integers(45, 225, size=(720, 1280, 3), dtype=np.uint8)
+        Image.fromarray(pop_arr, mode="RGB").save(dirs["setups"] / f"KF_{m_sid_p}.png")
+
+    kfs_wave1b = {it.kf_id: it for it in KeyframeComposer.plan_missing_scene_keyframes(bible, manifest, proj)}
+    # Master's own prompt/refs NEVER self-condition on `KF_<master>.png` (preserving digest stability!)
+    s01_master_key = shots[0]["keyframe_key"]
+    assert kfs_wave1b[s01_master_key].prompt == kfs_wave1a[s01_master_key].prompt
+    assert [Path(r).name for r in kfs_wave1b[s01_master_key].reference_images] == [
+        Path(r).name for r in kfs_wave1a[s01_master_key].reference_images
+    ]
+
+    # Child `B002` (`[Gavin, Claire]` on S01 Bank L) now attaches `S01__master_anchor_left_b50_...`!
+    b002_kf_1b = kfs_wave1b[b002_shot["keyframe_key"]]
+    assert any("S01__master_anchor_left_b50_" in Path(r).name for r in b002_kf_1b.reference_images)
+    assert "Master-shot spatial & wardrobe lock:" in b002_kf_1b.prompt
+
+    # Post-departure `B021` (`Miriam` OTS over `Claire` after `Ortiz` exited Bank L) does NOT attach `S02__master_anchor_left`
+    # (which had Ortiz!), falling back to empty `_b50_` bank plate + both counter-side `bank_zone_locks`!
+    b021_shot = next(s for s in shots if s.get("beat_id") == "B021")
+    b021_kf = kfs_wave1b[b021_shot["keyframe_key"]]
+    assert not any("S02__master_anchor_left" in Path(r).name for r in b021_kf.reference_images)
+    assert any("LOC_NURSES_STATION__side_left_b50_" in Path(r).name for r in b021_kf.reference_images)
+    assert "standing BEHIND the inner staff workspace side" in b021_kf.prompt
+    assert "standing OUTSIDE on the front visitor corridor side" in b021_kf.prompt
+
+    # `Resident Property Cabinet B` title-case label is scrubbed from prompts under `blank_sign_v1`
+    b023_shot = next(s for s in shots if s.get("beat_id") == "B023")
+    b023_kf = kfs_wave1b[b023_shot["keyframe_key"]]
+    assert "Resident Property Cabinet B" not in b023_kf.prompt
+    assert "Resident Property Cabinet B" not in b023_shot["compiled_prompt"]
+
+    # Tight 85mm CU attaches zero room plate
+    b011_kf = kfs_wave1b[b011_shot["keyframe_key"]]
+    assert not any("plate.png" in Path(r).name for r in b011_kf.reference_images)

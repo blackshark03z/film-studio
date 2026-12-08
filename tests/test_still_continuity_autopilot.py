@@ -366,3 +366,86 @@ def test_a_keyframe_with_no_still_item_of_the_run_is_judged_not_skipped(tmp_path
         assert st["video"]["V2"]["reason"].startswith("STILL_CONTINUITY_NO_REDRAW_ROUTE: V2: side flip")
     else:
         assert st["still_continuity"]["advisory_kept"]["V2"]["cause"] == "NO_REDRAW_ROUTE"
+
+
+def test_sequence_continuity_still_deps_orders_scene_master_before_child_bank_stills(tmp_path):
+    muse = tmp_path / "muse_seq"
+    muse.mkdir()
+    (muse / "story_bible.json").write_text(
+        json.dumps({"world_rules": {"sequence_continuity_v1": True, "cinema_staging_v2": True}}),
+        encoding="utf-8",
+    )
+    (muse / "design_stills.json").write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "items": [
+                    {
+                        "shot_id": sid,
+                        "design_kind": "plate",
+                        "kf_id": f"key_{sid}",
+                        "compiled_prompt": f"prompt {sid}",
+                        "aspect_ratio": "16:9",
+                        "extra_refs": [],
+                        "design_target": f"assets/setups/{sid}.png",
+                    }
+                    for sid in ("KF_SHOT_001", "KF_SHOT_002", "KF_SHOT_003")
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    (muse / "shots_manifest.json").write_text(
+        json.dumps(
+            {
+                "shots": [
+                    {
+                        "shot_id": "SHOT_001",
+                        "scene_id": "S01",
+                        "keyframe_key": "key_KF_SHOT_001",
+                        "continuity_role": "scene_establish",
+                        "blocking": {
+                            "tier": "wide",
+                            "plate": "master",
+                            "in_frame": ["CHAR_A", "CHAR_B", "CHAR_C"],
+                            "marks": {
+                                "CHAR_A": {"side": "left"},
+                                "CHAR_B": {"side": "left"},
+                                "CHAR_C": {"side": "right"},
+                            },
+                        },
+                    },
+                    {
+                        "shot_id": "SHOT_002",
+                        "scene_id": "S01",
+                        "keyframe_key": "key_KF_SHOT_002",
+                        "continuity_role": "same_bank_cluster",
+                        "blocking": {
+                            "tier": "two",
+                            "plate": "side_left",
+                            "bank_side": "left",
+                            "in_frame": ["CHAR_A", "CHAR_B"],
+                            "marks": {"CHAR_A": {"side": "left"}, "CHAR_B": {"side": "left"}},
+                        },
+                    },
+                    {
+                        "shot_id": "SHOT_003",
+                        "scene_id": "S01",
+                        "keyframe_key": "key_KF_SHOT_003",
+                        "continuity_role": "bank_single",
+                        "blocking": {
+                            "tier": "medium",
+                            "plate": "side_left",
+                            "bank_side": "left",
+                            "in_frame": ["CHAR_A"],
+                            "marks": {"CHAR_A": {"side": "left"}},
+                        },
+                    },
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    deps = AP.Ctx._still_deps(muse, ["KF_SHOT_001", "KF_SHOT_002", "KF_SHOT_003"])
+    assert deps.get("KF_SHOT_002") == ["KF_SHOT_001"]
+    assert "KF_SHOT_003" not in deps  # CHAR_B departed: post-departure still does not wait on 2-person master crop

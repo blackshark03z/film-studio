@@ -457,12 +457,18 @@ class KeyframeComposer:
 
     @staticmethod
     def _group_subject(blk: Dict[str, Any], char_map: Dict[str, Any], primary_cid: Optional[str], primary_look: str,
-                       chapter_id: str, shot: Dict[str, Any], max_refs: int) -> str:
+                       chapter_id: str, shot: Dict[str, Any], max_refs: int,
+                       loc_info: Optional[Dict[str, Any]] = None) -> str:
         """blocking_v1 wide shot: everyone present at their mark; the first ``max_refs`` match their identity refs,
         the rest are drawn from their description (smaller in frame, further back)."""
         from muse_studio.core.blocking import position_text
         from muse_studio.core.screenplay_compiler import ScreenplayCompiler
 
+        z_locks = (
+            loc_info.get("bank_zone_locks")
+            if isinstance((loc_info or {}).get("bank_zone_locks"), dict)
+            else {}
+        )
         parts = []
         in_frame = list(dict.fromkeys(blk.get("in_frame") or []))
         people = any(not is_extra(char_map.get(c) or {}) for c in in_frame)
@@ -487,6 +493,8 @@ class KeyframeComposer:
             elif post_lbl:
                 where = f"{where}, {post_lbl} posture"
             m_side = str((mark or {}).get("side") or "").lower() if isinstance(mark, dict) else ""
+            if m_side in ("left", "right") and z_locks.get(m_side):
+                where = f"{where} ({z_locks[m_side]})"
             if m_side == "left":
                 char_gaze = "looking screen-right"
             elif m_side == "right":
@@ -495,9 +503,23 @@ class KeyframeComposer:
                 char_gaze = str(c.get("axis_gaze") or "")
             ident = "matches their identity reference" if i < max_refs else "drawn from this description only"
             parts.append(f"{look.rstrip('.')} ({char_gaze}), {where}, {ident}")
+        shared_sides = {
+            str(((blk.get("marks") or {}).get(cid_s) or {}).get("side") or "").lower()
+            for cid_s in in_frame
+        } - {""}
+        empty_side_note = ""
+        if len(in_frame) >= 2 and len(shared_sides) == 1:
+            only_side = next(iter(shared_sides))
+            if only_side in ("left", "right"):
+                opp_empty = "right" if only_side == "left" else "left"
+                empty_side_note = (
+                    f" Spatial aftermath lock: all {len(in_frame)} characters remain together on the screen-{only_side} "
+                    f"zone while the screen-{opp_empty} half of the room stands completely unoccupied and empty of people."
+                )
         opening = shot.get("opening_state")
         return (f"Group shot, {len(parts)} people, each on their own mark, nobody else in frame: "
-                + "; ".join(parts) + "." + (f" Opening state: {opening.rstrip('.')}." if opening else "")
+                + "; ".join(parts) + "." + empty_side_note
+                + (f" Opening state: {opening.rstrip('.')}." if opening else "")
                 + (f" {shot['eyeline']}" if shot.get("eyeline") else ""))   # addressee_v1: who looks at whom
 
     @staticmethod
@@ -713,6 +735,58 @@ class KeyframeComposer:
             if s.get("keyframe_key") and existing_index.get(s.get("shot_id") or "")
         }
 
+        from muse_studio.core import plate_gate as _pg_kf
+        from muse_studio.core import sequence_continuity as _seq_kf
+
+        seq_cont_on = _seq_kf.enabled(bible)
+        scene_master_info: Dict[str, Dict[str, Any]] = {}
+        if seq_cont_on:
+            sc_runs_kf: List[Tuple[str, List[Dict[str, Any]]]] = []
+            for sh_m in manifest.get("shots", []):
+                if not isinstance(sh_m, dict):
+                    continue
+                sk_m = _seq_kf._shot_scene_key(sh_m)
+                if not sc_runs_kf or sc_runs_kf[-1][0] != sk_m:
+                    sc_runs_kf.append((sk_m, []))
+                sc_runs_kf[-1][1].append(sh_m)
+            for sk_m, sc_list_m in sc_runs_kf:
+                m_shot = next(
+                    (s for s in sc_list_m if str(s.get("continuity_role") or "") == "scene_establish"),
+                    None,
+                )
+                if m_shot is None and sc_list_m and str((sc_list_m[0].get("blocking") or {}).get("tier") or "") == "wide":
+                    m_shot = sc_list_m[0]
+                if m_shot is None:
+                    continue
+                m_sid = str(m_shot.get("shot_id") or "")
+                m_key = str(m_shot.get("keyframe_key") or "")
+                m_blk = m_shot.get("blocking") if isinstance(m_shot.get("blocking"), dict) else {}
+                m_marks = m_blk.get("marks") if isinstance(m_blk.get("marks"), dict) else {}
+                m_in = [str(c) for c in (m_blk.get("in_frame") or m_shot.get("characters_present") or []) if c]
+                m_banks = {
+                    "left": [c for c in m_in if str((m_marks.get(c) or {}).get("side") or "") == "left"],
+                    "right": [c for c in m_in if str((m_marks.get(c) or {}).get("side") or "") == "right"],
+                }
+                m_file: Optional[Path] = None
+                for cand_raw in (
+                    existing_index.get(m_sid),
+                    setups_dir / f"KF_{m_sid}.png" if m_sid else None,
+                    existing_index.get(m_key),
+                    kf_dir / f"{m_key}.png" if m_key else None,
+                ):
+                    if not cand_raw:
+                        continue
+                    cp_m = Path(cand_raw)
+                    if cp_m.is_file() and cp_m.stat().st_size >= BatchPackager.MIN_IMAGE_BYTES:
+                        m_file = cp_m
+                        break
+                scene_master_info[sk_m] = {
+                    "shot_id": m_sid,
+                    "kf_key": m_key,
+                    "banks": m_banks,
+                    "file": m_file,
+                }
+
         for shot in manifest.get("shots", []):
             kf_key = shot.get("keyframe_key")
             if not kf_key:
@@ -738,6 +812,8 @@ class KeyframeComposer:
             loc_id = shot.get("location")
             loc_info = loc_map.get(loc_id, {})
             loc_desc = loc_info.get("look_verbatim", "realistic airport interior")
+            if seq_cont_on and blank_sign_on:
+                loc_desc = _seq_kf.scrub_named_set_signage(loc_desc)
             set_facts = loc_info.get("set_facts", [])
             set_str = ("Layout: " + "; ".join(set_facts) + ".") if set_facts else ""
             blk = (shot.get("blocking") if blocking_on and isinstance(shot.get("blocking"), dict)
@@ -746,7 +822,10 @@ class KeyframeComposer:
             if blk is not None:
                 set_str = ("Layout: " + "; ".join(blk.get("set_facts") or []) + ".") if blk.get("set_facts") else ""
                 rev_w: List[Dict[str, Any]] = []
-                blk_plate = cls._blocking_plate(setups_dir, loc_id, blk.get("plate"), blk.get("fallback_plate"), rev_w)
+                if seq_cont_on and blk.get("plate") in ("side_left", "side_right"):
+                    blk_plate = _pg_kf.ensure_bank_side_plate(setups_dir, loc_id, str(blk["plate"]).split("_", 1)[1])
+                else:
+                    blk_plate = cls._blocking_plate(setups_dir, loc_id, blk.get("plate"), blk.get("fallback_plate"), rev_w)
                 for w_ in rev_w:  # blocking v2: no usable reverse plate -> the still is drawn on the fallback plate
                     from muse_studio.core.blocking import facts_for_plate
 
@@ -784,6 +863,31 @@ class KeyframeComposer:
                 chars_for_still = [c for c in chars_for_still if c != ots_shd_cid]
                 if not chars_for_still and shot.get("primary_character_id"):
                     chars_for_still = [str(shot["primary_character_id"])]
+            role_kf_now = str(shot.get("continuity_role") or "")
+            is_tight_closeup_role = role_kf_now == "tight_closeup"
+            if is_tight_closeup_role:
+                blk_plate = None
+            elif seq_cont_on and blk is not None and blk.get("plate") in ("side_left", "side_right"):
+                sk_now = _seq_kf._shot_scene_key(shot)
+                minfo = scene_master_info.get(sk_now)
+                b_side_now = str(blk["plate"]).split("_", 1)[1]
+                if (
+                    minfo
+                    and minfo.get("file") is not None
+                    and str(shot.get("shot_id") or "") != minfo["shot_id"]
+                    and kf_key != minfo["kf_key"]
+                ):
+                    m_cids_side = minfo["banks"].get(b_side_now) or []
+                    sh_marks = blk.get("marks") if isinstance(blk.get("marks"), dict) else {}
+                    vis_on_bank = [
+                        c
+                        for c in chars_for_still
+                        if str((sh_marks.get(c) or {}).get("side") or blk.get("bank_side") or "") == b_side_now
+                    ]
+                    if m_cids_side and set(m_cids_side).issubset(set(vis_on_bank)):
+                        mcrop = _pg_kf.ensure_scene_master_crop(setups_dir, minfo["file"], sk_now, b_side_now)
+                        if mcrop is not None:
+                            blk_plate = mcrop
             if blk is not None:  # blocking v2: a wide group shot with 3+ in frame gets 3 identity refs
                 ots_filtered_shot = (
                     {**shot, "blocking": {**blk, "in_frame": chars_for_still}}
@@ -870,7 +974,7 @@ class KeyframeComposer:
                     **({"edge": {c: sd for c, sd in edge_side.items() if not is_extra(char_map.get(c) or {})}}
                        if edge_side else {}),   # a crowd keeps its edge clause but takes no reference slot
                 )
-                if authored_insert:   # no detail plate drawn: select_refs falls back to the master (the wide); never pass that
+                if authored_insert or is_tight_closeup_role:   # no detail plate drawn: select_refs falls back to the master (the wide); never pass that
                     packed = [r for r in packed if r.kind != "location" or r.path.name.endswith("__detail_plate.png")]
                 refs = [r.path for r in packed]
                 if (((is_prop_insert and not state_insert and not rest_insert) or insert_hand)
@@ -920,10 +1024,16 @@ class KeyframeComposer:
 
             is_threshold_role = str(shot.get("continuity_role") or "") in ("character_entrance", "character_exit")
             is_exit_role = str(shot.get("continuity_role") or "") == "character_exit"
+            open_plan_corr = bool((raw_shot_blk or {}).get("open_plan_corridor"))
+            z_locks_kf = (
+                loc_info.get("bank_zone_locks")
+                if isinstance(loc_info.get("bank_zone_locks"), dict)
+                else {}
+            )
             if loc_id and not pack_on:
                 plate_path = tod_plate or blk_plate or (
                     setups_dir / f"{loc_id}__master_plate.png")  # location_graph_v1: the time-variant plate first
-                if authored_insert or is_threshold_role:   # D22 + threshold doorway isolation: never copy room furniture/chairs into inserts or corridor threshold cuts
+                if authored_insert or is_threshold_role or is_tight_closeup_role:   # D22 + threshold/closeup isolation: never copy room furniture/chairs into inserts, corridor cuts, or 85mm bokeh portraits
                     plate_path = setups_dir / f"{loc_id}__detail_plate.png"
                 if plate_path.exists() and plate_path.stat().st_size >= BatchPackager.MIN_IMAGE_BYTES:
                     if plate_path not in refs:
@@ -1038,11 +1148,15 @@ class KeyframeComposer:
                     tgt_post_ots = f", {raw_tgt_post} posture"
                 else:
                     tgt_post_ots = ""
+                tgt_side_key = tgt_side.replace("screen-", "").strip()
+                shd_side_key = shd_side.replace("screen-", "").strip()
+                tgt_zone_ots = f", {z_locks_kf[tgt_side_key]}" if z_locks_kf.get(tgt_side_key) else ""
+                shd_zone_ots = f"; spatial zone: {z_locks_kf[shd_side_key]}" if z_locks_kf.get(shd_side_key) else ""
                 subject_desc = (
                     f"Over-the-shoulder cinema composition: Sharp midground focus on {tgt_side} showing ONLY one visible face "
-                    f"matching the primary reference portrait: {char_look} ({gaze}{tgt_post_ots}, mouth naturally closed). "
+                    f"matching the primary reference portrait: {char_look} ({gaze}{tgt_post_ots}{tgt_zone_ots}, mouth naturally closed). "
                     f"Extreme foreground {shd_side}: soft-focus back of head and shoulder seen strictly from behind with face and lips "
-                    f"turned completely away from camera ({shd_desc})."
+                    f"turned completely away from camera ({shd_desc}{shd_zone_ots})."
                     + (f" Opening state: {opening.rstrip('.')}." if opening else "")
                 )
             elif blk is not None and blk.get("same_bank_cluster") is True and len(chars_for_still) >= 2:
@@ -1072,19 +1186,24 @@ class KeyframeComposer:
                 )
                 opening = shot.get("opening_state")
                 if str(shot.get("continuity_role") or "") == "character_exit":
+                    corr_phr_2 = (
+                        "walking outward side-by-side away down the windowless cream interior elevator corridor"
+                        if open_plan_corr
+                        else "stepping outward side-by-side away from the wooden doorway down the windowless cream interior hallway corridor"
+                    )
                     subject_desc = (
                         f"Corridor departure two-shot (ONLY these exact two characters in frame — strictly NO foreground shoulder, "
-                        f"NO third person, NO room chairs/beds, and clean smooth garment backs with zero lanyards, straps, or ID badges on their backs): "
-                        f"both seen in three-quarter rear-side departure profile walking outward side-by-side away from the room "
-                        f"down the dimly lit night hallway corridor toward screen-{b_side} "
+                        f"NO third person, NO room chairs/beds, NO exterior rainy windows, and clean smooth garment backs with zero lanyards, straps, or ID badges on their backs): "
+                        f"both seen in three-quarter rear-side departure profile {corr_phr_2} toward screen-{b_side} "
                         f"(turned away from the room behind them, looking screen-{b_side} down the corridor): "
                         f"Figure 1: {_bank_look(c_a)} ({p_a}). "
                         f"Figure 2: {_bank_look(c_b)} ({p_b})."
                         + (f" Opening state: {opening.rstrip('.')}." if opening else "")
                     )
                 else:
+                    bank_zone_note = f" ({z_locks_kf[b_side]})" if z_locks_kf.get(b_side) else ""
                     subject_desc = (
-                        f"Same-bank two-person cinema composition on the screen-{b_side} half of the room — two allies "
+                        f"Same-bank two-person cinema composition on the screen-{b_side} half of the room{bank_zone_note} — two allies "
                         f"positioned side-by-side BOTH {opp_gaze} across the room toward their off-screen interlocutor "
                         f"(do NOT face each other; mouth naturally closed): "
                         f"Figure 1: {_bank_look(c_a)} ({opp_gaze}, {p_a}). "
@@ -1096,7 +1215,7 @@ class KeyframeComposer:
                 or ScreenplayCompiler.inframe_group_keyframe(blk, primary_cid, bool(shot.get("is_multi_person")), chars_present)
             ):
                 subject_desc = cls._group_subject(blk, char_map, primary_cid, char_look, chapter_id, shot,
-                                                  still_cap)
+                                                  still_cap, loc_info=loc_info)
             elif shot.get("is_multi_person") and len(chars_present) >= 2:
                 def _look_with_wardrobe(cid: str, c: Dict[str, Any]) -> str:
                     # Each character keeps its own chapter wardrobe, not only the primary one (barefoot, towel...).
@@ -1146,29 +1265,54 @@ class KeyframeComposer:
                 one_post_s = f" ({postures_one[primary_cid]} posture)" if (primary_cid and postures_one.get(primary_cid)) else ""
                 if is_exit_role:
                     ex_side_1 = str((raw_shot_blk or {}).get("bank_side") or "right")
+                    corr_phr_1 = (
+                        "walking outward down the windowless cream interior elevator corridor"
+                        if open_plan_corr
+                        else "stepping outward through the open wooden doorway and walking away down the windowless cream interior hallway corridor"
+                    )
                     subject_desc = (
                         f"Corridor departure single (ONLY this single character in frame — strictly NO foreground shoulder, "
-                        f"NO OTS partner, NO other people or silhouettes anywhere in frame, and clean smooth garment back with zero "
+                        f"NO OTS partner, NO other people or silhouettes anywhere in frame, NO exterior rainy windows, and clean smooth garment back with zero "
                         f"lanyards, straps, or ID badges on the back): {char_look}. "
                         f"Pose & direction: seen waist-up in three-quarter rear-side departure profile (looking screen-{ex_side_1}) "
-                        f"stepping outward through the open doorway and walking away down the dimly lit night hallway corridor."
+                        f"{corr_phr_1}."
                         + (f" Opening state: {opening.rstrip('.')}." if opening else "")
                     )
                 elif str(shot.get("continuity_role") or "") == "character_entrance":
+                    ent_corr_phr = (
+                        "at the windowless cream interior corridor threshold"
+                        if open_plan_corr
+                        else "inside the open wood-trimmed doorway threshold with a windowless cream interior hallway corridor wall directly behind"
+                    )
                     subject_desc = (
                         f"Doorway threshold arrival single (ONLY this single character in frame — strictly NO interior room armchairs, "
-                        f"beds, or other people in frame): {char_look}. "
-                        f"Pose & gaze: framed waist-up inside the open wood-trimmed doorway threshold with the dimly lit hallway corridor "
-                        f"wall directly behind, {gaze}{one_post_s}."
+                        f"beds, exterior rainy windows, or other people in frame): {char_look}. "
+                        f"Pose & gaze: framed waist-up {ent_corr_phr}, {gaze}{one_post_s}."
+                        + (f" Opening state: {opening.rstrip('.')}." if opening else "")
+                    )
+                elif is_tight_closeup_role:
+                    subject_desc = (
+                        f"Tight 85mm f/1.8 cinema close-up portrait (ONLY this single character's face and upper collar in frame — "
+                        f"head and upper collar fill 70% of vertical frame height against a soft creamy out-of-focus bokeh backdrop; "
+                        f"strictly NO waist-up crop, NO surrounding beds, armchairs, counters, windows, or other people visible): "
+                        f"{char_look}. Pose & gaze: {gaze}, eyes open, mouth naturally closed."
                         + (f" Opening state: {opening.rstrip('.')}." if opening else "")
                     )
                 else:
                     pose = f"{gaze}{one_post_s}. Opening state: {opening.rstrip('.')}." if opening else (
                         f"{gaze}{one_post_s}, eyes open, mouth closed, natural expressive composure."
                     )
+                    c_side_1 = str(
+                        (((raw_shot_blk or {}).get("marks") or {}).get(primary_cid or "") or {}).get("side")
+                        or (raw_shot_blk or {}).get("bank_side")
+                        or ""
+                    ).lower()
+                    zone_1_note = f" Spatial mark lock: {z_locks_kf[c_side_1]}." if z_locks_kf.get(c_side_1) else ""
+                    if str(shot.get("continuity_role") or "") == "scene_aftermath_wide":
+                        zone_1_note += " All other areas of the room stand completely empty and unoccupied."
                     subject_desc = (
                         f"{'Main character' if edge_side else 'Single character'} matching the reference image exactly: "
-                        f"{char_look}. Pose & gaze: {pose}"
+                        f"{char_look}. Pose & gaze: {pose}{zone_1_note}"
                     )
                     if edge_side and blk.get("edge_clause"):   # presence_edge_v1: the neighbour stays partly in frame
                         subject_desc += f" {blk['edge_clause']}"
@@ -1240,6 +1384,13 @@ class KeyframeComposer:
                         "Set continuity lock: match the exact room architecture, wall/counter materials, furniture style, "
                         "and dark nighttime window lighting of the attached master location plate reference."
                     )
+                elif any("__master_anchor_" in r.name for r in refs):
+                    kf_cinema_notes.append(
+                        "Master-shot spatial & wardrobe lock: match the exact room architecture, counter/furniture side, "
+                        "floor coordinates, and exact garment state (coat open vs buttoned, skirt vs trousers) visible in "
+                        "the attached half-scene crop from this scene's establishing master shot; keep opposite-bank furniture "
+                        "completely outside the camera frame."
+                    )
                 elif any("__side_left_" in r.name or "__side_right_" in r.name for r in refs):
                     kf_cinema_notes.append(
                         "Bank-zone spatial lock: match the wall/counter materials and lighting of the attached half-room "
@@ -1247,10 +1398,17 @@ class KeyframeComposer:
                         "opposite side of the room completely outside the camera frame."
                     )
                 if str(shot.get("continuity_role") or "") in ("character_entrance", "character_exit") and not is_ext_kf:
-                    kf_cinema_notes.append(
-                        "Threshold doorway framing: clearly show the open interior doorway frame leading to the dim hallway "
-                        "corridor right beside the character."
-                    )
+                    if open_plan_corr:
+                        kf_cinema_notes.append(
+                            "Windowless interior corridor framing: frame a smooth cream interior hospital corridor wall "
+                            "and brushed-metal elevator alcove under recessed ceiling fixtures with strictly NO wooden "
+                            "bedroom doorframes and NO exterior rainy windows."
+                        )
+                    else:
+                        kf_cinema_notes.append(
+                            "Threshold doorway framing: clearly show the open wood-trimmed interior doorway frame leading "
+                            "to a windowless cream interior hallway corridor with strictly NO exterior rainy windows."
+                        )
             if shot.get("prop_state_carried"):  # D2: a prop already gone must not be drawn again
                 kf_cinema_notes.append(f"Continuity: {str(shot['prop_state_carried']).rstrip('.')}; do not draw it.")
             if cinema_v2_on and not (state_insert or is_prop_insert or rest_insert or empty_scene or authored_insert):
@@ -1274,14 +1432,20 @@ class KeyframeComposer:
                         )
                     elif is_threshold_role:
                         kf_cinema_notes.append(
-                            "Threshold corridor framing: frame waist-up in the open wooden doorway and dimly lit hallway corridor "
-                            "with zero interior room chairs, beds, or station counters visible."
+                            "Threshold corridor framing: frame waist-up in the windowless interior corridor "
+                            "with zero interior room chairs, beds, exterior rainy windows, or station counters visible."
                         )
                     else:
                         kf_cinema_notes.append(
                             "Medium-wide spatial distance: frame characters from waist or knees up with generous surrounding room geography "
                             "and furniture visible (figures <= 55% of frame height), never a tight head-and-shoulders crop."
                         )
+                elif is_tight_closeup_role:
+                    kf_cinema_notes.append(
+                        "Tight 85mm close-up lens isolation: frame from upper collar to crown of head (head fills 70% of frame height) "
+                        "with ultra-shallow f/1.8 depth of field melting the background into smooth warm-and-slate bokeh; "
+                        "strictly NO waist-up crop and NO background furniture."
+                    )
                 elif "close" not in f_low_v2:
                     kf_cinema_notes.append(
                         "Balanced 35mm-50mm waist-to-chest distance with clear environmental background depth and natural headroom, "
@@ -1299,12 +1463,26 @@ class KeyframeComposer:
             if authored_insert:   # the layout facts and the full set description describe the wide, not the detail
                 set_str = ""
                 setting_clause = f"Surface, material and light only, never the wider set: {loc_desc}."
-            elif is_threshold_role and not is_ext_kf:
+            elif is_tight_closeup_role:
                 set_str = ""
                 setting_clause = (
-                    "Setting: Open wood-trimmed interior doorway threshold and softly lit quiet night hallway corridor wall "
-                    "(warm low-key practical hallway sconces, strictly NO hospital beds, NO padded armchairs, NO desks or nursing counters in frame)."
+                    "Setting: Soft out-of-focus interior night bokeh backdrop in warm amber and cool slate-blue tones "
+                    "(strictly NO hospital beds, NO armchairs, NO desks or counters, NO windows, and NO other people in frame)."
                 )
+            elif is_threshold_role and not is_ext_kf:
+                set_str = ""
+                if open_plan_corr:
+                    setting_clause = (
+                        "Setting: Windowless interior hospital elevator corridor with smooth cream walls, brushed-metal "
+                        "elevator alcove, and warm recessed ceiling fixtures (strictly NO wooden bedroom doorframes, NO "
+                        "exterior rainy windows, NO outdoor pine trees, NO beds, NO armchairs, and NO nursing counters in frame)."
+                    )
+                else:
+                    setting_clause = (
+                        "Setting: Open wood-trimmed interior doorway threshold and windowless cream interior hallway corridor wall "
+                        "(warm low-key practical hallway sconces, strictly NO exterior rainy windows, NO outdoor pine trees, "
+                        "NO hospital beds, NO padded armchairs, and NO desks or nursing counters in frame)."
+                    )
             else:
                 setting_clause = f"Setting: {loc_desc}."
             # blank_sign_v1 (AP1 S501): a sign / screen / paper without a story text stays blank, never gibberish letters

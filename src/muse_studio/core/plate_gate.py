@@ -176,6 +176,7 @@ def kf_plate_check(kf: Any, own_plate: Any, other_plate: Any, *, margin: float |
 
 
 SIDE_FRAC = 0.6
+BANK_CROP_FRAC = 0.50
 
 
 def _side_crop(src: Image.Image, side: str, frac: float) -> Image.Image:
@@ -243,6 +244,64 @@ def ensure_side_plate(setups_dir: Path, loc: str, side: str) -> Path | None:
         import io
 
         crop = _side_crop(Image.open(io.BytesIO(data)), side, SIDE_FRAC)
+        tmp = p.with_name(f"{p.stem}.{os.getpid()}.tmp.png")
+        crop.save(tmp)
+        _publish_once(tmp, p)
+    return p
+
+
+def bank_side_plate_path(setups_dir: Path, loc: str, side: str, master_sha8: str, *, frac: float = BANK_CROP_FRAC) -> Path:
+    """Content-addressed non-overlapping bank crop (`0%..50%` left / `50%..100%` right) of the empty location master plate."""
+    pct = int(round(frac * 100))
+    return Path(setups_dir) / f"{loc}__side_{side}_b{pct}_{master_sha8}_plate.png"
+
+
+def ensure_bank_side_plate(setups_dir: Path, loc: str, side: str, *, frac: float = BANK_CROP_FRAC) -> Path | None:
+    """Write-once `0.50` half-room crop of `<LOC>__master_plate.png` with zero center-zone furniture overlap."""
+    master = Path(setups_dir) / f"{loc}__master_plate.png"
+    if not master.is_file() or master.stat().st_size < PLATE_MIN_BYTES:
+        return None
+    data = master.read_bytes()
+    p = bank_side_plate_path(setups_dir, loc, side, hashlib.sha256(data).hexdigest()[:8], frac=frac)
+    if not p.is_file():
+        import io
+
+        p.parent.mkdir(parents=True, exist_ok=True)
+        crop = _side_crop(Image.open(io.BytesIO(data)), side, frac)
+        tmp = p.with_name(f"{p.stem}.{os.getpid()}.tmp.png")
+        crop.save(tmp)
+        _publish_once(tmp, p)
+    return p
+
+
+def scene_master_crop_path(setups_dir: Path, scene_id: str, side: str, kf_sha8: str, *, frac: float = BANK_CROP_FRAC) -> Path:
+    """Content-addressed half-scene crop derived from a verified populated Scene Establishing Master Keyframe."""
+    import re
+
+    sc_slug = re.sub(r"[^A-Za-z0-9_.-]+", "_", str(scene_id or "S00")).strip("_") or "S00"
+    pct = int(round(frac * 100))
+    return Path(setups_dir) / f"{sc_slug}__master_anchor_{side}_b{pct}_{kf_sha8}_plate.png"
+
+
+def ensure_scene_master_crop(
+    setups_dir: Path,
+    master_kf_path: str | Path,
+    scene_id: str,
+    side: str,
+    *,
+    frac: float = BANK_CROP_FRAC,
+) -> Path | None:
+    """Write-once `0.50` half-scene crop of a populated Scene Master Keyframe to anchor child-coverage floor marks and wardrobe state."""
+    src_path = Path(master_kf_path)
+    if not src_path.is_file() or src_path.stat().st_size < PLATE_MIN_BYTES:
+        return None
+    data = src_path.read_bytes()
+    p = scene_master_crop_path(setups_dir, scene_id, side, hashlib.sha256(data).hexdigest()[:8], frac=frac)
+    if not p.is_file():
+        import io
+
+        p.parent.mkdir(parents=True, exist_ok=True)
+        crop = _side_crop(Image.open(io.BytesIO(data)), side, frac)
         tmp = p.with_name(f"{p.stem}.{os.getpid()}.tmp.png")
         crop.save(tmp)
         _publish_once(tmp, p)

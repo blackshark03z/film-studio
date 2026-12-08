@@ -462,8 +462,8 @@ class FilmQCEngine:
                 and side
                 and prev_side
                 and side != prev_side
-                and str(shot.get("continuity_role") or "") != "character_exit"
-                and str(prev_shot.get("continuity_role") or "") != "character_exit"
+                and str(shot.get("continuity_role") or "") not in ("character_entrance", "character_exit")
+                and str(prev_shot.get("continuity_role") or "") not in ("character_entrance", "character_exit")
             ):
                 errors.append(
                     f"AXIS_JUMP_180: Nhân vật {shot.get('primary_character_id')} đổi phía màn hình giữa 2 shot liên tiếp (screen-{prev_side} -> screen-{side})."
@@ -545,8 +545,8 @@ class FilmQCEngine:
             elif seq_axis_on and isinstance(blk, dict) and blk.get("scene"):
                 ch = str(blk["scene"])
             side = shot_screen_side(shot)
-            is_exit_turn = str(shot.get("continuity_role") or "") == "character_exit"
-            if cid and side and not is_exit_turn:
+            is_threshold_turn = str(shot.get("continuity_role") or "") in ("character_entrance", "character_exit")
+            if cid and side and not is_threshold_turn:
                 key = (ch, cid)
                 scene_mark_gaze: Optional[str] = None
                 if seq_axis_on and isinstance(blk, dict) and isinstance(blk.get("marks"), dict):

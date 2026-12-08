@@ -681,6 +681,7 @@ class Ctx:
     handoff_on = False   # WP SO1 flag; class default for a Ctx built without __init__ (tests)
     judge_on = False     # WP SO2 flag; same
     ls_on = False        # lane_stability_v1 flag; same
+    seq_on = False       # sequence_continuity_v1 / cinema_staging_v2 master-still ordering flag; same
     sc_on = sc_adv = False   # WP-C still_continuity_v1 flags; same
     _vprobed = _vprobe_now = False   # S6 video probe of this process; same
     _probe_excluded: Set[str] = frozenset()   # type: ignore[assignment]  # WP SO4c: failed re-probe this round (flag on only)
@@ -731,6 +732,9 @@ class Ctx:
         # WP LANE_STABILITY_SHIP1 (world_rules.lane_stability_v1; OFF = nothing changes): S6 per-kind breaker (a video
         # outage never stops stills), a 403 video_not_available is refunded and never resent, one video probe a process
         self.ls_on = isinstance(_rules, Mapping) and _rules.get("lane_stability_v1") is True
+        self.seq_on = isinstance(_rules, Mapping) and (
+            _rules.get("sequence_continuity_v1") is True or _rules.get("cinema_staging_v2") is True
+        )
         self._vprobed = False      # S6: this process picked its one video probe
         # WP-C (world_rules.still_continuity_v1; OFF = nothing changes): a scene's video waits for a model judge PASS of
         # its keyframe row; a RESTAGE redraws the still through the redo route under the render cap
@@ -1119,7 +1123,7 @@ class Ctx:
                 _refund(it)
                 it["reason"] = f"NOT_SENT: wave spec refused for {','.join(sorted(named))}"[:200]
                 return
-            if self.ls_on and kind == "stills" and "DESIGN_STALE" in why and not it.get("stale_replans"):
+            if (self.ls_on or self.seq_on) and kind == "stills" and "DESIGN_STALE" in why and not it.get("stale_replans"):
                 # S2 (D7): the recorded prompt predates a promote; one re-plan per still, then the same spec again
                 _refund(it)
                 it["stale_replans"] = 1
@@ -1890,6 +1894,25 @@ class Ctx:
                 elif all(self.stills[d]["status"] == "PASS" for d in sdeps.get(i, ())):
                     ready.append(i)
             s = ready
+        if self.seq_on and sdeps:
+            master_passed = sorted(
+                {
+                    d
+                    for deps_i in sdeps.values()
+                    for d in deps_i
+                    if d.startswith("KF_") and (self.stills.get(d) or {}).get("status") == "PASS"
+                }
+            )
+            m_sig = hashlib.sha256(json.dumps(master_passed).encode("utf-8")).hexdigest()[:16] if master_passed else ""
+            dr_seq = self.st.setdefault("design_replan", {"sig": "", "fails": 0, "attn": False})
+            need_seq_replan = bool(dr_seq.get("stale") or (m_sig and m_sig != dr_seq.get("seq_master_sig", "")))
+            if need_seq_replan:
+                if not self._inflight():
+                    if self._replan_once(dr_seq, master_passed, self._scene_kf_ids()):
+                        dr_seq["stale"] = False
+                        dr_seq["seq_master_sig"] = m_sig
+                else:
+                    s = [i for i in s if not any(d.startswith("KF_") for d in sdeps.get(i, ()))]
         if self.ls_on and s:   # S1 cap first (Codex r2 #6): a design still capped here settles the design phase now
             s = self._render_cap(s, [])[0]
         if self.ls_on and s:   # S2 (D2/D7): scene keyframes wait for the design stills and one re-plan after them
@@ -2600,6 +2623,70 @@ class Ctx:
                     d.append(j)
             if d:
                 deps[i] = d
+
+        bible_doc = _read_json(Path(muse) / "story_bible.json", {})
+        wr_doc = bible_doc.get("world_rules") if isinstance(bible_doc, Mapping) else None
+        if isinstance(wr_doc, Mapping) and (
+            wr_doc.get("sequence_continuity_v1") is True or wr_doc.get("cinema_staging_v2") is True
+        ):
+            man_doc = _read_json(Path(muse) / "shots_manifest.json", {})
+            shots_raw = [s for s in ((man_doc or {}).get("shots") or []) if isinstance(s, Mapping) and s.get("shot_id")]
+            first_sid_by_key: Dict[str, str] = {}
+            for s_it in shots_raw:
+                kk = str(s_it.get("keyframe_key") or "")
+                if kk:
+                    first_sid_by_key.setdefault(kk, str(s_it["shot_id"]))
+            runs_m: List[Tuple[str, List[Mapping[str, Any]]]] = []
+            for s_it in shots_raw:
+                blk_it = s_it.get("blocking") if isinstance(s_it.get("blocking"), Mapping) else {}
+                sk_it = str(s_it.get("scene_id") or blk_it.get("scene") or f"{s_it.get('chapter_id')}|{s_it.get('location')}")
+                if not runs_m or runs_m[-1][0] != sk_it:
+                    runs_m.append((sk_it, []))
+                runs_m[-1][1].append(s_it)
+            for _sk_it, sc_list_it in runs_m:
+                m_sh = next((x for x in sc_list_it if str(x.get("continuity_role") or "") == "scene_establish"), None)
+                if m_sh is None and sc_list_it:
+                    b0_it = sc_list_it[0].get("blocking") if isinstance(sc_list_it[0].get("blocking"), Mapping) else {}
+                    if str(b0_it.get("tier") or "") == "wide":
+                        m_sh = sc_list_it[0]
+                if m_sh is None:
+                    continue
+                m_kk = str(m_sh.get("keyframe_key") or "")
+                m_kf = "KF_" + str(first_sid_by_key.get(m_kk, m_sh["shot_id"]))
+                if m_kf not in mine:
+                    continue
+                m_blk = m_sh.get("blocking") if isinstance(m_sh.get("blocking"), Mapping) else {}
+                m_marks = m_blk.get("marks") if isinstance(m_blk.get("marks"), Mapping) else {}
+                m_in = [str(c) for c in (m_blk.get("in_frame") or m_sh.get("characters_present") or []) if c]
+                m_banks = {
+                    "left": [c for c in m_in if str((m_marks.get(c) or {}).get("side") or "") == "left"],
+                    "right": [c for c in m_in if str((m_marks.get(c) or {}).get("side") or "") == "right"],
+                }
+                for c_sh in sc_list_it:
+                    c_blk = c_sh.get("blocking") if isinstance(c_sh.get("blocking"), Mapping) else {}
+                    c_plate = str(c_blk.get("plate") or "")
+                    if c_plate not in ("side_left", "side_right"):
+                        continue
+                    b_side_c = c_plate.split("_", 1)[1]
+                    m_cids_b = m_banks.get(b_side_c) or []
+                    if not m_cids_b:
+                        continue
+                    c_kk = str(c_sh.get("keyframe_key") or "")
+                    c_kf = "KF_" + str(first_sid_by_key.get(c_kk, c_sh["shot_id"]))
+                    if c_kf not in mine or c_kf == m_kf:
+                        continue
+                    c_in = [str(c) for c in (c_blk.get("in_frame") or c_sh.get("characters_present") or []) if c]
+                    ots_shd_c = str(c_sh.get("ots_shoulder_cid") or c_blk.get("ots_shoulder_cid") or "")
+                    if ots_shd_c and ots_shd_c != str(c_sh.get("primary_character_id") or ""):
+                        c_in = [c for c in c_in if c != ots_shd_c]
+                    c_marks = c_blk.get("marks") if isinstance(c_blk.get("marks"), Mapping) else {}
+                    vis_b = [
+                        c for c in c_in if str((c_marks.get(c) or {}).get("side") or c_blk.get("bank_side") or "") == b_side_c
+                    ]
+                    if set(m_cids_b).issubset(set(vis_b)):
+                        d_list = deps.setdefault(c_kf, [])
+                        if m_kf not in d_list:
+                            d_list.append(m_kf)
 
         def reaches(a: str, b: str) -> bool:   # a depends (transitively) on b
             seen, todo = set(), [a]

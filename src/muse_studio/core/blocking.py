@@ -680,6 +680,14 @@ def shot_blocking(state: Mapping[str, Any], beat: Mapping[str, Any], *, framing:
         out["edge_clause"] = edge_clause
     for k in ("exit_side", "enter_side"):   # WP-K: only the people in frame (none in an insert), only when the beat has one
         sides = {c: s for c, s in (state.get(k) or {}).items() if c in in_frame and t != "insert"}
+        if bk_in.get("door_side") in ("left", "right") and isinstance(bk_in.get(k), Mapping) and t != "insert":
+            authored_sides = {
+                str(c): str(s)
+                for c, s in bk_in[k].items()
+                if str(c) in in_frame and str(s) in ("left", "right")
+            }
+            if authored_sides:
+                sides = authored_sides
         if sides:
             out[k] = sides
     if intended_in_frame is not None:
@@ -700,6 +708,10 @@ def shot_blocking(state: Mapping[str, Any], beat: Mapping[str, Any], *, framing:
         out["same_bank_cluster"] = True
     if bk_in.get("bank_side") in ("left", "right"):
         out["bank_side"] = str(bk_in["bank_side"])
+    if bk_in.get("door_side") in ("left", "right"):
+        out["door_side"] = str(bk_in["door_side"])
+    if isinstance(bk_in.get("open_plan_corridor"), bool):
+        out["open_plan_corridor"] = bk_in["open_plan_corridor"]
     for k_ev in ("enters", "exits"):
         ev_vals = bk_in.get(k_ev)
         if isinstance(ev_vals, Sequence) and not isinstance(ev_vals, (str, bytes)) and ev_vals:
