@@ -346,8 +346,11 @@ def _build_canonical_kf_override(
     plate: str = "master",
     on_stage_cast: Optional[Sequence[str]] = None,
 ) -> str:
-    slot_slug = re.sub(r"[^a-z0-9]+", "_", slot_name.lower()).strip("_")[:44]
+    raw_slug = re.sub(r"[^a-z0-9]+", "_", slot_name.lower()).strip("_")
+    slot_slug = raw_slug[:44]
     pw_bits: List[str] = [f"plate:{plate}"]
+    if len(raw_slug) > 44:
+        pw_bits.append(f"slot:{raw_slug}")
     if on_stage_cast:
         pw_bits.append("stage:" + ",".join(sorted(str(c) for c in on_stage_cast if c)))
     for cid in in_frame:
@@ -860,7 +863,9 @@ def apply_cinema_staging_v2_pass(
                     on_stage_cast=(on_stage if plate_f == "master" else None),
                 )
                 v_bump = 1
-                while cand_kf == prev_kf_override or kf_use_counts.get(cand_kf, 0) >= MAX_KEYFRAME_REUSE_PER_SCENE:
+                while (
+                    cand_kf == prev_kf_override or kf_use_counts.get(cand_kf, 0) >= MAX_KEYFRAME_REUSE_PER_SCENE
+                ) and v_bump <= 32:
                     eff_slot = f"{slot_name}_P{v_bump}"
                     cand_kf = _build_canonical_kf_override(
                         loc_id=str(beat_obj.get("location") or loc_id_sc),

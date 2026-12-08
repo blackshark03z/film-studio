@@ -148,3 +148,9 @@ Every compiler, keyframe planner, gateway bridge (`Muse` and `Google Flow v2`), 
 ### L085–L089 Dev-Audit Hardening (`Gate 3B` settle-trim clobber, cross-film generic pronouns/labels, multi-actor `occupied_cols`) — status: `VERIFIED`
 - **modules**: `film_qc_engine.py`, `production_design.py`, `cinema_staging_v2.py`
 - **fixes & checks**: Preserved `defensive_trim_out_s` after `AUTO_SETTLE_TRIM` (`test_gate_3b_defensive_bg_trim_not_clobbered_by_auto_settle`), removed all pilot-specific nouns/pronouns (`_pronoun_possessive`, `test_cross_film_generic_no_pilot_leaks_and_tod_adaptation`), and added multi-actor mark fallback in `Gate 3B` `occupied_cols`.
+
+### L091 `>= 44`-char 5-actor `slot_name` truncation infinite loop in `_build_canonical_kf_override` — status: `VERIFIED`
+- **film / shot**: `tunnel_road_full_cinema_v1` / `S12` (`LOC_CONF_ROOM` 5-actor ensemble `MASTER5_CHAR_MIRIAM_CHAR_ORTIZ_CHAR_WALTER_CHAR_CLAIRE_CHAR_GAVIN`)
+- **defect**: `_build_canonical_kf_override` truncated `slot_slug[:44]` without including full `slot_name` in `pw_bits`, so appending `_P1`/`_P2` for keyframe fatigue rotation on `>= 44`-char ensemble slots produced identical `cand_kf` strings and hung in `while cand_kf == prev_kf_override`.
+- **defect class**: `compiler-termination-and-key-uniqueness`
+- **new check**: Hash `f"slot:{raw_slug}"` into `pw_bits` whenever `len(raw_slug) > 44` + cap `v_bump <= 32` (`test_long_ensemble_slot_name_kf_override_never_collides_on_pbump`).

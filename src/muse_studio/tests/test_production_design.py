@@ -536,3 +536,30 @@ def test_gate_3b_defensive_bg_trim_not_clobbered_by_auto_settle(tmp_path: Path) 
     assert tw["defensive_trim_out_s"] is not None and tw["defensive_trim_out_s"] <= 3.10
     assert tw["trim_out_s"] <= tw["defensive_trim_out_s"]
 
+
+def test_long_ensemble_slot_name_kf_override_never_collides_on_pbump() -> None:
+    """Regression (`L091`): `>= 44`-char 5-actor `slot_name` must hash full `raw_slug` so `_P1` never collides/infinite-loops."""
+    base_slot = "MASTER5_CHAR_MIRIAM_CHAR_ORTIZ_CHAR_WALTER_CHAR_CLAIRE_CHAR_GAVIN"
+    k0 = cs2._build_canonical_kf_override(
+        loc_id="LOC_CONF_ROOM",
+        scene_id="S12",
+        slot_name=base_slot,
+        in_frame=["CHAR_MIRIAM", "CHAR_ORTIZ", "CHAR_WALTER", "CHAR_CLAIRE", "CHAR_GAVIN"],
+        postures={"CHAR_WALTER": "seated"},
+        bible_char_map={},
+        chapter_id="CH05",
+        plate="master",
+    )
+    k1 = cs2._build_canonical_kf_override(
+        loc_id="LOC_CONF_ROOM",
+        scene_id="S12",
+        slot_name=f"{base_slot}_P1",
+        in_frame=["CHAR_MIRIAM", "CHAR_ORTIZ", "CHAR_WALTER", "CHAR_CLAIRE", "CHAR_GAVIN"],
+        postures={"CHAR_WALTER": "seated"},
+        bible_char_map={},
+        chapter_id="CH05",
+        plate="master",
+    )
+    assert k0 != k1
+
+
