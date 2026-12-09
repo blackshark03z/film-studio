@@ -933,6 +933,17 @@ class KeyframeComposer:
             gaze = shot.get("gaze", "looking screen-right")
             chapter_id = str(shot.get("chapter_id") or "CH01")
             wardrobe = (shot.get("wardrobe_resolved") or shot.get("wardrobe_override") or "").strip()
+            if (
+                cinema_staging_v2_kf
+                and chars_for_still
+                and primary_cid not in chars_for_still
+                and not (is_prop_insert or state_insert or rest_insert or authored_insert)
+            ):
+                primary_cid = chars_for_still[0]
+                primary_char = char_map.get(primary_cid, {})
+                wardrobe = (shot.get("wardrobe_override") or "").strip() or (
+                    ScreenplayCompiler._resolve_chapter_wardrobe(primary_char, chapter_id, shot.get("beat_id")) or ""
+                )
             if not wardrobe and isinstance(primary_char.get("wardrobe_by_chapter"), dict):
                 wardrobe = str(primary_char["wardrobe_by_chapter"].get(chapter_id) or "").strip()
 

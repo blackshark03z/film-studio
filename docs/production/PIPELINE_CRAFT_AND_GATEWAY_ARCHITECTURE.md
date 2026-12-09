@@ -166,3 +166,9 @@ Every compiler, keyframe planner, gateway bridge (`Muse` and `Google Flow v2`), 
 - **defect**: `KeyframeComposer` attaches `LOC_*__master_plate.png` (and 2-bank `side_left`/`side_right` crops) to scene keyframe `extra_refs` only when `plate_path.exists()`. Planning and sending scene keyframes before foundation master plates exist on disk omits the room reference plate from all downstream keyframes of new locations.
 - **defect class**: `design-still-dependency-ordering`
 - **new check**: Always render & visually gate Stage 4A foundation stills (`turnarounds` + `LOC_*__master_plate` + restaged `S02` stills) first, generate 2-bank crop plates, and re-run `lane-design plan` before dispatching Stage 4B scene keyframes.
+
+### L094 Off-screen speaker overwriting `primary_character_id` on listener close-up (`KF_SHOT_079_CH03` hybrid male/female prompt rejection) — status: `VERIFIED`
+- **film / shot**: `tunnel_road_full_cinema_v1` / `SHOT_079_CH03` (`S06`, `B068` — offscreen Miriam speaking while camera frames listener Walter `in_frame=['CHAR_WALTER']`)
+- **defect**: `ScreenplayCompiler.compile_shots` matched `on_cam_speaker='Miriam Hollis'` back onto `primary_character_id='CHAR_MIRIAM'` when `on_camera_listener` was unset, causing `KeyframeComposer` to inject Miriam's 49-year-old female scrub description alongside `CHAR_WALTER.png` (78-year-old male portrait), triggering `RECEIPT_EXPLICIT_FAILURE` in Muse image gen.
+- **defect class**: `offscreen-speaker-listener-identity-split`
+- **new check**: Auto-set `on_camera_listener` + `speaker_in_frame=False` in `cinema_staging_v2._finalize_and_append` whenever `speaker_id not in in_frame`, added `CS2_PRIMARY_CHARACTER_OFF_FRAME` hard gate, inferred listener fallback in `ScreenplayCompiler.listener_shot_cast`, and added `in_frame` defense-in-depth in `KeyframeComposer` (`test_offscreen_speaker_listener_shot_never_mixes_speaker_face_into_listener_keyframe`).

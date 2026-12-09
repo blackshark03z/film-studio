@@ -572,3 +572,41 @@ def test_long_ensemble_slot_name_kf_override_never_collides_on_pbump() -> None:
     assert k0 != k1
 
 
+def test_offscreen_speaker_listener_shot_never_mixes_speaker_face_into_listener_keyframe(tmp_path: Path) -> None:
+    """Regression (`L094`): when `speaker_id` is off-frame and `in_frame` holds a listener, `primary_character_id` and keyframe prompt must match the visible listener."""
+    bible, _ = _raw_hospital_bible_and_beats()
+    proj = tmp_path / "l094_proj"
+    dirs = KeyframeComposer.ensure_asset_dirs(proj)
+    beat = {
+        "beat_id": "B068",
+        "scene_id": "S06",
+        "chapter_id": "CH03",
+        "time_of_day": "NIGHT",
+        "location": "LOC_NURSES_STATION",
+        "speaker": "Miriam Hollis",
+        "speaker_id": "CHAR_MIRIAM",
+        "addressee": "CHAR_WALTER",
+        "dialogue": "Rest inside first, Mr. Mercer. I'll be right back.",
+        "action_summary": "Walter listens calmly beside the counter.",
+        "framing": "Close-up",
+        "lens_mm": 85,
+        "continuity_role": "tight_closeup",
+        "primary_character_id": "CHAR_WALTER",
+        "characters_present": ["CHAR_WALTER"],
+        "lip_visibility": "offscreen_speaker",
+        "camera_motion": "static",
+        "post_camera_motion": "static",
+        "subpixel_move": "static",
+        "lock_static_camera": True,
+        "blocking": {"in_frame": ["CHAR_WALTER"], "tier": "tight", "plate": "detail", "postures": {"CHAR_WALTER": "standing"}},
+    }
+    manifest = ScreenplayCompiler.compile_shots(bible, [beat], strict_bible=False, anchors_dir=dirs["anchors"])
+    sh = manifest["shots"][0]
+    assert sh["primary_character_id"] == "CHAR_WALTER"
+    kfs = KeyframeComposer.plan_missing_scene_keyframes(bible, manifest, proj)
+    assert len(kfs) == 1
+    assert "49-year-old" not in kfs[0].prompt
+    assert "nursing scrubs" not in kfs[0].prompt.lower()
+
+
+

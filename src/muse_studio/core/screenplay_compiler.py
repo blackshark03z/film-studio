@@ -814,7 +814,14 @@ class ScreenplayCompiler:
         (``on_camera_listener``, written by the director pass); None for every other beat. The speaker keeps the voice
         and is off screen; it is ``{}`` when the beat's speaker label names no bible character."""
         cid = beat.get("on_camera_listener")
-        label = str(beat.get("speaker") or "").strip().lower()
+        label = str(beat.get("speaker") or beat.get("speaker_id") or "").strip().lower()
+        if not cid and isinstance(beat.get("blocking"), Mapping):
+            in_b = [str(c) for c in (beat["blocking"].get("in_frame") or []) if c]
+            spk_b = str(beat.get("speaker_id") or "").strip()
+            if in_b and spk_b and spk_b in char_map and spk_b not in in_b:
+                cand_l = str(beat.get("primary_character_id") or in_b[0])
+                if cand_l in in_b and cand_l in char_map:
+                    cid = cand_l
         if not beat.get("dialogue") or not label or not isinstance(cid, str) or cid not in char_map:
             return None
         named = [k for k, c in char_map.items() if label in (str(c.get("name") or "").lower(), k.lower())] or [

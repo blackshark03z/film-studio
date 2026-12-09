@@ -846,6 +846,14 @@ def apply_cinema_staging_v2_pass(
 
             is_ins_f = "insert" in str(beat_obj.get("framing") or "").lower() or beat_obj.get("cutaway_type") == "prop_insert"
             if not is_ins_f and in_f:
+                if str(beat_obj.get("primary_character_id") or "") not in in_f:
+                    beat_obj["primary_character_id"] = in_f[0]
+                spk_f_chk = str(beat_obj.get("speaker_id") or "").strip()
+                has_sp_chk = bool(str(beat_obj.get("dialogue") or "").strip()) and not bool(beat_obj.get("offscreen_narrator"))
+                if has_sp_chk and spk_f_chk and spk_f_chk.upper() not in ("NARRATOR", "OFFSCREEN_NARRATOR") and spk_f_chk not in in_f:
+                    beat_obj["on_camera_listener"] = str(beat_obj["primary_character_id"])
+                    beat_obj["lip_visibility"] = "offscreen_speaker"
+                    beat_obj["speaker_in_frame"] = False
                 fam_key = base_slot_family or slot_name
                 slot_use_counts[fam_key] = slot_use_counts.get(fam_key, 0) + 1
 
@@ -1872,6 +1880,17 @@ def audit_cinema_staging_v2(
         is_ins = "insert" in str(sh.get("framing") or "").lower() or sh.get("cutaway_type") == "prop_insert"
         if not is_ins:
             char_shots += 1
+            in_now_g0 = _seq._shot_in_frame(sh)
+            prim_g0 = str(sh.get("primary_character_id") or "").strip()
+            if in_now_g0 and prim_g0 not in in_now_g0:
+                findings.append(
+                    {
+                        "code": "CS2_PRIMARY_CHARACTER_OFF_FRAME",
+                        "severity": "HARD",
+                        "shot_id": sid,
+                        "detail": f"primary_character_id '{prim_g0}' is not in blocking.in_frame {in_now_g0} (L094 hybrid still bug).",
+                    }
+                )
             kf_k = str(sh.get("keyframe_key") or sid)
             unique_kfs.add(kf_k)
 
