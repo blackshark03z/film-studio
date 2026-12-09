@@ -647,5 +647,32 @@ def test_nurses_station_asymmetric_1_staff_vs_3_visitors_never_places_visitors_i
     assert arr == {}
 
 
+def test_l118_opening_state_off_frame_actor_gate_catches_phantom_actor_leak() -> None:
+    """Regression (`L118`): `audit_cinema_staging_v2` must reject stale `opening_state` describing an off-frame actor entering or in foreground."""
+    bible, _ = _raw_hospital_bible_and_beats()
+    shot_bad = {
+        "shot_id": "SHOT_093_TEST",
+        "scene_id": "S07",
+        "location": "LOC_CONF_ROOM",
+        "framing": "Wide Shot",
+        "camera_motion": "static",
+        "post_camera_motion": "static",
+        "subpixel_move": "static",
+        "primary_character_id": "CHAR_MIRIAM",
+        "blocking": {"in_frame": ["CHAR_MIRIAM", "CHAR_CLAIRE"]},
+        "opening_state": "Gavin is seen from behind in soft focus while Claire faces forward mid-exchange.",
+    }
+    findings = cs2.audit_cinema_staging_v2([shot_bad], bible)
+    codes = [f["code"] for f in findings]
+    assert "CS2_OPENING_STATE_OFF_FRAME_ACTOR" in codes
+
+    shot_ok = {
+        **shot_bad,
+        "opening_state": "Visible in frame ONLY: Miriam Hollis (standing), Claire Vance (standing) holding grounded positions matching Image 1.",
+    }
+    findings_ok = cs2.audit_cinema_staging_v2([shot_ok], bible)
+    assert "CS2_OPENING_STATE_OFF_FRAME_ACTOR" not in [f["code"] for f in findings_ok]
+
+
 
 

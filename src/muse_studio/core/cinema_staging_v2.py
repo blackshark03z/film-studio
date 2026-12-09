@@ -958,6 +958,12 @@ def apply_cinema_staging_v2_pass(
                             or "closed flush wall storage" in san_act.lower()
                             or not san_act.strip()
                         ):
+                            # L118: Respect locked standing posture on aftermath/VO beats so a standing actor
+                            # never gets a "Seated poised..." aftermath action that forces mid-shot sitting.
+                            if postures_map.get(prim_f_cid) == _spatial.POSTURE_STANDING and re.match(
+                                r"^\s*seated\b", role_task_act, re.I
+                            ):
+                                role_task_act = re.sub(r"^\s*seated\b", "Standing", role_task_act, flags=re.I)
                             san_act = role_task_act
                         if not has_vo_f:
                             # Cap silent solo/aftermath holds to <= 5.0s so video diffusion never invents idle nodding or cabinet openings (`L073`/`L074`)
@@ -970,10 +976,38 @@ def apply_cinema_staging_v2_pass(
                                 beat_obj["duration_s"] = 6
                     beat_obj["action_summary"] = san_act
                 if beat_obj.get("opening_state"):
-                    beat_obj["opening_state"] = _pd.sanitize_fixture_affordances(
+                    os_clean = _pd.sanitize_fixture_affordances(
                         str(beat_obj["opening_state"]),
                         allow_portal_door=(role_f in ("character_entrance", "character_exit")),
                     )
+                    # L118: Scrub stale opening_state that places an off-frame character physically in the shot
+                    # (e.g. "Miriam steps across the threshold" or "Gavin is seen from behind" when absent from in_f).
+                    off_os_leak = False
+                    for cid_all in all_sc_cast:
+                        if cid_all in in_f:
+                            continue
+                        nm_all = str(char_names.get(cid_all) or "").strip()
+                        toks_all = [t for t in re.split(r"\s+", nm_all) if len(t) >= 3 and t.lower() not in ("dr.", "mr.", "mrs.", "ms.")]
+                        for tok_a in toks_all[:2]:
+                            if re.search(
+                                rf"\b{re.escape(tok_a)}\b(?:\s+[A-Z][a-z]+)?\s+(?:is\s+seen|steps|enters|walks|stands|sits|leans|turns|crosses|holds|waits)\b",
+                                os_clean,
+                                re.I,
+                            ):
+                                off_os_leak = True
+                                break
+                        if off_os_leak:
+                            break
+                    if off_os_leak:
+                        vis_desc = ", ".join(
+                            f"{char_names.get(c, c)} ({postures_map.get(c, 'standing')})"
+                            for c in in_f
+                        )
+                        os_clean = (
+                            f"Visible in frame ONLY: {vis_desc} holding grounded positions on their established "
+                            "room marks matching Image 1, mouth closed, zero extra people entering."
+                        )
+                    beat_obj["opening_state"] = os_clean
                 if not allow_step:
                     beat_obj.pop("scene_entry_motivate", None)
                     beat_obj.pop("scene_exit_motivate", None)
@@ -1898,6 +1932,31 @@ def audit_cinema_staging_v2(
                         "detail": f"primary_character_id '{prim_g0}' is not in blocking.in_frame {in_now_g0} (L094 hybrid still bug).",
                     }
                 )
+            # L118: Reject stale opening_state placing an off-frame character physically inside the shot
+            os_g0 = str(sh.get("opening_state") or "")
+            if in_now_g0 and os_g0:
+                for cid_chk, c_meta in bible_char_map.items():
+                    if cid_chk in in_now_g0:
+                        continue
+                    c_nm = str(c_meta.get("name") or "").strip()
+                    c_toks = [t for t in re.split(r"\s+", c_nm) if len(t) >= 3 and t.lower() not in ("dr.", "mr.", "mrs.", "ms.")]
+                    if any(
+                        re.search(
+                            rf"\b{re.escape(tk)}\b(?:\s+[A-Z][a-z]+)?\s+(?:is\s+seen|steps|enters|walks|stands|sits|leans|turns|crosses|holds|waits)\b",
+                            os_g0,
+                            re.I,
+                        )
+                        for tk in c_toks[:2]
+                    ):
+                        findings.append(
+                            {
+                                "code": "CS2_OPENING_STATE_OFF_FRAME_ACTOR",
+                                "severity": "HARD",
+                                "shot_id": sid,
+                                "detail": f"opening_state stages off-frame character {cid_chk} ('{c_nm}') absent from blocking.in_frame {in_now_g0} (L118).",
+                            }
+                        )
+                        break
             kf_k = str(sh.get("keyframe_key") or sid)
             unique_kfs.add(kf_k)
 
