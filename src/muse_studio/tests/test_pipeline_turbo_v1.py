@@ -122,6 +122,36 @@ def test_l101_letter_designator_meridiem_and_clitic_homophone_alignment():
     assert r2 == h2
 
 
+def test_l111_honorific_possessive_uk_spelling_and_cent_homophone():
+    rules = {"asr_currency_norm_v1": True}
+    # 1. "Doctor, am I cleared for six-thirty..." vs Whisper "Dr. Am I cleared for 630..."
+    g_doc = FilmQCEngine.meaning_guard(
+        "Doctor, am I cleared for six-thirty parallel bars before breakfast?",
+        "Dr. Am I cleared for 630 parallel bars before breakfast?",
+        world_rules=rules,
+    )
+    assert g_doc["passed"] is True, g_doc
+    # 2. "Marcus's" <-> "Marcus'" and "cent" <-> "scent" and "Mr." <-> "Mister"
+    e130 = FilmQCEngine._expand_currency_shorthand("Don't touch a cent of Marcus's scholarship, Mr. Mercer.")
+    h130 = FilmQCEngine._expand_currency_shorthand("Don't touch a scent of Marcus' scholarship, Mister Mercer.")
+    r130, t130 = FilmQCEngine._align_spoken_homophones(
+        FilmQCEngine._normalize_asr_text(e130),
+        FilmQCEngine._normalize_asr_text(h130),
+    )
+    assert r130 == t130
+    # 3. UK "defence" <-> US "defense"
+    e131 = FilmQCEngine._expand_currency_shorthand("Gavin calls your dawn defense biased.")
+    h131 = FilmQCEngine._expand_currency_shorthand("Gavin calls your dawn defence biased.")
+    assert FilmQCEngine._normalize_asr_text(e131) == FilmQCEngine._normalize_asr_text(h131)
+    # 4. L113 ordinal numbers ("November twenty-eighth at ten-fourteen" <-> "November 28th at 1014")
+    g150 = FilmQCEngine.meaning_guard(
+        "Issued Friday, November twenty-eighth at ten-fourteen. Four days before his fall.",
+        "Issued Friday, November 28th at 1014, four days before his fall.",
+        world_rules=rules,
+    )
+    assert g150["passed"] is True, g150
+
+
 def test_l103_autopilot_cmd_with_spec_env_propagates_spec_env():
     import sys
     from film_pipeline.agentic import lane_autopilot as AP

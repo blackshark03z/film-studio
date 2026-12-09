@@ -2171,6 +2171,16 @@ class FilmQCEngine:
 
         rw = _collapse(rw, set(hw))
         hw = _collapse(hw, set(rw))
+        # Align single-word pure acoustic homophones ("cent" <-> "scent", "cents" <-> "scents").
+        word_homophone_sets = (
+            frozenset({"cent", "scent"}),
+            frozenset({"cents", "scents"}),
+        )
+        rw_set, hw_set = set(rw), set(hw)
+        for hset in word_homophone_sets:
+            if len(hset & rw_set) == 1 and len(hset & hw_set) == 1 and (hset & rw_set) != (hset & hw_set):
+                canon = next(iter(hset & rw_set))
+                hw = [canon if tok in hset else tok for tok in hw]
         # Align single-letter designator homophone immediately after the same anchor word ("cabinet b" <-> "cabinet be").
         for r_idx, r_tok in enumerate(rw):
             if len(r_tok) == 1 and r_tok in cls._LETTER_DESIGNATOR_HOMOPHONES and r_idx > 0:
@@ -2196,6 +2206,70 @@ class FilmQCEngine:
         # Normalize meridiem abbreviations ("six A.M." / "6 a.m." / "6am" -> "six am" / "6 am") so "A.M." isn't parsed as proper name 'A'.
         s = re.sub(r"\b([aApP])\.\s*([mM])\.(?=\s|$|[,;!?])", lambda m: f"{m.group(1).lower()}{m.group(2).lower()}", s)
         s = re.sub(r"\b(\d{1,2})\s*([aApP])\.?\s*([mM])\.?(?=\s|$|[.,;!?])", lambda m: f"{m.group(1)} {m.group(2).lower()}{m.group(3).lower()}", s)
+        # Normalize honorific abbreviations ("Dr." <-> "Doctor", "Mrs." <-> "Missus", "Mr." <-> "Mister", "St. <Name>" <-> "Saint <Name>").
+        s = re.sub(r"\b[dD]r\.(?=\s|$|[,;!?])", "Doctor", s)
+        s = re.sub(r"\b[mM]rs\.(?=\s|$|[,;!?])", "Missus", s)
+        s = re.sub(r"\b[mM]r\.(?=\s|$|[,;!?])", "Mister", s)
+        s = re.sub(r"\b[sS]t\.(?=\s+[A-Z])", "Saint", s)
+        # Normalize sibilant singular possessives ("Marcus's" <-> "Marcus'") so ASR punctuation stripping doesn't emit a stray "s" token.
+        s = re.sub(r"\b([A-Za-z]{2,}s)[’']s\b", r"\1'", s)
+        # Normalize calendar/compound ordinals ("twenty-eighth" <-> "28th" -> "twenty-eight" / "28") for meaning_guard & WER.
+        ord_unambiguous = {
+            "fourth": "four", "fifth": "five", "sixth": "six", "seventh": "seven", "eighth": "eight", "ninth": "nine",
+            "tenth": "ten", "eleventh": "eleven", "twelfth": "twelve", "thirteenth": "thirteen", "fourteenth": "fourteen",
+            "fifteenth": "fifteen", "sixteenth": "sixteen", "seventeenth": "seventeen", "eighteenth": "eighteen",
+            "nineteenth": "nineteen", "twentieth": "twenty", "thirtieth": "thirty", "fortieth": "forty",
+            "fiftieth": "fifty", "sixtieth": "sixty", "seventieth": "seventy", "eightieth": "eighty", "ninetieth": "ninety",
+        }
+        ord_123 = {"first": "one", "second": "two", "third": "three"}
+        tens_pat = r"(?:twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety)"
+        months_pat = r"(?:january|february|march|april|may|june|july|august|september|october|november|december)"
+        s = re.sub(
+            rf"\b({tens_pat})[-\s]+(first|second|third)\b",
+            lambda m: f"{m.group(1)} {ord_123[m.group(2).lower()]}",
+            s,
+            flags=re.IGNORECASE,
+        )
+        s = re.sub(
+            rf"\b({months_pat})\s+(first|second|third)\b",
+            lambda m: f"{m.group(1)} {ord_123[m.group(2).lower()]}",
+            s,
+            flags=re.IGNORECASE,
+        )
+        s = re.sub(
+            r"\b(" + "|".join(ord_unambiguous.keys()) + r")\b",
+            lambda m: ord_unambiguous[m.group(1).lower()],
+            s,
+            flags=re.IGNORECASE,
+        )
+        s = re.sub(r"\b(\d+)(?:st|nd|rd|th)\b", r"\1", s, flags=re.IGNORECASE)
+        # Normalize British/Commonwealth Whisper spellings to US English.
+        uk_to_us = {
+            "defence": "defense",
+            "defences": "defenses",
+            "offence": "offense",
+            "offences": "offenses",
+            "licence": "license",
+            "licences": "licenses",
+            "cancelled": "canceled",
+            "cancelling": "canceling",
+            "counsellor": "counselor",
+            "counsellors": "counselors",
+            "cheque": "check",
+            "cheques": "checks",
+            "grey": "gray",
+            "honour": "honor",
+            "favour": "favor",
+            "behaviour": "behavior",
+            "centre": "center",
+            "metre": "meter",
+        }
+        s = re.sub(
+            r"\b(" + "|".join(uk_to_us.keys()) + r")\b",
+            lambda m: uk_to_us[m.group(1).lower()],
+            s,
+            flags=re.IGNORECASE,
+        )
         return s
 
     @staticmethod
