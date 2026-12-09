@@ -2112,9 +2112,80 @@ class FilmQCEngine:
         "seven eight" is two numbers (7, 8) while "twenty one" is 21."""
         return [v for grp in cls._number_groups(text) for v in grp]
 
+    _LETTER_DESIGNATOR_HOMOPHONES: Dict[str, Tuple[str, ...]] = {
+        "a": ("a", "ay"),
+        "b": ("b", "be", "bee"),
+        "c": ("c", "see", "sea", "cee"),
+        "d": ("d", "dee"),
+        "e": ("e", "ee"),
+        "f": ("f", "ef", "eff"),
+        "g": ("g", "gee"),
+        "h": ("h", "aitch"),
+        "i": ("i", "eye"),
+        "j": ("j", "jay"),
+        "k": ("k", "kay"),
+        "l": ("l", "el", "ell"),
+        "m": ("m", "em"),
+        "n": ("n", "en"),
+        "o": ("o", "oh"),
+        "p": ("p", "pee", "pea"),
+        "q": ("q", "cue", "queue"),
+        "r": ("r", "are", "ar"),
+        "s": ("s", "es", "ess"),
+        "t": ("t", "tee", "tea"),
+        "u": ("u", "you"),
+        "v": ("v", "vee"),
+        "x": ("x", "ex"),
+        "y": ("y", "why", "wye"),
+        "z": ("z", "zee", "zed"),
+    }
+
+    @classmethod
+    def _align_spoken_homophones(cls, ref: str, hyp: str) -> Tuple[str, str]:
+        """Align purely acoustic clitic & single-letter designator homophones for WER when ``asr_currency_norm_v1`` is ON."""
+        rw = ref.split()
+        hw = hyp.split()
+        if not rw or not hw:
+            return ref, hyp
+        clitic_map = {
+            ("you", "re"): {"your"},
+            ("they", "re"): {"their", "there"},
+            ("it", "s"): {"its"},
+            ("who", "s"): {"whose"},
+        }
+        # Collapse 2-token clitics to the 1-token homophone only when the other side contains that homophone.
+        def _collapse(seq: List[str], other_set: set) -> List[str]:
+            out: List[str] = []
+            idx = 0
+            while idx < len(seq):
+                pair = (seq[idx], seq[idx + 1]) if idx + 1 < len(seq) else None
+                if pair in clitic_map:
+                    matched = next((cand for cand in clitic_map[pair] if cand in other_set), None)
+                    if matched:
+                        out.append(matched)
+                        idx += 2
+                        continue
+                out.append(seq[idx])
+                idx += 1
+            return out
+
+        rw = _collapse(rw, set(hw))
+        hw = _collapse(hw, set(rw))
+        # Align single-letter designator homophone immediately after the same anchor word ("cabinet b" <-> "cabinet be").
+        for r_idx, r_tok in enumerate(rw):
+            if len(r_tok) == 1 and r_tok in cls._LETTER_DESIGNATOR_HOMOPHONES and r_idx > 0:
+                anchor_key = cls._sound_key(rw[r_idx - 1])
+                homos = set(cls._LETTER_DESIGNATOR_HOMOPHONES[r_tok])
+                for h_idx in range(1, len(hw)):
+                    if hw[h_idx] in homos and hw[h_idx] != r_tok:
+                        if cls._char_similarity(anchor_key, cls._sound_key(hw[h_idx - 1])) >= 0.70:
+                            hw[h_idx] = r_tok
+                            break
+        return " ".join(rw), " ".join(hw)
+
     @staticmethod
     def _expand_currency_shorthand(text: str) -> str:
-        """Expand `$10k` / `$37.8k` / `10k dollars` to integer numeric strings before ASR/number comparison."""
+        """Expand `$10k` / `$37.8k` / `10k dollars` and clock meridiem (`A.M.` / `6am`) before ASR/number comparison."""
         def _k_repl(m: re.Match) -> str:
             val = int(round(float(m.group(1)) * 1000.0))
             return str(val)
@@ -2122,6 +2193,9 @@ class FilmQCEngine:
         s = text or ""
         s = re.sub(r"\$\s*(\d+(?:\.\d+)?)\s*[kK]\b", _k_repl, s)
         s = re.sub(r"\b(\d+(?:\.\d+)?)\s*[kK](?=\s+(?:dollars?|bucks?|usd)\b)", _k_repl, s, flags=re.IGNORECASE)
+        # Normalize meridiem abbreviations ("six A.M." / "6 a.m." / "6am" -> "six am" / "6 am") so "A.M." isn't parsed as proper name 'A'.
+        s = re.sub(r"\b([aApP])\.\s*([mM])\.(?=\s|$|[,;!?])", lambda m: f"{m.group(1).lower()}{m.group(2).lower()}", s)
+        s = re.sub(r"\b(\d{1,2})\s*([aApP])\.?\s*([mM])\.?(?=\s|$|[.,;!?])", lambda m: f"{m.group(1)} {m.group(2).lower()}{m.group(3).lower()}", s)
         return s
 
     @staticmethod
@@ -2371,23 +2445,62 @@ class FilmQCEngine:
                 ref_s = " ".join(f"{v:g}" for v in ref_val) or "-"
                 hyp_s = " ".join(f"{v:g}" for v in hyp_val) or "-"
                 reasons.append(f"NUMBER_MISMATCH: expected {ref_s}, heard {hyp_s}")
-        names = [n.lower() for n in (required_names or [])] or cls._name_tokens(expected)
+        names = [n.lower() for n in (required_names or [])] or cls._name_tokens(num_expected if curr_on else expected)
         if curr_on and names:
             num_vocab = frozenset(
                 "zero oh one two three four five six seven eight nine ten eleven twelve thirteen fourteen "
                 "fifteen sixteen seventeen eighteen nineteen twenty thirty forty fifty sixty seventy eighty "
-                "ninety hundred thousand million billion point".split()
+                "ninety hundred thousand million billion point am pm".split()
             )
             names = [
                 n for n in names
                 if not all(part in num_vocab for part in re.split(r"[-'’]+", n) if part)
             ]
         if names:
-            hyp_toks = [cls._sound_key(t) for t in cls._short_tokens(transcript)]
+            raw_exp_toks = cls._short_tokens(num_expected if curr_on else expected)
+            raw_hyp_toks = cls._short_tokens(num_transcript if curr_on else transcript)
+            hyp_toks = [cls._sound_key(t) for t in raw_hyp_toks]
             cands = hyp_toks + ["".join(hyp_toks[i:i + 2]) for i in range(len(hyp_toks) - 1)]
             for name in dict.fromkeys(names):
-                key = cls._sound_key(name.replace("'", "").replace("-", ""))
+                clean_name = name.replace("'", "").replace("-", "")
+                key = cls._sound_key(clean_name)
                 best = max((cls._char_similarity(key, c) for c in cands), default=0.0)
+                if best < cls.NAME_MIN_SIMILARITY and curr_on and len(clean_name) == 1 and clean_name in cls._LETTER_DESIGNATOR_HOMOPHONES:
+                    homos = set(cls._LETTER_DESIGNATOR_HOMOPHONES[clean_name])
+                    prev_anchors = [
+                        raw_exp_toks[idx - 1]
+                        for idx, tok in enumerate(raw_exp_toks)
+                        if tok == clean_name and idx > 0
+                    ]
+                    anchored_hit = any(re.fullmatch(r"\d+" + re.escape(clean_name), ht) for ht in raw_hyp_toks)
+                    if not anchored_hit:
+                        for h_idx, ht in enumerate(raw_hyp_toks):
+                            if ht not in homos:
+                                continue
+                            if (
+                                ht == "be"
+                                and h_idx + 1 < len(raw_hyp_toks)
+                                and raw_hyp_toks[h_idx + 1].endswith(("ed", "en"))
+                                and any(
+                                    m in raw_hyp_toks[:h_idx]
+                                    for m in ("will", "would", "can", "could", "should", "must", "may", "might", "shall")
+                                )
+                            ):
+                                continue
+                            if not prev_anchors and h_idx == 0:
+                                anchored_hit = True
+                                break
+                            if h_idx > 0 and (
+                                raw_hyp_toks[h_idx - 1].isdigit()
+                                or any(
+                                    cls._char_similarity(cls._sound_key(pa), cls._sound_key(raw_hyp_toks[h_idx - 1])) >= 0.70
+                                    for pa in prev_anchors
+                                )
+                            ):
+                                anchored_hit = True
+                                break
+                    if anchored_hit:
+                        best = 1.0
                 if best < cls.NAME_MIN_SIMILARITY:
                     reasons.append(f"NAME_MISSING: {name!r} not heard (best similarity {best:.2f})")
         return {"passed": not reasons, "reasons": reasons}
@@ -2507,6 +2620,8 @@ class FilmQCEngine:
             ref = cls._normalize_asr_text(exp_for_asr)
             hyp = cls._normalize_asr_text(hyp_for_asr)
             ref, hyp = cls._align_compound_words(ref, hyp)
+            if curr_on:
+                ref, hyp = cls._align_spoken_homophones(ref, hyp)
             if not ref:
                 wer = 0.0
             elif not hyp:

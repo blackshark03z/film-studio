@@ -407,11 +407,18 @@ def _json_out(text: str) -> Dict[str, Any]:
     return {}
 
 
-def _default_cmd(argv: Sequence[str]) -> Tuple[int, str]:
+def _default_cmd(argv: Sequence[str], *, extra_env: Optional[Mapping[str, Any]] = None) -> Tuple[int, str]:
     """Run a child CLI; UTF-8 stdio (Muse prints Vietnamese text: a cp1252 pipe crashes it, as lane_intake does)."""
+    merged_env = dict(os.environ)
+    if isinstance(extra_env, Mapping):
+        for k, v in extra_env.items():
+            if v is not None:
+                merged_env[str(k)] = str(v)
+    merged_env["PYTHONIOENCODING"] = "utf-8"
+    merged_env["PYTHONUTF8"] = "1"
     try:
         p = subprocess.run(list(argv), capture_output=True, text=True, encoding="utf-8", errors="replace",
-                           timeout=900, env={**os.environ, "PYTHONIOENCODING": "utf-8", "PYTHONUTF8": "1"})
+                           timeout=900, env=merged_env)
     except (OSError, subprocess.SubprocessError) as exc:
         return 127, f"{type(exc).__name__}: {exc}"[:300]
     out = p.stdout or ""
@@ -419,6 +426,14 @@ def _default_cmd(argv: Sequence[str]) -> Tuple[int, str]:
         # AP1: a refusal (e.g. exit 7 RUNTIME_MANIFEST_MISMATCH) prints only on stderr; keep its tail for the reason
         out = (out + "\n" + p.stderr.strip()[-300:]).strip()
     return p.returncode, out
+
+
+def _cmd_with_spec_env(raw: Mapping[str, Any]) -> Callable[[Sequence[str]], Tuple[int, str]]:
+    """Bind spec ``env`` (e.g. ``MUSE_DATA_DIR``, ``MUSE_HALT_FILE``) into child CLI calls (``reconcile_held``, ``approve``)."""
+    spec_env = raw.get("env") if isinstance(raw, Mapping) and isinstance(raw.get("env"), Mapping) else None
+    if not spec_env:
+        return _default_cmd
+    return lambda argv: _default_cmd(argv, extra_env=spec_env)
 
 
 def _runtime_mismatch(python: str, environ: Optional[Mapping[str, str]] = None) -> str:
@@ -5460,7 +5475,8 @@ def reject(spec_path: Any, raw_ids: Sequence[str], why: str, *, signed: str = AG
         refused = {i: st[kind][i]["status"] for i, kind in kinds.items() if st[kind][i]["status"] != "FLAGGED"}
         if refused:
             return {"ok": False, "code": "NOT_FLAGGED", "items": refused, "reason": "reject requires FLAGGED items"}, 2
-        ctx = Ctx(cfg, dict(raw), D, st, run_round=LR.run_plan, muse_cmd=_default_cmd, lane_cmd=_default_cmd,
+        spec_cmd = _cmd_with_spec_env(raw)
+        ctx = Ctx(cfg, dict(raw), D, st, run_round=LR.run_plan, muse_cmd=spec_cmd, lane_cmd=spec_cmd,
                   sleep=time.sleep, clock=clock, free_bytes=lambda p: shutil.disk_usage(p).free,
                   custody_check=None, probe_age=None, reprobe=None, job_children=None)
         attempts, error = ctx._ledger_attempts()
@@ -5527,9 +5543,8 @@ def approve(spec_path: Any, pairs: Sequence[str], why: str, *, signed: str = AGE
         if not ident.strip() or not path.strip():
             return {"ok": False, "code": "USAGE", "reason": f"approve wants ID=PATH, got {pair!r}"[:300]}, 2
         items[ident.strip()] = path.strip()
-    run = muse_cmd or _default_cmd
-
     def edit(st: Dict[str, Any], raw: Mapping[str, Any], cfg: Mapping[str, Any], D: Path, wanted: List[str]) -> Any:
+        run = muse_cmd or _cmd_with_spec_env(raw)
         py, muse = str(raw["python"]), str(raw["muse_film"])
         iso = datetime.fromtimestamp(clock(), tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         missing = [i for i in wanted if not Path(items[i]).is_file()]
@@ -5645,7 +5660,8 @@ def run_autopilot(spec_path: Any, *, run_round: Optional[Callable[..., Tuple[Dic
         if prior:
             D = max(prior, key=lambda r: r[0])[1]
     try:
-        return _run(cfg, base, raw, rid, D, run_round, muse_cmd or _default_cmd, lane_cmd or _default_cmd,
+        spec_cmd = _cmd_with_spec_env(raw)
+        return _run(cfg, base, raw, rid, D, run_round, muse_cmd or spec_cmd, lane_cmd or spec_cmd,
                     sleep, clock, free_bytes, custody_check, probe_age, reprobe, job_children, started_at)
     finally:
         _drop_lock(lock_fd)

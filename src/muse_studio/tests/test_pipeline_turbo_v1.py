@@ -80,6 +80,57 @@ def test_asr_currency_norm_v1_accepts_natural_spoken_money_and_rejects_wrong_amo
     assert g_off["passed"] is False
 
 
+def test_l101_letter_designator_meridiem_and_clitic_homophone_alignment():
+    wr_on = {"asr_currency_norm_v1": True}
+    # Single-letter designator homophone ('Cabinet B' <-> 'cabinet be')
+    g_cab = FilmQCEngine.meaning_guard(
+        "Why is Property Cabinet B open, Miriam?",
+        "Why is property cabinet be open, Miriam?",
+        world_rules=wr_on,
+    )
+    assert g_cab["passed"] is True, g_cab
+    # Dropped or swapped single-letter designator MUST still fail NAME_MISSING!
+    g_cab_drop = FilmQCEngine.meaning_guard(
+        "Why is Property Cabinet B open, Miriam?",
+        "Why will the property cabinet be opened, Miriam?",
+        world_rules=wr_on,
+    )
+    assert g_cab_drop["passed"] is False and any("NAME_MISSING: 'b'" in r for r in g_cab_drop["reasons"])
+    g_cab_swap = FilmQCEngine.meaning_guard(
+        "Why is Property Cabinet B open, Miriam?",
+        "Why is property cabinet see open, Miriam?",
+        world_rules=wr_on,
+    )
+    assert g_cab_swap["passed"] is False and any("NAME_MISSING: 'b'" in r for r in g_cab_swap["reasons"])
+    # Clock meridiem ('six A.M.' <-> '6am') does not trigger NAME_MISSING: 'a'
+    g_am = FilmQCEngine.meaning_guard(
+        "I'm logging the broken seal for Dr. Ortiz's six A.M. review.",
+        "I'm logging the broken seal for Dr. Ortiz's 6am review.",
+        world_rules=wr_on,
+    )
+    assert g_am["passed"] is True, g_am
+    # Clitic & designator WER alignment ('you re' <-> 'your', 'cabinet b' <-> 'cabinet be')
+    r1, h1 = FilmQCEngine._align_spoken_homophones(
+        FilmQCEngine._normalize_asr_text("Funny how hard you're guarding his bank account, Nurse Hollis."),
+        FilmQCEngine._normalize_asr_text("Funny how hard your guarding his bank account nurse Hollis."),
+    )
+    assert r1 == h1
+    r2, h2 = FilmQCEngine._align_spoken_homophones(
+        FilmQCEngine._normalize_asr_text("Why is Property Cabinet B open, Miriam?"),
+        FilmQCEngine._normalize_asr_text("Why is property cabinet be open, Miriam?"),
+    )
+    assert r2 == h2
+
+
+def test_l103_autopilot_cmd_with_spec_env_propagates_spec_env():
+    import sys
+    from film_pipeline.agentic import lane_autopilot as AP
+
+    fn = AP._cmd_with_spec_env({"env": {"AFP_SPEC_ENV_CHECK": "propagated-ok"}})
+    rc, out = fn([sys.executable, "-c", "import os; print(os.environ.get('AFP_SPEC_ENV_CHECK', ''))"])
+    assert rc == 0 and out.strip() == "propagated-ok"
+
+
 def test_fast_encode_settings_nvenc_and_x264_fallback():
     cmd = [
         "ffmpeg", "-i", "in.mp4",
