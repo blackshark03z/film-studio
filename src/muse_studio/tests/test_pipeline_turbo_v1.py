@@ -222,3 +222,31 @@ def test_subpixel_camera_and_assemble_nvenc_end_to_end(tmp_path: Path):
     )
     assert rep["success"] is True and out_mp4.is_file()
     assert rep["stem_ok"] is True
+
+
+@needs_ffmpeg
+def test_l116_prune_scratch_reclaims_premix_wavs_and_concat_before_chapters(tmp_path: Path, monkeypatch):
+    raw = tmp_path / "raw.mp4"
+    subprocess.run(
+        [
+            "ffmpeg", "-y", "-v", "error",
+            "-f", "lavfi", "-i", "testsrc=size=320x180:rate=24:d=2.0",
+            "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:d=2.0",
+            "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", "-shortest", str(raw),
+        ],
+        check=True,
+    )
+    monkeypatch.setenv("STUDIO_PRUNE_ASSEMBLE_SCRATCH", "1")
+    out_mp4 = tmp_path / "out" / "master.mp4"
+    rep = MasterAssembler.assemble_project(
+        shots_manifest={"shots": [{"shot_id": "S1", "chapter_id": "CH01", "location": "LOC_A", "audio_mode": "NATIVE_DIALOGUE"}]},
+        clip_paths_by_shot={"S1": raw},
+        output_mp4=out_mp4,
+        story_bible={"film_title": "L116 Prune", "world_rules": {"assemble_fast_v1": True}},
+        export_stems=True,
+    )
+    assert rep["success"] is True and out_mp4.is_file() and rep["stem_ok"] is True
+    wdir = out_mp4.parent / "_build_master"
+    assert not (wdir / "concat_video.mp4").exists()
+    assert not list((wdir / "audio").glob("*.wav"))
+    assert not list((wdir / "audio" / "buses").glob("*.wav"))

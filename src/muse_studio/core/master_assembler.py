@@ -3259,6 +3259,29 @@ class MasterAssembler:
         if abs(total_dur - expected_dur) > 0.5:
             qc_warnings.append(f"timeline_duration_mismatch:concat={total_dur:.2f}s expected={expected_dur:.2f}s")
 
+        prune_scratch_on = str(os.environ.get("STUDIO_PRUNE_ASSEMBLE_SCRATCH") or "").strip().lower() in (
+            "1", "true", "yes", "on"
+        )
+        # L116: Once concat_video.mp4 is sealed, reclaim normalized_clips/ early when --prune-scratch is active
+        # and free disk space on the target drive is below 6.5 GiB (nothing downstream reads norm_dir when
+        # capcut_draft and build_promo_kit are both off).
+        if prune_scratch_on and not capcut_draft and not build_promo_kit:
+            import shutil as _shutil
+            try:
+                free_gb = _shutil.disk_usage(work_dir).free / (1024 ** 3)
+            except OSError:
+                free_gb = 999.0
+            if free_gb < 6.5 and norm_dir.is_dir():
+                for sub_name in ("_dissolve", "_cam_v2"):
+                    sub_d = norm_dir / sub_name
+                    if sub_d.is_dir():
+                        for fp in list(sub_d.rglob("*")):
+                            if fp.is_file():
+                                fp.unlink(missing_ok=True)
+                for fp in list(norm_dir.glob("*.mp4*")):
+                    if fp.is_file():
+                        fp.unlink(missing_ok=True)
+
         _stage_marks.append(("dissolve_concat", time.perf_counter()))
         # 4. Chuẩn bị 4-Stem Audio (J/L-Cut Dialogue + Scene Ambience + 12-Class Foley + optional Score)
         dialogue_wav = audio_dir / "dialogue_stem.wav"
@@ -3427,6 +3450,17 @@ class MasterAssembler:
             stderr=subprocess.DEVNULL,
             check=True,
         )
+        # L116: Once dialogue_bus / me_bus / mix_bus exist, reclaim superseded pre-mix scratch WAVs strictly
+        # inside audio_dir before loudness mux & stem export so long features do not hit ENOSPC.
+        if prune_scratch_on and not capcut_draft:
+            for pat in (
+                "dlg_*.wav", "pre_*.wav", "post_*.wav", "vo_lane_*.wav",
+                "dialogue_stem.wav", "scene_ambience.wav", "foley_sfx.wav",
+                "dynamic_score.wav", "dynamic_score_punchline_shaped.wav",
+            ):
+                for fp in list(audio_dir.glob(pat)):
+                    if fp.is_file():
+                        fp.unlink(missing_ok=True)
 
         _stage_marks.append(("bus_graph", time.perf_counter()))
         # 5. EBU R128 target with ONE constant gain measured on the mix bus; the same gain goes on both stems.
@@ -3519,6 +3553,10 @@ class MasterAssembler:
             if stem_pool is not None:
                 stem_pool.shutdown(wait=True)
         fast_stem_results = [f.result() for f in stem_futs]
+        if prune_scratch_on:
+            # L116: concat_video.mp4 is never read again after output_mp4 is muxed; unlink it before
+            # embed_chapters_and_export_txt rewrites a temporary remux of output_mp4.
+            concat_mp4.unlink(missing_ok=True)
         if fast_on:
             fast_stats["loudness_attempts"] = _attempt + 1
         ln_meta: Dict[str, Any] = (
@@ -3833,7 +3871,11 @@ class MasterAssembler:
                 _unlink(fp)
         aud_d = wdir / "audio"
         if aud_d.is_dir():
-            for pat in ("dlg_*.wav", "pre_*.wav", "post_*.wav", "vo_lane_*.wav", "dialogue_stem.wav"):
+            for pat in (
+                "dlg_*.wav", "pre_*.wav", "post_*.wav", "vo_lane_*.wav",
+                "dialogue_stem.wav", "scene_ambience.wav", "foley_sfx.wav",
+                "dynamic_score.wav", "dynamic_score_punchline_shaped.wav",
+            ):
                 for fp in list(aud_d.glob(pat)):
                     _unlink(fp)
             if remove_norm_clips:
