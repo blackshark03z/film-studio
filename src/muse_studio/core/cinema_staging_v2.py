@@ -1071,6 +1071,13 @@ def apply_cinema_staging_v2_pass(
                     blk_arr["tier"] = "medium"
                     b["blocking"] = blk_arr
                     b["continuity_role"] = "character_entrance"
+                    if b.get("opening_state"):
+                        b["opening_state"] = re.sub(
+                            r"\s+while\s+[^,.;]+?\s+turns\s+attention\s+toward\s+(?:the\s+entrance|them)",
+                            "",
+                            str(b["opening_state"]),
+                            flags=re.IGNORECASE,
+                        )
                     if not has_spoken_dlg and not vo_txt:
                         _finalize_and_append(b, f"DOOR_ENTER_{'_'.join(entering_now[:2])}", postures, allow_step=True)
                         if e_side != target_ent_side and pre_dest_allies:
