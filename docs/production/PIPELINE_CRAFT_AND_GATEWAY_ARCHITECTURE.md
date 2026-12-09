@@ -193,4 +193,13 @@ Every compiler, keyframe planner, gateway bridge (`Muse` and `Google Flow v2`), 
 - **new checks & fixes**:
   - `FilmQCEngine` (`asr_currency_norm_v1`): meridiem normalization (`A.M./P.M.` <-> `am/pm`), neighbor-anchored single-letter designator homophone matching (excluding passive modal `"will ... be <verb-ed>"`), and `_align_spoken_homophones` (`test_l101_letter_designator_meridiem_and_clitic_homophone_alignment`).
   - `lane_autopilot._cmd_with_spec_env`: merges `spec["env"]` into child CLI calls across `run_autopilot`, `approve`, and `reject` (`test_l103_autopilot_cmd_with_spec_env_propagates_spec_env`), enabling clean `recover-result` + `--reconcile-late-result` recovery (`6/6 PASS` recovered on `ap13_video_11`).
-  - Compact 1-to-1 `Image 1`-locked I2V prompt compiler (`< 2,400` chars, strict `in_frame` cast & zero-prop-spawn lock, silent tabletop lock for `chars=[]` inserts).
+  - Compact 1-to-1 `Image 1`-locked I2V prompt compiler (`< 2,400` chars, strict `in_frame` cast & zero-prop-spawn lock, silent tabletop lock for `chars=[]` inserts — raised Round 20 first-take video `PASS` rate to `85.1%`).
+
+### L107–L108 Two-Body Prop-Spawn Hazards & Off-Frame Listener Clause Leak on Solo Entrance Narrowing — status: `VERIFIED`
+- **film / shots**: `tunnel_road_full_cinema_v1` / `SHOT_032_CH02, SHOT_105_CH03` + proactive preflight fixes on `SHOT_133, 152, 155, 165, 169` (`studio-rt-20261209-190`, commit `f8cdc1b0`)
+- **defects**:
+  1. `L107`: Cross-body prop manipulation prose (`"Miriam wraps the blood-pressure cuff smoothly around Walter's upper left arm"`) when `Image 1` held only a wooden clipboard caused Muse I2V to spawn a phantom black cuff mid-take at `t=4.0s`.
+  2. `L108`: `cinematic_camera_v2` emitted `"<Actor> steps across the threshold into the space while <OtherActor> turns attention toward the entrance"` before `cinema_staging_v2.py:1069` narrowed `blk_arr["in_frame"] = list(entering_now[:2])`, leaking off-frame `Claire` / `Dr. Ortiz` names into solo doorway shots (`SHOT_105, 155`) and spawning phantom background extras.
+- **new checks & fixes**:
+  - `cinema_staging_v2.py`: automatically strips `while <actor> turns attention toward the entrance/them` from `opening_state` whenever `already_arrival_beat` narrows `in_frame` to `entering_now[:2]`.
+  - Proactive `L107/L108` hazard scanner cleaned all remaining `81` pending shots (`GATES: seq=0, cs2=0, preflight=0`).
