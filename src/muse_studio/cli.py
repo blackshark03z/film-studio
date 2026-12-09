@@ -3429,25 +3429,35 @@ def _assemble(args) -> int:
               f"missing: {', '.join(missing_shots)}", file=sys.stderr)
 
     out_mp4 = Path(args.output) if args.output else (pdir / "MASTER_OUTPUT" / "final_master_1080p.mp4")
-    res = MasterAssembler.assemble_project(
-        **({"prewarm_open_shots": set(args.prewarm_open_shots)} if prewarm else {}),
-        shots_manifest=manifest,
-        clip_paths_by_shot=clip_map,
-        output_mp4=out_mp4,
-        story_bible=bible,
-        project_dir=pdir,
-        qc_reports=qc_reports,
-        bgm_path=Path(args.bgm) if args.bgm else None,
-        room_tone_path=Path(args.room_tone) if args.room_tone else None,
-        capcut_draft=args.capcut_draft,
-        color_mood=getattr(args, "color_mood", "cinematic_neutral"),
-        enable_film_grain=not bool(getattr(args, "no_grain", False)),
-        enable_voice_timbre_lock=not bool(getattr(args, "no_timbre_lock", False)),
-        enable_j_l_cuts=not bool(getattr(args, "no_jl_cuts", False)),
-        with_titles=bool(getattr(args, "with_titles", False)),
-        export_stems=not bool(getattr(args, "no_stems", False)),
-        build_promo_kit=bool(getattr(args, "promo_kit", False)),
-    )
+    _prev_prune_env = os.environ.get("STUDIO_PRUNE_ASSEMBLE_SCRATCH")
+    if getattr(args, "prune_scratch", False) and not prewarm:
+        os.environ["STUDIO_PRUNE_ASSEMBLE_SCRATCH"] = "1"
+    try:
+        res = MasterAssembler.assemble_project(
+            **({"prewarm_open_shots": set(args.prewarm_open_shots)} if prewarm else {}),
+            shots_manifest=manifest,
+            clip_paths_by_shot=clip_map,
+            output_mp4=out_mp4,
+            story_bible=bible,
+            project_dir=pdir,
+            qc_reports=qc_reports,
+            bgm_path=Path(args.bgm) if args.bgm else None,
+            room_tone_path=Path(args.room_tone) if args.room_tone else None,
+            capcut_draft=args.capcut_draft,
+            color_mood=getattr(args, "color_mood", "cinematic_neutral"),
+            enable_film_grain=not bool(getattr(args, "no_grain", False)),
+            enable_voice_timbre_lock=not bool(getattr(args, "no_timbre_lock", False)),
+            enable_j_l_cuts=not bool(getattr(args, "no_jl_cuts", False)),
+            with_titles=bool(getattr(args, "with_titles", False)),
+            export_stems=not bool(getattr(args, "no_stems", False)),
+            build_promo_kit=bool(getattr(args, "promo_kit", False)),
+        )
+    finally:
+        if getattr(args, "prune_scratch", False) and not prewarm:
+            if _prev_prune_env is None:
+                os.environ.pop("STUDIO_PRUNE_ASSEMBLE_SCRATCH", None)
+            else:
+                os.environ["STUDIO_PRUNE_ASSEMBLE_SCRATCH"] = _prev_prune_env
     if prewarm:
         print(json.dumps(res, indent=2, ensure_ascii=False))
         return 0 if isinstance(res, dict) and res.get("success", True) is not False else 1
