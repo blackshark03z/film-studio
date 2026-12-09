@@ -674,5 +674,66 @@ def test_l118_opening_state_off_frame_actor_gate_catches_phantom_actor_leak() ->
     assert "CS2_OPENING_STATE_OFF_FRAME_ACTOR" not in [f["code"] for f in findings_ok]
 
 
+def test_l119_l120_l121_counter_lock_unified_bank_slot_patient_ots_and_single_armchair() -> None:
+    """Regressions (`L119`/`L119b`/`L120`/`L121`):
+    - Nursing station bank overrides lock continuous curved counter on `left` and screen-left counter + windowless corridor wall on `right`.
+    - Co-bank intra-bank exchanges stay anchored to `BANK_<SIDE>_CLUSTER_*` instead of fracturing into unanchored `INTRA_BANK_50MM_*`.
+    - Patient room OTS sightlines prevent rotated bed headboards behind the window.
+    - `audit_cinema_staging_v2` catches duplicate armchair seating (`CS2_SINGLE_ARMCHAIR_DUPLICATE_SEATING`).
+    """
+    from muse_studio.core import production_design as pd
+
+    ns_spec = pd._ARCHETYPE_SPECS[pd.ARCHETYPE_NURSES_STATION]
+    left_ov = ns_spec["bank_setting_overrides"]["left"].lower()
+    right_ov = ns_spec["bank_setting_overrides"]["right"].lower()
+    assert "no mid-frame truncated counter stub" in left_ov
+    assert "from screen-left" in right_ov
+    assert "windowless interior hospital corridor" in right_ov
+    assert "no short truncated counter stub on screen-right" in right_ov
+
+    # L119b: Intra-bank dialogue keeps canonical slot anchored to BANK_LEFT_CLUSTER_*
+    b_intra: Dict[str, Any] = {}
+    blk_intra: Dict[str, Any] = {}
+    _, slot = cs2._stage_bank_cluster_shot(
+        b_intra,
+        blk_intra,
+        bank_cids=["CHAR_MIRIAM", "CHAR_ORTIZ"],
+        bank_side="left",
+        primary_cid="CHAR_ORTIZ",
+        postures={"CHAR_MIRIAM": "standing", "CHAR_ORTIZ": "standing"},
+        char_names={"CHAR_MIRIAM": "Miriam", "CHAR_ORTIZ": "Dr. Ortiz"},
+        lip_visibility="on_camera",
+        intra_bank_partner="CHAR_MIRIAM",
+        tier_variant=1,
+    )
+    assert slot == "BANK_LEFT_CLUSTER_CHAR_MIRIAM_CHAR_ORTIZ"
+    assert b_intra["continuity_role"] == "intra_bank_dialogue"
+
+    # L120: Patient room OTS sightlines lock bed headboard on far-left wall
+    pr_spec = pd._ARCHETYPE_SPECS[pd.ARCHETYPE_PATIENT_ROOM]
+    ots_sl = pr_spec.get("ots_sightlines") or {}
+    rev = (ots_sl.get("armchair_window_zone->near_bedside_lane") or {}).get("z3_backdrop", "").lower()
+    assert "anchored strictly along the far-left wall" in rev
+    assert "no hospital bed headboard or pillow rotated onto the right wall" in rev
+
+    # L121: Duplicate armchair seating in patient room triggers HARD gate
+    bible, _ = _raw_hospital_bible_and_beats()
+    shot_dup_chair = {
+        "shot_id": "SHOT_132_TEST",
+        "scene_id": "S10",
+        "location": "LOC_ROOM_214",
+        "framing": "Wide Shot",
+        "camera_motion": "static",
+        "post_camera_motion": "static",
+        "subpixel_move": "static",
+        "primary_character_id": "CHAR_WALTER",
+        "blocking": {"in_frame": ["CHAR_WALTER", "CHAR_MIRIAM"]},
+        "opening_state": "Walter seated upright in the armchair on left; Miriam seated upright in the armchair on right.",
+    }
+    codes_dup = [f["code"] for f in cs2.audit_cinema_staging_v2([shot_dup_chair], bible)]
+    assert "CS2_SINGLE_ARMCHAIR_DUPLICATE_SEATING" in codes_dup
+
+
+
 
 

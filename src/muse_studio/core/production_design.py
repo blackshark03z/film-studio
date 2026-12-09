@@ -119,19 +119,24 @@ _ARCHETYPE_SPECS: Dict[str, Dict[str, Any]] = {
         },
         "bank_setting_overrides": {
             "left": (
-                "Left inner staff workstation behind a curved dark-slate hospital nursing counter — dual "
+                "Left inner staff workstation behind a continuous curved dark-slate and maple hospital nursing counter "
+                "sweeping uninterrupted across the entire foreground width in front of every inner staff member — dual "
                 "glowing dark-mode clinical computer monitors displaying soft teal vital waveform graphs, black keyboard "
                 "and mouse, corded multi-line desk phone, tiered chart organizers with forest-green and color-tabbed "
                 "clinical ring binders, open green clinical ring binder on the counter blotter, and warm low-glare desk "
                 "task lamps with the rear dark-framed exterior window behind the workstation and the curved counter "
-                "sweeping open toward the right hallway corridor "
-                "(strictly NO empty hotel counter, NO operable swinging glass-doored cabinets, and NO hospital beds in frame)"
+                "sweeping continuously toward the right hallway corridor "
+                "(strictly NO mid-frame truncated counter stub ending beside an elbow, NO exposed staff trousers or legs "
+                "standing outside the counter, NO empty hotel counter, NO operable swinging glass-doored cabinets, and NO hospital beds in frame)"
             ),
             "right": (
-                "Right outer visitor side of a curved dark-slate and maple hospital nursing counter — "
-                "counter rim with clinical chart blotter, brushed-steel pen cup, pump hand-sanitizer dispenser, and "
-                "hospital corridor alcove wall with warm recessed sconces and corridor windows behind "
-                "(strictly NO hospital beds and NO operable swinging glass-doored cabinets in frame)"
+                "Right outer visitor side of a continuous curved dark-slate and maple hospital nursing counter sweeping in "
+                "from screen-left along the lower-left foreground waist — counter rim with clinical chart blotter, "
+                "brushed-steel pen cup, and pump hand-sanitizer dispenser on screen-left, with visitors positioned on "
+                "screen-right facing screen-left across the counter against a smooth windowless interior hospital corridor "
+                "alcove wall with warm recessed sconces behind them on screen-right "
+                "(strictly NO short truncated counter stub on screen-right, NO reversed 180-degree rainy exterior glass "
+                "window wall behind visitors, NO hospital beds, and NO operable swinging glass-doored cabinets in frame)"
             ),
         },
         "insert_surface_override": (
@@ -245,6 +250,42 @@ _ARCHETYPE_SPECS: Dict[str, Dict[str, Any]] = {
         "right_zone_id": "armchair_window_zone",
         "left_relation": "in_front_of_near_bed_rail",
         "right_relation": "armchair_window_zone",
+        "ots_sightlines": {
+            "near_bedside_lane->armchair_window_zone": {
+                "camera_clause": (
+                    "Camera positioned in the near bedside floor lane immediately behind the foreground standing "
+                    "clinician's shoulder, looking rightward across the rolling overbed tray toward the single padded "
+                    "rehab armchair and rain-streaked night window"
+                ),
+                "z1_barrier_clause": (
+                    "the rolling wood-grain overbed tray table (`Z1`) sits between the foreground bedside shoulder and "
+                    "the sole padded high-back rehab armchair on screen-right"
+                ),
+                "z3_backdrop": (
+                    "Right armchair half of the hospital patient room — single padded high-back rehab armchair, rolling "
+                    "overbed tray, standby vitals pole, warm amber bedside lamp on nightstand, and rain-streaked night "
+                    "window behind (strictly ONE armchair only in the room, NO duplicate second armchair, and NO hospital "
+                    "bed headboard behind the armchair)"
+                ),
+            },
+            "armchair_window_zone->near_bedside_lane": {
+                "camera_clause": (
+                    "Camera positioned beside the right rehab armchair looking inward past the foreground patient's "
+                    "lower shoulder toward the standing clinician in the near bedside lane"
+                ),
+                "z1_barrier_clause": (
+                    "the rolling wood-grain overbed tray table (`Z1`) sits below between the seated patient's shoulder "
+                    "and the standing clinician on screen-left"
+                ),
+                "z3_backdrop": (
+                    "Left bedside wall of the hospital patient room — adjustable hospital bed with warm oak headboard "
+                    "anchored strictly along the far-left wall behind the clinician, cream headwall with nurse-call "
+                    "intercom, standby rolling vitals monitor stand, and folded cream privacy curtain between bed and "
+                    "window (strictly NO hospital bed headboard or pillow rotated onto the right wall beside the patient's "
+                    "shoulder or window, and NO duplicate second armchair)"
+                ),
+            },
+        },
     },
     ARCHETYPE_OFFICE_ADMIN: {
         "dressing_append": (

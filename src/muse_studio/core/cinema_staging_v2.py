@@ -400,8 +400,10 @@ def _stage_bank_cluster_shot(
     if len(cids) >= 2:
         ordered = sorted(cids, key=lambda c: (0 if postures.get(c) == _spatial.POSTURE_SEATED else 1, c))
         base_slot = f"BANK_{bank_side.upper()}_CLUSTER_{'_'.join(ordered)}"
+        # L119b: Keep co-bank intra-bank exchanges anchored to `base_slot` (`BANK_<SIDE>_CLUSTER_<ORDERED>`)
+        # rather than fracturing into unanchored `INTRA_BANK_50MM_*` setup keys that mutate counters/walls mid-scene.
         if intra_bank_partner:
-            slot = f"INTRA_BANK_50MM_{lead_cid}_TO_{intra_bank_partner}"
+            slot = base_slot
         elif tier_variant == 1:
             slot = f"{base_slot}_T50_{lead_cid}"
         elif tier_variant >= 2:
@@ -426,15 +428,21 @@ def _stage_bank_cluster_shot(
         blk["z_depth"] = {cids[0]: "mid", cids[1]: "mid"}
 
         desc_parts: List[str] = []
+        armchair_claimed = False
         for c in ordered:
             sl_c = (barrier_slots or {}).get(c)
             if sl_c is not None:
                 desc_parts.append(f"{_human_label(c, char_names)} ({sl_c.landmark_phrase}; {sl_c.posture_anchor})")
+                if "armchair" in f"{sl_c.landmark_phrase} {sl_c.posture_anchor}".lower():
+                    armchair_claimed = True
+            elif postures.get(c) == _spatial.POSTURE_SEATED:
+                if not armchair_claimed:
+                    desc_parts.append(f"{_human_label(c, char_names)} seated upright in the armchair")
+                    armchair_claimed = True
+                else:
+                    desc_parts.append(f"{_human_label(c, char_names)} seated upright on the side seat")
             else:
-                desc_parts.append(
-                    f"{_human_label(c, char_names)} "
-                    + ("seated upright in the armchair" if postures.get(c) == _spatial.POSTURE_SEATED else "standing beside on mark")
-                )
+                desc_parts.append(f"{_human_label(c, char_names)} standing beside on mark")
         lead_nm = _human_label(lead_cid, char_names)
         if intra_bank_partner:
             part_nm = _human_label(intra_bank_partner, char_names)
@@ -1307,16 +1315,25 @@ def apply_cinema_staging_v2_pass(
                         blk["in_frame"] = [c_a, c_b]
                         blk["z_depth"] = {c_a: "mid", c_b: "mid"}
                         sl_a, sl_b = beat_slots.get(c_a), beat_slots.get(c_b)
-                        p_a_2 = (
-                            f"{sl_a.landmark_phrase}; {sl_a.posture_anchor}"
-                            if sl_a is not None
-                            else ("seated upright in the armchair" if postures.get(c_a) == _spatial.POSTURE_SEATED else "standing on mark")
-                        )
-                        p_b_2 = (
-                            f"{sl_b.landmark_phrase}; {sl_b.posture_anchor}"
-                            if sl_b is not None
-                            else ("seated upright in the armchair" if postures.get(c_b) == _spatial.POSTURE_SEATED else "standing immediately beside on mark")
-                        )
+                        _armchair_used_2 = False
+                        if sl_a is not None:
+                            p_a_2 = f"{sl_a.landmark_phrase}; {sl_a.posture_anchor}"
+                            _armchair_used_2 = "armchair" in p_a_2.lower()
+                        elif postures.get(c_a) == _spatial.POSTURE_SEATED:
+                            p_a_2 = "seated upright in the armchair"
+                            _armchair_used_2 = True
+                        else:
+                            p_a_2 = "standing on mark"
+                        if sl_b is not None:
+                            p_b_2 = f"{sl_b.landmark_phrase}; {sl_b.posture_anchor}"
+                        elif postures.get(c_b) == _spatial.POSTURE_SEATED:
+                            p_b_2 = (
+                                "seated upright on the edge of the hospital bed"
+                                if (_armchair_used_2 and _pd.detect_location_archetype(loc_obj_sc) == _pd.ARCHETYPE_PATIENT_ROOM)
+                                else ("seated upright on the side chair" if _armchair_used_2 else "seated upright in the armchair")
+                            )
+                        else:
+                            p_b_2 = "standing immediately beside on mark"
                         b["gaze"] = f"looking screen-{empty_side}"
                         b["camera_angle"] = (
                             f"35mm locked-off wide room aftermath view framing {_human_label(c_a, char_names)} ({p_a_2}) "
@@ -1449,12 +1466,22 @@ def apply_cinema_staging_v2_pass(
                         for c in ordered_3
                     }
                     slot_notes: List[str] = []
+                    _armchair_used_3 = False
                     for c in ordered_3:
                         sl_3 = beat_slots.get(c)
                         if sl_3 is not None:
-                            slot_notes.append(f"{_human_label(c, char_names)} ({sl_3.landmark_phrase}; {sl_3.posture_anchor})")
+                            n3 = f"{_human_label(c, char_names)} ({sl_3.landmark_phrase}; {sl_3.posture_anchor})"
+                            slot_notes.append(n3)
+                            if "armchair" in n3.lower():
+                                _armchair_used_3 = True
                         elif postures.get(c) == _spatial.POSTURE_SEATED:
-                            slot_notes.append(f"{_human_label(c, char_names)} seated upright in the armchair")
+                            if not _armchair_used_3:
+                                slot_notes.append(f"{_human_label(c, char_names)} seated upright in the armchair")
+                                _armchair_used_3 = True
+                            elif _pd.detect_location_archetype(loc_obj_sc) == _pd.ARCHETYPE_PATIENT_ROOM:
+                                slot_notes.append(f"{_human_label(c, char_names)} seated upright on the edge of the hospital bed")
+                            else:
+                                slot_notes.append(f"{_human_label(c, char_names)} seated upright on a chair")
                         else:
                             slot_notes.append(f"{_human_label(c, char_names)} standing on mark")
                     b["camera_angle"] = (
@@ -1470,7 +1497,7 @@ def apply_cinema_staging_v2_pass(
                     ordered_own = sorted(own_bank, key=lambda c: (0 if postures.get(c) == _spatial.POSTURE_SEATED else 1, c))
                     cand_bank_slot = f"BANK_{spk_side.upper()}_CLUSTER_{'_'.join(ordered_own)}"
                     if is_intra_bank_address:
-                        slot_family_used = f"INTRA_BANK_50MM_{spk_cid}_TO_{partner_cid}"
+                        slot_family_used = cand_bank_slot
                         _, slot_chosen = _stage_bank_cluster_shot(
                             b, blk,
                             bank_cids=own_bank,
@@ -1598,8 +1625,8 @@ def apply_cinema_staging_v2_pass(
                 )
                 if is_intra_bank_address and len(own_bank) >= 2:
                     # Speaker explicitly addresses their co-bank ally beside them (e.g. Gavin -> Claire, Walter -> Miriam):
-                    # NEVER cut away to the unaddressed opposite bank! Stage intra-bank 50mm two-shot with head turn & ally reaction!
-                    slot_family_used = f"INTRA_BANK_50MM_{spk_cid}_TO_{partner_cid}"
+                    # NEVER cut away to the unaddressed opposite bank, and keep setup anchored to `cand_own_slot` (`L119b`).
+                    slot_family_used = cand_own_slot
                     _, slot_chosen = _stage_bank_cluster_shot(
                         b, blk,
                         bank_cids=own_bank[:2],
@@ -2248,6 +2275,19 @@ def audit_cinema_staging_v2(
                         }
                     )
                     break
+
+        # Gate 12 (`L121`): Single-armchair hospital patient rooms must never assign 2+ characters to "in the armchair"
+        if _pd.detect_location_archetype(bible_loc_map.get(str(sh.get("location") or ""))) == _pd.ARCHETYPE_PATIENT_ROOM:
+            os_arm_low = str(sh.get("opening_state") or "").lower()
+            if len(re.findall(r"\bin\s+(?:the|an?)\s+(?:padded\s+)?(?:rehab\s+)?armchair\b", os_arm_low)) >= 2:
+                findings.append(
+                    {
+                        "code": "CS2_SINGLE_ARMCHAIR_DUPLICATE_SEATING",
+                        "severity": "HARD",
+                        "shot_id": sid,
+                        "detail": "Patient room opening_state assigns 2+ characters to the sole rehab armchair.",
+                    }
+                )
 
         if str(sh.get("dialogue") or "").strip() and str(sh.get("lip_visibility") or "on_camera") == "on_camera":
             on_lip_count += 1
