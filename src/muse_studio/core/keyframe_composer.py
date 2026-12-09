@@ -768,6 +768,10 @@ class KeyframeComposer:
                     "left": [c for c in m_in if str((m_marks.get(c) or {}).get("side") or "") == "left"],
                     "right": [c for c in m_in if str((m_marks.get(c) or {}).get("side") or "") == "right"],
                 }
+                # L097: Only slice `ensure_scene_master_crop` from a true 2-bank `master` wide establishing shot;
+                # slicing the right half of a 1-bank `side_left` nursing-counter shot leaks the inner counter onto visitor shots!
+                if not (m_banks["left"] and m_banks["right"] and str(m_blk.get("plate") or "master") == "master"):
+                    continue
                 m_file: Optional[Path] = None
                 for cand_raw in (
                     existing_index.get(m_sid),
@@ -1308,9 +1312,9 @@ class KeyframeComposer:
                 opening = shot.get("opening_state")
                 if str(shot.get("continuity_role") or "") == "character_exit":
                     corr_phr_2 = (
-                        "walking outward side-by-side away down the windowless cream interior elevator corridor"
+                        "walking outward side-by-side away down the wood-trimmed hospital wing corridor (strictly NO stainless-steel elevators and NO industrial metal bars)"
                         if open_plan_corr
-                        else "stepping outward side-by-side away from the wooden doorway down the windowless cream interior hallway corridor"
+                        else "stepping outward side-by-side away from the wooden doorway down the wood-trimmed interior hallway corridor (strictly NO stainless-steel elevators)"
                     )
                     subject_desc = (
                         f"Corridor departure two-shot (ONLY these exact two characters in frame — strictly NO foreground shoulder, "
@@ -1416,9 +1420,9 @@ class KeyframeComposer:
                 if is_exit_role:
                     ex_side_1 = str((raw_shot_blk or {}).get("bank_side") or "right")
                     corr_phr_1 = (
-                        "walking outward down the windowless cream interior elevator corridor"
+                        "walking outward down the warm maple-trimmed hospital wing corridor (strictly NO stainless-steel elevators and NO metal bar counters)"
                         if open_plan_corr
-                        else "stepping outward through the open wooden doorway and walking away down the windowless cream interior hallway corridor"
+                        else "stepping outward through the open wooden doorway and walking away down the wood-trimmed interior hallway corridor (strictly NO stainless-steel elevators)"
                     )
                     subject_desc = (
                         f"Corridor departure single (ONLY this single character in frame — strictly NO foreground shoulder, "
@@ -1589,9 +1593,9 @@ class KeyframeComposer:
                 if str(shot.get("continuity_role") or "") in ("character_entrance", "character_exit") and not is_ext_kf:
                     if open_plan_corr:
                         kf_cinema_notes.append(
-                            "Windowless interior corridor framing: frame a smooth cream interior hospital corridor wall "
-                            "and brushed-metal elevator alcove under recessed ceiling fixtures with strictly NO wooden "
-                            "bedroom doorframes and NO exterior rainy windows."
+                            "Interior hospital wing corridor framing: frame a smooth matte-cream interior hospital corridor wall "
+                            "with warm maple handrail trim under recessed ceiling fixtures (strictly NO stainless-steel elevators, "
+                            "NO metal bar counters, NO wooden bedroom doorframes, and NO exterior rainy windows)."
                         )
                     else:
                         kf_cinema_notes.append(
@@ -1680,9 +1684,9 @@ class KeyframeComposer:
                 set_str = ""
                 if open_plan_corr:
                     setting_clause = (
-                        "Setting: Windowless interior hospital elevator corridor with smooth cream walls, brushed-metal "
-                        "elevator alcove, and warm recessed ceiling fixtures (strictly NO wooden bedroom doorframes, NO "
-                        "exterior rainy windows, NO outdoor pine trees, NO beds, NO armchairs, and NO nursing counters in frame)."
+                        "Setting: Warm maple-trimmed interior hospital wing corridor with smooth matte-cream architectural walls, "
+                        "wooden handrail trim, and warm recessed ceiling fixtures (strictly NO stainless-steel elevators, NO metal "
+                        "bar counters, NO wooden bedroom doorframes, NO exterior rainy windows, NO beds, NO armchairs, and NO nursing counters in frame)."
                     )
                 else:
                     setting_clause = (

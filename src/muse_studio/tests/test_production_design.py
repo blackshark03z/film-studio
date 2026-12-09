@@ -609,4 +609,43 @@ def test_offscreen_speaker_listener_shot_never_mixes_speaker_face_into_listener_
     assert "nursing scrubs" not in kfs[0].prompt.lower()
 
 
+def test_nurses_station_asymmetric_1_staff_vs_3_visitors_never_places_visitors_inside_counter() -> None:
+    """Regression (`L095`/`L096`): 1 nurse + 3 visitors/patients at `LOC_NURSES_STATION` partitions 1-vs-3 (never 2-vs-2), and leading prop-insert beats do not fabricate hallway entrances."""
+    from muse_studio.core import sequence_continuity as seq
+
+    bible, _ = _raw_hospital_bible_and_beats()
+    char_map = {c["id"]: c for c in bible["characters"]}
+    beats_s06 = [
+        {
+            "beat_id": "B059",
+            "scene_id": "S06",
+            "location": "LOC_NURSES_STATION",
+            "characters_present": ["CHAR_WALTER", "CHAR_MIRIAM"],
+            "action_summary": "Walter walks past the nurses' station beside Miriam.",
+        },
+        {
+            "beat_id": "B067",
+            "scene_id": "S06",
+            "location": "LOC_NURSES_STATION",
+            "characters_present": ["CHAR_CLAIRE", "CHAR_GAVIN", "CHAR_MIRIAM", "CHAR_WALTER"],
+            "speaker_id": "CHAR_CLAIRE",
+            "addressee": "CHAR_MIRIAM",
+            "dialogue": "Miriam—step into the conference room right now.",
+            "action_summary": "Claire steps up outside the counter ahead of Gavin.",
+        },
+    ]
+    fp = seq.partition_scene_banks(beats_s06, bible, [{}, {}], scene_key="S06")
+    assert fp.bank_left == ["CHAR_MIRIAM"]
+    assert set(fp.bank_right) == {"CHAR_WALTER", "CHAR_CLAIRE", "CHAR_GAVIN"}
+
+    # L095: Leading insert beat with `characters_present=[]` must not treat Beat 1 room occupant as a deferred entrance
+    beats_s10 = [
+        {"beat_id": "B106", "scene_id": "S10", "location": "LOC_ROOM_214", "characters_present": [], "action_summary": "Macro carbon log."},
+        {"beat_id": "B107", "scene_id": "S10", "location": "LOC_ROOM_214", "characters_present": ["CHAR_MIRIAM", "CHAR_WALTER"], "speaker_id": "CHAR_MIRIAM", "dialogue": "You were the mail truck.", "action_summary": "Miriam stares at the carbon."},
+    ]
+    arr = seq.detect_deferred_opening_arrivals(beats_s10, ["CHAR_MIRIAM", "CHAR_WALTER"], char_map, None)
+    assert arr == {}
+
+
+
 

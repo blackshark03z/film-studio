@@ -365,14 +365,23 @@ def partition_scene_banks(
     prose_side_bonus: Dict[str, Dict[str, float]] = {c: {"left": 0.0, "right": 0.0} for c in all_cast}
     loc_blob = f"{(loc_obj or {}).get('name') or ''} {(loc_obj or {}).get('look_verbatim') or ''}".lower()
     is_nursing_counter_loc = bool(re.search(r"\b(?:nurses?'?\s+station|nursing\s+station|nursing\s+counter)\b", loc_blob))
+    nursing_staff_cids: List[str] = []
+    nursing_outside_cids: List[str] = []
     if is_nursing_counter_loc:
         for c_occ in all_cast:
             c_meta = char_map.get(c_occ) or {}
             r_blob = f"{c_meta.get('role') or ''} {c_meta.get('name') or ''} {c_meta.get('look_verbatim') or ''}".lower()
             if any(k in r_blob for k in ("physician", "hospitalist", "doctor", "dr.", "nurse", "rn", "scrubs")):
-                prose_side_bonus[c_occ]["left"] += 2.2
-            elif any(k in r_blob for k in ("admissions", "director", "nephew", "visitor", "attorney")):
-                prose_side_bonus[c_occ]["right"] += 2.2
+                prose_side_bonus[c_occ]["left"] += 4.0
+                nursing_staff_cids.append(c_occ)
+            else:
+                prose_side_bonus[c_occ]["right"] += 4.0
+                nursing_outside_cids.append(c_occ)
+        if nursing_staff_cids and nursing_outside_cids:
+            for c_st in nursing_staff_cids:
+                pinned_side.setdefault(c_st, "left")
+            for c_out in nursing_outside_cids:
+                pinned_side.setdefault(c_out, "right")
     for b_vote in scene_beats:
         act_v = str(b_vote.get("action_summary") or "")
         if not act_v:
@@ -385,8 +394,12 @@ def partition_scene_banks(
                     prose_side_bonus[c_v]["right"] += 2.5
 
     n = len(all_cast)
-    min_left = max(1, n // 2)
-    max_left = min(n - 1, (n + 1) // 2)
+    if is_nursing_counter_loc and nursing_staff_cids and nursing_outside_cids:
+        min_left = max(1, min(len(nursing_staff_cids), n - 1))
+        max_left = min_left
+    else:
+        min_left = max(1, n // 2)
+        max_left = min(n - 1, (n + 1) // 2)
 
     best_score = -1e9
     best_left: Set[str] = set(all_cast[:min_left])
@@ -480,7 +493,15 @@ def detect_deferred_opening_arrivals(
     """
     if not scene_beats:
         return {}
-    b0 = scene_beats[0]
+    # L095: Skip leading face-free prop-insert beats (empty `characters_present`) when resolving initial room occupants
+    b0_idx, b0 = next(
+        (
+            (i_sb, sb)
+            for i_sb, sb in enumerate(scene_beats)
+            if [str(c) for c in (sb.get("characters_present") or []) if str(c) in char_map]
+        ),
+        (0, scene_beats[0]),
+    )
     b0_act = str(b0.get("action_summary") or "")
     b0_present = [str(c) for c in (b0.get("characters_present") or []) if str(c) in char_map]
     b0_explicit_enter = {
@@ -529,26 +550,10 @@ def detect_deferred_opening_arrivals(
                 if first_active >= 1 and (len(b0_present) >= 4 or first_active >= 2):
                     deferred[cid] = first_active
 
-    # 2. If Beat 0 still has >= 4 characters in `b0_present` after explicit arrival extraction, defer the 4th non-speaking cast member
-    rem_b0 = [c for c in b0_present if c not in deferred]
-    if len(rem_b0) >= 4:
-        b0_spk = str(b0.get("speaker_id") or "")
-        b1_spk = str(scene_beats[1].get("speaker_id") or "") if len(scene_beats) > 1 else ""
-        candidates = [c for c in reversed(rem_b0) if c not in (b0_spk, b1_spk)]
-        if candidates:
-            c_def = candidates[0]
-            first_act2 = next(
-                (
-                    idx
-                    for idx, sb in enumerate(scene_beats)
-                    if idx >= 1 and (str(sb.get("speaker_id") or "") == c_def or c_def in (sb.get("characters_present") or []))
-                    and str(sb.get("speaker_id") or "") == c_def
-                ),
-                1,
-            )
-            deferred[c_def] = max(1, first_act2)
+    # 2. Do NOT fabricate doorway entrances for characters already listed in `b0_present` without arrival prose (`L095`).
+    #    (Opening wide shots respect the 3-character still ref cap via bank framing without faking mid-scene hallway doors.)
 
-    # 3. Characters absent from Beat 0 who first appear at Beat k >= 1
+    # 3. Characters absent from `b0` who first appear at Beat k > b0_idx WITH explicit arrival prose or `enter` event
     seen_initial = set(b0_present) - set(deferred.keys())
     for cid in all_cast:
         if cid in seen_initial or cid in deferred:
@@ -557,13 +562,22 @@ def detect_deferred_opening_arrivals(
             (
                 idx
                 for idx, sb in enumerate(scene_beats)
-                if cid in [str(x) for x in (sb.get("characters_present") or [])]
-                or str(sb.get("speaker_id") or "") == cid
+                if idx > b0_idx
+                and (
+                    cid in [str(x) for x in (sb.get("characters_present") or [])]
+                    or str(sb.get("speaker_id") or "") == cid
+                )
             ),
             None,
         )
-        if first_idx is not None and first_idx >= 1:
-            deferred[cid] = first_idx
+        if first_idx is not None and first_idx > b0_idx:
+            sb_first = scene_beats[first_idx]
+            act_first = str(sb_first.get("action_summary") or "")
+            has_arrival_cue = cid in b0_explicit_enter or bool(
+                re.search(r"\b(?:step|steps|stepping|walk|walks|walking|stride|strides|enter|enters|entering|approach|approaches|return|returns|push|pushes|knock|knocks|arrive|arrives)\b", act_first, re.I)
+            )
+            if has_arrival_cue:
+                deferred[cid] = first_idx
 
     return deferred
 
