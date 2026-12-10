@@ -1588,9 +1588,23 @@ class ScreenplayCompiler:
                 primary_char = listen_cast[0]
             primary_cid = primary_char.get("id") or (frame_chars[0] if frame_chars else "CHAR_DEFAULT")
             blk_explicit_empty = has_explicit_blk_in_frame and len(visible_chars) == 0 and not stage.get("character_id")
+            from muse_studio.core import cinema_grammar_v3 as _cg3_sc
+
+            v3_craft_sc = _cg3_sc.enabled(bible)
+            rc_sc = _cg3_sc.get_resolved_craft(b) if v3_craft_sc else None
+            v3_sc_errs: List[Dict[str, Any]] = list(b.get("camera_craft_errors") or []) if v3_craft_sc else []
+            if v3_craft_sc and rc_sc is None and (isinstance(b.get("camera_craft"), Mapping) or _cg3_sc._detect_unsafe_face_blind_reveal(b)):
+                rc_sc, fresh_errs = _cg3_sc.validate_and_resolve_craft_request(b, loc_map.get(loc_id))
+                if fresh_errs:
+                    v3_sc_errs.extend(fresh_errs)
+            v3_env_sc = bool(rc_sc and rc_sc.get("technique") == "environment_static")
+            v3_fw_sc = bool(rc_sc and rc_sc.get("technique") == "footwear_detail_static")
+            v3_hd_sc = bool(rc_sc and rc_sc.get("technique") == "high_diagonal_35_static")
+
             # A beat with nobody present (or empty blocking.in_frame) is an empty setting: no cast, no character reference.
             empty_scene = (not state_insert) and (
-                bool(b.get("empty_scene"))
+                v3_env_sc
+                or bool(b.get("empty_scene"))
                 or blk_explicit_empty
                 or has_explicit_empty_chars
                 or (not frame_chars and not on_cam_speaker and not stage.get("character_id"))
@@ -1611,10 +1625,11 @@ class ScreenplayCompiler:
             face_free_insert = (
                 (cls._is_face_free_insert_v2(b) if g3_on else cls._is_face_free_insert(b))
                 or (faceless_craft and b.get("lead_face_required") is False)
+                or bool(rc_sc and rc_sc.get("faces") == "forbidden")
             )
             if face_free_insert and char_desc:
                 char_desc = cls.strip_face_traits(char_desc)
-            no_face = g3_on and face_free_insert   # gap_g3_v1: nothing in this prompt asks for a face, lips or eyes
+            no_face = (g3_on and face_free_insert) or bool(rc_sc and rc_sc.get("faces") == "forbidden")   # gap_g3_v1 & v3 face-free profiles
             gd_clauses = (
                 _gd.compile_prompt_clauses(
                     b,
@@ -1654,10 +1669,14 @@ class ScreenplayCompiler:
             voice_char = listen_cast[1] if listen_cast else primary_char
             voice_prof = voice_char.get("voice_profile", "calm, natural measured English voice")
             # Ưu tiên hướng nhìn DOP dàn dựng riêng theo cảnh (b["gaze"]), fallback về axis_gaze mặc định của nhân vật
-            locked_gaze = b.get("gaze") or primary_char.get("axis_gaze") or "looking screen-right"
+            if empty_scene or v3_fw_sc:
+                locked_gaze = ""
+            else:
+                locked_gaze = b.get("gaze") or primary_char.get("axis_gaze") or "looking screen-right"
             if (
                 (cinematic_cam_on or (bible.get("world_rules") or {}).get("spatial_continuity_v1") is True)
                 and not empty_scene
+                and not v3_fw_sc
                 and str(b.get("look_room_grammar") or "").strip() != "short_sided_tension"
                 and str(b.get("continuity_role") or "") not in ("character_entrance", "character_exit")
             ):
@@ -3014,10 +3033,12 @@ class ScreenplayCompiler:
 
                 if _pd_vid.detect_location_archetype(loc_map.get(loc_id)) == _pd_vid.ARCHETYPE_NURSES_STATION:
                     _suppress_ots_plate_v = True
-            if anchors_dir and not _suppress_ots_plate_v:
+            if anchors_dir and not _suppress_ots_plate_v and not v3_fw_sc:
                 setups_dir_v = anchors_dir.parent / "setups"
                 plate_cand = setups_dir_v / f"{loc_id}__master_plate.png"
-                if lg_variant:  # location_graph_v1: the time-variant plate when drawn, else the master
+                if v3_hd_sc:
+                    plate_cand = setups_dir_v / f"{loc_id}__elev_diag_35.png"
+                elif lg_variant:  # location_graph_v1: the time-variant plate when drawn, else the master
                     lg_plate = _lgraph.variant_plate_path(setups_dir_v, loc_id, lg_variant)
                     plate_cand = lg_plate if lg_plate.exists() else plate_cand
                 elif cinema_staging_v2_on and blk and str(blk.get("plate") or "") == "detail":
@@ -3038,6 +3059,13 @@ class ScreenplayCompiler:
                         plate_cand = setups_dir_v / "__omit_occupied_master__.png"
                 if plate_cand.exists() and str(plate_cand) != str(resolved_first_frame):
                     extra_refs.append(str(plate_cand))
+            if v3_fw_sc or v3_env_sc:
+                extra_refs = [
+                    r for r in extra_refs
+                    if not (anchors_dir and str(r).startswith(str(anchors_dir)))
+                ]
+                if v3_fw_sc and resolved_first_frame and anchors_dir and str(resolved_first_frame).startswith(str(anchors_dir)):
+                    resolved_first_frame = ""
             if resolved_first_frame:
                 cls._check_ascii_reference(resolved_first_frame, shot_id, "first-frame reference")
             for extra_ref in extra_refs:
@@ -3075,6 +3103,12 @@ class ScreenplayCompiler:
             lens_label = f", {lens_clean or resolved_lens_mm}mm"
             camera_desc = f"{cam_base}, {angle_label}{lens_label}, 16:9"
 
+            if v3_craft_sc and rc_sc is not None and not b.get("canonical_kf_override"):
+                kf_key = f"{kf_key}__{_cg3_sc.craft_key_fragment(rc_sc).lower()}"
+            if v3_craft_sc and rc_sc is not None:
+                caps_sc = _cg3_sc.effective_window_caps({"resolved_camera_craft": rc_sc, "dialogue": dialogue, "offscreen_narrator": b.get("offscreen_narrator")})
+                if caps_sc is not None and target_trim_s is not None:
+                    target_trim_s = round(min(float(target_trim_s), caps_sc[0]), 3)
             shots.append({
                 "shot_id": shot_id,
                 "order": idx,
@@ -3173,6 +3207,13 @@ class ScreenplayCompiler:
                 shots[-1]["lock_static_camera"] = True
             if cinema_staging_v2_on:
                 shots[-1]["subpixel_move"] = "static"
+            if v3_craft_sc:
+                if isinstance(b.get("camera_craft"), Mapping):
+                    shots[-1]["camera_craft"] = dict(b["camera_craft"])
+                if rc_sc is not None:
+                    shots[-1]["resolved_camera_craft"] = dict(rc_sc)
+                if v3_sc_errs:
+                    shots[-1]["camera_craft_errors"] = list(v3_sc_errs)
             elif b.get("subpixel_move"):
                 shots[-1]["subpixel_move"] = str(b["subpixel_move"])
             for k_kul in (

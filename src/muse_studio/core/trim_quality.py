@@ -216,7 +216,7 @@ def evidence_problem(start: float, end: float, evidence: Iterable[Any]) -> str:
 
 
 def validate_window(facts: Optional[Mapping[str, Any]], start: Any, end: Any, *, reason: str = "",
-                    evidence: Iterable[Any] = ()) -> List[str]:
+                    evidence: Iterable[Any] = (), shot: Optional[Mapping[str, Any]] = None) -> List[str]:
     """Why the reviewer's window cannot be used (empty list = valid). Nothing is adjusted."""
     if not facts or facts.get("version") != VERSION:
         return ["the QC record has no trim facts: run qc-audit with trim_by_quality_v1 on, then review again"]
@@ -230,6 +230,10 @@ def validate_window(facts: Optional[Mapping[str, Any]], start: Any, end: Any, *,
     cur_s, cur_e = float(cur["start_s"]), float(cur["end_s"])
     meas = _map(facts.get("measured"))
     problems: List[str] = []
+    if shot is not None and isinstance(shot.get("resolved_camera_craft"), Mapping):
+        from . import cinema_grammar_v3 as _cg3_tq
+
+        problems.extend(_cg3_tq.validate_specialty_window(shot, a, b))
     if b > dur + TOL_S:
         problems.append(f"the window ends at {b:.2f}s, after the take ({dur:.2f}s)")
     added = [(a, min(b, cur_s))] if a < cur_s - TOL_S else []
@@ -269,7 +273,8 @@ def window_record(facts: Mapping[str, Any], start: float, end: float, reason: st
 
 def apply_windows(reports: Optional[Mapping[str, Any]], statuses: Mapping[str, Mapping[str, Any]],
                   verdicts: Mapping[str, Any], ok_statuses: Sequence[str],
-                  cap_reports: Optional[Mapping[str, Any]] = None) -> Tuple[Dict[str, Any], Dict[str, str]]:
+                  cap_reports: Optional[Mapping[str, Any]] = None,
+                  shots_by_id: Optional[Mapping[str, Mapping[str, Any]]] = None) -> Tuple[Dict[str, Any], Dict[str, str]]:
     """``(reports, held)``: every take whose valid verdict carries a picked window gets that window as its trim window.
     The window is validated again against the QC record of now; ``held`` maps a shot to why its window is rejected
     (the caller holds the master; nothing is adjusted). The input is not changed. ``cap_reports``: the records whose
@@ -291,7 +296,8 @@ def apply_windows(reports: Optional[Mapping[str, Any]], statuses: Mapping[str, M
         rec = _map(out.get(sid))
         a, b = _num(win.get("start_s")), _num(win.get("end_s"))
         problems = validate_window(facts_of_record(rec), a, b, reason=str(win.get("reason") or ""),
-                                   evidence=verdict.get("evidence") or [])
+                                   evidence=verdict.get("evidence") or [],
+                                   shot=(shots_by_id.get(sid) if shots_by_id else None))
         tw = dict(_map(_map(rec.get("metrics")).get("trim_window")))
         cap_src = rec if cap_reports is None else _map(cap_reports.get(sid))
         cap = _num(_map(_map(cap_src.get("metrics")).get("trim_window")).get("drift_cap_s"))

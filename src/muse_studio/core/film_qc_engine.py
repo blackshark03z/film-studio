@@ -576,6 +576,7 @@ class FilmQCEngine:
             findings.extend(cls._pair_facing_findings(sid, shot, bible))
             prev_shot = shot
 
+        from muse_studio.core import cinema_grammar_v3 as _cg3_qc
         from muse_studio.core import cinema_staging_v2 as _cs2_qc
         from muse_studio.core import sequence_continuity as _seq_qc
 
@@ -595,6 +596,15 @@ class FilmQCEngine:
                         "shot_id": sf.get("shot_id") or "?",
                         "severity": sf.get("severity") or "HARD",
                         "error": f"{sf.get('code')}: {sf.get('detail')}",
+                    }
+                )
+        if _cg3_qc.enabled(bible) and not _cs2_qc.enabled(bible):
+            for gf in _cg3_qc.audit_cinema_grammar_v3(shots, bible):
+                findings.append(
+                    {
+                        "shot_id": gf.get("shot_id") or "?",
+                        "severity": gf.get("severity") or "HARD",
+                        "error": f"{gf.get('code')}: {gf.get('detail')}",
                     }
                 )
 

@@ -3376,7 +3376,8 @@ def _assemble(args) -> int:
         if _trim_quality.enabled(bible):   # trim_by_quality_v1: the reviewer's picked window, validated again now
             qc_reports, tq_held = _trim_quality.apply_windows(
                 qc_reports, statuses, {sid: _take_verdict._read(_take_verdict.verdict_path(pdir, sid)) or {}
-                                       for sid in statuses}, _take_verdict.OK_STATUSES, cap_reports=tq_cap_reports)
+                                       for sid in statuses}, _take_verdict.OK_STATUSES, cap_reports=tq_cap_reports,
+                shots_by_id={str(s.get("shot_id")): s for s in (manifest.get("shots") or []) if isinstance(s, dict) and s.get("shot_id")})
             if tq_held and not prewarm:
                 print(json.dumps({"success": False, "error": "TRIM_WINDOW_REJECTED", "shots": tq_held,
                                   "message": f"{len(tq_held)} picked window(s) fail validation; record a valid window "

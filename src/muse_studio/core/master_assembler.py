@@ -2164,9 +2164,17 @@ class MasterAssembler:
 
             trim_in = float(tw.get("trim_in_s", 0.0))
             trim_out = float(tw.get("trim_out_s", min(raw_dur, s.get("target_trim_duration_s") or raw_dur)))
+            v3_caps: Optional[Tuple[float, float]] = None
+            if isinstance(s.get("resolved_camera_craft"), dict):
+                from . import cinema_grammar_v3 as _cg3_ma
+
+                v3_caps = _cg3_ma.effective_window_caps(s)
+            if v3_caps is not None:
+                v3_max_keep, v3_max_end = v3_caps
+                trim_out = min(trim_out, raw_dur, v3_max_end, trim_in + v3_max_keep)
             if trim_out <= trim_in + 0.5:
                 trim_in = 0.0
-                trim_out = raw_dur
+                trim_out = min(raw_dur, v3_caps[1], v3_caps[0]) if v3_caps is not None else raw_dur
             raw_read_dur = max(0.5, min(raw_dur - trim_in, trim_out - trim_in))
             sf_raw = s.get("speed_factor")
             try:
@@ -2187,6 +2195,8 @@ class MasterAssembler:
             else:
                 s_vc.pop("speed_factor", None)
             clip_dur = max(0.5, raw_read_dur / shot_sf)
+            if v3_caps is not None:
+                clip_dur = min(clip_dur, v3_caps[0])
 
             # Kiểm tra HYBRID_VO nếu có voiceover_path (Voice Studio local WAV/MP3) hoặc voiceover_text
             vo_file: Optional[Path] = None
@@ -2198,6 +2208,8 @@ class MasterAssembler:
                 ceiling = (raw_dur - trim_in) / shot_sf
                 if tw.get("drift_cap_s") is not None:
                     ceiling = max(clip_dur, min(ceiling, (float(tw["drift_cap_s"]) - trim_in) / shot_sf))
+                if v3_caps is not None:
+                    ceiling = min(ceiling, v3_caps[0], max(0.5, (v3_caps[1] - trim_in) / shot_sf))
                 if not tq_on:
                     clip_dur = min(ceiling, max(clip_dur, vo_dur + 0.35))
             elif s.get("audio_mode") == "HYBRID_VO" and s.get("voiceover_text"):
@@ -2210,6 +2222,8 @@ class MasterAssembler:
                     ceiling = (raw_dur - trim_in) / shot_sf
                     if tw.get("drift_cap_s") is not None:   # take_drift_gate_v1: never stretch into the drifted span
                         ceiling = max(clip_dur, min(ceiling, (float(tw["drift_cap_s"]) - trim_in) / shot_sf))
+                    if v3_caps is not None:
+                        ceiling = min(ceiling, v3_caps[0], max(0.5, (v3_caps[1] - trim_in) / shot_sf))
                     if not tq_on:
                         clip_dur = min(ceiling, max(clip_dur, vo_dur + 0.4))
 

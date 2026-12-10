@@ -24,6 +24,7 @@ import hashlib
 import re
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Set, Tuple
 
+from . import cinema_grammar_v3 as _cg3
 from . import production_design as _pd
 from . import sequence_continuity as _seq
 from . import spatial_continuity as _spatial
@@ -732,6 +733,8 @@ def apply_cinema_staging_v2_pass(
     if not enabled(bible) or not beats:
         return
 
+    v3_on = _cg3.enabled(bible)
+
     if isinstance(bible, dict):
         _pd.enrich_story_bible_production_design(bible)
         _pd.attach_clinical_readable_inserts_to_beats(bible, beats)
@@ -922,6 +925,13 @@ def apply_cinema_staging_v2_pass(
             else:
                 blk_f.pop("ots_shoulder_cid", None)
 
+            is_v3_env_f = v3_on and _cg3.is_environment_cutaway(beat_obj)
+            is_v3_fw_f = v3_on and _cg3.is_footwear_detail(beat_obj)
+            if is_v3_env_f:
+                in_f = []
+                blk_f["in_frame"] = []
+                beat_obj["empty_scene"] = True
+                beat_obj["primary_character_id"] = ""
             beat_obj["camera_motion"] = "static"
             beat_obj["camera_move"] = "static"
             beat_obj["post_camera_motion"] = "static"
@@ -936,7 +946,26 @@ def apply_cinema_staging_v2_pass(
             beat_obj["characters_present"] = list(in_f)
 
             is_ins_f = "insert" in str(beat_obj.get("framing") or "").lower() or beat_obj.get("cutaway_type") == "prop_insert"
-            if not is_ins_f and in_f:
+            if is_v3_env_f:
+                eff_slot = slot_name
+                cand_kf = _build_canonical_kf_override(
+                    loc_id=str(beat_obj.get("location") or loc_id_sc),
+                    scene_id=sc_key,
+                    slot_name=eff_slot,
+                    in_frame=[],
+                    postures=postures_map,
+                    bible_char_map=bible_char_map,
+                    chapter_id=str(beat_obj.get("chapter_id") or chapter_id_sc),
+                    plate=plate_f,
+                    on_stage_cast=None,
+                )
+                kf_use_counts[cand_kf] = kf_use_counts.get(cand_kf, 0) + 1
+                beat_obj["canonical_setup_slot"] = eff_slot
+                beat_obj["canonical_kf_override"] = cand_kf
+                prev_canon_slot = eff_slot
+                prev_kf_override = cand_kf
+                prev_ots_shd = ""
+            elif not is_ins_f and in_f:
                 if str(beat_obj.get("primary_character_id") or "") not in in_f:
                     beat_obj["primary_character_id"] = in_f[0]
                 spk_f_chk = str(beat_obj.get("speaker_id") or "").strip()
@@ -992,7 +1021,7 @@ def apply_cinema_staging_v2_pass(
                     beat_obj,
                 )
                 role_f = str(beat_obj.get("continuity_role") or "")
-                if role_f != "character_exit":
+                if role_f not in ("character_exit", "v3_footwear_detail"):
                     beat_obj["anchored_prop_context"] = _pd.compose_anchored_prop_context(
                         in_f,
                         beat_slots_now,
@@ -1008,7 +1037,9 @@ def apply_cinema_staging_v2_pass(
                 has_sp_dlg = bool(str(beat_obj.get("dialogue") or "").strip()) and not bool(beat_obj.get("offscreen_narrator"))
                 has_vo_f = bool(str(beat_obj.get("voiceover_text") or "").strip()) or bool(beat_obj.get("offscreen_narrator"))
                 prim_f_cid = str(beat_obj.get("primary_character_id") or in_f[0])
-                if role_f == "scene_establish" and not has_sp_dlg:
+                if is_v3_fw_f:
+                    beat_obj.pop("anchored_prop_context", None)
+                elif role_f == "scene_establish" and not has_sp_dlg:
                     beat_obj["action_summary"] = (
                         "All visible characters hold grounded, lived-in poise on their established 3D room marks "
                         "under steady practical lighting — every standing character remains upright on both feet "
@@ -1137,7 +1168,16 @@ def apply_cinema_staging_v2_pass(
             )
 
             # STEP A: Scheduled 3-Phase Causal Locomotion (`door_cue -> character_entrance -> character_cross`)
-            entering_now = [c for c in arrivals_at_idx.get(loc_i, []) if c not in on_stage and c not in departed_cids]
+            is_v3_env_req = bool(
+                v3_on
+                and isinstance(b.get("camera_craft"), Mapping)
+                and str(b["camera_craft"].get("technique") or "").strip() == "environment_static"
+            )
+            entering_now = (
+                []
+                if is_v3_env_req
+                else [c for c in arrivals_at_idx.get(loc_i, []) if c not in on_stage and c not in departed_cids]
+            )
             just_crossed_cids.clear()
             if entering_now:
                 lead_ent = entering_now[0]
@@ -1249,6 +1289,124 @@ def apply_cinema_staging_v2_pass(
                 b["blocking"] = blk
                 _finalize_and_append(b, f"INSERT_{b.get('beat_id')}", postures)
                 continue
+
+            # STEP C2 (`cinema_camera_craft_v3`, opt-in): Resolve authored v3 specialty camera profiles BEFORE
+            # ordinary coverage overwrites them, preserving locked 3D world state, barrier slots, and fail-closed errors.
+            if v3_on and (isinstance(b.get("camera_craft"), Mapping) or _cg3._detect_unsafe_face_blind_reveal(b)):
+                rc_v3, v3_errs = _cg3.validate_and_resolve_craft_request(b, loc_obj_sc, beat_slots)
+                if v3_errs:
+                    b["camera_craft_errors"] = list(v3_errs)
+                if rc_v3 is not None:
+                    b["resolved_camera_craft"] = rc_v3
+                    tech_v3 = str(rc_v3["technique"])
+                    max_k_v3 = float(rc_v3["max_keep_s"])
+                    cur_trim_v3 = b.get("target_trim_duration_s")
+                    try:
+                        tv3 = float(cur_trim_v3) if cur_trim_v3 is not None else max_k_v3
+                    except (TypeError, ValueError):
+                        tv3 = max_k_v3
+                    capped_v3 = round(min(tv3, max_k_v3), 3)
+                    b["target_trim_duration_s"] = capped_v3
+                    b["needed_duration_s"] = capped_v3
+                    b["estimated_screen_s"] = capped_v3
+                    b["lens_mm"] = int(rc_v3["lens_mm"])
+                    b["continuity_role"] = str(rc_v3["continuity_role"])
+                    b["camera_angle"] = str(rc_v3["camera_clause"] or b.get("camera_angle") or "")
+                    b["ots_shoulder_cid"] = ""
+                    b.pop("foreground_element", None)
+                    frag_v3 = _cg3.craft_key_fragment(rc_v3)
+
+                    if tech_v3 == "environment_static":
+                        blk["tier"] = "environment"
+                        blk["plate"] = "detail"
+                        blk["in_frame"] = []
+                        blk["same_bank_cluster"] = False
+                        b["empty_scene"] = True
+                        b["characters_present"] = []
+                        b["primary_character_id"] = ""
+                        b["lead_face_required"] = False
+                        b["framing"] = "Medium Shot" if int(rc_v3["lens_mm"]) >= 50 else "Wide Shot"
+                        b["shot_craft"] = "pillow_atmospheric_cutaway"
+                        if not str(b.get("opening_state") or "").strip():
+                            b["opening_state"] = str(rc_v3.get("setting_clause") or "Unoccupied quiet architectural frame with zero people, zero silhouettes, and zero glass reflections.")
+                        b["blocking"] = blk
+                        _finalize_and_append(b, frag_v3, postures)
+                        continue
+
+                    if tech_v3 == "footwear_detail_static":
+                        fw_cids = [str(c) for c in (b.get("characters_present") or []) if c]
+                        actor_fw = str(b.get("primary_character_id") or (fw_cids[0] if fw_cids else (on_stage[0] if on_stage else ""))).strip()
+                        in_fw = [actor_fw] if actor_fw else []
+                        blk["tier"] = "footwear_detail"
+                        blk["plate"] = "detail"
+                        blk["in_frame"] = list(in_fw)
+                        blk["same_bank_cluster"] = False
+                        b["primary_character_id"] = actor_fw
+                        b["characters_present"] = list(in_fw)
+                        b["lead_face_required"] = False
+                        b["framing"] = "Close-up Detail"
+                        b["shot_craft"] = "footwear_detail_static"
+                        b["gaze"] = ""
+                        b["lip_visibility"] = "none"
+                        if not str(b.get("opening_state") or "").strip():
+                            act_lbl = _human_label(actor_fw, char_names) if actor_fw else "subject"
+                            b["opening_state"] = (
+                                f"Floor-level detail framing ONLY {act_lbl}'s shoes, ankles, and lower trouser/coat hem "
+                                "over the established floor surface (upper body and face completely out of frame)."
+                            )
+                        b["blocking"] = blk
+                        _finalize_and_append(b, f"{frag_v3}_{actor_fw or 'ACTOR'}", postures, allow_step=True)
+                        continue
+
+                    if tech_v3 == "high_diagonal_35_static":
+                        hd_cids = list(on_stage[:3]) or [str(c) for c in (b.get("characters_present") or []) if c][:3]
+                        blk["tier"] = "wide"
+                        blk["plate"] = "elev_diag_35"
+                        blk["in_frame"] = list(hd_cids)
+                        blk["same_bank_cluster"] = False
+                        blk["z_depth"] = {c: ("fore" if idx_hd == 0 else "mid") for idx_hd, c in enumerate(hd_cids)}
+                        b["framing"] = "Wide Shot"
+                        b["shot_craft"] = "elevated_dialogue_geography"
+                        b["lead_face_required"] = False
+                        if hd_cids and str(b.get("primary_character_id") or "") not in hd_cids:
+                            b["primary_character_id"] = hd_cids[0]
+                        if not str(b.get("opening_state") or "").strip():
+                            hd_notes = [
+                                f"{_human_label(c, char_names)} ({beat_slots[c].landmark_phrase})"
+                                if c in beat_slots
+                                else f"{_human_label(c, char_names)} ({postures.get(c, 'standing')})"
+                                for c in hd_cids
+                            ]
+                            b["opening_state"] = (
+                                "Elevated 35-degree diagonal overview preserving locked 3D room marks: "
+                                + "; ".join(hd_notes)
+                                + "."
+                            )
+                        b["blocking"] = blk
+                        _finalize_and_append(b, f"{frag_v3}_{'_'.join(hd_cids) or 'ROOM'}", postures)
+                        continue
+
+                    if tech_v3 == "authority_low_static":
+                        auth_cid = str(b.get("speaker_id") or b.get("primary_character_id") or (on_stage[0] if on_stage else "")).strip()
+                        if auth_cid not in on_stage and on_stage:
+                            auth_cid = on_stage[0]
+                        auth_side = screen_sides.get(auth_cid, "left")
+                        auth_opp = _spatial.opposite_side(auth_side)
+                        blk["tier"] = "medium"
+                        blk["plate"] = f"side_{auth_side}"
+                        blk["bank_side"] = auth_side
+                        blk["in_frame"] = [auth_cid] if auth_cid else []
+                        blk["same_bank_cluster"] = False
+                        blk["z_depth"] = {auth_cid: "mid"} if auth_cid else {}
+                        b["primary_character_id"] = auth_cid
+                        b["framing"] = "Medium Shot"
+                        b["shot_craft"] = "low_angle_authority"
+                        b["lead_face_required"] = True
+                        b["gaze"] = b.get("gaze") or f"looking screen-{auth_opp}"
+                        b["lip_visibility"] = "on_camera" if has_spoken_dlg else "none"
+                        b["blocking"] = blk
+                        _finalize_and_append(b, f"{frag_v3}_{auth_cid}_{auth_side.upper()}", postures)
+                        continue
 
             # Sanitize dynamic mid-shot prop handoffs while preserving resting/anchored occupational props
             if b.get("action_summary"):
@@ -2015,7 +2173,12 @@ def audit_cinema_staging_v2(
                     "detail": f"cam={cam_m}, post={post_m}, subpx={sub_m}, allow_post_zoom={sh.get('allow_post_zoom')}",
                 }
             )
-        is_ins = "insert" in str(sh.get("framing") or "").lower() or sh.get("cutaway_type") == "prop_insert"
+        is_ins = (
+            "insert" in str(sh.get("framing") or "").lower()
+            or sh.get("cutaway_type") == "prop_insert"
+            or sh.get("empty_scene") is True
+            or str(sh.get("continuity_role") or "") == "v3_environment_cutaway"
+        )
         if not is_ins:
             char_shots += 1
             in_now_g0 = _seq._shot_in_frame(sh)
@@ -2386,6 +2549,8 @@ def audit_cinema_staging_v2(
                 "detail": f"unique setup keyframes = {len(unique_kfs)}/{char_shots} character shots",
             }
         )
+    if _cg3.enabled(bible):
+        findings.extend(_cg3.audit_cinema_grammar_v3(shots, bible))
     return findings
 
 

@@ -580,6 +580,19 @@ def import_fs_handoff_project(
             beat_entry["scene_card_overlay"] = scene_card
         if speed_factor is not None:
             beat_entry["speed_factor"] = speed_factor
+        if isinstance(b.get("camera_craft"), dict):
+            beat_entry["camera_craft"] = dict(b["camera_craft"])
+            if world_rules.get("cinema_camera_craft_v3") is True:
+                from muse_studio.core import cinema_grammar_v3 as _cg3_imp
+
+                _prof_imp = _cg3_imp.CRAFT_PROFILES_V3.get(str(b["camera_craft"].get("technique") or "").strip())
+                if _prof_imp is not None:
+                    _has_spk_imp = bool(dlg_text) and not offscreen_narrator
+                    _cap_imp = _prof_imp.max_dialogue_keep_s if _has_spk_imp else _prof_imp.max_keep_s
+                    beat_entry["target_trim_duration_s"] = round(min(float(beat_entry["target_trim_duration_s"]), _cap_imp), 3)
+                    if _prof_imp.technique == "environment_static":
+                        beat_entry["characters_present"] = []
+                        beat_entry["empty_scene"] = True
 
         fs_beats.append(beat_entry)
         if vo_text:
@@ -671,6 +684,16 @@ def import_fs_handoff_project(
                 if str(be.get("continuity_role") or "") in ("reverse_reaction_cut", "character_entrance", "character_cross", "character_exit")
                 else 2.5
             )
+            if world_rules.get("cinema_camera_craft_v3") is True and isinstance(be.get("camera_craft"), dict):
+                from muse_studio.core import cinema_grammar_v3 as _cg3_imp2
+
+                _prof2 = _cg3_imp2.CRAFT_PROFILES_V3.get(str(be["camera_craft"].get("technique") or "").strip())
+                if _prof2 is not None:
+                    _has_spk2 = bool(str(be.get("dialogue") or "").strip()) and not bool(be.get("offscreen_narrator"))
+                    _cap2 = _prof2.max_dialogue_keep_s if _has_spk2 else _prof2.max_keep_s
+                    max_trim_allowed = min(max_trim_allowed, _cap2)
+                    min_trim = min(min_trim, _cap2)
+                    cand_trim = min(float(be.get("target_trim_duration_s") or _cap2), _cap2)
             be["target_trim_duration_s"] = round(min(max_trim_allowed, max(min_trim, cand_trim)), 2)
 
     compiled = ScreenplayCompiler.compile_shots(story_bible, fs_beats, strict_bible=False)

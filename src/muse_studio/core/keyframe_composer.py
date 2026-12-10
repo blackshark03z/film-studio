@@ -678,6 +678,9 @@ class KeyframeComposer:
         causal_on = ((bible.get("world_rules") or {}).get("causal_state_v1")) is True
         still_scope_on = still_scope.enabled(bible)
         cinema_staging_v2_kf = ((bible.get("world_rules") or {}).get("cinema_staging_v2")) is True
+        from muse_studio.core import cinema_grammar_v3 as _cg3_kf
+
+        v3_craft_on = _cg3_kf.enabled(bible)
         insert_on = ((bible.get("world_rules") or {}).get("insert_still_v1")) is True or cinema_staging_v2_kf
         blank_sign_on = ((bible.get("world_rules") or {}).get("blank_sign_v1")) is True  # default OFF: no blank-sign clause
         view_gate_on = ((bible.get("world_rules") or {}).get("view_gate_v1")) is True  # default OFF: any codex view is a ref
@@ -868,11 +871,22 @@ class KeyframeComposer:
                 chars_for_still = [c for c in chars_for_still if c != ots_shd_cid]
                 if not chars_for_still and shot.get("primary_character_id"):
                     chars_for_still = [str(shot["primary_character_id"])]
+            rc_kf = _cg3_kf.get_resolved_craft(shot) if v3_craft_on else None
+            v3_tech_kf = str(rc_kf.get("technique") or "") if rc_kf else ""
+            v3_env_kf = v3_tech_kf == "environment_static"
+            v3_fw_kf = v3_tech_kf == "footwear_detail_static"
+            v3_high_diag_kf = v3_tech_kf == "high_diagonal_35_static"
+            v3_auth_low_kf = v3_tech_kf == "authority_low_static"
+
             role_kf_now = str(shot.get("continuity_role") or "")
             is_tight_closeup_role = role_kf_now == "tight_closeup"
             scene_anchored_plate: Optional[Path] = None
             if is_tight_closeup_role:
                 blk_plate = None
+            elif v3_high_diag_kf and loc_id:
+                elev_p = setups_dir / f"{loc_id}__elev_diag_35.png"
+                blk_plate = elev_p if (elev_p.is_file() and elev_p.stat().st_size >= BatchPackager.MIN_IMAGE_BYTES) else None
+                scene_anchored_plate = blk_plate
             elif seq_cont_on and blk is not None and blk.get("plate") in ("side_left", "side_right"):
                 sk_now = _seq_kf._shot_scene_key(shot)
                 minfo = scene_master_info.get(sk_now)
@@ -976,8 +990,13 @@ class KeyframeComposer:
             insert_text = _NO_HAND_RE.sub(" ", f"{shot.get('opening_state') or ''} {shot.get('action_summary') or ''}")
             insert_hand = bool(authored_insert and primary_cid and _HAND_RE.search(insert_text))
             # The compiler leaves primary_character_id empty when nobody is present in the beat.
-            empty_scene = (not chars_present and not primary_cid and not state_insert and not is_prop_insert
+            empty_scene = v3_env_kf or (not chars_present and not primary_cid and not state_insert and not is_prop_insert
                            and not authored_insert)
+            if v3_env_kf:
+                chars_for_still = []
+                chars_present = []
+                primary_cid = None
+                primary_char = {}
             blk_pair_sides: Optional[Tuple[str, str]] = None
             if blk is not None and len(chars_present) >= 2:
                 m_ = blk.get("marks") or {}
@@ -1009,7 +1028,7 @@ class KeyframeComposer:
                     marks_ = blk.get("marks") or {}
                     placement = {cid: f"screen-{marks_[cid]['side']} {marks_[cid].get('depth', 'front')}" for cid in kept_ids
                                  if cid in marks_}
-                if rest_insert:
+                if rest_insert or v3_env_kf or v3_fw_kf:
                     pack_ids = []
                 elif is_prop_insert or state_insert:
                     pack_ids = [primary_cid] if primary_cid else []
@@ -1041,8 +1060,8 @@ class KeyframeComposer:
                 hand_appearance_ref = cls._resolve_character_ref(primary_char, "", anchors_dir, view_gate_on)
                 if hand_appearance_ref:
                     refs.append(hand_appearance_ref)
-            elif rest_insert:
-                pass   # WP-O: a people-free insert at rest takes no character portrait
+            elif rest_insert or v3_env_kf or v3_fw_kf:
+                pass   # WP-O & v3 face-free profiles take no character portrait reference
             else:
                 kept_ids, dropped_ids = still_kept, still_dropped
                 _note_dropped(shot, kf_key, kept_ids, dropped_ids, still_cap)
@@ -1119,11 +1138,14 @@ class KeyframeComposer:
                         )
                     ]
             if loc_id and not pack_on and not ots_view_kf.get("suppress_lateral_master_plate"):
-                plate_path = scene_anchored_plate or tod_plate or blk_plate or (
-                    setups_dir / f"{loc_id}__master_plate.png")  # scene-anchored bank/master crop beats generic plate
-                if authored_insert or is_threshold_role or is_tight_closeup_role:   # D22 + threshold/closeup isolation: never copy room furniture/chairs into inserts, corridor cuts, or 85mm bokeh portraits
-                    plate_path = setups_dir / f"{loc_id}__detail_plate.png"
-                if plate_path.exists() and plate_path.stat().st_size >= BatchPackager.MIN_IMAGE_BYTES:
+                if v3_high_diag_kf:
+                    plate_path = scene_anchored_plate  # never fall back to eye-level master plate for 35-deg elevated view
+                else:
+                    plate_path = scene_anchored_plate or tod_plate or blk_plate or (
+                        setups_dir / f"{loc_id}__master_plate.png")  # scene-anchored bank/master crop beats generic plate
+                    if authored_insert or is_threshold_role or is_tight_closeup_role or v3_env_kf or v3_fw_kf:   # D22 + threshold/closeup/v3 detail isolation
+                        plate_path = setups_dir / f"{loc_id}__detail_plate.png"
+                if plate_path is not None and plate_path.exists() and plate_path.stat().st_size >= BatchPackager.MIN_IMAGE_BYTES:
                     if plate_path not in refs:
                         refs.append(plate_path)
 
@@ -1149,7 +1171,11 @@ class KeyframeComposer:
                 )
                 return re.sub(r"\s{2,}", " ", cleaned).replace(" ,", ",").replace(",.", ".").replace("..", ".").strip(" ,")
 
-            hide_footwear_kf = cinema_staging_v2_kf and str((raw_shot_blk or {}).get("tier") or "") != "wide"
+            hide_footwear_kf = (
+                cinema_staging_v2_kf
+                and str((raw_shot_blk or {}).get("tier") or "") != "wide"
+                and not v3_fw_kf
+            )
 
             char_look = primary_char.get("look_verbatim", "")
             if wardrobe:
@@ -1435,12 +1461,33 @@ class KeyframeComposer:
                 opening = shot.get("opening_state")
                 if opening:
                     subject_desc += f" Opening state: {opening.rstrip('.')}."
+            elif v3_fw_kf:
+                opening = shot.get("opening_state")
+                fw_wardrobe = wardrobe or str(primary_char.get("look_verbatim") or "")
+                fw_lower = ScreenplayCompiler.strip_face_traits(fw_wardrobe) if fw_wardrobe else "established lower trousers and footwear"
+                subject_desc = (
+                    f"Low floor-level footwear detail (0.20m camera height, 50mm level pitch, roll 0 degrees): "
+                    f"frame ONLY shoes, ankles, and lower trouser/coat hem over the floor surface — strictly NO face, "
+                    f"NO head, NO upper torso, NO eyes, NO hands. Match exact footwear and lower hem continuity: {fw_lower}."
+                    + (f" Opening state: {str(opening).rstrip('.')}." if opening else "")
+                )
+                scene_context = "Footwear detail lock: static camera, grounded floor contact, one clear weight-bearing stance/step, zero face visibility."
             elif empty_scene:
                 # Nobody is present in this beat: draw the setting alone.
                 opening = shot.get("opening_state")
-                subject_desc = "An empty scene: no people, no figures and no silhouettes anywhere in frame." + (
-                    f" Opening state: {opening.rstrip('.')}." if opening else ""
-                )
+                if v3_env_kf and rc_kf:
+                    env_set_note = str(rc_kf.get("setting_clause") or "").strip()
+                    subject_desc = (
+                        "Static atmospheric architectural cutaway: strictly empty frame with ZERO people, ZERO silhouettes, "
+                        "ZERO distant figures, and ZERO reflections of people in glass or mirrors."
+                        + (f" {env_set_note}" if env_set_note else "")
+                        + (f" Opening state: {str(opening).rstrip('.')}." if opening else "")
+                    )
+                    scene_context = "Environmental stillness: steady practical lighting matching scene time of day, fixed furniture, zero unattended motion."
+                else:
+                    subject_desc = "An empty scene: no people, no figures and no silhouettes anywhere in frame." + (
+                        f" Opening state: {opening.rstrip('.')}." if opening else ""
+                    )
             else:
                 # The authored opening state of the beat wins over the generic neutral pose.
                 opening = shot.get("opening_state")
@@ -1631,6 +1678,13 @@ class KeyframeComposer:
                             "Threshold doorway framing: clearly show the open wood-trimmed interior doorway frame leading "
                             "to a windowless cream interior hallway corridor with strictly NO exterior rainy windows."
                         )
+            if rc_kf and v3_high_diag_kf:
+                if rc_kf.get("camera_clause"):
+                    kf_cinema_notes.append(f"Elevated diagonal camera lock: {rc_kf['camera_clause']}.")
+                if rc_kf.get("topology_lock"):
+                    kf_cinema_notes.append(f"Elevated topology lock: {rc_kf['topology_lock']}")
+            elif rc_kf and v3_auth_low_kf and rc_kf.get("camera_clause"):
+                kf_cinema_notes.append(f"Restrained low authority camera lock: {rc_kf['camera_clause']}.")
             if shot.get("prop_state_carried"):  # D2: a prop already gone must not be drawn again
                 kf_cinema_notes.append(f"Continuity: {str(shot['prop_state_carried']).rstrip('.')}; do not draw it.")
             if cinema_v2_on and not (state_insert or is_prop_insert or rest_insert or empty_scene or authored_insert):
@@ -1763,18 +1817,19 @@ class KeyframeComposer:
                 sc_clause = _sc.still_clause(shot, bible, sc_locks.get(str(shot.get("shot_id"))), people=not (
                     state_insert or rest_insert or empty_scene or (authored_insert and not insert_hand)),
                     beats=sc_beats.get(str(shot.get("shot_id"))))
-            if cinema_staging_v2_kf and not (is_prop_insert or state_insert or authored_insert):
+            if cinema_staging_v2_kf and not (is_prop_insert or state_insert or authored_insert or v3_env_kf or v3_fw_kf):
                 scene_context = str(
                     shot.get("anchored_prop_context")
                     or "Posture & hands: natural grounded occupational poise with calm hands settled at rest."
                 )
+            no_lens_tail = "" if (v3_env_kf or v3_fw_kf) else ", nobody looks into the lens"
             prompt = (
                 f"16:9 widescreen cinematic film still, {framing_p}, {visual_style}. {kf_cinema_str} {ref_label} "
                 f"{setting_clause} {set_str} "
                 f"{subject_desc} "
                 f"{scene_context} {sc_clause} "
                 f"{anatomy_note}Realistic lighting matching the environment. "
-                f"Strictly NO text, NO subtitles, NO captions, NO watermarks, NO logos, nobody looks into the lens. {blank_sign}"
+                f"Strictly NO text, NO subtitles, NO captions, NO watermarks, NO logos{no_lens_tail}. {blank_sign}"
             )
             prompt = re.sub(r"\s+", " ", prompt).strip()
 

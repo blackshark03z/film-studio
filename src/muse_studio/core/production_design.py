@@ -765,6 +765,384 @@ def resolve_ots_camera_view(
     }
 
 
+_CRAFT_VIEW_CATALOG: Dict[str, Dict[str, Dict[str, Any]]] = {
+    ARCHETYPE_PATIENT_ROOM: {
+        "high_diagonal_35_static": {
+            "default_view_id": "PATIENT_ROOM_CORNER_HIGH35",
+            "allowed_views": ("PATIENT_ROOM_CORNER_HIGH35", "ROOM_ELEVATED_DIAGONAL"),
+            "plate_suffix": "elev_diag_35",
+            "lens_mm": 28,
+            "camera_clause": (
+                "28mm locked-off 35-degree elevated downward diagonal corner view from ~3.0m height on the viewer "
+                "side of the 180-degree axis (roll 0 degrees, zero Dutch tilt)"
+            ),
+            "topology_lock": (
+                "Preserve exact patient-room geometry from above: single hospital bed along the far-left wall, "
+                "EXACTLY ONE high-back padded rehab armchair on screen-right beside the rolling tray table and "
+                "parked four-point walker (strictly zero duplicated armchairs), clear floor contact under all "
+                "furniture and feet, preserving Bank-Left to Bank-Right parity."
+            ),
+        },
+        "environment_static": {
+            "default_view_id": "PATIENT_ROOM_WINDOW_STILL",
+            "allowed_views": ("PATIENT_ROOM_WINDOW_STILL", "PATIENT_ROOM_WINDOW_NIGHT", "PATIENT_ROOM_LAMP_DETAIL"),
+            "plate_suffix": "detail",
+            "lens_mm": 50,
+            "camera_clause": "50mm locked-off eye-level atmospheric architectural frame (roll 0 degrees, static tripod)",
+            "setting_clause": (
+                "Unoccupied architectural window and bedside lamp corner of the hospital patient room; steady "
+                "practical lighting, rain or sky depth through glass, strictly zero people, zero silhouettes, "
+                "and zero reflections of people in glass."
+            ),
+        },
+        "footwear_detail_static": {
+            "default_view_id": "PATIENT_ROOM_FLOOR_LANE",
+            "allowed_views": ("PATIENT_ROOM_FLOOR_LANE", "THRESHOLD_FLOOR"),
+            "plate_suffix": "detail",
+            "lens_mm": 50,
+            "camera_clause": (
+                "50mm locked-off floor-level detail camera at 0.20m height (level pitch 0 degrees, roll 0 degrees) "
+                "framing ONLY shoes, ankles, and lower trouser/coat hems over the polished hospital floor"
+            ),
+        },
+        "authority_low_static": {
+            "default_view_id": "PATIENT_ROOM_AUTH_LOW10",
+            "allowed_views": ("PATIENT_ROOM_AUTH_LOW10", "DEFAULT"),
+            "plate_suffix": "bank_side",
+            "lens_mm": 50,
+            "camera_clause": (
+                "50mm locked-off restrained +10-degree upward medium angle from ~0.25m below eye line (roll 0 degrees, "
+                "natural dignity, zero exaggerated nostril angle, zero ceiling clutter)"
+            ),
+        },
+    },
+    ARCHETYPE_NURSES_STATION: {
+        "high_diagonal_35_static": {
+            "default_view_id": "NURSES_STATION_CORNER_HIGH35",
+            "allowed_views": ("NURSES_STATION_CORNER_HIGH35", "STATION_ELEVATED_DIAGONAL"),
+            "plate_suffix": "elev_diag_35",
+            "lens_mm": 28,
+            "camera_clause": (
+                "28mm locked-off 35-degree elevated downward diagonal corner view from ~3.0m height on the viewer "
+                "side of the 180-degree axis looking across the curved nursing counter (roll 0 degrees)"
+            ),
+            "topology_lock": (
+                "Preserve continuous curved dark-slate nursing counter separating inner staff workstation on "
+                "screen-left (dual EHR monitors, binder racks) from outer visitor corridor on screen-right; "
+                "all figures maintain exact bank side and visible floor contact."
+            ),
+        },
+        "environment_static": {
+            "default_view_id": "NURSES_STATION_CORRIDOR_STILL",
+            "allowed_views": ("NURSES_STATION_CORRIDOR_STILL", "NURSES_STATION_COUNTER_STILL"),
+            "plate_suffix": "detail",
+            "lens_mm": 35,
+            "camera_clause": "35mm locked-off eye-level atmospheric corridor/workstation frame (roll 0 degrees)",
+            "setting_clause": (
+                "Quiet unoccupied edge of the nursing station counter and adjoining maple-trimmed corridor under "
+                "steady clinical fixtures; strictly zero people, zero silhouettes, zero glass reflections."
+            ),
+        },
+        "footwear_detail_static": {
+            "default_view_id": "NURSES_STATION_CORRIDOR_FLOOR",
+            "allowed_views": ("NURSES_STATION_CORRIDOR_FLOOR", "CORRIDOR_FLOOR"),
+            "plate_suffix": "detail",
+            "lens_mm": 50,
+            "camera_clause": (
+                "50mm locked-off floor-level detail camera at 0.20m height (pitch 0 degrees, roll 0 degrees) "
+                "framing ONLY footwear, ankles, and lower hems on the polished hospital corridor tile"
+            ),
+        },
+        "authority_low_static": {
+            "default_view_id": "NURSES_STATION_AUTH_LOW10",
+            "allowed_views": ("NURSES_STATION_AUTH_LOW10", "DEFAULT"),
+            "plate_suffix": "bank_side",
+            "lens_mm": 50,
+            "camera_clause": (
+                "50mm locked-off restrained +10-degree upward medium angle from ~0.25m below eye line (roll 0 degrees, "
+                "preserving inner-staff vs visitor-corridor zone depth, zero ceiling clutter)"
+            ),
+        },
+    },
+    ARCHETYPE_HOSPITAL_CORRIDOR: {
+        "high_diagonal_35_static": {
+            "default_view_id": "CORRIDOR_CEILING_CORNER_HIGH35",
+            "allowed_views": ("CORRIDOR_CEILING_CORNER_HIGH35", "CORRIDOR_ELEVATED_DIAGONAL"),
+            "plate_suffix": "elev_diag_35",
+            "lens_mm": 28,
+            "camera_clause": (
+                "28mm locked-off 35-degree elevated downward diagonal corridor perspective from ~3.0m ceiling corner "
+                "(roll 0 degrees, zero Dutch tilt)"
+            ),
+            "topology_lock": (
+                "Preserve straight matte-cream hospital corridor walls, warm maple handrail trim, clean polished "
+                "vinyl tile floor contact, and consistent left-to-right travel direction."
+            ),
+        },
+        "environment_static": {
+            "default_view_id": "CORRIDOR_EMPTY_STILL",
+            "allowed_views": ("CORRIDOR_EMPTY_STILL", "CORRIDOR_LIGHT_STILL"),
+            "plate_suffix": "detail",
+            "lens_mm": 35,
+            "camera_clause": "35mm locked-off eye-level atmospheric corridor frame (roll 0 degrees)",
+            "setting_clause": (
+                "Empty quiet maple-trimmed hospital corridor stretching under soft recessed lights; strictly zero "
+                "people, zero distant silhouettes, and zero reflections."
+            ),
+        },
+        "footwear_detail_static": {
+            "default_view_id": "CORRIDOR_FLOOR",
+            "allowed_views": ("CORRIDOR_FLOOR", "THRESHOLD_FLOOR"),
+            "plate_suffix": "detail",
+            "lens_mm": 50,
+            "camera_clause": (
+                "50mm locked-off floor-level detail camera at 0.20m height (pitch 0 degrees, roll 0 degrees) "
+                "framing ONLY footwear, ankles, and lower trouser/coat hems advancing cleanly along the corridor tile"
+            ),
+        },
+        "authority_low_static": {
+            "default_view_id": "CORRIDOR_AUTH_LOW10",
+            "allowed_views": ("CORRIDOR_AUTH_LOW10", "DEFAULT"),
+            "plate_suffix": "bank_side",
+            "lens_mm": 50,
+            "camera_clause": (
+                "50mm locked-off restrained +10-degree upward medium angle in the hospital corridor (roll 0 degrees)"
+            ),
+        },
+    },
+}
+
+_EXTENDED_CRAFT_ARCHETYPES = frozenset({
+    ARCHETYPE_CONFERENCE_ROOM,
+    ARCHETYPE_OFFICE_ADMIN,
+    ARCHETYPE_REHAB_GYM,
+    ARCHETYPE_DINER_CAFE,
+    ARCHETYPE_WORKSHOP,
+    ARCHETYPE_DOMESTIC,
+})
+
+
+def resolve_craft_camera_view(
+    loc_obj: Optional[Mapping[str, Any]],
+    technique: str,
+    view_id: str,
+    slots: Mapping[str, BarrierSlot],
+) -> Dict[str, Any]:
+    """Resolve an archetype-checked camera view contract for `cinema_camera_craft_v3`.
+
+    Fails closed (`supported=False`) for unknown archetypes on elevated views or unknown explicit `view_id`s
+    instead of silently falling back to an uncalibrated generic room.
+    """
+    arch = detect_location_archetype(loc_obj)
+    tech = str(technique or "").strip()
+    vid = str(view_id or "").strip().upper()
+    arch_views = _CRAFT_VIEW_CATALOG.get(arch)
+    if arch_views and tech in arch_views:
+        entry = arch_views[tech]
+        allowed = tuple(str(v).upper() for v in (entry.get("allowed_views") or ()))
+        chosen_vid = vid or str(entry["default_view_id"])
+        if vid and vid not in allowed:
+            return {
+                "supported": False,
+                "archetype": arch,
+                "view_id": vid,
+                "error": f"Unknown view_id={vid!r} for {tech} on archetype={arch}; allowed={list(allowed)}.",
+            }
+        return {
+            "supported": True,
+            "archetype": arch,
+            "view_id": chosen_vid,
+            "plate_suffix": str(entry.get("plate_suffix") or "detail"),
+            "lens_mm": int(entry.get("lens_mm") or 35),
+            "camera_clause": str(entry.get("camera_clause") or ""),
+            "topology_lock": str(entry.get("topology_lock") or ""),
+            "setting_clause": str(entry.get("setting_clause") or ""),
+        }
+
+    # Extended known interior archetypes support structured views with explicit naming
+    if arch in _EXTENDED_CRAFT_ARCHETYPES:
+        prefix = arch.upper()
+        if tech == "high_diagonal_35_static":
+            allowed_ext = (f"{prefix}_CORNER_HIGH35", "ROOM_ELEVATED_DIAGONAL")
+            chosen = vid or allowed_ext[0]
+            if vid and vid not in allowed_ext:
+                return {
+                    "supported": False,
+                    "archetype": arch,
+                    "view_id": vid,
+                    "error": f"Unknown elevated view_id={vid!r} on archetype={arch}; allowed={list(allowed_ext)}.",
+                }
+            return {
+                "supported": True,
+                "archetype": arch,
+                "view_id": chosen,
+                "plate_suffix": "elev_diag_35",
+                "lens_mm": 28,
+                "camera_clause": (
+                    "28mm locked-off 35-degree elevated downward diagonal corner view from ~3.0m height on the "
+                    "viewer side of the 180-degree axis (roll 0 degrees, zero Dutch tilt)"
+                ),
+                "topology_lock": (
+                    "Preserve exact furniture layout, Bank-Left to Bank-Right parity, barrier relations, and "
+                    "grounded floor contact under all furniture and figures."
+                ),
+                "setting_clause": "",
+            }
+        if tech == "environment_static":
+            allowed_env = (f"{prefix}_STILL", "ENV_WINDOW_STILL", "ENV_DETAIL_STILL", "ENV_EXTERIOR_STILL")
+            chosen = vid or allowed_env[0]
+            if vid and vid not in allowed_env:
+                return {
+                    "supported": False,
+                    "archetype": arch,
+                    "view_id": vid,
+                    "error": f"Unknown environment view_id={vid!r} on archetype={arch}; allowed={list(allowed_env)}.",
+                }
+            return {
+                "supported": True,
+                "archetype": arch,
+                "view_id": chosen,
+                "plate_suffix": "detail",
+                "lens_mm": 35,
+                "camera_clause": "35mm locked-off eye-level atmospheric architectural frame (roll 0 degrees)",
+                "topology_lock": "",
+                "setting_clause": (
+                    "Quiet unoccupied architectural zone of the established location under steady lighting; "
+                    "strictly zero people, zero silhouettes, zero reflections of people."
+                ),
+            }
+        if tech == "footwear_detail_static":
+            allowed_fw = ("FLOOR_LANE", "THRESHOLD_FLOOR", "CORRIDOR_FLOOR")
+            chosen = vid or allowed_fw[0]
+            if vid and vid not in allowed_fw:
+                return {
+                    "supported": False,
+                    "archetype": arch,
+                    "view_id": vid,
+                    "error": f"Unknown footwear view_id={vid!r} on archetype={arch}; allowed={list(allowed_fw)}.",
+                }
+            return {
+                "supported": True,
+                "archetype": arch,
+                "view_id": chosen,
+                "plate_suffix": "detail",
+                "lens_mm": 50,
+                "camera_clause": (
+                    "50mm locked-off floor-level detail camera at 0.20m height (pitch 0 degrees, roll 0 degrees) "
+                    "framing ONLY shoes, ankles, and lower trouser/coat hems over the floor surface"
+                ),
+                "topology_lock": "",
+                "setting_clause": "",
+            }
+        if tech == "authority_low_static":
+            chosen = vid or "AUTH_LOW10"
+            if vid and vid not in ("AUTH_LOW10", "DEFAULT"):
+                return {
+                    "supported": False,
+                    "archetype": arch,
+                    "view_id": vid,
+                    "error": f"Unknown authority view_id={vid!r} on archetype={arch}.",
+                }
+            return {
+                "supported": True,
+                "archetype": arch,
+                "view_id": chosen,
+                "plate_suffix": "bank_side",
+                "lens_mm": 50,
+                "camera_clause": (
+                    "50mm locked-off restrained +10-degree upward medium angle from ~0.25m below eye line "
+                    "(roll 0 degrees, natural dignity, zero ceiling clutter)"
+                ),
+                "topology_lock": "",
+                "setting_clause": "",
+            }
+
+    # Unknown/generic archetype: fail closed for elevated views (no calibrated elevated view contract!)
+    if tech == "high_diagonal_35_static":
+        return {
+            "supported": False,
+            "archetype": arch,
+            "view_id": vid,
+            "error": (
+                f"high_diagonal_35_static is not supported on uncalibrated archetype={arch!r}; "
+                "specify a recognized room/corridor archetype or use ordinary eye-level coverage."
+            ),
+        }
+    if tech == "environment_static":
+        allowed_gen = ("ENV_WINDOW_STILL", "ENV_DETAIL_STILL", "ENV_EXTERIOR_STILL", "ENV_ARCHITECTURE_STILL")
+        chosen = vid or allowed_gen[0]
+        if vid and vid not in allowed_gen:
+            return {
+                "supported": False,
+                "archetype": arch,
+                "view_id": vid,
+                "error": f"Unknown environment view_id={vid!r} on archetype={arch}; allowed={list(allowed_gen)}.",
+            }
+        return {
+            "supported": True,
+            "archetype": arch,
+            "view_id": chosen,
+            "plate_suffix": "detail",
+            "lens_mm": 35,
+            "camera_clause": "35mm locked-off eye-level atmospheric frame (roll 0 degrees)",
+            "topology_lock": "",
+            "setting_clause": (
+                "Quiet unoccupied architectural/environmental view matching the location lighting; "
+                "strictly zero people, zero silhouettes, zero glass reflections."
+            ),
+        }
+    if tech == "footwear_detail_static":
+        allowed_fw = ("FLOOR_LANE", "THRESHOLD_FLOOR", "CORRIDOR_FLOOR")
+        chosen = vid or allowed_fw[0]
+        if vid and vid not in allowed_fw:
+            return {
+                "supported": False,
+                "archetype": arch,
+                "view_id": vid,
+                "error": f"Unknown footwear view_id={vid!r} on archetype={arch}; allowed={list(allowed_fw)}.",
+            }
+        return {
+            "supported": True,
+            "archetype": arch,
+            "view_id": chosen,
+            "plate_suffix": "detail",
+            "lens_mm": 50,
+            "camera_clause": (
+                "50mm locked-off floor-level detail camera at 0.20m height (pitch 0 degrees, roll 0 degrees) "
+                "framing ONLY shoes, ankles, and lower garment hems"
+            ),
+            "topology_lock": "",
+            "setting_clause": "",
+        }
+    if tech == "authority_low_static":
+        chosen = vid or "AUTH_LOW10"
+        if vid and vid not in ("AUTH_LOW10", "DEFAULT"):
+            return {
+                "supported": False,
+                "archetype": arch,
+                "view_id": vid,
+                "error": f"Unknown authority view_id={vid!r} on archetype={arch}.",
+            }
+        return {
+            "supported": True,
+            "archetype": arch,
+            "view_id": chosen,
+            "plate_suffix": "bank_side",
+            "lens_mm": 50,
+            "camera_clause": (
+                "50mm locked-off restrained +10-degree upward medium angle from ~0.25m below eye line (roll 0 degrees)"
+            ),
+            "topology_lock": "",
+            "setting_clause": "",
+        }
+    return {
+        "supported": False,
+        "archetype": arch,
+        "view_id": vid,
+        "error": f"Unsupported technique={tech!r} for archetype={arch!r}.",
+    }
+
+
 def adapt_prose_to_time_of_day(text: str, time_of_day: str) -> str:
     """Adapt location/archetype setting prose so `DAWN` and `DAY` scenes never inherit `night-shift` / `night-time` tokens (`L079`)."""
     raw = str(text or "").strip()

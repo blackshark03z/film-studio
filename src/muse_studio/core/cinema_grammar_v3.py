@@ -1,0 +1,679 @@
+"""Opt-in Static-First Cinematography & Camera Grammar v3 (`world_rules.cinema_camera_craft_v3`).
+
+Adds authored, constrained professional camera profiles on top of `cinema_staging_v2` without relaxing any
+continuity, zero-zoom, barrier-topology, furniture-inventory, or identity-safety guarantees:
+
+Phase 1 (static-first) profiles:
+1. ``environment_static`` — zero-person atmospheric / pillow cutaway (``<= 4.0s``, zero cast refs).
+2. ``high_diagonal_35_static`` — 35-degree downward elevated diagonal master (``<= 4.0s``, roll ``0 deg``,
+   dedicated elevated view plate, preserves Bank L/R order, barrier slots, and sole-armchair inventory).
+3. ``authority_low_static`` — restrained ``+10 deg`` upward medium/MCU angle (face visible in Frame 0,
+   ``<= 6.0s`` silent / ``<= 8.0s`` with spoken dialogue).
+4. ``footwear_detail_static`` — locked low-height (``0.20m``) shoes/lower-shins actor detail (``<= 2.5s``,
+   retains footwear continuity, forbids face prose; pairs cleanly with an ordinary anchored face shot).
+
+All profiles keep ``allow_post_zoom = False``, ``post_camera_motion = "static"``, ``subpixel_move = "static"``,
+and ``motion = "static"``. Single-clip face-blind reveals (e.g. shoes-to-face tilt-up) fail closed even when
+``force_native_camera_motion=True``.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass
+import re
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
+
+from . import production_design as _pd
+from . import sequence_continuity as _seq
+
+FLAG = "cinema_camera_craft_v3"
+SCHEMA_VERSION = 3
+
+_SPECIALTY_RATIO_CAP = 0.20
+_MIN_TIMELINE_FOR_RATIO = 5
+_WINDOW_TOL_S = 0.01
+
+_STATIC_MOTION_WORDS = frozenset({"", "static", "locked", "locked-off", "none"})
+
+_UNSAFE_FACE_BLIND_TECHNIQUES = frozenset({
+    "shoes_to_face",
+    "feet_to_face",
+    "boots_to_face",
+    "footstep_tilt_up",
+    "footsteps_tilt_up",
+    "footstep_tilt_up_reveal",
+    "low_footstep_tilt_up",
+    "face_blind_reveal",
+    "silhouette_to_face_reveal",
+})
+
+_UNSAFE_FACE_BLIND_RE = re.compile(
+    r"(?:\b(?:tilt(?:ing|s)?[- ]?up|pedestal[- ]?up|pan(?:ning)?[- ]?up|crane[- ]?up|move(?:s|ing)?\s+up)\b"
+    r"[^.;]{0,70}\b(?:feet|footsteps?|shoes?|boots?|ankles?)\b[^.;]{0,70}\b(?:face|eyes?|head|portrait)\b)"
+    r"|(?:\b(?:from|starting\s+on)\s+(?:the\s+|his\s+|her\s+|their\s+)?(?:feet|footsteps?|shoes?|boots?|ankles?)\b"
+    r"[^.;]{0,70}\b(?:up\s+to|revealing|tilts?\s+up\s+to)\b[^.;]{0,50}\b(?:face|eyes?|head)\b)"
+    r"|(?:\b(?:shoes|feet|boots)[-_ ]to[-_ ]face\b)",
+    re.I,
+)
+
+_FACE_PROSE_FORBIDDEN_RE = re.compile(
+    r"(?<!\bno\s)(?<!\bwithout\s)(?<!\bzero\s)\b("
+    r"eyes\s+open|eye\s+contact|facial\s+expression|jaw\s+tension|mouth\s+closed|"
+    r"lips\s+closed|close[- ]up\s+portrait|sharp\s+focus\s+on\s+[\w\s']{0,24}\bface\b|"
+    r"looking\s+screen-(?:left|right)"
+    r")\b",
+    re.I,
+)
+
+_PROMPT_MOTION_LEAK_RE = re.compile(
+    r"\b(?:zoom[- ]in|dolly\s+push-in|push[- ]in|tilt[- ]?up|tilt[- ]?down|pedestal[- ]?up|"
+    r"tracking\s+shot|camera\s+tracks?|handheld\s+camera|orbiting\s+camera|whip\s+pan)\b",
+    re.I,
+)
+
+
+@dataclass(frozen=True)
+class CraftProfileSpec:
+    technique: str
+    shot_class: str
+    continuity_role: str
+    lens_mm: int
+    height_m: float
+    pitch_deg: int
+    roll_deg: int
+    azimuth_deg: int
+    motion: str
+    faces: str
+    max_keep_s: float
+    max_dialogue_keep_s: float
+    max_source_end_s: float
+    default_framing: str
+    plate_kind: str
+
+
+CRAFT_PROFILES_V3: Dict[str, CraftProfileSpec] = {
+    "environment_static": CraftProfileSpec(
+        technique="environment_static",
+        shot_class="environment",
+        continuity_role="v3_environment_cutaway",
+        lens_mm=35,
+        height_m=1.4,
+        pitch_deg=0,
+        roll_deg=0,
+        azimuth_deg=0,
+        motion="static",
+        faces="forbidden",
+        max_keep_s=4.0,
+        max_dialogue_keep_s=4.0,
+        max_source_end_s=4.0,
+        default_framing="Wide Shot",
+        plate_kind="detail",
+    ),
+    "high_diagonal_35_static": CraftProfileSpec(
+        technique="high_diagonal_35_static",
+        shot_class="elevated_master",
+        continuity_role="v3_high_diagonal",
+        lens_mm=28,
+        height_m=3.0,
+        pitch_deg=-35,
+        roll_deg=0,
+        azimuth_deg=35,
+        motion="static",
+        faces="secondary",
+        max_keep_s=4.0,
+        max_dialogue_keep_s=4.0,
+        max_source_end_s=4.0,
+        default_framing="Wide Shot",
+        plate_kind="elev_diag_35",
+    ),
+    "authority_low_static": CraftProfileSpec(
+        technique="authority_low_static",
+        shot_class="authority_angle",
+        continuity_role="v3_authority_low",
+        lens_mm=50,
+        height_m=1.25,
+        pitch_deg=10,
+        roll_deg=0,
+        azimuth_deg=0,
+        motion="static",
+        faces="required",
+        max_keep_s=6.0,
+        max_dialogue_keep_s=8.0,
+        max_source_end_s=8.0,
+        default_framing="Medium Shot",
+        plate_kind="bank_side",
+    ),
+    "footwear_detail_static": CraftProfileSpec(
+        technique="footwear_detail_static",
+        shot_class="actor_detail",
+        continuity_role="v3_footwear_detail",
+        lens_mm=50,
+        height_m=0.20,
+        pitch_deg=0,
+        roll_deg=0,
+        azimuth_deg=0,
+        motion="static",
+        faces="forbidden",
+        max_keep_s=2.5,
+        max_dialogue_keep_s=2.5,
+        max_source_end_s=2.5,
+        default_framing="Close-up Detail",
+        plate_kind="detail",
+    ),
+}
+
+
+def enabled(bible: Optional[Mapping[str, Any]]) -> bool:
+    """Return True strictly when ``story_bible.world_rules.cinema_camera_craft_v3`` is literal JSON ``true``."""
+    if not isinstance(bible, Mapping):
+        return False
+    wr = bible.get("world_rules")
+    return isinstance(wr, Mapping) and wr.get(FLAG) is True
+
+
+def cs2_dependency_satisfied(bible: Optional[Mapping[str, Any]]) -> bool:
+    """True when ``cinema_staging_v2`` is explicitly JSON ``true`` (required safety host for v3 craft)."""
+    if not isinstance(bible, Mapping):
+        return False
+    wr = bible.get("world_rules")
+    return isinstance(wr, Mapping) and wr.get("cinema_staging_v2") is True
+
+
+def has_craft_request(beat_or_shot: Mapping[str, Any]) -> bool:
+    return isinstance(beat_or_shot.get("camera_craft"), Mapping) or isinstance(
+        beat_or_shot.get("resolved_camera_craft"), Mapping
+    )
+
+
+def get_resolved_craft(beat_or_shot: Mapping[str, Any]) -> Optional[Mapping[str, Any]]:
+    rc = beat_or_shot.get("resolved_camera_craft")
+    return rc if isinstance(rc, Mapping) and rc.get("version") == SCHEMA_VERSION else None
+
+
+def is_footwear_detail(beat_or_shot: Mapping[str, Any]) -> bool:
+    rc = get_resolved_craft(beat_or_shot)
+    return bool(rc and rc.get("technique") == "footwear_detail_static")
+
+
+def is_environment_cutaway(beat_or_shot: Mapping[str, Any]) -> bool:
+    rc = get_resolved_craft(beat_or_shot)
+    return bool(rc and rc.get("technique") == "environment_static")
+
+
+def is_high_diagonal(beat_or_shot: Mapping[str, Any]) -> bool:
+    rc = get_resolved_craft(beat_or_shot)
+    return bool(rc and rc.get("technique") == "high_diagonal_35_static")
+
+
+def is_authority_low(beat_or_shot: Mapping[str, Any]) -> bool:
+    rc = get_resolved_craft(beat_or_shot)
+    return bool(rc and rc.get("technique") == "authority_low_static")
+
+
+def craft_key_fragment(resolved: Mapping[str, Any]) -> str:
+    """Deterministic key fragment folded into both ``canonical_kf_override`` and compiler keyframe keys."""
+    tech = re.sub(r"[^A-Z0-9]+", "_", str(resolved.get("technique") or "").upper()).strip("_")
+    view = re.sub(r"[^A-Z0-9]+", "_", str(resolved.get("view_id") or "DEFAULT").upper()).strip("_")
+    return f"V3_{tech}_{view}"
+
+
+def _detect_unsafe_face_blind_reveal(beat_or_shot: Mapping[str, Any]) -> Optional[str]:
+    req = beat_or_shot.get("camera_craft") if isinstance(beat_or_shot.get("camera_craft"), Mapping) else {}
+    tech = str(req.get("technique") or "").strip().lower()
+    if tech in _UNSAFE_FACE_BLIND_TECHNIQUES:
+        return f"technique={tech!r} requests a face-blind shoes/silhouette-to-face reveal"
+    req_motion = str(req.get("motion") or "").strip().lower()
+    if req_motion and req_motion not in _STATIC_MOTION_WORDS:
+        if tech == "footwear_detail_static" or "tilt" in req_motion or "reveal" in req_motion:
+            return f"camera_craft.motion={req_motion!r} requests an unanchored reveal/motion on {tech or 'shot'}"
+    probe_parts = [
+        str(beat_or_shot.get("camera_motion") or ""),
+        str(beat_or_shot.get("camera_angle") or ""),
+        str(beat_or_shot.get("action_summary") or ""),
+        str(beat_or_shot.get("opening_state") or ""),
+        str(req.get("motivation") or ""),
+    ]
+    probe = " ".join(p for p in probe_parts if p)
+    m = _UNSAFE_FACE_BLIND_RE.search(probe)
+    if m:
+        return f"prose requests face-blind feet-to-face tilt/reveal ({m.group(0)[:60]!r})"
+    return None
+
+
+def _detect_contradictory_raw_motion(beat_or_shot: Mapping[str, Any]) -> List[str]:
+    issues: List[str] = []
+    req = beat_or_shot.get("camera_craft") if isinstance(beat_or_shot.get("camera_craft"), Mapping) else {}
+    req_motion = str(req.get("motion") or "").strip().lower()
+    if req_motion and req_motion not in _STATIC_MOTION_WORDS:
+        issues.append(f"camera_craft.motion={req_motion!r} is not permitted in Phase 1 static profiles")
+    for k in ("camera_motion", "camera_move", "post_camera_motion", "subpixel_move"):
+        v = str(beat_or_shot.get(k) or "").strip().lower()
+        if v and v not in _STATIC_MOTION_WORDS:
+            issues.append(f"{k}={v!r} contradicts static v3 profile")
+    if beat_or_shot.get("allow_post_zoom") is True:
+        issues.append("allow_post_zoom=True is forbidden under cinema_camera_craft_v3")
+    if beat_or_shot.get("force_native_camera_motion") is True:
+        issues.append("force_native_camera_motion=True contradicts Phase 1 static v3 profile")
+    icm = beat_or_shot.get("intentional_camera_motion")
+    if isinstance(icm, Mapping) and icm.get("native_3d") is True:
+        issues.append("intentional_camera_motion.native_3d=True contradicts Phase 1 static v3 profile")
+    return issues
+
+
+def effective_window_caps(beat_or_shot: Mapping[str, Any]) -> Optional[Tuple[float, float]]:
+    """Return ``(max_keep_s, max_source_end_s)`` for a resolved v3 specialty shot, else ``None``."""
+    rc = get_resolved_craft(beat_or_shot)
+    if rc is None:
+        return None
+    tech = str(rc.get("technique") or "")
+    prof = CRAFT_PROFILES_V3.get(tech)
+    if prof is None:
+        return None
+    has_spoken = bool(str(beat_or_shot.get("dialogue") or "").strip()) and not bool(
+        beat_or_shot.get("offscreen_narrator")
+    )
+    max_keep = prof.max_dialogue_keep_s if has_spoken else prof.max_keep_s
+    if rc.get("max_keep_s") is not None:
+        try:
+            max_keep = min(max_keep, float(rc["max_keep_s"]))
+        except (TypeError, ValueError):
+            pass
+    max_end = prof.max_source_end_s
+    if rc.get("max_source_end_s") is not None:
+        try:
+            max_end = min(max_end, float(rc["max_source_end_s"]))
+        except (TypeError, ValueError):
+            pass
+    return (round(max_keep, 3), round(max_end, 3))
+
+
+def validate_specialty_window(
+    beat_or_shot: Mapping[str, Any],
+    start_s: float,
+    end_s: float,
+) -> List[str]:
+    """Return failure reasons when ``[start_s, end_s]`` violates a v3 specialty shot's duration or source-end cap."""
+    caps = effective_window_caps(beat_or_shot)
+    if caps is None:
+        return []
+    max_keep_s, max_source_end_s = caps
+    probs: List[str] = []
+    dur = float(end_s) - float(start_s)
+    if dur > max_keep_s + _WINDOW_TOL_S:
+        probs.append(
+            f"specialty window duration {dur:.2f}s exceeds max_keep_s={max_keep_s:.2f}s"
+        )
+    if float(end_s) > max_source_end_s + _WINDOW_TOL_S:
+        probs.append(
+            f"specialty window end {float(end_s):.2f}s exceeds max_source_end_s={max_source_end_s:.2f}s"
+        )
+    return probs
+
+
+def validate_and_resolve_craft_request(
+    beat: Mapping[str, Any],
+    loc_obj: Optional[Mapping[str, Any]],
+    slots: Optional[Mapping[str, _pd.BarrierSlot]] = None,
+) -> Tuple[Optional[Dict[str, Any]], List[Dict[str, Any]]]:
+    """Validate authored ``beat['camera_craft']`` and resolve concrete camera/view parameters.
+
+    Returns ``(resolved_dict_or_None, errors)``. Any unsafe reveal, unknown profile, missing motivation,
+    unsupported view/archetype, or contradictory motion fails closed by returning structured errors.
+    """
+    errors: List[Dict[str, Any]] = []
+    unsafe_reason = _detect_unsafe_face_blind_reveal(beat)
+    if unsafe_reason:
+        errors.append(
+            {
+                "code": "CGV3_UNSAFE_FACE_BLIND_REVEAL",
+                "severity": "HARD",
+                "detail": unsafe_reason,
+            }
+        )
+
+    req = beat.get("camera_craft")
+    if not isinstance(req, Mapping):
+        return None, errors
+
+    ver = req.get("version")
+    if ver != SCHEMA_VERSION:
+        errors.append(
+            {
+                "code": "CGV3_INVALID_CRAFT_REQUEST",
+                "severity": "HARD",
+                "detail": f"camera_craft.version must be {SCHEMA_VERSION}, got {ver!r}.",
+            }
+        )
+
+    tech = str(req.get("technique") or "").strip()
+    prof = CRAFT_PROFILES_V3.get(tech)
+    if prof is None:
+        errors.append(
+            {
+                "code": "CGV3_INVALID_CRAFT_REQUEST",
+                "severity": "HARD",
+                "detail": f"Unknown camera_craft.technique={tech!r}; allowed={sorted(CRAFT_PROFILES_V3)}.",
+            }
+        )
+
+    motivation = str(req.get("motivation") or "").strip()
+    if len(motivation) < 6:
+        errors.append(
+            {
+                "code": "CGV3_INVALID_CRAFT_REQUEST",
+                "severity": "HARD",
+                "detail": "camera_craft.motivation is required (non-empty rationale why baseline coverage is insufficient).",
+            }
+        )
+
+    for cm_issue in _detect_contradictory_raw_motion(beat):
+        errors.append(
+            {
+                "code": "CGV3_CONTRADICTORY_CAMERA_MOTION",
+                "severity": "HARD",
+                "detail": cm_issue,
+            }
+        )
+
+    if prof is None:
+        return None, errors
+
+    req_view_id = str(req.get("view_id") or "").strip()
+    view_res = _pd.resolve_craft_camera_view(loc_obj, tech, req_view_id, slots or {})
+    if not view_res.get("supported"):
+        errors.append(
+            {
+                "code": "CGV3_INVALID_CRAFT_REQUEST",
+                "severity": "HARD",
+                "detail": str(view_res.get("error") or f"Unsupported view_id={req_view_id!r} for {tech}."),
+            }
+        )
+
+    has_spoken = bool(str(beat.get("dialogue") or "").strip()) and not bool(beat.get("offscreen_narrator"))
+    max_keep = prof.max_dialogue_keep_s if has_spoken else prof.max_keep_s
+    resolved: Dict[str, Any] = {
+        "version": SCHEMA_VERSION,
+        "technique": prof.technique,
+        "shot_class": prof.shot_class,
+        "continuity_role": prof.continuity_role,
+        "view_id": str(view_res.get("view_id") or req_view_id or "DEFAULT"),
+        "archetype": str(view_res.get("archetype") or ""),
+        "plate_suffix": str(view_res.get("plate_suffix") or prof.plate_kind),
+        "lens_mm": int(view_res.get("lens_mm") or prof.lens_mm),
+        "height_m": float(prof.height_m),
+        "pitch_deg": int(prof.pitch_deg),
+        "roll_deg": int(prof.roll_deg),
+        "azimuth_deg": int(prof.azimuth_deg),
+        "motion": prof.motion,
+        "faces": prof.faces,
+        "max_keep_s": float(max_keep),
+        "max_source_end_s": float(prof.max_source_end_s),
+        "motivation": motivation,
+        "source_beat_id": str(req.get("source_beat_id") or beat.get("beat_id") or ""),
+        "ordinary_fallback": str(req.get("ordinary_fallback") or "eye-level static coverage on locked marks"),
+        "camera_clause": str(view_res.get("camera_clause") or ""),
+        "topology_lock": str(view_res.get("topology_lock") or ""),
+        "setting_clause": str(view_res.get("setting_clause") or ""),
+    }
+    return resolved, errors
+
+
+def audit_cinema_grammar_v3(
+    shots: Sequence[Mapping[str, Any]],
+    bible: Optional[Mapping[str, Any]] = None,
+) -> List[Dict[str, Any]]:
+    """Run all mechanical Phase 1 safety, duration, visibility, lifecycle, and restraint-budget gates for v3."""
+    if not enabled(bible):
+        return []
+
+    findings: List[Dict[str, Any]] = []
+    if not cs2_dependency_satisfied(bible):
+        findings.append(
+            {
+                "code": "CGV3_MISSING_CS2_DEPENDENCY",
+                "severity": "HARD",
+                "shot_id": "STORY_BIBLE",
+                "detail": "world_rules.cinema_camera_craft_v3 requires world_rules.cinema_staging_v2=true.",
+            }
+        )
+        return findings
+
+    if not shots:
+        return findings
+
+    bible_loc_map: Dict[str, Mapping[str, Any]] = {
+        str(l.get("id")): l
+        for l in ((bible or {}).get("locations") or [])
+        if isinstance(l, Mapping) and l.get("id")
+    }
+    bible_char_anchors = {
+        str(c.get("anchor_image") or "").strip().lower()
+        for c in ((bible or {}).get("characters") or [])
+        if isinstance(c, Mapping) and c.get("anchor_image")
+    }
+
+    specialty_indices: List[int] = []
+    for idx, sh in enumerate(shots):
+        sid = str(sh.get("shot_id") or sh.get("beat_id") or f"SHOT_{idx + 1}")
+        blk = sh.get("blocking") if isinstance(sh.get("blocking"), Mapping) else {}
+        in_now = [str(c) for c in (blk.get("in_frame") or []) if c]
+
+        # Always reject unsafe face-blind feet-to-face reveals across ALL shots when v3 is enabled
+        unsafe_fb = _detect_unsafe_face_blind_reveal(sh)
+        if unsafe_fb:
+            findings.append(
+                {
+                    "code": "CGV3_UNSAFE_FACE_BLIND_REVEAL",
+                    "severity": "HARD",
+                    "shot_id": sid,
+                    "detail": unsafe_fb,
+                }
+            )
+
+        # Surface recorded staging/compile validation errors verbatim (fail closed)
+        for rec_err in (sh.get("camera_craft_errors") or []):
+            if isinstance(rec_err, Mapping):
+                findings.append(
+                    {
+                        "code": str(rec_err.get("code") or "CGV3_INVALID_CRAFT_REQUEST"),
+                        "severity": str(rec_err.get("severity") or "HARD"),
+                        "shot_id": sid,
+                        "detail": str(rec_err.get("detail") or "Invalid camera_craft request."),
+                    }
+                )
+
+        rc = get_resolved_craft(sh)
+        raw_req = sh.get("camera_craft") if isinstance(sh.get("camera_craft"), Mapping) else None
+        if raw_req is not None and rc is None and not sh.get("camera_craft_errors"):
+            _, val_errs = validate_and_resolve_craft_request(sh, bible_loc_map.get(str(sh.get("location") or "")))
+            for ve in val_errs:
+                findings.append({**ve, "shot_id": sid})
+
+        if rc is None:
+            continue
+
+        specialty_indices.append(idx)
+        tech = str(rc.get("technique") or "")
+        prof = CRAFT_PROFILES_V3.get(tech)
+        if prof is None:
+            findings.append(
+                {
+                    "code": "CGV3_INVALID_CRAFT_REQUEST",
+                    "severity": "HARD",
+                    "shot_id": sid,
+                    "detail": f"Resolved unknown v3 technique {tech!r}.",
+                }
+            )
+            continue
+
+        # Contradictory camera motion on resolved v3 shot
+        for cm_issue in _detect_contradictory_raw_motion(sh):
+            findings.append(
+                {
+                    "code": "CGV3_CONTRADICTORY_CAMERA_MOTION",
+                    "severity": "HARD",
+                    "shot_id": sid,
+                    "detail": cm_issue,
+                }
+            )
+        cp = str(sh.get("compiled_prompt") or "")
+        if cp and _PROMPT_MOTION_LEAK_RE.search(cp):
+            findings.append(
+                {
+                    "code": "CGV3_CONTRADICTORY_CAMERA_MOTION",
+                    "severity": "HARD",
+                    "shot_id": sid,
+                    "detail": "compiled_prompt contains camera movement wording forbidden by static Phase 1 profile.",
+                }
+            )
+
+        # Duration cap enforcement
+        caps = effective_window_caps(sh)
+        if caps is not None:
+            max_keep_s, _ = caps
+            trim_v = sh.get("target_trim_duration_s")
+            if trim_v is not None:
+                try:
+                    if float(trim_v) > max_keep_s + _WINDOW_TOL_S:
+                        findings.append(
+                            {
+                                "code": "CGV3_SPECIALTY_DURATION_EXCEEDED",
+                                "severity": "HARD",
+                                "shot_id": sid,
+                                "detail": f"{tech} target_trim_duration_s={float(trim_v):.2f}s exceeds max_keep_s={max_keep_s:.2f}s.",
+                            }
+                        )
+                except (TypeError, ValueError):
+                    pass
+
+        # Profile-specific visibility & reference checks
+        if tech == "environment_static":
+            extra_refs = [str(r or "") for r in (sh.get("extra_refs") or [])]
+            has_cast_ref = any(
+                any(anc and r.lower().endswith(anc) for anc in bible_char_anchors)
+                for r in extra_refs
+            )
+            if in_now or (sh.get("characters_present") or []) or sh.get("empty_scene") is not True or has_cast_ref:
+                findings.append(
+                    {
+                        "code": "CGV3_ENVIRONMENT_CONTAMINATION",
+                        "severity": "HARD",
+                        "shot_id": sid,
+                        "detail": (
+                            f"environment_static must stay empty_scene=True with zero in_frame/cast refs "
+                            f"(in_frame={in_now}, characters_present={sh.get('characters_present')}, has_cast_ref={has_cast_ref})."
+                        ),
+                    }
+                )
+        elif tech == "footwear_detail_static":
+            if not in_now:
+                findings.append(
+                    {
+                        "code": "CGV3_FOOTWEAR_FACE_LEAK",
+                        "severity": "HARD",
+                        "shot_id": sid,
+                        "detail": "footwear_detail_static is an actor detail shot and must name its actor in blocking.in_frame.",
+                    }
+                )
+            if sh.get("lead_face_required") is True:
+                findings.append(
+                    {
+                        "code": "CGV3_FOOTWEAR_FACE_LEAK",
+                        "severity": "HARD",
+                        "shot_id": sid,
+                        "detail": "footwear_detail_static must set lead_face_required=False.",
+                    }
+                )
+            probe_face = f"{sh.get('opening_state') or ''} {cp}"
+            m_face = _FACE_PROSE_FORBIDDEN_RE.search(probe_face)
+            if m_face:
+                findings.append(
+                    {
+                        "code": "CGV3_FOOTWEAR_FACE_LEAK",
+                        "severity": "HARD",
+                        "shot_id": sid,
+                        "detail": f"footwear_detail_static contains forbidden face/gaze prose ({m_face.group(0)!r}).",
+                    }
+                )
+            # Lifecycle check: actor inside non-corridor room must already be present in scene
+            pres_set = {str(c) for c in (blk.get("present") or []) if c}
+            loc_arch = _pd.detect_location_archetype(bible_loc_map.get(str(sh.get("location") or "")))
+            if pres_set and loc_arch != _pd.ARCHETYPE_HOSPITAL_CORRIDOR and any(c not in pres_set for c in in_now):
+                findings.append(
+                    {
+                        "code": "CGV3_LIFECYCLE_INTERRUPTION",
+                        "severity": "HARD",
+                        "shot_id": sid,
+                        "detail": f"footwear_detail_static stages unentered actor {in_now} absent from blocking.present {sorted(pres_set)}.",
+                    }
+                )
+        elif tech == "high_diagonal_35_static":
+            view_check = _pd.resolve_craft_camera_view(
+                bible_loc_map.get(str(sh.get("location") or "")),
+                tech,
+                str(rc.get("view_id") or ""),
+                {},
+            )
+            if not view_check.get("supported"):
+                findings.append(
+                    {
+                        "code": "CGV3_INVALID_CRAFT_REQUEST",
+                        "severity": "HARD",
+                        "shot_id": sid,
+                        "detail": str(view_check.get("error") or "Unsupported elevated view for location archetype."),
+                    }
+                )
+
+        # Lifecycle interruption: no specialty cutaway may split character_entrance -> mandatory character_cross
+        if idx > 0 and str(shots[idx - 1].get("continuity_role") or "") == "character_entrance":
+            prev_ent = shots[idx - 1]
+            prev_blk = prev_ent.get("blocking") if isinstance(prev_ent.get("blocking"), Mapping) else {}
+            door_s = str(prev_blk.get("door_side") or "")
+            in_ent = _seq._shot_in_frame(prev_ent)
+            marks_ent = prev_blk.get("marks") if isinstance(prev_blk.get("marks"), Mapping) else {}
+            pres_ent = [str(c) for c in (prev_blk.get("present") or []) if c]
+            if in_ent and door_s in ("left", "right"):
+                lead_e = in_ent[0]
+                tgt_s = str(((marks_ent.get(lead_e) or {}) if isinstance(marks_ent.get(lead_e), Mapping) else {}).get("side") or "")
+                dest_occ = [
+                    c for c in pres_ent
+                    if c not in in_ent
+                    and str(((marks_ent.get(c) or {}) if isinstance(marks_ent.get(c), Mapping) else {}).get("side") or "") == tgt_s
+                ]
+                if tgt_s and tgt_s != door_s and dest_occ:
+                    findings.append(
+                        {
+                            "code": "CGV3_LIFECYCLE_INTERRUPTION",
+                            "severity": "HARD",
+                            "shot_id": sid,
+                            "detail": f"Specialty shot {tech} interrupts mandatory character_entrance -> character_cross transition.",
+                        }
+                    )
+
+        # No adjacent specialty shots on the final expanded timeline
+        if idx > 0 and get_resolved_craft(shots[idx - 1]) is not None:
+            findings.append(
+                {
+                    "code": "CGV3_ADJACENT_SPECIALTY_SHOTS",
+                    "severity": "HARD",
+                    "shot_id": sid,
+                    "detail": f"Consecutive v3 specialty shots ({shots[idx - 1].get('shot_id')} -> {sid}) violate restraint spacing.",
+                }
+            )
+
+    # Hard <= 20% specialty ratio ceiling on final expanded timeline
+    if len(shots) >= _MIN_TIMELINE_FOR_RATIO and specialty_indices:
+        ratio = len(specialty_indices) / float(len(shots))
+        if ratio > _SPECIALTY_RATIO_CAP + 1e-9:
+            findings.append(
+                {
+                    "code": "CGV3_SPECIALTY_BUDGET_EXCEEDED",
+                    "severity": "HARD",
+                    "shot_id": "ALL",
+                    "detail": (
+                        f"v3 specialty shots = {len(specialty_indices)}/{len(shots)} ({ratio:.0%}) "
+                        f"exceeds hard ceiling {int(_SPECIALTY_RATIO_CAP * 100)}%."
+                    ),
+                }
+            )
+
+    return findings

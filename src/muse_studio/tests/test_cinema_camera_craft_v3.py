@@ -1,0 +1,805 @@
+"""Acceptance & safety tests for opt-in `cinema_camera_craft_v3` (Phase 1 static-first camera grammar)."""
+from __future__ import annotations
+
+import copy
+import json
+from pathlib import Path
+import shutil
+import subprocess
+from typing import Any, Dict, List
+import zipfile
+
+import numpy as np
+from PIL import Image
+import pytest
+
+from muse_studio.core import batch_packager as bp
+from muse_studio.core import cinema_grammar_v3 as cg3
+from muse_studio.core import cinema_staging_v2 as cs2
+from muse_studio.core import cs_handoff_importer as imp
+from muse_studio.core import keyframe_composer as kc
+from muse_studio.core import master_assembler as ma
+from muse_studio.core import production_design as pd
+from muse_studio.core import trim_quality as tq
+from muse_studio.core.film_qc_engine import FilmQCEngine
+from muse_studio.core.screenplay_compiler import ScreenplayCompiler
+
+needs_ffmpeg = pytest.mark.skipif(shutil.which("ffmpeg") is None, reason="ffmpeg required")
+
+
+def _make_noise_png(path: Path, seed: int = 11, w: int = 640, h: int = 360) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    rng = np.random.default_rng(seed)
+    Image.fromarray(rng.integers(20, 225, (h, w, 3), dtype=np.uint8)).save(path)
+    return path
+
+
+def _hospital_bible(*, v3_flag: Any = True, cs2_flag: bool = True) -> Dict[str, Any]:
+    wr: Dict[str, Any] = {
+        "blocking_v1": True,
+        "cinematic_camera_v2": True,
+        "cinema_staging_v2": cs2_flag,
+        "sequence_continuity_v1": cs2_flag,
+        "spatial_continuity_v1": True,
+        "addressee_v1": True,
+        "blank_sign_v1": True,
+        "insert_still_v1": True,
+        "assemble_fast_v1": True,
+    }
+    if v3_flag is not None:
+        wr["cinema_camera_craft_v3"] = v3_flag
+    return {
+        "film_title": "Camera Craft v3 Pilot",
+        "world_rules": wr,
+        "characters": [
+            {
+                "id": "CHAR_WALTER",
+                "name": "Walter Mercer",
+                "role": "Patient",
+                "anchor_image": "CHAR_WALTER.png",
+                "axis_gaze": "looking screen-left",
+                "look_verbatim": "78-year-old Black man with silver hair, gold-rimmed glasses, oatmeal cardigan, charcoal slacks, brown leather loafers.",
+                "wardrobe_by_chapter": {"CH01": "Oatmeal cardigan over pale blue shirt, charcoal slacks, brown leather loafers"},
+            },
+            {
+                "id": "CHAR_GAVIN",
+                "name": "Gavin Mercer",
+                "role": "Nephew",
+                "anchor_image": "CHAR_GAVIN.png",
+                "axis_gaze": "looking screen-right",
+                "look_verbatim": "39-year-old Black man with fade haircut, camel wool overcoat over charcoal turtleneck, dark-gray trousers, polished oxblood leather dress shoes.",
+                "wardrobe_by_chapter": {"CH01": "Camel wool overcoat, dark-gray trousers, polished oxblood leather dress shoes"},
+            },
+            {
+                "id": "CHAR_MIRIAM",
+                "name": "Miriam Hollis",
+                "role": "Charge Nurse — RN",
+                "anchor_image": "CHAR_MIRIAM.png",
+                "axis_gaze": "looking screen-left",
+                "look_verbatim": "46-year-old Black woman with neat low bun, navy hospital scrubs, white nursing clogs.",
+                "wardrobe_by_chapter": {"CH01": "Navy hospital scrubs, white nursing clogs"},
+            },
+        ],
+        "locations": [
+            {
+                "id": "LOC_ROOM_214",
+                "name": "Hospital Patient Room 214",
+                "lighting_mood": "dim warm night-shift bedside lamp",
+                "look_verbatim": "Quiet hospital patient room with oak bed on far left, dark rain-washed window on back wall, and single padded rehab armchair on right.",
+                "set_facts": [
+                    "Hospital bed sits on screen-left wall.",
+                    "Single high-back padded rehab armchair sits on screen-right beside rolling tray table.",
+                    "Open wooden corridor doorway stands on screen-left.",
+                ],
+            },
+            {
+                "id": "LOC_CORRIDOR",
+                "name": "Third-Floor Hospital Corridor",
+                "lighting_mood": "soft recessed hospital night lighting",
+                "look_verbatim": "Matte-cream hospital corridor with warm maple handrail and polished vinyl tile floor.",
+                "set_facts": ["Straight matte-cream hospital corridor running screen-left to screen-right."],
+            },
+            {
+                "id": "LOC_MYSTERY_VOID",
+                "name": "Abstract Unclassified Space",
+                "look_verbatim": "Unclassified abstract interior chamber.",
+                "set_facts": [],
+            },
+        ],
+    }
+
+
+def _baseline_beats() -> List[Dict[str, Any]]:
+    return [
+        {
+            "beat_id": "B001", "scene_id": "S01", "chapter_id": "CH01", "location": "LOC_ROOM_214",
+            "time_of_day": "NIGHT",
+            "characters_present": ["CHAR_WALTER", "CHAR_GAVIN"],
+            "speaker_id": "CHAR_GAVIN", "addressee": "CHAR_WALTER",
+            "dialogue": "Sign the transfer tonight, Uncle Walt.",
+            "action_summary": "Gavin stands beside the hospital bed facing Walter seated in the rehab armchair.",
+            "target_trim_duration_s": 5.0,
+        },
+        {
+            "beat_id": "B002", "scene_id": "S01", "chapter_id": "CH01", "location": "LOC_ROOM_214",
+            "time_of_day": "NIGHT",
+            "characters_present": ["CHAR_WALTER", "CHAR_GAVIN"],
+            "speaker_id": "CHAR_WALTER", "addressee": "CHAR_GAVIN",
+            "dialogue": "Not before Dr. Ortiz checks the morning ledger.",
+            "action_summary": "Walter remains seated upright in the rehab armchair facing Gavin.",
+            "target_trim_duration_s": 5.0,
+        },
+    ]
+
+
+def test_flag_off_parity_and_literal_true_gating(tmp_path: Path) -> None:
+    """Group 1 & 2A: Only literal JSON `true` enables v3; flag-OFF outputs stay byte-identical with zero v3 leaks."""
+    assert cg3.enabled(None) is False
+    assert cg3.enabled({}) is False
+    assert cg3.enabled({"world_rules": {"cinema_camera_craft_v3": False}}) is False
+    assert cg3.enabled({"world_rules": {"cinema_camera_craft_v3": "true"}}) is False
+    assert cg3.enabled({"world_rules": {"cinema_camera_craft_v3": 1}}) is False
+    assert cg3.enabled({"world_rules": {"cinema_camera_craft_v3": True}}) is True
+
+    b_absent = _hospital_bible(v3_flag=None)
+    b_false = _hospital_bible(v3_flag=False)
+    beats_a = _baseline_beats()
+    beats_b = _baseline_beats()
+    # Even if an authored camera_craft dict exists on a beat while flag is OFF, nothing v3 leaks
+    beats_b[0]["camera_craft"] = {
+        "version": 3,
+        "technique": "authority_low_static",
+        "motivation": "Gavin asserts pressure over the bed.",
+        "view_id": "PATIENT_ROOM_AUTH_LOW10",
+    }
+    cn = {c["id"]: c["name"] for c in b_absent["characters"]}
+    cs2.apply_cinema_staging_v2_pass(beats_a, b_absent, char_names=cn)
+    cs2.apply_cinema_staging_v2_pass(beats_b, b_false, char_names=cn)
+    man_a = ScreenplayCompiler.compile_shots(b_absent, beats_a, strict_bible=False, anchors_dir=tmp_path / "anc")
+    man_b = ScreenplayCompiler.compile_shots(b_false, beats_b, strict_bible=False, anchors_dir=tmp_path / "anc")
+    assert man_a["shots"] == man_b["shots"]
+    for sh in man_b["shots"]:
+        assert "resolved_camera_craft" not in sh
+        assert "camera_craft" not in sh
+        assert "camera_craft_errors" not in sh
+
+
+def test_input_validation_missing_cs2_unknown_profile_contradictory_motion_and_unsafe_reveal() -> None:
+    """Group 2 & 8: Fail closed on missing CS2, unknown profiles, missing motivation, contradictory motion, and shoes-to-face reveals."""
+    # Missing cinema_staging_v2 dependency fails preflight closed
+    bible_no_cs2 = _hospital_bible(v3_flag=True, cs2_flag=False)
+    ok_dep, find_dep = FilmQCEngine.validate_manifest_preflight({"shots": []}, bible=bible_no_cs2)
+    assert ok_dep is False
+    assert any("CGV3_MISSING_CS2_DEPENDENCY" in f["error"] for f in find_dep), find_dep
+
+    bible = _hospital_bible(v3_flag=True, cs2_flag=True)
+    loc_room = bible["locations"][0]
+
+    # Unknown technique + missing motivation fail closed
+    rc_bad, errs_bad = cg3.validate_and_resolve_craft_request(
+        {"beat_id": "B1", "camera_craft": {"version": 3, "technique": "dolly_zoom_magic", "motivation": ""}},
+        loc_room,
+    )
+    assert rc_bad is None
+    codes_bad = {e["code"] for e in errs_bad}
+    assert "CGV3_INVALID_CRAFT_REQUEST" in codes_bad
+
+    # Contradictory raw motion fails closed instead of silently stripping
+    _, errs_mot = cg3.validate_and_resolve_craft_request(
+        {
+            "beat_id": "B2",
+            "camera_motion": "pan_left",
+            "allow_post_zoom": True,
+            "camera_craft": {
+                "version": 3,
+                "technique": "environment_static",
+                "motivation": "Quiet night window breathing room after argument.",
+                "view_id": "PATIENT_ROOM_WINDOW_NIGHT",
+            },
+        },
+        loc_room,
+    )
+    assert any(e["code"] == "CGV3_CONTRADICTORY_CAMERA_MOTION" for e in errs_mot), errs_mot
+
+    # Group 8: Unsafe shoes-to-face reveal fails closed EVEN with force_native_camera_motion=True
+    beats_unsafe = [
+        {
+            "beat_id": "B001", "scene_id": "S01", "chapter_id": "CH01", "location": "LOC_CORRIDOR",
+            "characters_present": ["CHAR_GAVIN"],
+            "force_native_camera_motion": True,
+            "camera_motion": "tilt_up",
+            "action_summary": "Camera tilts up from Gavin's polished shoes all the way up to his face.",
+            "camera_craft": {
+                "version": 3,
+                "technique": "shoes_to_face",
+                "motivation": "Dramatic villain reveal from shoes to face.",
+            },
+        }
+    ]
+    cs2.apply_cinema_staging_v2_pass(beats_unsafe, bible, char_names={"CHAR_GAVIN": "Gavin Mercer"})
+    man_unsafe = ScreenplayCompiler.compile_shots(bible, beats_unsafe, strict_bible=False)
+    ok_u, find_u = FilmQCEngine.validate_manifest_preflight(man_unsafe, bible=bible)
+    assert ok_u is False
+    assert any("CGV3_UNSAFE_FACE_BLIND_REVEAL" in f["error"] for f in find_u), find_u
+
+
+def test_footwear_detail_retains_shoes_without_face_while_ordinary_medium_hides_footwear(tmp_path: Path) -> None:
+    """Group 3: footwear_detail_static keeps footwear & zero face prose/refs; ordinary medium still strips footwear."""
+    bible = _hospital_bible(v3_flag=True, cs2_flag=True)
+    proj = tmp_path / "proj_fw"
+    dirs = kc.KeyframeComposer.ensure_asset_dirs(proj)
+    gavin_anc = _make_noise_png(dirs["anchors"] / "CHAR_GAVIN.png", seed=1)
+    corr_detail = _make_noise_png(dirs["setups"] / "LOC_CORRIDOR__detail_plate.png", seed=2)
+
+    beats = [
+        {
+            "beat_id": "B001", "scene_id": "S01", "chapter_id": "CH01", "location": "LOC_CORRIDOR",
+            "time_of_day": "NIGHT",
+            "characters_present": ["CHAR_GAVIN"],
+            "action_summary": "Gavin takes one deliberate step forward down the corridor floor.",
+            "target_trim_duration_s": 5.0,  # must clamp to 2.5s!
+            "camera_craft": {
+                "version": 3,
+                "technique": "footwear_detail_static",
+                "motivation": "Signal Gavin's deliberate arrival through shoes and gait before anchored reveal.",
+                "view_id": "CORRIDOR_FLOOR",
+            },
+        },
+        {
+            "beat_id": "B002", "scene_id": "S01", "chapter_id": "CH01", "location": "LOC_CORRIDOR",
+            "time_of_day": "NIGHT",
+            "characters_present": ["CHAR_GAVIN"],
+            "speaker_id": "CHAR_GAVIN",
+            "dialogue": "Hold the elevator for Room 214.",
+            "action_summary": "Gavin speaks calmly in the corridor.",
+            "target_trim_duration_s": 4.5,
+        },
+        {
+            "beat_id": "B003", "scene_id": "S01", "chapter_id": "CH01", "location": "LOC_CORRIDOR",
+            "time_of_day": "NIGHT",
+            "characters_present": ["CHAR_GAVIN"],
+            "speaker_id": "CHAR_GAVIN",
+            "dialogue": "Tell Nurse Hollis I am on my way.",
+            "action_summary": "Gavin waits in the corridor before turning toward the room.",
+            "target_trim_duration_s": 4.5,
+        },
+    ]
+    cs2.apply_cinema_staging_v2_pass(beats, bible, char_names={"CHAR_GAVIN": "Gavin Mercer"})
+    man = ScreenplayCompiler.compile_shots(bible, beats, strict_bible=False, anchors_dir=dirs["anchors"])
+    sh_fw, sh_med = man["shots"][0], man["shots"][1]
+
+    assert sh_fw["resolved_camera_craft"]["technique"] == "footwear_detail_static"
+    assert sh_fw["blocking"]["in_frame"] == ["CHAR_GAVIN"]
+    assert sh_fw["lead_face_required"] is False
+    assert sh_fw["target_trim_duration_s"] <= 2.5
+    assert sh_fw["gaze"] == ""
+    assert "looking screen-" not in sh_fw["compiled_prompt"].lower()
+    assert str(gavin_anc) not in (sh_fw.get("extra_refs") or [])
+
+    planned = kc.KeyframeComposer.plan_missing_scene_keyframes(bible, man, proj)
+    by_id = {it.kf_id: it for it in planned}
+    fw_item = by_id[sh_fw["keyframe_key"]]
+    med_item = by_id[sh_med["keyframe_key"]]
+
+    # Footwear detail keeps exact shoes & takes NO face portrait reference
+    assert "oxblood leather dress shoes" in fw_item.prompt.lower()
+    assert gavin_anc not in fw_item.reference_images
+    assert corr_detail in fw_item.reference_images
+    assert "strictly no face" in fw_item.prompt.lower()
+
+    # Ordinary non-wide medium shot STILL hides footwear per L088
+    assert "oxblood leather dress shoes" not in med_item.prompt.lower()
+    assert gavin_anc in med_item.reference_images
+
+    # Negative check: leaking face/gaze prose into footwear_detail_static triggers HARD CGV3_FOOTWEAR_FACE_LEAK
+    tampered = copy.deepcopy(sh_fw)
+    tampered["opening_state"] = "Gavin looks screen-right with eyes open and jaw tension."
+    codes = {f["code"] for f in cg3.audit_cinema_grammar_v3([tampered], bible)}
+    assert "CGV3_FOOTWEAR_FACE_LEAK" in codes
+
+
+def test_environment_cutaway_zero_cast_contamination_through_import_compile_kf_and_package(tmp_path: Path) -> None:
+    """Group 4: environment_static keeps empty_scene=True & zero cast refs end-to-end while preserving blocking.present."""
+    utts = [
+        {
+            "utt_id": "U001",
+            "beat_id": "B001",
+            "scene_id": "S01",
+            "role": "dialogue",
+            "speaker_id": "CHAR_WALTER",
+            "speaker_name": "Walter Mercer",
+            "addressee": "",
+            "listener_anchor": "",
+            "text": "Leave the lamp on.",
+            "emotion": "calm",
+            "pause_after_ms": 200,
+            "track_owner": "video_native",
+            "estimated_start_s": 0.2,
+            "estimated_end_s": 2.4,
+        }
+    ]
+    payload: Dict[str, Any] = {
+        "handoff_schema": imp.HANDOFF_SCHEMA_ID,
+        "story_id": "st_env_test",
+        "channel_id": "dev_test",
+        "rev_no": 1,
+        "source_ir_schema_version": "1.1",
+        "title": "Env Test",
+        "cs_audio_mode": "native_drama",
+        "fs_audio_mode": "native_drama",
+        "locale_context": {"locale": "en-US", "jurisdiction": "US"},
+        "packaging_directives": {"include_narration_in_srt": False},
+        "needs_backfill": False,
+        "backfill_reasons": [],
+        "ownership_policy": {"dialogue_lock_mode": "strict_hash_lock"},
+        "prop_id_map": {},
+        "treatment": {"theme": "Quiet resilience"},
+        "cast": [
+            {
+                "id": "CHAR_WALTER",
+                "name": "Walter Mercer",
+                "age": 78,
+                "gender": "male",
+                "role_archetype": "Patient",
+                "profession": "Retired",
+                "look_verbatim": "78-year-old Black man with silver hair and oatmeal cardigan.",
+                "wardrobe_by_chapter": {"CH01": "Oatmeal cardigan"},
+                "voice_profile": "calm baritone",
+            }
+        ],
+        "locations": [
+            {
+                "id": "LOC_ROOM_214",
+                "name": "Hospital Patient Room 214",
+                "look_verbatim": "Hospital patient room with rain-streaked night window.",
+                "ambient_sound": "quiet rain",
+                "lighting_mood": "dim warm night-shift lamp",
+            }
+        ],
+        "props": [],
+        "story_calendar": [{"story_day": 1, "scene_ids": ["S01"]}],
+        "scene_weather": {"S01": "rain"},
+        "knowledge_facts": [],
+        "motifs": [],
+        "must_show_evidence": [],
+        "utterances": utts,
+        "scenes": [
+            {
+                "scene_id": "S01",
+                "chapter_id": "CH01",
+                "heading": "INT. ROOM 214 - NIGHT",
+                "story_day": 1,
+                "time_of_day": "NIGHT",
+                "weather": "rain",
+                "value_shift": {"from": "tense", "to": "still"},
+                "causal_link": "therefore",
+                "beat_ids": ["B001", "B002"],
+            }
+        ],
+        "beats": [
+            {
+                "beat_id": "B001", "scene_id": "S01", "chapter_id": "CH01", "story_day": 1, "time_of_day": "NIGHT",
+                "location_id": "LOC_ROOM_214",
+                "characters_present": ["CHAR_WALTER"],
+                "speaker_id": "CHAR_WALTER", "speaker_name": "Walter Mercer",
+                "addressee": None, "listener_anchor": "",
+                "action_summary": "Walter sits quietly in the rehab armchair.",
+                "pre_action": "", "pre_action_s": 0.0,
+                "duration_s": 8, "target_trim_duration_s": 4.5, "estimated_screen_s": 4.5,
+                "utterance_ids": ["U001"],
+                "prop_states": {}, "prop_holders": {}, "fs_holder_tracking": {}, "prop_placements": {},
+                "value_shift": {"from": "tense", "to": "still"}, "is_scene_turn": False, "framing_hint": "Medium Shot",
+            },
+            {
+                "beat_id": "B002", "scene_id": "S01", "chapter_id": "CH01", "story_day": 1, "time_of_day": "NIGHT",
+                "location_id": "LOC_ROOM_214",
+                "characters_present": ["CHAR_WALTER"],
+                "speaker_id": None, "speaker_name": None,
+                "addressee": None, "listener_anchor": "",
+                "action_summary": "Rain beads softly down the dark room window beside the warm lamp.",
+                "pre_action": "", "pre_action_s": 0.0,
+                "duration_s": 8, "target_trim_duration_s": 7.5, "estimated_screen_s": 7.5,
+                "utterance_ids": [],
+                "prop_states": {}, "prop_holders": {}, "fs_holder_tracking": {}, "prop_placements": {},
+                "value_shift": {"from": "still", "to": "still"}, "is_scene_turn": False, "framing_hint": "Wide Shot",
+                "camera_craft": {
+                    "version": 3,
+                    "technique": "environment_static",
+                    "motivation": "Let the decision settle into night silence before scene cut.",
+                    "view_id": "PATIENT_ROOM_WINDOW_NIGHT",
+                },
+            },
+        ],
+    }
+    payload["dialogue_lock_sha256"] = imp.compute_dialogue_lock_sha256(utts)
+    payload["story_truth_sha256"] = imp.compute_story_truth_sha256(payload)
+    proj = tmp_path / "imp_proj"
+    imp.import_fs_handoff_project(
+        payload,
+        proj,
+        require_ready=True,
+        extra_world_rules={"cinema_staging_v2": True, "cinema_camera_craft_v3": True},
+    )
+    bible = json.loads((proj / "story_bible.json").read_text(encoding="utf-8"))
+    beats = json.loads((proj / "beats.json").read_text(encoding="utf-8"))
+    # Importer preserved camera_craft and clamped duration to <= 4.0s
+    assert beats[1]["camera_craft"]["technique"] == "environment_static"
+    assert beats[1]["target_trim_duration_s"] <= 4.0
+    assert beats[1]["characters_present"] == []
+
+    dirs = kc.KeyframeComposer.ensure_asset_dirs(proj)
+    w_anc = _make_noise_png(dirs["anchors"] / "CHAR_WALTER.png", seed=3)
+    det_plate = _make_noise_png(dirs["setups"] / "LOC_ROOM_214__detail_plate.png", seed=4)
+
+    cs2.apply_cinema_staging_v2_pass(beats, bible, char_names={"CHAR_WALTER": "Walter Mercer"})
+    man = ScreenplayCompiler.compile_shots(bible, beats, strict_bible=False, anchors_dir=dirs["anchors"])
+    env_shot = next(s for s in man["shots"] if s.get("beat_id") == "B002")
+    assert env_shot["empty_scene"] is True
+    assert env_shot["characters_present"] == []
+    assert env_shot["blocking"]["in_frame"] == []
+    # Critical: empty frame != empty room — Walter remains ON_STAGE in blocking.present!
+    assert "CHAR_WALTER" in env_shot["blocking"]["present"]
+    assert all("CHAR_WALTER" not in r for r in (env_shot.get("extra_refs") or []))
+
+    planned = kc.KeyframeComposer.plan_missing_scene_keyframes(bible, man, proj)
+    env_kf = next(it for it in planned if it.kf_id == env_shot["keyframe_key"])
+    assert w_anc not in env_kf.reference_images
+    assert det_plate in env_kf.reference_images
+    assert "zero people" in env_kf.prompt.lower()
+
+    # Package the environmental still via BatchPackager and verify request.json carries zero cast refs
+    env_still = _make_noise_png(dirs["keyframes"] / f"{env_shot['keyframe_key']}.png", seed=5)
+    req_shot = bp.ShotItem(
+        shot_id=env_shot["shot_id"],
+        prompt=env_shot["compiled_prompt"],
+        first_frame_path=env_still,
+        extra_refs=[Path(r) for r in (env_shot.get("extra_refs") or [])],
+        duration_s=env_shot["duration_s"],
+        aspect_ratio="16:9",
+        audio_mode=env_shot["audio_mode"],
+        speaker=env_shot.get("speaker") or "",
+        dialogue=env_shot.get("dialogue") or "",
+    )
+    zip_out, _ = bp.BatchPackager.create_batch_handoff("env_check", [req_shot], tmp_path)
+    with zipfile.ZipFile(zip_out) as zf:
+        req_name = next(n for n in zf.namelist() if n.endswith("request.json"))
+        req_json = json.loads(zf.read(req_name).decode("utf-8"))
+        assert req_json["last_frame"] is None
+        assert len(req_json["references"]) <= 1  # only detail plate if present, never cast anchor
+
+
+def test_authority_low_static_angle_face_and_distinct_key(tmp_path: Path) -> None:
+    """authority_low_static applies restrained +10-degree upward medium framing with face in Frame 0 and distinct key."""
+    bible = _hospital_bible(v3_flag=True, cs2_flag=True)
+    proj = tmp_path / "proj_auth"
+    dirs = kc.KeyframeComposer.ensure_asset_dirs(proj)
+    g_anc = _make_noise_png(dirs["anchors"] / "CHAR_GAVIN.png", seed=31)
+    beats = _baseline_beats()
+    beats[0]["camera_craft"] = {
+        "version": 3,
+        "technique": "authority_low_static",
+        "motivation": "Gavin presses the transfer ultimatum from a position of perceived leverage.",
+        "view_id": "PATIENT_ROOM_AUTH_LOW10",
+    }
+    cn = {c["id"]: c["name"] for c in bible["characters"]}
+    cs2.apply_cinema_staging_v2_pass(beats, bible, char_names=cn)
+    man = ScreenplayCompiler.compile_shots(bible, beats, strict_bible=False, anchors_dir=dirs["anchors"])
+    sh_auth = man["shots"][0]
+    assert sh_auth["resolved_camera_craft"]["technique"] == "authority_low_static"
+    assert sh_auth["resolved_camera_craft"]["pitch_deg"] == 10
+    assert sh_auth["lead_face_required"] is True
+    assert "v3_authority_low_static" in sh_auth["keyframe_key"].lower()
+    planned = kc.KeyframeComposer.plan_missing_scene_keyframes(bible, man, proj)
+    auth_kf = next(it for it in planned if it.kf_id == sh_auth["keyframe_key"])
+    assert g_anc in auth_kf.reference_images
+    assert "+10-degree upward" in auth_kf.prompt.lower()
+
+
+def test_elevated_diagonal_view_plate_topology_sole_armchair_and_unsupported_archetype(tmp_path: Path) -> None:
+    """Group 5: high_diagonal_35_static uses elev_diag_35 plate (never master crop), preserves banks & sole armchair, rejects uncalibrated archetype."""
+    bible = _hospital_bible(v3_flag=True, cs2_flag=True)
+    proj = tmp_path / "proj_hd"
+    dirs = kc.KeyframeComposer.ensure_asset_dirs(proj)
+    master_p = _make_noise_png(dirs["setups"] / "LOC_ROOM_214__master_plate.png", seed=10)
+    elev_p = _make_noise_png(dirs["setups"] / "LOC_ROOM_214__elev_diag_35.png", seed=11)
+    _make_noise_png(dirs["anchors"] / "CHAR_WALTER.png", seed=12)
+    _make_noise_png(dirs["anchors"] / "CHAR_GAVIN.png", seed=13)
+
+    beats = _baseline_beats()
+    beats.append(
+        {
+            "beat_id": "B003", "scene_id": "S01", "chapter_id": "CH01", "location": "LOC_ROOM_214",
+            "time_of_day": "NIGHT",
+            "characters_present": ["CHAR_WALTER", "CHAR_GAVIN"],
+            "action_summary": "Both men hold tense silence across the room.",
+            "target_trim_duration_s": 6.0,  # must clamp to 4.0s
+            "camera_craft": {
+                "version": 3,
+                "technique": "high_diagonal_35_static",
+                "motivation": "Reveal Walter's institutional isolation from an elevated corner angle.",
+                "view_id": "PATIENT_ROOM_CORNER_HIGH35",
+            },
+        }
+    )
+    cn = {c["id"]: c["name"] for c in bible["characters"]}
+    cs2.apply_cinema_staging_v2_pass(beats, bible, char_names=cn)
+    man = ScreenplayCompiler.compile_shots(bible, beats, strict_bible=False, anchors_dir=dirs["anchors"])
+    sh_open, sh_hd = man["shots"][0], next(s for s in man["shots"] if s.get("beat_id") == "B003")
+
+    assert sh_hd["resolved_camera_craft"]["technique"] == "high_diagonal_35_static"
+    assert sh_hd["keyframe_key"] != sh_open["keyframe_key"]
+    assert "v3_high_diagonal_35_static" in sh_hd["keyframe_key"].lower()
+    assert sh_hd["target_trim_duration_s"] <= 4.0
+    # Preserves Bank L/R marks and sole rehab armchair
+    assert sh_hd["blocking"]["marks"]["CHAR_WALTER"]["side"] == sh_open["blocking"]["marks"]["CHAR_WALTER"]["side"]
+    assert sh_hd["blocking"]["marks"]["CHAR_GAVIN"]["side"] == sh_open["blocking"]["marks"]["CHAR_GAVIN"]["side"]
+    assert sh_hd["blocking"]["barrier_slots"]["CHAR_WALTER"]["barrier_relation"] == "seated_armchair"
+
+    planned = kc.KeyframeComposer.plan_missing_scene_keyframes(bible, man, proj)
+    hd_item = next(it for it in planned if it.kf_id == sh_hd["keyframe_key"])
+    assert elev_p in hd_item.reference_images
+    assert master_p not in hd_item.reference_images
+    assert "35-degree elevated downward diagonal" in hd_item.prompt.lower()
+    assert "zero duplicated armchairs" in hd_item.prompt.lower()
+
+    # Unsupported generic archetype fails closed
+    bad_view = pd.resolve_craft_camera_view(bible["locations"][2], "high_diagonal_35_static", "ANY_VIEW", {})
+    assert bad_view["supported"] is False
+
+
+def test_sequence_budget_adjacency_and_lifecycle_interruption_gates() -> None:
+    """Group 7: Final expanded timeline enforces <= 20% budget, 0 adjacent specialty shots, and entrance->cross protection."""
+    bible = _hospital_bible(v3_flag=True, cs2_flag=True)
+
+    def _mk_ordinary(idx: int) -> Dict[str, Any]:
+        return {
+            "shot_id": f"S{idx:03d}",
+            "scene_id": "S01",
+            "location": "LOC_ROOM_214",
+            "framing": "Medium Shot",
+            "camera_motion": "static",
+            "post_camera_motion": "static",
+            "subpixel_move": "static",
+            "primary_character_id": "CHAR_WALTER",
+            "blocking": {"in_frame": ["CHAR_WALTER"], "present": ["CHAR_WALTER", "CHAR_GAVIN"]},
+        }
+
+    def _mk_env(idx: int) -> Dict[str, Any]:
+        return {
+            "shot_id": f"S{idx:03d}",
+            "scene_id": "S01",
+            "location": "LOC_ROOM_214",
+            "framing": "Wide Shot",
+            "empty_scene": True,
+            "characters_present": [],
+            "primary_character_id": "",
+            "continuity_role": "v3_environment_cutaway",
+            "camera_motion": "static",
+            "post_camera_motion": "static",
+            "subpixel_move": "static",
+            "target_trim_duration_s": 3.5,
+            "blocking": {"in_frame": [], "present": ["CHAR_WALTER", "CHAR_GAVIN"]},
+            "resolved_camera_craft": {
+                "version": 3,
+                "technique": "environment_static",
+                "view_id": "PATIENT_ROOM_WINDOW_NIGHT",
+                "max_keep_s": 4.0,
+                "max_source_end_s": 4.0,
+            },
+        }
+
+    # 1. Adjacent specialty shots fail CGV3_ADJACENT_SPECIALTY_SHOTS
+    shots_adj = [_mk_ordinary(1), _mk_env(2), _mk_env(3), _mk_ordinary(4), _mk_ordinary(5), _mk_ordinary(6), _mk_ordinary(7), _mk_ordinary(8), _mk_ordinary(9), _mk_ordinary(10)]
+    codes_adj = {f["code"] for f in cg3.audit_cinema_grammar_v3(shots_adj, bible)}
+    assert "CGV3_ADJACENT_SPECIALTY_SHOTS" in codes_adj
+
+    # 2. 2/5 = 40% > 20% fails CGV3_SPECIALTY_BUDGET_EXCEEDED even when non-adjacent
+    shots_over = [_mk_env(1), _mk_ordinary(2), _mk_env(3), _mk_ordinary(4), _mk_ordinary(5)]
+    codes_over = {f["code"] for f in cg3.audit_cinema_grammar_v3(shots_over, bible)}
+    assert "CGV3_SPECIALTY_BUDGET_EXCEEDED" in codes_over
+
+    # 3. 1/5 = 20% spaced passes cleanly
+    shots_ok = [_mk_env(1), _mk_ordinary(2), _mk_ordinary(3), _mk_ordinary(4), _mk_ordinary(5)]
+    assert cg3.audit_cinema_grammar_v3(shots_ok, bible) == []
+
+    # 4. Cutaway splitting opposite-doorway character_entrance -> mandatory character_cross fails CGV3_LIFECYCLE_INTERRUPTION
+    ent_shot = {
+        "shot_id": "S001",
+        "scene_id": "S01",
+        "location": "LOC_ROOM_214",
+        "continuity_role": "character_entrance",
+        "blocking": {
+            "door_side": "left",
+            "in_frame": ["CHAR_MIRIAM"],
+            "present": ["CHAR_WALTER", "CHAR_GAVIN", "CHAR_MIRIAM"],
+            "marks": {
+                "CHAR_WALTER": {"side": "right"},
+                "CHAR_GAVIN": {"side": "left"},
+                "CHAR_MIRIAM": {"side": "right"},
+            },
+        },
+    }
+    codes_life = {f["code"] for f in cg3.audit_cinema_grammar_v3([ent_shot, _mk_env(2)], bible)}
+    assert "CGV3_LIFECYCLE_INTERRUPTION" in codes_life
+
+
+def test_duration_custody_in_trim_quality_validator() -> None:
+    """Group 6A: trim_quality.validate_window rejects a reviewer window exceeding a specialty shot's max_keep_s / max_source_end_s."""
+    facts = {
+        "version": tq.VERSION,
+        "duration_s": 10.0,
+        "current": {"start_s": 0.0, "end_s": 2.0},
+        "measured": {"start_s": 0.0, "end_s": 10.0},
+        "forbidden": [],
+        "speech_words": [],
+        "lines": [],
+    }
+    fw_shot = {
+        "shot_id": "S_FW",
+        "resolved_camera_craft": {
+            "version": 3,
+            "technique": "footwear_detail_static",
+            "max_keep_s": 2.5,
+            "max_source_end_s": 2.5,
+        },
+    }
+    ev_5s = [{"source": "reviewer", "start_s": float(i), "end_s": float(i + 1)} for i in range(5)]
+    probs_over = tq.validate_window(facts, 0.0, 5.0, evidence=ev_5s, shot=fw_shot)
+    assert any("max_keep_s=2.50s" in p for p in probs_over), probs_over
+    assert any("max_source_end_s=2.50s" in p for p in probs_over), probs_over
+
+    ev_25s = [
+        {"source": "reviewer", "start_s": 0.0, "end_s": 1.0},
+        {"source": "reviewer", "start_s": 1.0, "end_s": 2.0},
+        {"source": "reviewer", "start_s": 2.0, "end_s": 2.5},
+    ]
+    assert tq.validate_window(facts, 0.0, 2.5, evidence=ev_25s, shot=fw_shot) == []
+
+
+@needs_ffmpeg
+def test_end_to_end_15_shot_sequence_integration_and_assembly_duration_caps(tmp_path: Path) -> None:
+    """Group 6B, 9 & 10: End-to-end 15-shot sequence (3 spaced v3 specialty shots = 20%) through staging, compile,
+    preflight, keyframe planning, and synthetic FFmpeg assembly verifying duration caps hold even under HYBRID_VO."""
+    bible = _hospital_bible(v3_flag=True, cs2_flag=True)
+    proj = tmp_path / "e2e_v3"
+    dirs = kc.KeyframeComposer.ensure_asset_dirs(proj)
+    for anc in ("CHAR_WALTER.png", "CHAR_GAVIN.png"):
+        _make_noise_png(dirs["anchors"] / anc, seed=21)
+    _make_noise_png(dirs["setups"] / "LOC_ROOM_214__master_plate.png", seed=22)
+    _make_noise_png(dirs["setups"] / "LOC_ROOM_214__detail_plate.png", seed=23)
+    _make_noise_png(dirs["setups"] / "LOC_ROOM_214__elev_diag_35.png", seed=24)
+    _make_noise_png(dirs["setups"] / "LOC_CORRIDOR__detail_plate.png", seed=25)
+
+    # 15 beats: B001 environment_static, B006 footwear_detail_static -> B007 anchored face, B011 high_diagonal_35_static (3/15 = 20%, spaced)
+    beats: List[Dict[str, Any]] = [
+        {
+            "beat_id": "B001", "scene_id": "S01", "chapter_id": "CH01", "location": "LOC_ROOM_214",
+            "time_of_day": "NIGHT",
+            "characters_present": [],
+            "action_summary": "Rain slips down the dark patient-room window beside the warm bedside lamp.",
+            "target_trim_duration_s": 3.5,
+            "camera_craft": {
+                "version": 3,
+                "technique": "environment_static",
+                "motivation": "Establish quiet night atmosphere before the confrontation begins.",
+                "view_id": "PATIENT_ROOM_WINDOW_NIGHT",
+            },
+        }
+    ]
+    lines = [
+        ("CHAR_GAVIN", "CHAR_WALTER", "The papers are ready tonight."),
+        ("CHAR_WALTER", "CHAR_GAVIN", "I am not signing anything at midnight."),
+        ("CHAR_GAVIN", "CHAR_WALTER", "Morning transport is already booked."),
+        ("CHAR_WALTER", "CHAR_GAVIN", "Then cancel the transport."),
+    ]
+    for i, (spk, adr, txt) in enumerate(lines, start=2):
+        beats.append(
+            {
+                "beat_id": f"B{i:03d}", "scene_id": "S02", "chapter_id": "CH01", "location": "LOC_ROOM_214",
+                "time_of_day": "NIGHT",
+                "characters_present": ["CHAR_WALTER", "CHAR_GAVIN"],
+                "speaker_id": spk, "addressee": adr, "dialogue": txt,
+                "action_summary": f"{spk} speaks across the room.",
+                "target_trim_duration_s": 4.0,
+            }
+        )
+    # B006 footwear detail in corridor -> B007 ordinary anchored face shot
+    beats.append(
+        {
+            "beat_id": "B006", "scene_id": "S03", "chapter_id": "CH01", "location": "LOC_CORRIDOR",
+            "time_of_day": "NIGHT",
+            "characters_present": ["CHAR_GAVIN"],
+            "action_summary": "Gavin takes one slow weight-bearing step down the corridor tile.",
+            "target_trim_duration_s": 2.4,
+            "camera_craft": {
+                "version": 3,
+                "technique": "footwear_detail_static",
+                "motivation": "Mark Gavin's pause in the hall via gait before revealing his face.",
+                "view_id": "CORRIDOR_FLOOR",
+            },
+        }
+    )
+    beats.append(
+        {
+            "beat_id": "B007", "scene_id": "S03", "chapter_id": "CH01", "location": "LOC_CORRIDOR",
+            "time_of_day": "NIGHT",
+            "characters_present": ["CHAR_GAVIN"],
+            "speaker_id": "CHAR_GAVIN",
+            "dialogue": "Give me five minutes.",
+            "action_summary": "Gavin stops calmly in the corridor.",
+            "target_trim_duration_s": 3.5,
+        }
+    )
+    # B008..B015 back in Room 214, with B011 as elevated diagonal
+    for i in range(8, 16):
+        spk = "CHAR_GAVIN" if i % 2 == 0 else "CHAR_WALTER"
+        adr = "CHAR_WALTER" if spk == "CHAR_GAVIN" else "CHAR_GAVIN"
+        b_item: Dict[str, Any] = {
+            "beat_id": f"B{i:03d}", "scene_id": "S04", "chapter_id": "CH01", "location": "LOC_ROOM_214",
+            "time_of_day": "NIGHT",
+            "characters_present": ["CHAR_WALTER", "CHAR_GAVIN"],
+            "target_trim_duration_s": 4.0,
+        }
+        if i == 11:
+            b_item["action_summary"] = "Both men hold tense silence across the room."
+            b_item["camera_craft"] = {
+                "version": 3,
+                "technique": "high_diagonal_35_static",
+                "motivation": "Emphasize Walter's isolation in the institutional room.",
+                "view_id": "PATIENT_ROOM_CORNER_HIGH35",
+            }
+        else:
+            b_item["speaker_id"] = spk
+            b_item["addressee"] = adr
+            b_item["dialogue"] = f"Check line {i} on the clinic receipt."
+            b_item["action_summary"] = f"{spk} holds firm eye contact."
+        beats.append(b_item)
+
+    cn = {c["id"]: c["name"] for c in bible["characters"]}
+    cs2.apply_cinema_staging_v2_pass(beats, bible, char_names=cn)
+    man = ScreenplayCompiler.compile_shots(bible, beats, strict_bible=False, anchors_dir=dirs["anchors"])
+    ok_pf, pf_findings = FilmQCEngine.validate_manifest_preflight(man, bible=bible)
+    assert ok_pf is True, f"Expected clean preflight on 15-shot v3 sequence, got: {pf_findings}"
+
+    planned = kc.KeyframeComposer.plan_missing_scene_keyframes(bible, man, proj)
+    assert planned
+
+    # Assemble the 3 specialty shots (including a 6.5s VO track on the 4.0s environment shot) to prove assembly enforces caps
+    raw_6s = tmp_path / "raw_6s.mp4"
+    long_vo = tmp_path / "long_vo.wav"
+    subprocess.run(
+        [
+            "ffmpeg", "-y", "-v", "error",
+            "-f", "lavfi", "-i", "testsrc=size=320x180:rate=24:d=6.0",
+            "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:d=6.0",
+            "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", "-shortest", str(raw_6s),
+        ],
+        check=True,
+    )
+    subprocess.run(
+        [
+            "ffmpeg", "-y", "-v", "error",
+            "-f", "lavfi", "-i", "sine=frequency=220:sample_rate=48000:d=6.5",
+            str(long_vo),
+        ],
+        check=True,
+    )
+    spec_shots = [copy.deepcopy(s) for s in man["shots"] if cg3.get_resolved_craft(s) is not None]
+    assert len(spec_shots) == 3
+    # Attempt to stretch environment_static via HYBRID_VO with a 6.5s VO track and footwear_detail via 6.0s raw clip
+    spec_shots[0]["audio_mode"] = "HYBRID_VO"
+    spec_shots[0]["voiceover_path"] = str(long_vo)
+    out_mp4 = tmp_path / "out" / "v3_master.mp4"
+    rep = ma.MasterAssembler.assemble_project(
+        shots_manifest={"shots": spec_shots},
+        clip_paths_by_shot={s["shot_id"]: raw_6s for s in spec_shots},
+        output_mp4=out_mp4,
+        story_bible=bible,
+        export_stems=True,
+    )
+    assert rep["success"] is True and out_mp4.is_file() and rep["stem_ok"] is True
+    tl = {t["shot_id"]: t["duration_s"] for t in rep["shot_timeline"]}
+    by_tech = {s["resolved_camera_craft"]["technique"]: tl[s["shot_id"]] for s in spec_shots}
+    assert by_tech["environment_static"] <= 4.05, by_tech
+    assert by_tech["footwear_detail_static"] <= 2.55, by_tech
+    assert by_tech["high_diagonal_35_static"] <= 4.05, by_tech
