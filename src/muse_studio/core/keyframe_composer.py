@@ -1139,7 +1139,15 @@ class KeyframeComposer:
                     **({"edge": {c: sd for c, sd in edge_side.items() if not is_extra(char_map.get(c) or {})}}
                        if edge_side else {}),   # a crowd keeps its edge clause but takes no reference slot
                 )
-                if authored_insert or is_tight_closeup_role:   # no detail plate drawn: select_refs falls back to the master (the wide); never pass that
+                if v3_arr_tilt_kf:
+                    ext_thr_p = setups_dir / f"{loc_id}__ext_door_threshold.png"
+                    if ext_thr_p.exists() and ext_thr_p.stat().st_size >= BatchPackager.MIN_IMAGE_BYTES:
+                        packed = [r for r in packed if r.kind != "location"] + [ref_pack.Ref("location", ext_thr_p, "exterior doorway threshold")]
+                    elif "corridor" in str(loc_id or "").lower() or "hall" in str(loc_id or "").lower():
+                        packed = [r for r in packed if r.kind != "location" or r.path.name.endswith("__detail_plate.png")]
+                    else:
+                        packed = [r for r in packed if r.kind != "location"]
+                elif authored_insert or is_tight_closeup_role:   # no detail plate drawn: select_refs falls back to the master (the wide); never pass that
                     packed = [r for r in packed if r.kind != "location" or r.path.name.endswith("__detail_plate.png")]
                 refs = [r.path for r in packed]
                 if (((is_prop_insert and not state_insert and not rest_insert) or insert_hand)
@@ -1237,7 +1245,15 @@ class KeyframeComposer:
                 else:
                     plate_path = scene_anchored_plate or tod_plate or blk_plate or (
                         setups_dir / f"{loc_id}__master_plate.png")  # scene-anchored bank/master crop beats generic plate
-                    if authored_insert or is_threshold_role or is_tight_closeup_role or v3_env_kf or v3_face_free_detail_kf:   # D22 + threshold/closeup/v3 detail isolation
+                    if v3_arr_tilt_kf:
+                        ext_thr = setups_dir / f"{loc_id}__ext_door_threshold.png"
+                        if ext_thr.exists() and ext_thr.stat().st_size >= BatchPackager.MIN_IMAGE_BYTES:
+                            plate_path = ext_thr
+                        elif "corridor" in loc_id.lower() or "hall" in loc_id.lower():
+                            plate_path = setups_dir / f"{loc_id}__detail_plate.png"
+                        else:
+                            plate_path = None  # never anchor exterior hallway door threshold to an interior bedroom/room plate
+                    elif authored_insert or is_threshold_role or is_tight_closeup_role or v3_env_kf or v3_fw_kf:   # D22 + threshold/closeup/v3 detail isolation
                         plate_path = setups_dir / f"{loc_id}__detail_plate.png"
                 if plate_path is not None and plate_path.exists() and plate_path.stat().st_size >= BatchPackager.MIN_IMAGE_BYTES:
                     if plate_path not in refs:

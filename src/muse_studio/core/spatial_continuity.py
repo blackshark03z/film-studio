@@ -548,12 +548,13 @@ def audit_spatial_continuity(
         gaze = str(item.get("gaze") or "").strip().lower()
         look_room = str(item.get("look_room_grammar") or "").strip().lower()
         cont_role = str(item.get("continuity_role") or "").strip().lower()
+        door_s_pol = str(blk.get("door_side") or "").strip().lower()
         exempt_polarity = cont_role in (
             "character_entrance",
             "character_cross",
             "character_exit",
             "intra_bank_dialogue",
-        )
+        ) or (cont_role == "occupant_turn_reaction" and (not door_s_pol or f"screen-{door_s_pol}" in gaze))
         focus_cid = str(
             item.get("on_camera_listener")
             or item.get("primary_character_id")

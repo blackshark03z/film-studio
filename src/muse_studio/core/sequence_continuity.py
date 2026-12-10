@@ -844,9 +844,9 @@ def make_occupant_turn_reaction_beat(
         f"toward screen-{door_side} in quiet alertness; bodies and postures {verb_stay} on their exact marks, mouths closed."
     )
     rxn["duration_s"] = 4
-    rxn["target_trim_duration_s"] = 2.0
-    rxn["needed_duration_s"] = 2.0
-    rxn["estimated_screen_s"] = 2.0
+    rxn["target_trim_duration_s"] = 2.5
+    rxn["needed_duration_s"] = 2.5
+    rxn["estimated_screen_s"] = 2.5
     rxn["camera_motion"] = "static"
     rxn["camera_move"] = "static"
     rxn["post_camera_motion"] = "static"
@@ -1228,6 +1228,15 @@ def audit_sequence_continuity(
                                 }
                             )
                         elif c not in on_stage and c not in enters_here:
+                            # Exterior 3/4 arrival tilt immediately followed by `character_entrance` for `c` is a valid pre-entrance beat
+                            is_valid_pre_entrance_tilt = (
+                                role == "v3_arrival_tilt_feet_to_hand"
+                                and (idx + 1) < len(sc_shots)
+                                and str(sc_shots[idx + 1].get("continuity_role") or "") == "character_entrance"
+                                and c in _shot_in_frame(sc_shots[idx + 1])
+                            )
+                            if is_valid_pre_entrance_tilt:
+                                continue
                             # Check if character was already listed in opening `blocking.present` (<=3-person scene where Shot 0 was a tight opener)
                             init_pres = {str(x) for x in ((sc_shots[0].get("blocking") or {}).get("present") or []) if x}
                             sc0_in = set(_shot_in_frame(sc_shots[0]))
