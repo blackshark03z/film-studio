@@ -947,6 +947,21 @@ def test_gpt_sol_review_preflight_cs2_wiring_shared_surname_single_armchair_and_
     ib_item = next(planned_by_id[k] for k in ib_keys if k in planned_by_id)
     assert "AT EACH OTHER" in ib_item.prompt
 
+    # Parent 35mm same_bank_cluster conditioning MUST work even when NO scene-master image exists yet
+    rng_ns = np.random.default_rng(7)
+    proj_ns2 = tmp_path / "proj_ns_parent_cond"
+    dirs2 = kc_mod.KeyframeComposer.ensure_asset_dirs(proj_ns2)
+    sb_first = sb_shots[0]
+    parent_kf_p = dirs2["keyframes"] / f"{sb_first['keyframe_key']}.png"
+    Image.fromarray(rng_ns.integers(20, 220, (360, 640, 3), dtype=np.uint8)).save(parent_kf_p)
+    # Create a side plate too so we prove parent_kf_p wins over the generic side plate
+    side_plate_p = dirs2["setups"] / "LOC_NURSES_STATION__side_left.png"
+    Image.fromarray(rng_ns.integers(10, 200, (360, 640, 3), dtype=np.uint8)).save(side_plate_p)
+    planned2 = kc_mod.KeyframeComposer.plan_missing_scene_keyframes(ns_bible, man_ns, proj_ns2)
+    ib_item2 = next(it for it in planned2 if it.kf_id in ib_keys)
+    assert parent_kf_p in ib_item2.reference_images, f"Expected parent 35mm bank still in refs, got {ib_item2.reference_images}"
+
+
 
 
 

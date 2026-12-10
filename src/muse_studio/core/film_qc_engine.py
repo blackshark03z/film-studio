@@ -2264,12 +2264,56 @@ class FilmQCEngine:
             "ten": 10, "eleven": 11, "twelve": 12, "thirteen": 13, "fourteen": 14, "fifteen": 15, "sixteen": 16,
             "seventeen": 17, "eighteen": 18, "nineteen": 19, "twenty": 20, "thirty": 30,
         }
+        scale_coeff = {
+            "a": 1, "one": 1, "two": 2, "three": 3, "four": 4, "five": 5, "six": 6, "seven": 7, "eight": 8, "nine": 9,
+            "ten": 10, "eleven": 11, "twelve": 12, "thirteen": 13, "fourteen": 14, "fifteen": 15, "sixteen": 16,
+            "seventeen": 17, "eighteen": 18, "nineteen": 19,
+        }
         tens_pat = "|".join(tens_val.keys())
+        ord_units_pat = "|".join(ord_units.keys())
+        ord_single_pat = "|".join(ord_single.keys())
+        coeff_pat = "|".join(scale_coeff.keys())
         months_pat = r"(?:january|february|march|april|may|june|july|august|september|october|november|december)"
-        # Compound ordinals ("twenty-eighth" -> "28th", "twenty-first" -> "21st")
+
+        def _parse_scale_prefix(th_c: Optional[str], hu_c: Optional[str]) -> int:
+            total = 0
+            if th_c:
+                total += scale_coeff[th_c.lower()] * 1000
+            if hu_c:
+                total += scale_coeff[hu_c.lower()] * 100
+            return total
+
+        # Full compound ordinals including hundreds/thousands prefixes
+        # ("East One Hundred Twenty-First Street" -> "East 121st Street", "one hundred fourth" -> "104th",
+        #  "two hundred and third" -> "203rd", "one thousand two hundred thirty-fourth" -> "1234th")
         s = re.sub(
-            rf"\b({tens_pat})[-\s]+({'|'.join(ord_units.keys())})\b",
-            lambda m: cls._ordinal_suffix(tens_val[m.group(1).lower()] + ord_units[m.group(2).lower()]),
+            rf"\b(?:({coeff_pat})\s+thousand(?:\s+and)?\s+)?(?:({coeff_pat})\s+hundred(?:\s+and)?\s+)?({tens_pat})[-\s]+({ord_units_pat})\b",
+            lambda m: cls._ordinal_suffix(
+                _parse_scale_prefix(m.group(1), m.group(2))
+                + tens_val[m.group(3).lower()]
+                + ord_units[m.group(4).lower()]
+            ),
+            s,
+            flags=re.IGNORECASE,
+        )
+        # Scale-prefixed ordinals ending in first/second/third or fourth..ninetieth ("one hundred fourth" -> "104th", "two hundred and first" -> "201st")
+        ord_with_123 = {**ord_single, "first": 1, "second": 2, "third": 3}
+        s = re.sub(
+            rf"\b(?:({coeff_pat})\s+thousand(?:\s+and)?\s+(?:({coeff_pat})\s+hundred(?:\s+and)?\s+)?|({coeff_pat})\s+hundred(?:\s+and)?\s+)({'|'.join(ord_with_123.keys())})\b",
+            lambda m: cls._ordinal_suffix(
+                _parse_scale_prefix(m.group(1), m.group(2) or m.group(3))
+                + ord_with_123[m.group(4).lower()]
+            ),
+            s,
+            flags=re.IGNORECASE,
+        )
+        # Exact scale ordinals ("one hundredth" -> "100th", "two thousandth" -> "2000th", "hundredth" -> "100th")
+        s = re.sub(
+            rf"\b(?:({coeff_pat})\s+)?(hundred|thousand)th\b",
+            lambda m: cls._ordinal_suffix(
+                (scale_coeff[m.group(1).lower()] if m.group(1) else 1)
+                * (1000 if m.group(2).lower() == "thousand" else 100)
+            ),
             s,
             flags=re.IGNORECASE,
         )
@@ -2304,7 +2348,7 @@ class FilmQCEngine:
         )
         # Standalone spelled ordinals ("fourth" -> "4th", "twentieth" -> "20th") keep ordinal identity
         s = re.sub(
-            r"\b(" + "|".join(ord_single.keys()) + r")\b",
+            rf"\b({ord_single_pat})\b",
             lambda m: cls._ordinal_suffix(ord_single[m.group(1).lower()]),
             s,
             flags=re.IGNORECASE,

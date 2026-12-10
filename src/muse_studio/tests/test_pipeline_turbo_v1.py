@@ -314,6 +314,38 @@ def test_gpt_sol_review_asr_name_and_ordinal_negatives_and_qc_version_bump(monke
     )
     assert r_cal_ok["passed"] is True, r_cal_ok
 
+    # Hundreds/thousands compound ordinals ("East One Hundred Twenty-First Street" <-> "East 121st Street",
+    # "one hundred fourth" <-> "104th") must PASS while ordinal-to-cardinal ("104th" vs "104") still FAILS.
+    r_121_ok = _run_verify(
+        "Turn left onto East One Hundred Twenty-First Street near the clinic.",
+        "Turn left onto East 121st Street near the clinic.",
+    )
+    assert r_121_ok["passed"] is True, r_121_ok
+
+    r_104_ok = _run_verify(
+        "File the one hundred fourth chart in the archive drawer today.",
+        "File the 104th chart in the archive drawer today.",
+    )
+    assert r_104_ok["passed"] is True, r_104_ok
+
+    r_104_bad = _run_verify(
+        "File the one hundred fourth chart in the archive drawer today.",
+        "File the 104 charts in the archive drawer today.",
+    )
+    assert r_104_bad["passed"] is False, r_104_bad
+
+    r_203_ok = _run_verify(
+        "Meet him on the two hundred and third floor before noon.",
+        "Meet him on the 203rd floor before noon.",
+    )
+    assert r_203_ok["passed"] is True, r_203_ok
+
+    r_100th_ok = _run_verify(
+        "This marks the one hundredth audit report submitted this year.",
+        "This marks the 100th audit report submitted this year.",
+    )
+    assert r_100th_ok["passed"] is True, r_100th_ok
+
     # Finding #7: QC_ENGINE_VERSION bumped past 2026-11-26.10 and invalidates .10 cache keys
     assert QC_ENGINE_VERSION == "2026-12-10.11"
     shot = {"shot_id": "S1", "dialogue": "Mr. Grey, sign the papers."}
