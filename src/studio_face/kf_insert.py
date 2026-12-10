@@ -80,6 +80,9 @@ def plate_inliers(image: Path, plates: Sequence[Path]) -> Optional[int]:
 
 def plate_item(shot: Mapping[str, Any], inliers: Optional[int]) -> Optional[Dict[str, Any]]:
     """The keyframe item for an insert / detail shot, or None (not a detail shot, or not measured)."""
+    rc = shot.get("resolved_camera_craft") if isinstance(shot.get("resolved_camera_craft"), Mapping) else None
+    if isinstance(rc, Mapping) and str(rc.get("shot_class") or "").strip() == "environment":
+        return None  # v3 environment wide/slider shots intentionally preserve the location's wide geometry
     if inliers is None or not kf_drift.is_detail_shot(shot):
         return None
     if inliers >= PLATE_INLIERS_FAIL:

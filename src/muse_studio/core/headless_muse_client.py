@@ -1613,7 +1613,7 @@ class HeadlessMuseClient:
                     await self._start_fresh_chat(page, self.muse_url)
                     await self._check_page_errors(page, account_id)
 
-                    if not await self._is_chat_ready(page):
+                    if not await self._wait_for_session_chat_ready(page, account_id):
                         raise SessionInvalidException(f"Không thấy ô chat/upload trên tài khoản {account_id}")
 
                 assert page is not None

@@ -1666,6 +1666,35 @@ def test_v3_auto_plans_elevated_and_detail_plates_without_scene_deadlock(tmp_pat
     assert spec_res["spec"]["slots"][0]["slot_id"] == "LOC_ROOM_214__elev_diag_35"
 
 
+def test_kf_insert_exempts_v3_environment_slider_wide() -> None:
+    """v3 environment wide/slider shots intentionally preserve the location's wide geometry and must not trip INSERT_DRAWN_AS_WIDE."""
+    from studio_face import kf_drift, kf_insert
+
+    env_shot = {
+        "shot_id": "S_ENV",
+        "empty_scene": True,
+        "framing": "Wide Shot",
+        "framing_gate": {"classes": ["INSERT_OR_BODY_PART"]},
+        "resolved_camera_craft": {
+            "version": 3,
+            "technique": "environment_lateral_slider",
+            "shot_class": "environment",
+        },
+    }
+    assert kf_drift.is_detail_shot(env_shot) is True
+    assert kf_insert.plate_item(env_shot, 329) is None
+
+    prop_insert = {
+        "shot_id": "S_INS",
+        "empty_scene": True,
+        "shot_role": "insert",
+        "framing": "Insert",
+    }
+    res_ins = kf_insert.plate_item(prop_insert, 329)
+    assert isinstance(res_ins, dict) and res_ins["status"] == "FAIL" and "INSERT_DRAWN_AS_WIDE" in res_ins["reasons"]
+
+
+
 
 
 
