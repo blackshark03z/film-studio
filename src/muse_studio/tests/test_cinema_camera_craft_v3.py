@@ -9,6 +9,7 @@ import subprocess
 from typing import Any, Dict, List
 import zipfile
 
+import cv2
 import numpy as np
 from PIL import Image
 import pytest
@@ -1052,4 +1053,294 @@ def test_gpt_sol_v3_review_regressions_all_8_fixes(tmp_path: Path) -> None:
     )
     rc_tv = cli.cmd_take_verdict(args_tv)
     assert rc_tv == 2  # rejected immediately by validate_window with specialty shot context!
+
+
+def _write_synthetic_camera_video(
+    out_path: Path,
+    *,
+    mode: str,
+    n_frames: int = 72,
+    fps: float = 24.0,
+    inject_bg_anomaly: bool = False,
+) -> Path:
+    """Create a deterministic 640x360 synthetic textured video simulating real camera trajectories."""
+    rng = np.random.default_rng(777)
+    W, H = 640, 360
+    # Rich multi-scale architectural grid + texture canvas (960x540) so optical flow & homography lock crisply
+    cw, ch = 960, 540
+    canvas = np.full((ch, cw, 3), 90, dtype=np.uint8)
+    for x in range(20, cw, 48):
+        cv2.line(canvas, (x, 0), (x, ch), (150, 145, 138), 2)
+    for y in range(20, ch, 48):
+        cv2.line(canvas, (0, y), (cw, y), (140, 136, 130), 2)
+    for _ in range(180):
+        px = int(rng.integers(30, cw - 30))
+        py = int(rng.integers(30, ch - 30))
+        rad = int(rng.integers(5, 16))
+        col = tuple(int(c) for c in rng.integers(45, 225, size=3))
+        cv2.rectangle(canvas, (px - rad, py - rad), (px + rad, py + rad), col, -1)
+
+    fourcc = cv2.VideoWriter_fourcc(*"mp4v")
+    vw = cv2.VideoWriter(str(out_path), fourcc, fps, (W, H))
+    assert vw.isOpened(), f"Could not open VideoWriter for {out_path}"
+    ox0, oy0 = (cw - W) // 2, (ch - H) // 2
+    try:
+        for fi in range(n_frames):
+            u = fi / float(max(1, n_frames - 1))
+            if mode == "slider_right":
+                # Camera slides right -> crop window moves right -> background shifts screen-left (negative tx)
+                dx = int(round(u * 90.0))
+                frm = canvas[oy0 : oy0 + H, ox0 + dx : ox0 + dx + W].copy()
+            elif mode == "slider_left":
+                dx = int(round(u * 90.0))
+                frm = canvas[oy0 : oy0 + H, ox0 - dx : ox0 - dx + W].copy()
+            elif mode == "dolly_in_slow":
+                scale = 1.0 + 0.10 * u
+                win_w = int(round(W / scale))
+                win_h = int(round(H / scale))
+                x0 = (cw - win_w) // 2
+                y0 = (ch - win_h) // 2
+                frm = cv2.resize(canvas[y0 : y0 + win_h, x0 : x0 + win_w], (W, H), interpolation=cv2.INTER_LINEAR)
+            elif mode == "runaway_zoom":
+                scale = 1.0 + 0.36 * u
+                win_w = int(round(W / scale))
+                win_h = int(round(H / scale))
+                x0 = (cw - win_w) // 2
+                y0 = (ch - win_h) // 2
+                frm = cv2.resize(canvas[y0 : y0 + win_h, x0 : x0 + win_w], (W, H), interpolation=cv2.INTER_LINEAR)
+            elif mode == "rack_focus_fg_to_bg":
+                base = canvas[oy0 : oy0 + H, ox0 : ox0 + W].copy()
+                blur_fg = cv2.GaussianBlur(base, (15, 15), 4.0)
+                blur_bg = cv2.GaussianBlur(base, (15, 15), 4.0)
+                frm = base.copy()
+                # Foreground band (bottom 35%) starts sharp -> blurs out; subject band (upper-mid) starts soft -> sharpens
+                fg_y = int(H * 0.65)
+                frm[fg_y:, :] = cv2.addWeighted(base[fg_y:, :], max(0.0, 1.0 - u), blur_fg[fg_y:, :], min(1.0, u), 0)
+                frm[:fg_y, :] = cv2.addWeighted(blur_bg[:fg_y, :], max(0.0, 1.0 - u), base[:fg_y, :], min(1.0, u), 0)
+            else:  # static
+                frm = canvas[oy0 : oy0 + H, ox0 : ox0 + W].copy()
+
+            if inject_bg_anomaly and fi >= n_frames // 2:
+                # Sudden self-opening dark cabinet / solid anomaly block appearing mid-clip in upper-left interior cell
+                cv2.rectangle(frm, (140, 70), (260, 175), (245, 245, 245), -1)
+                cv2.rectangle(frm, (155, 85), (245, 160), (15, 15, 15), -1)
+            vw.write(frm)
+    finally:
+        vw.release()
+    return out_path
+
+
+def test_phase2a_camera_move_profiles_compile_preflight_and_cli_gating(tmp_path: Path) -> None:
+    """Phase 2A: environment_lateral_slider, dolly_push_in_slow, and rack_focus_static compile cleanly under v3,
+    obey single-axis contracts, preserve flag-OFF parity, and wire into CLI QC context safely."""
+    from muse_studio import cli
+
+    bible = _hospital_bible(v3_flag=True, cs2_flag=True)
+    # 15 beats so 3 Phase 2A specialty shots sit exactly at 3/15 = 20% and are non-adjacent
+    beats: List[Dict[str, Any]] = [
+        {
+            "beat_id": "B001", "scene_id": "S01", "chapter_id": "CH01", "location": "LOC_ROOM_214",
+            "time_of_day": "NIGHT", "characters_present": [],
+            "action_summary": "Quiet dark hospital window beside the warm practical lamp.",
+            "target_trim_duration_s": 3.5,
+            "camera_craft": {
+                "version": 3,
+                "technique": "environment_lateral_slider",
+                "direction": "right",
+                "motivation": "Open the scene with 3D architectural parallax past the doorway edge.",
+                "view_id": "PATIENT_ROOM_WINDOW_NIGHT",
+            },
+        }
+    ]
+    for i in range(2, 16):
+        spk = "CHAR_GAVIN" if i % 2 == 0 else "CHAR_WALTER"
+        adr = "CHAR_WALTER" if spk == "CHAR_GAVIN" else "CHAR_GAVIN"
+        b_it: Dict[str, Any] = {
+            "beat_id": f"B{i:03d}", "scene_id": "S02", "chapter_id": "CH01", "location": "LOC_ROOM_214",
+            "time_of_day": "NIGHT", "characters_present": ["CHAR_WALTER", "CHAR_GAVIN"],
+            "target_trim_duration_s": 3.8,
+        }
+        if i == 7:
+            b_it["characters_present"] = ["CHAR_WALTER"]
+            b_it["primary_character_id"] = "CHAR_WALTER"
+            b_it["action_summary"] = "Focus glides from the foreground bedside cup onto Walter's calm eyes."
+            b_it["camera_craft"] = {
+                "version": 3,
+                "technique": "rack_focus_static",
+                "focus_direction": "fg_to_bg",
+                "motivation": "Shift visual attention optically from bedside prop to Walter without moving the tripod.",
+                "view_id": "RACK_FOCUS_FG_TO_FACE",
+            }
+        elif i == 13:
+            b_it["characters_present"] = ["CHAR_WALTER"]
+            b_it["primary_character_id"] = "CHAR_WALTER"
+            b_it["action_summary"] = "Walter absorbs the betrayal in quiet stillness."
+            b_it["camera_craft"] = {
+                "version": 3,
+                "technique": "dolly_push_in_slow",
+                "motivation": "Slow physical dolly push-in on Walter's realization turn.",
+                "view_id": "DOLLY_PUSH_EYELINE",
+            }
+        else:
+            b_it["speaker_id"] = spk
+            b_it["addressee"] = adr
+            b_it["dialogue"] = f"Check line {i} on the clinic chart."
+            b_it["action_summary"] = f"{spk} holds calm eye contact."
+        beats.append(b_it)
+
+    cn = {c["id"]: c["name"] for c in bible["characters"]}
+    proj_2a = tmp_path / "p2a"
+    dirs_2a = kc.KeyframeComposer.ensure_asset_dirs(proj_2a)
+    for anc in ("CHAR_WALTER.png", "CHAR_GAVIN.png"):
+        _make_noise_png(dirs_2a["anchors"] / anc, seed=61)
+    _make_noise_png(dirs_2a["setups"] / "LOC_ROOM_214__master_plate.png", seed=62)
+    _make_noise_png(dirs_2a["setups"] / "LOC_ROOM_214__detail_plate.png", seed=63)
+    cs2.apply_cinema_staging_v2_pass(beats, bible, char_names=cn)
+    man = ScreenplayCompiler.compile_shots(bible, beats, strict_bible=False, anchors_dir=dirs_2a["anchors"])
+    ok_pf, pf_findings = FilmQCEngine.validate_manifest_preflight(man, bible=bible)
+    assert ok_pf is True, f"Expected clean Phase 2A preflight, got: {pf_findings}"
+
+    sh_slider = next(s for s in man["shots"] if (s.get("resolved_camera_craft") or {}).get("technique") == "environment_lateral_slider")
+    sh_rack = next(s for s in man["shots"] if (s.get("resolved_camera_craft") or {}).get("technique") == "rack_focus_static")
+    sh_dolly = next(s for s in man["shots"] if (s.get("resolved_camera_craft") or {}).get("technique") == "dolly_push_in_slow")
+
+    assert sh_slider["allow_camera_motion"] is True
+    assert sh_slider["empty_scene"] is True and sh_slider["first_frame_path"] == ""
+    assert "horizontal slider camera motion" in sh_slider["compiled_prompt"].lower()
+    assert sh_slider["subpixel_move"] == "static" and sh_slider["post_camera_motion"] == "static"
+
+    assert sh_rack["allow_camera_motion"] is False
+    assert "rack focus" in sh_rack["compiled_prompt"].lower()
+    assert "does not move, pan, tilt, or zoom" in sh_rack["compiled_prompt"].lower()
+
+    assert sh_dolly["allow_camera_motion"] is True
+    assert sh_dolly["lead_face_required"] is True
+    assert len((sh_dolly.get("blocking") or {}).get("in_frame") or []) == 1
+    assert "physical 50mm dolly push-in" in sh_dolly["compiled_prompt"].lower()
+
+    # CLI _qc_eval_shot injects cinema_camera_craft_v3 flag ONLY on v3 shots when enabled,
+    # and skips _with_face_gate on faces=='forbidden' (footwear_detail_static)
+    fw_shot_cli = {
+        "shot_id": "S_FW_CLI",
+        "characters_present": ["CHAR_GAVIN"],
+        "resolved_camera_craft": {"version": 3, "technique": "footwear_detail_static", "faces": "forbidden"},
+    }
+    qc_s_on = cli._qc_eval_shot(fw_shot_cli, tmp_path, bible, bible["characters"], "CHAR_WALTER", None, None, False)
+    assert (qc_s_on.get("world_rules") or {}).get("cinema_camera_craft_v3") is True
+    assert "face_gate" not in qc_s_on
+    qc_s_off = cli._qc_eval_shot(fw_shot_cli, tmp_path, _hospital_bible(v3_flag=False), bible["characters"], "CHAR_WALTER", None, None, False)
+    assert not (qc_s_off.get("world_rules") or {}).get("cinema_camera_craft_v3")
+
+    # Negative validation: dolly with >12 spoken words fails closed with CGV3_DOLLY_SUBJECT_CONTRACT
+    bad_dolly_beat = {
+        "beat_id": "B_BAD", "scene_id": "S01", "location": "LOC_ROOM_214",
+        "characters_present": ["CHAR_WALTER"],
+        "dialogue": "One two three four five six seven eight nine ten eleven twelve thirteen fourteen words.",
+        "camera_craft": {
+            "version": 3,
+            "technique": "dolly_push_in_slow",
+            "motivation": "Invalid long speech dolly.",
+        },
+    }
+    _, errs_d = cg3.validate_and_resolve_craft_request(bad_dolly_beat, bible["locations"][0])
+    assert any(e["code"] == "CGV3_DOLLY_SUBJECT_CONTRACT" for e in errs_d)
+
+
+def test_phase2a_motion_aware_qc_trajectory_homography_residual_and_face_guard(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Phase 2A Motion-Aware QC verifies real optical trajectories, rejects wrong axis / runaway zoom /
+    homography-compensated moving-background anomalies, checks rack focus, and catches face leaks."""
+    sl_right_clip = _write_synthetic_camera_video(tmp_path / "sl_right.mp4", mode="slider_right")
+    sl_left_clip = _write_synthetic_camera_video(tmp_path / "sl_left.mp4", mode="slider_left")
+    sl_anom_clip = _write_synthetic_camera_video(tmp_path / "sl_anom.mp4", mode="slider_right", inject_bg_anomaly=True)
+    dolly_ok_clip = _write_synthetic_camera_video(tmp_path / "dolly_ok.mp4", mode="dolly_in_slow")
+    zoom_bad_clip = _write_synthetic_camera_video(tmp_path / "zoom_bad.mp4", mode="runaway_zoom")
+    rack_ok_clip = _write_synthetic_camera_video(tmp_path / "rack_ok.mp4", mode="rack_focus_fg_to_bg")
+    static_clip = _write_synthetic_camera_video(tmp_path / "static.mp4", mode="static")
+
+    # Force YuNet off so synthetic non-face patterns don't depend on local ONNX model presence, and test face guard via mock
+    monkeypatch.setattr(FilmQCEngine, "_get_yunet_bg_detector", classmethod(lambda cls, w=384, h=216: False))
+    monkeypatch.setattr(FilmQCEngine, "_detect_face_rects", staticmethod(lambda frm: []))
+
+    spec_sl_r = {
+        "shot_id": "S_SLR",
+        "empty_scene": True,
+        "resolved_camera_craft": {
+            "version": 3,
+            "technique": "environment_lateral_slider",
+            "direction": "right",
+            "allow_native_motion": True,
+            "max_keep_s": 4.0,
+            "max_source_end_s": 4.0,
+        },
+    }
+    res_ok = FilmQCEngine.analyze_camera_trajectory(sl_right_clip, spec_sl_r)
+    assert res_ok["valid"] is True and res_ok["defects"] == [], res_ok
+    assert res_ok["tx_cum_px"] < -20.0 and abs(res_ok["scale_cum_pct"]) < 4.0
+
+    # Wrong direction (left clip tested against right contract) -> DEFECT_CAMERA_TRAJECTORY_MISMATCH
+    res_rev = FilmQCEngine.analyze_camera_trajectory(sl_left_clip, spec_sl_r)
+    assert any("DEFECT_CAMERA_TRAJECTORY_MISMATCH" in d for d in res_rev["defects"]), res_rev
+
+    # Accidental zoom on slider -> DEFECT_CAMERA_UNINTENDED_ZOOM
+    res_z = FilmQCEngine.analyze_camera_trajectory(zoom_bad_clip, spec_sl_r)
+    assert any("DEFECT_CAMERA_UNINTENDED_ZOOM" in d for d in res_z["defects"]), res_z
+
+    # Self-opening cabinet / moving anomaly while camera is smoothly sliding -> DEFECT_MOVING_BG_ANOMALY
+    res_anom = FilmQCEngine.analyze_camera_trajectory(sl_anom_clip, spec_sl_r)
+    assert any("DEFECT_MOVING_BG_ANOMALY" in d for d in res_anom["defects"]), res_anom
+
+    # Dolly push-in: PASS slow +10% push, FAIL static 0% push, FAIL runaway +36% zoom
+    spec_dolly = {
+        "shot_id": "S_DLY",
+        "blocking": {"in_frame": ["CHAR_WALTER"], "screen_positions": {"CHAR_WALTER": "screen-right"}},
+        "resolved_camera_craft": {
+            "version": 3,
+            "technique": "dolly_push_in_slow",
+            "allow_native_motion": True,
+            "max_keep_s": 4.5,
+            "max_source_end_s": 4.5,
+        },
+    }
+    res_d_ok = FilmQCEngine.analyze_camera_trajectory(dolly_ok_clip, spec_dolly)
+    assert res_d_ok["valid"] is True and res_d_ok["defects"] == [], res_d_ok
+    assert 4.0 <= res_d_ok["scale_cum_pct"] <= 18.0
+    res_d_stat = FilmQCEngine.analyze_camera_trajectory(static_clip, spec_dolly)
+    assert any("DEFECT_CAMERA_TRAJECTORY_MISMATCH" in d for d in res_d_stat["defects"]), res_d_stat
+    res_d_zoom = FilmQCEngine.analyze_camera_trajectory(zoom_bad_clip, spec_dolly)
+    assert any("DEFECT_CAMERA_UNINTENDED_ZOOM" in d for d in res_d_zoom["defects"]), res_d_zoom
+
+    # Rack focus static: PASS locked tripod with focus shift, FAIL drifting slider clip
+    spec_rack = {
+        "shot_id": "S_RF",
+        "resolved_camera_craft": {
+            "version": 3,
+            "technique": "rack_focus_static",
+            "focus_direction": "fg_to_bg",
+            "allow_native_motion": False,
+            "max_keep_s": 4.0,
+            "max_source_end_s": 4.0,
+        },
+    }
+    res_rf_ok = FilmQCEngine.analyze_camera_trajectory(rack_ok_clip, spec_rack)
+    assert res_rf_ok["valid"] is True and res_rf_ok["defects"] == [], res_rf_ok
+    assert res_rf_ok["focus_shift_ratio"] is not None and res_rf_ok["focus_shift_ratio"] > 1.2
+    res_rf_drift = FilmQCEngine.analyze_camera_trajectory(sl_right_clip, spec_rack)
+    assert any("DEFECT_CAMERA_DRIFT" in d for d in res_rf_drift["defects"]), res_rf_drift
+
+    # Continuous face-leak guard on empty slider and footwear detail
+    monkeypatch.setattr(FilmQCEngine, "_detect_face_rects", staticmethod(lambda frm: [(140, 40, 60, 60)]))
+    res_leak_env = FilmQCEngine.analyze_camera_trajectory(sl_right_clip, spec_sl_r)
+    assert any("DEFECT_ENVIRONMENT_PERSON_LEAK" in d for d in res_leak_env["defects"]), res_leak_env
+    spec_fw = {
+        "shot_id": "S_FW",
+        "resolved_camera_craft": {
+            "version": 3,
+            "technique": "footwear_detail_static",
+            "max_keep_s": 2.5,
+            "max_source_end_s": 2.5,
+        },
+    }
+    res_leak_fw = FilmQCEngine.analyze_camera_trajectory(static_clip, spec_fw)
+    assert any("DEFECT_FOOTWEAR_FACE_LEAK" in d for d in res_leak_fw["defects"]), res_leak_fw
+
 

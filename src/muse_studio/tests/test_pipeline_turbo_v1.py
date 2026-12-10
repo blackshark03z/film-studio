@@ -347,7 +347,7 @@ def test_gpt_sol_review_asr_name_and_ordinal_negatives_and_qc_version_bump(monke
     assert r_100th_ok["passed"] is True, r_100th_ok
 
     # Finding #7: QC_ENGINE_VERSION bumped past 2026-11-26.10 and invalidates .10 cache keys
-    assert QC_ENGINE_VERSION == "2026-12-10.11"
+    assert QC_ENGINE_VERSION == "2026-12-10.12"
     shot = {"shot_id": "S1", "dialogue": "Mr. Grey, sign the papers."}
     k_new = cli._qc_cache_key("sha1", shot, "fp1", 4.0)
     monkeypatch.setattr(cli, "QC_ENGINE_VERSION", "2026-11-26.10", raising=False)

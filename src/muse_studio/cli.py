@@ -1746,6 +1746,9 @@ def _with_face_gate(shot: Dict[str, Any], pdir: Path, chars: List[Dict[str, Any]
     framing_gate = _lazy("framing_gate")
     if not shot.get("characters_present"):
         return shot
+    rc_fg = shot.get("resolved_camera_craft")
+    if isinstance(rc_fg, dict) and rc_fg.get("faces") == "forbidden":
+        return shot
 
     def not_run(reason: str) -> Dict[str, Any]:   # plain dict: must work even when face_identity cannot be imported
         return {**shot, "face_gate": {"anchors": {}, "keyframe": None, "lead": None, "not_run": reason[:200]}}
@@ -1786,6 +1789,8 @@ def _qc_eval_shot(resolved_shot: Dict[str, Any], pdir: Path, bible: Any, bible_c
     _b_wr = (bible.get("world_rules") if isinstance(bible, dict) else None) or {}
     if isinstance(_b_wr, dict) and _b_wr.get("asr_currency_norm_v1") is True and str(resolved_shot.get("dialogue") or "").strip():
         qc_shot = {**qc_shot, "world_rules": {**(qc_shot.get("world_rules") or {}), "asr_currency_norm_v1": True}}
+    if isinstance(_b_wr, dict) and _b_wr.get("cinema_camera_craft_v3") is True and isinstance(resolved_shot.get("resolved_camera_craft"), dict):
+        qc_shot = {**qc_shot, "world_rules": {**(qc_shot.get("world_rules") or {}), "cinema_camera_craft_v3": True}}
     if _trim_quality.enabled(bible):   # trim_by_quality_v1: record whole-take trim facts (default OFF, cache key)
         qc_shot = {**qc_shot, _trim_quality.SHOT_KEY: _trim_quality.VERSION}
     return qc_shot

@@ -67,7 +67,7 @@ def _run_qc_subprocess(cmd: List[str], **kwargs: Any) -> subprocess.CompletedPro
 # so BUMP IT (any new string) whenever a change can alter what `evaluate_generated_clip` returns for the same clip and
 # shot: a threshold, a gate, a defect rule, the quality score, a metric, the ASR model or its normalisation. Pure
 # refactors, logging and selection-only changes (`choose_best_result`) need no bump.
-QC_ENGINE_VERSION = "2026-12-10.11"
+QC_ENGINE_VERSION = "2026-12-10.12"
 
 # --- Burned-in text (lesson L66): a take with a subtitle drawn into the picture is a QC_REJECT ---------------------
 # Native-audio dialogue takes sometimes burn the spoken line into the frame ("Msr. Quinna" typo, farmer25 S910). The
@@ -1409,6 +1409,393 @@ class FilmQCEngine:
             "first_anom_s": round(first_anom_s, 2),
             "occupied_cols": sorted(occupied_cols),
             "confirmed": summary,
+        }
+
+    @classmethod
+    def analyze_camera_trajectory(
+        cls,
+        clip_path: Path,
+        shot_spec: Dict[str, Any],
+        *,
+        max_t: Optional[float] = None,
+    ) -> Dict[str, Any]:
+        """Gate 3E (`cinema_camera_craft_v3` Phase 2A): Motion-Aware QC combining global background
+        RANSAC similarity/homography decomposition (`tx, ty, scale, roll, monotonicity`),
+        homography-compensated background residual anomaly detection, continuous YuNet face guard,
+        and rack-focus sharpness-shift diagnostics.
+        """
+        from muse_studio.core import cinema_grammar_v3 as _cg3_tr
+
+        contract = _cg3_tr.trajectory_contract_for(shot_spec)
+        if contract is None:
+            return {"valid": False, "skipped": True, "reason": "no_v3_contract", "defects": [], "warnings": []}
+
+        cap = cv2.VideoCapture(str(clip_path))
+        if not cap.isOpened():
+            return {"valid": False, "skipped": False, "reason": "unopened", "defects": [], "warnings": []}
+
+        fps = float(cap.get(cv2.CAP_PROP_FPS) or 24.0)
+        if fps <= 0:
+            fps = 24.0
+        step = max(1, int(round(fps / 6.0)))
+        W, H = 384, 216
+        GX, GY = 6, 4
+        cw, ch = W // GX, H // GY
+        orig_w = float(cap.get(cv2.CAP_PROP_FRAME_WIDTH) or 1280.0)
+        px_scale = 1280.0 / float(W)
+
+        caps_v3 = _cg3_tr.effective_window_caps(shot_spec)
+        eff_max_t = float(max_t) if max_t is not None else None
+        if caps_v3 is not None:
+            eff_max_t = min(eff_max_t, caps_v3[1]) if eff_max_t is not None else caps_v3[1]
+
+        bgr_frames: List[np.ndarray] = []
+        gray_frames: List[np.ndarray] = []
+        blur_frames: List[np.ndarray] = []
+        ts_list: List[float] = []
+        f_idx = 0
+        try:
+            while cap.grab():
+                t_cur = f_idx / fps
+                if eff_max_t is not None and t_cur > eff_max_t + 0.05:
+                    break
+                if f_idx % step == 0:
+                    ok, frm = cap.retrieve()
+                    if ok and frm is not None:
+                        sm = cv2.resize(frm, (W, H), interpolation=cv2.INTER_AREA)
+                        bgr_frames.append(sm)
+                        gr = cv2.cvtColor(sm, cv2.COLOR_BGR2GRAY)
+                        gray_frames.append(gr)
+                        blur_frames.append(cv2.GaussianBlur(sm, (5, 5), 0).astype(np.float32))
+                        ts_list.append(round(t_cur, 2))
+                f_idx += 1
+        finally:
+            cap.release()
+
+        if len(gray_frames) < 4:
+            return {
+                "valid": False,
+                "skipped": False,
+                "reason": "too_few_frames",
+                "frames": len(gray_frames),
+                "defects": [],
+                "warnings": [],
+            }
+
+        # Layer 4: Continuous face visibility scan across sampled frames
+        forbid_faces = bool(contract.get("forbid_faces"))
+        require_face_cont = bool(contract.get("require_face_continuous"))
+        occupied_cols: set = set()
+        face_counts: List[int] = []
+        n_fr = len(bgr_frames)
+        sample_indices = sorted({int(round(i * (n_fr - 1) / max(1, min(7, n_fr - 1)))) for i in range(min(8, n_fr))})
+        det = cls._get_yunet_bg_detector(W, H)
+        for si in sample_indices:
+            frm_u8 = bgr_frames[si]
+            f_here = 0
+            if det:
+                with cls._YUNET_BG_LOCK:
+                    try:
+                        _, faces = det.detect(frm_u8)
+                    except Exception:
+                        faces = None
+                if faces is not None:
+                    for row in faces:
+                        fx, fy, fw, fh = float(row[0]) / W, float(row[1]) / H, float(row[2]) / W, float(row[3]) / H
+                        f_score = float(row[-1]) if len(row) >= 15 else 1.0
+                        if f_score < 0.72 or fh < 0.085 or fy > 0.72:
+                            continue
+                        f_here += 1
+                        if not forbid_faces:
+                            cx_f = fx + 0.5 * fw
+                            hw_f = max(1.8 * fw, 0.14)
+                            for gx in range(GX):
+                                if (gx + 1) / GX >= (cx_f - hw_f) and (gx / GX) <= (cx_f + hw_f):
+                                    occupied_cols.add(gx)
+            else:
+                rects = cls._detect_face_rects(frm_u8)
+                for (rx, ry, rw, rh) in rects:
+                    if (rh / float(H)) >= 0.095 and (ry / float(H)) <= 0.72:
+                        f_here += 1
+                        if not forbid_faces:
+                            cx_f = (rx + 0.5 * rw) / float(W)
+                            hw_f = max(1.8 * (rw / float(W)), 0.14)
+                            for gx in range(GX):
+                                if (gx + 1) / GX >= (cx_f - hw_f) and (gx / GX) <= (cx_f + hw_f):
+                                    occupied_cols.add(gx)
+            face_counts.append(f_here)
+
+        max_faces_det = max(face_counts) if face_counts else 0
+        face_present_ratio = round(sum(1 for c in face_counts if c > 0) / float(max(1, len(face_counts))), 3)
+
+        # Build background tracking mask (exclude actor columns on subject shots; keep full interior on empty scenes)
+        bg_mask = np.ones((H, W), dtype=np.uint8) * 255
+        if not forbid_faces:
+            blk = shot_spec.get("blocking") if isinstance(shot_spec.get("blocking"), dict) else {}
+            if not occupied_cols:
+                scr_pos = blk.get("screen_positions") if isinstance(blk.get("screen_positions"), dict) else {}
+                for c_id in (blk.get("in_frame") or shot_spec.get("characters_present") or []):
+                    sp = str(scr_pos.get(str(c_id)) or "").lower()
+                    if "left" in sp:
+                        occupied_cols.update({1, 2})
+                    elif "right" in sp:
+                        occupied_cols.update({3, 4})
+                    else:
+                        occupied_cols.update({2, 3})
+            for gx in occupied_cols:
+                bg_mask[:, gx * cw : (gx + 1) * cw] = 0
+            if int((bg_mask > 0).sum()) < int(0.25 * W * H):
+                # Keep outer border bands so dolly on a close-up still has background anchors
+                bg_mask[:, : int(W * 0.22)] = 255
+                bg_mask[:, int(W * 0.78) :] = 255
+                bg_mask[: int(H * 0.22), :] = 255
+
+        # Layer 1: Step-to-step RANSAC similarity transform decoupled around image center (cx, cy)
+        cx_i, cy_i = W * 0.5, H * 0.5
+        tx_steps: List[float] = []
+        ty_steps: List[float] = []
+        scale_steps: List[float] = []
+        roll_cum = 0.0
+        roll_max = 0.0
+        for i in range(1, n_fr):
+            g_prev = gray_frames[i - 1]
+            g_cur = gray_frames[i]
+            pts0 = cv2.goodFeaturesToTrack(g_prev, maxCorners=220, qualityLevel=0.01, minDistance=6, mask=bg_mask)
+            if pts0 is None or len(pts0) < 10:
+                continue
+            pts1, st, _ = cv2.calcOpticalFlowPyrLK(g_prev, g_cur, pts0, None, winSize=(19, 19), maxLevel=3)
+            if pts1 is None or st is None:
+                continue
+            good = st.ravel() == 1
+            if int(good.sum()) < 8:
+                continue
+            M, _ = cv2.estimateAffinePartial2D(
+                pts0[good], pts1[good], method=cv2.RANSAC, ransacReprojThreshold=3.0
+            )
+            if M is None:
+                continue
+            s_step = float(np.hypot(M[0, 0], M[1, 0]))
+            if not (0.85 <= s_step <= 1.18):
+                continue
+            dx_c = (M[0, 0] * cx_i + M[0, 1] * cy_i + M[0, 2] - cx_i) * px_scale
+            dy_c = (M[1, 0] * cx_i + M[1, 1] * cy_i + M[1, 2] - cy_i) * px_scale
+            r_step = float(np.degrees(np.arctan2(M[1, 0], M[0, 0])))
+            tx_steps.append(float(dx_c))
+            ty_steps.append(float(dy_c))
+            scale_steps.append(s_step)
+            roll_cum += r_step
+            roll_max = max(roll_max, abs(roll_cum))
+
+        tx_cum_px = round(float(sum(tx_steps)), 2)
+        ty_cum_px = round(float(sum(ty_steps)), 2)
+        cum_scale = 1.0
+        for s_v in scale_steps:
+            cum_scale *= s_v
+        scale_cum_pct = round((cum_scale - 1.0) * 100.0, 2)
+        roll_max_deg = round(float(roll_max), 2)
+
+        sig_tx = [v for v in tx_steps if abs(v) >= 0.5]
+        exp_sign = int(contract.get("expected_tx_sign") or (1 if tx_cum_px >= 0 else -1))
+        tx_mono = (
+            round(sum(1 for v in sig_tx if (v * exp_sign) > 0) / float(len(sig_tx)), 3)
+            if sig_tx
+            else 0.0
+        )
+        sig_sc = [s - 1.0 for s in scale_steps if abs(s - 1.0) >= 0.0012]
+        scale_mono = (
+            round(sum(1 for ds in sig_sc if ds > 0) / float(len(sig_sc)), 3)
+            if sig_sc
+            else 0.0
+        )
+
+        # Layer 3: Homography-compensated background residual (catches self-opening fixtures/morph even while moving)
+        max_bg_res = 0.0
+        sustained_anom_count = 0
+        peak_anom_t: Optional[float] = None
+        ones_mask = np.ones((H, W), dtype=np.uint8) * 255
+        mx0, mx1 = int(W * 0.12), int(W * 0.88)
+        my0, my1 = int(H * 0.12), int(H * 0.88)
+        consec_hi = 0
+        res_thresh = float(contract.get("max_bg_residual_l1") or 18.0)
+        for i in range(2, n_fr):
+            ga, gb = gray_frames[i - 2], gray_frames[i]
+            pts_a = cv2.goodFeaturesToTrack(ga, maxCorners=220, qualityLevel=0.01, minDistance=6, mask=bg_mask)
+            if pts_a is None or len(pts_a) < 12:
+                consec_hi = 0
+                continue
+            pts_b, st_b, _ = cv2.calcOpticalFlowPyrLK(ga, gb, pts_a, None, winSize=(19, 19), maxLevel=3)
+            if pts_b is None or st_b is None or int((st_b.ravel() == 1).sum()) < 10:
+                consec_hi = 0
+                continue
+            gb_mask = st_b.ravel() == 1
+            H_mat, _ = cv2.findHomography(pts_a[gb_mask], pts_b[gb_mask], cv2.RANSAC, 4.0)
+            if H_mat is None or not np.all(np.isfinite(H_mat)):
+                consec_hi = 0
+                continue
+            warped_a = cv2.warpPerspective(blur_frames[i - 2], H_mat, (W, H), flags=cv2.INTER_LINEAR)
+            valid_w = cv2.warpPerspective(ones_mask, H_mat, (W, H), flags=cv2.INTER_NEAREST)
+            diff_map = np.mean(np.abs(blur_frames[i] - warped_a), axis=2)
+            frame_peak = 0.0
+            for gy in range(GY):
+                y0_c, y1_c = max(my0, gy * ch), min(my1, (gy + 1) * ch)
+                if y1_c - y0_c < 8:
+                    continue
+                for gx in range(GX):
+                    if gx in occupied_cols:
+                        continue
+                    x0_c, x1_c = max(mx0, gx * cw), min(mx1, (gx + 1) * cw)
+                    if x1_c - x0_c < 8:
+                        continue
+                    vw_cell = valid_w[y0_c:y1_c, x0_c:x1_c] >= 250
+                    if int(vw_cell.sum()) < int(0.60 * (y1_c - y0_c) * (x1_c - x0_c)):
+                        continue
+                    cell_val = float(np.mean(diff_map[y0_c:y1_c, x0_c:x1_c][vw_cell]))
+                    if cell_val > frame_peak:
+                        frame_peak = cell_val
+            if frame_peak > max_bg_res:
+                max_bg_res = frame_peak
+            if frame_peak > res_thresh:
+                consec_hi += 1
+                if consec_hi >= 2:
+                    sustained_anom_count += 1
+                    if peak_anom_t is None:
+                        peak_anom_t = ts_list[i]
+            else:
+                consec_hi = 0
+        max_bg_res = round(float(max_bg_res), 2)
+
+        # Rack focus diagnostic: sharpness ratio between lower foreground band and upper-center subject band
+        focus_shift_ratio: Optional[float] = None
+        if contract.get("check_focus_shift") and n_fr >= 4:
+            def _band_sharpness(g_img: np.ndarray) -> Tuple[float, float]:
+                fg_b = g_img[int(H * 0.65) :, :]
+                subj_b = g_img[int(H * 0.15) : int(H * 0.60), int(W * 0.20) : int(W * 0.80)]
+                return (
+                    float(cv2.Laplacian(fg_b, cv2.CV_64F).var()),
+                    float(cv2.Laplacian(subj_b, cv2.CV_64F).var()),
+                )
+            fg0, sb0 = _band_sharpness(gray_frames[1])
+            fg1, sb1 = _band_sharpness(gray_frames[-2])
+            r0 = (sb0 + 1.0) / (fg0 + 1.0)
+            r1 = (sb1 + 1.0) / (fg1 + 1.0)
+            focus_shift_ratio = round(float(r1 / max(1e-6, r0)), 3)
+
+        # Layer 2: Intent-Trajectory Contract Evaluation
+        tr_defects: List[str] = []
+        tr_warnings: List[str] = []
+        kind = str(contract.get("kind") or "")
+        tech_name = str((shot_spec.get("resolved_camera_craft") or {}).get("technique") or kind)
+
+        if forbid_faces and max_faces_det > 0:
+            code_f = "DEFECT_FOOTWEAR_FACE_LEAK" if tech_name == "footwear_detail_static" else "DEFECT_ENVIRONMENT_PERSON_LEAK"
+            tr_defects.append(
+                f"{code_f}: Phát hiện {max_faces_det} khuôn mặt trong shot cấm mặt ({tech_name}, ratio={face_present_ratio})."
+            )
+        if require_face_cont and len(face_counts) >= 3 and face_present_ratio < 0.50:
+            has_ff_face_expect = bool(shot_spec.get("first_frame_path")) or max_faces_det > 0
+            if has_ff_face_expect:
+                tr_defects.append(
+                    f"DEFECT_DOLLY_FACE_LOST: Chủ thể mất mặt trong lúc dolly push-in (face_present_ratio={face_present_ratio:.2f} < 0.50)."
+                )
+
+        if kind == "lateral_slider":
+            min_tx = float(contract["min_tx_px"])
+            signed_proj = tx_cum_px * exp_sign
+            if signed_proj < min_tx:
+                tr_defects.append(
+                    f"DEFECT_CAMERA_TRAJECTORY_MISMATCH: environment_lateral_slider ({contract['direction']}) "
+                    f"không trượt đúng trục ngang kỳ vọng (tx={tx_cum_px:+.1f}px, proj={signed_proj:+.1f}px < {min_tx:.1f}px)."
+                )
+            if abs(tx_cum_px) >= min_tx and abs(ty_cum_px) > abs(tx_cum_px) * float(contract["max_ty_ratio"]):
+                tr_defects.append(
+                    f"DEFECT_CAMERA_TRAJECTORY_MISMATCH: Trôi dọc quá mức trên lateral slider (ty={ty_cum_px:+.1f}px vs tx={tx_cum_px:+.1f}px)."
+                )
+            if abs(scale_cum_pct) > float(contract["max_zoom_pct"]):
+                tr_defects.append(
+                    f"DEFECT_CAMERA_UNINTENDED_ZOOM: Lateral slider tự zoom ({scale_cum_pct:+.1f}% > ±{contract['max_zoom_pct']:.1f}%)."
+                )
+            if roll_max_deg > float(contract["max_roll_deg"]):
+                tr_defects.append(
+                    f"DEFECT_CAMERA_HORIZON_ROLL: Nghiêng chân trời trên slider ({roll_max_deg:.2f}° > {contract['max_roll_deg']:.1f}°)."
+                )
+            if sig_tx and tx_mono < float(contract["min_monotonicity"]):
+                tr_defects.append(
+                    f"DEFECT_CAMERA_TRAJECTORY_REVERSAL: Chuyển động slider giật/đảo chiều (monotonicity={tx_mono:.2f} < {contract['min_monotonicity']:.2f})."
+                )
+            if sustained_anom_count > 0:
+                tr_defects.append(
+                    f"DEFECT_MOVING_BG_ANOMALY: Phát hiện nền biến dạng/đồ vật tự dịch chuyển bất thường khi slider đang chạy "
+                    f"(max_residual={max_bg_res:.1f} > {res_thresh:.1f} tại {peak_anom_t}s)."
+                )
+        elif kind == "dolly_push_in":
+            min_s = float(contract["min_scale_pct"])
+            max_s = float(contract["max_scale_pct"])
+            if scale_cum_pct < min_s:
+                tr_defects.append(
+                    f"DEFECT_CAMERA_TRAJECTORY_MISMATCH: dolly_push_in_slow không tiến vào như thiết kế "
+                    f"(scale={scale_cum_pct:+.1f}% < +{min_s:.1f}%)."
+                )
+            elif scale_cum_pct > max_s:
+                tr_defects.append(
+                    f"DEFECT_CAMERA_UNINTENDED_ZOOM: dolly_push_in_slow phóng quá đà ({scale_cum_pct:+.1f}% > +{max_s:.1f}%)."
+                )
+            if abs(tx_cum_px) > float(contract["max_lateral_drift_px"]):
+                tr_defects.append(
+                    f"DEFECT_CAMERA_TRAJECTORY_MISMATCH: dolly_push_in_slow bị lia ngang mạnh (tx={tx_cum_px:+.1f}px)."
+                )
+            if roll_max_deg > float(contract["max_roll_deg"]):
+                tr_defects.append(
+                    f"DEFECT_CAMERA_HORIZON_ROLL: Nghiêng chân trời trên dolly ({roll_max_deg:.2f}° > {contract['max_roll_deg']:.1f}°)."
+                )
+            if sig_sc and scale_mono < float(contract["min_monotonicity"]):
+                tr_defects.append(
+                    f"DEFECT_CAMERA_TRAJECTORY_REVERSAL: Dolly giật lùi/đảo chiều (scale_monotonicity={scale_mono:.2f} < {contract['min_monotonicity']:.2f})."
+                )
+            if sustained_anom_count > 0:
+                tr_defects.append(
+                    f"DEFECT_MOVING_BG_ANOMALY: Phát hiện nền biến dạng/đồ vật tự dịch chuyển bất thường khi dolly đang chạy "
+                    f"(max_residual={max_bg_res:.1f} > {res_thresh:.1f} tại {peak_anom_t}s)."
+                )
+        elif kind == "rack_focus":
+            drift_tot = float(np.hypot(tx_cum_px, ty_cum_px))
+            if drift_tot > float(contract["max_drift_px"]):
+                tr_defects.append(
+                    f"DEFECT_CAMERA_DRIFT: rack_focus_static phải khóa máy tĩnh nhưng thân máy trôi ({drift_tot:.1f}px > {contract['max_drift_px']:.1f}px)."
+                )
+            if abs(scale_cum_pct) > float(contract["max_zoom_pct"]):
+                tr_defects.append(
+                    f"DEFECT_CAMERA_UNINTENDED_ZOOM: rack_focus_static tự zoom ({scale_cum_pct:+.1f}% > ±{contract['max_zoom_pct']:.1f}%)."
+                )
+            if roll_max_deg > float(contract["max_roll_deg"]):
+                tr_defects.append(
+                    f"DEFECT_CAMERA_HORIZON_ROLL: Nghiêng khung trên rack_focus_static ({roll_max_deg:.2f}°)."
+                )
+            if focus_shift_ratio is not None and 0.90 <= focus_shift_ratio <= 1.11:
+                tr_warnings.append(
+                    f"RACK_FOCUS_WEAK_SHIFT: Độ chuyển nét đo được nhẹ (focus_shift_ratio={focus_shift_ratio:.3f}); kiểm tra bằng mắt."
+                )
+
+        return {
+            "valid": True,
+            "skipped": False,
+            "kind": kind,
+            "technique": tech_name,
+            "frames": n_fr,
+            "orig_width": int(orig_w),
+            "tx_cum_px": tx_cum_px,
+            "ty_cum_px": ty_cum_px,
+            "scale_cum_pct": scale_cum_pct,
+            "roll_max_deg": roll_max_deg,
+            "tx_monotonicity": tx_mono,
+            "scale_monotonicity": scale_mono,
+            "max_bg_residual_l1": max_bg_res,
+            "sustained_bg_anomalies": sustained_anom_count,
+            "peak_anom_t": peak_anom_t,
+            "max_faces_detected": max_faces_det,
+            "face_present_ratio": face_present_ratio,
+            "focus_shift_ratio": focus_shift_ratio,
+            "defects": tr_defects,
+            "warnings": tr_warnings,
         }
 
     @staticmethod
@@ -3537,8 +3924,12 @@ class FilmQCEngine:
                 defects.append(
                     f"DEFECT_CAMERA_DRIFT: Camera tự zoom xuyên tâm quá ngưỡng khóa tĩnh ({flow_res['camera_zoom_pct']:+.1f}% > 14%)."
                 )
-            if not has_dialogue and not has_body_motion_verb and (
-                flow_res.get("nod_range_pct", 0.0) > 25.0 or flow_res.get("shake_range_pct", 0.0) > 25.0
+            if (
+                not has_dialogue
+                and not has_body_motion_verb
+                and (shot_spec.get("allow_camera_motion") is not True)
+                and (not native_3d_cam)
+                and (flow_res.get("nod_range_pct", 0.0) > 25.0 or flow_res.get("shake_range_pct", 0.0) > 25.0)
             ):
                 defects.append(
                     f"DEFECT_UNLICENSED_HEAD_MOTION: Đầu lắc/gật bất thường ở cảnh tĩnh (nod={flow_res['nod_range_pct']}%, shake={flow_res['shake_range_pct']}%)."
@@ -3910,6 +4301,29 @@ class FilmQCEngine:
             except Exception as bge:
                 metrics["unattended_bg_motion_error"] = str(bge)
 
+        # Gate 3E (`cinema_camera_craft_v3` Phase 2A): Motion-Aware Trajectory, Homography Residual & Face-Leak Guard
+        v3_qc_on = (
+            isinstance(world_rules, dict)
+            and world_rules.get("cinema_camera_craft_v3") is True
+            and isinstance(shot_spec.get("resolved_camera_craft"), dict)
+        )
+        v3_caps_eval: Optional[Tuple[float, float]] = None
+        if v3_qc_on:
+            try:
+                from muse_studio.core import cinema_grammar_v3 as _cg3_eval
+
+                v3_caps_eval = _cg3_eval.effective_window_caps(shot_spec)
+                if v3_caps_eval is not None:
+                    trim_out = round(min(trim_out, v3_caps_eval[1], trim_in + v3_caps_eval[0]), 2)
+                traj_res = cls.analyze_camera_trajectory(clip_path, shot_spec, max_t=trim_out)
+                metrics["camera_trajectory_v3"] = traj_res
+                for td in traj_res.get("defects") or []:
+                    defects.append(str(td))
+                for tw in traj_res.get("warnings") or []:
+                    warnings.append(str(tw))
+            except Exception as tre:
+                metrics["camera_trajectory_v3_error"] = str(tre)
+
         early_cut_s = motion_res.get("early_transition_cut_s")
         if staging_kind != "source_action" and not keeps_business and early_cut_s is not None and (
             not has_dialogue or speech_start_s is None or speech_start_s >= 1.10
@@ -3997,6 +4411,11 @@ class FilmQCEngine:
                         trim_in, trim_out = fitted
             except Exception as te:   # recorded by Gate 3F, never silent
                 drift_exc = te
+
+        if v3_caps_eval is not None:
+            trim_out = round(min(trim_out, v3_caps_eval[1], trim_in + v3_caps_eval[0]), 2)
+            if trim_out <= trim_in:
+                trim_in = max(0.0, round(trim_out - min(1.0, v3_caps_eval[0]), 2))
 
         metrics["trim_window"] = {
             "trim_in_s": round(trim_in, 2),

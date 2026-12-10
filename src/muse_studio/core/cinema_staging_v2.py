@@ -927,21 +927,36 @@ def apply_cinema_staging_v2_pass(
 
             is_v3_env_f = v3_on and _cg3.is_environment_cutaway(beat_obj)
             is_v3_fw_f = v3_on and _cg3.is_footwear_detail(beat_obj)
+            is_v3_moving_f = v3_on and _cg3.is_moving_craft(beat_obj)
+            rc_v3_f = _cg3.get_resolved_craft(beat_obj) if v3_on else None
             if is_v3_env_f:
                 in_f = []
                 blk_f["in_frame"] = []
                 beat_obj["empty_scene"] = True
                 beat_obj["primary_character_id"] = ""
-            beat_obj["camera_motion"] = "static"
-            beat_obj["camera_move"] = "static"
             beat_obj["post_camera_motion"] = "static"
             beat_obj["subpixel_move"] = "static"
-            beat_obj["lock_static_camera"] = True
-            beat_obj["force_native_camera_motion"] = False
-            beat_obj["allow_camera_motion"] = False
             beat_obj.pop("allow_post_zoom", None)
-            beat_obj.pop("intentional_camera_motion", None)
-            beat_obj["camera_angle"] = _clean_static_angle_text(str(beat_obj.get("camera_angle") or ""))
+            if is_v3_moving_f and rc_v3_f is not None:
+                mv_prompt = str(rc_v3_f.get("motion_prompt") or rc_v3_f.get("motion") or "controlled camera motion")
+                beat_obj["camera_motion"] = mv_prompt
+                beat_obj["camera_move"] = str(rc_v3_f.get("motion") or "static")
+                beat_obj["lock_static_camera"] = False
+                beat_obj["force_native_camera_motion"] = True
+                beat_obj["allow_camera_motion"] = True
+                beat_obj["intentional_camera_motion"] = {
+                    "kind": str(rc_v3_f.get("technique") or ""),
+                    "native_3d": True,
+                    "v3_contract": True,
+                }
+            else:
+                beat_obj["camera_motion"] = "static"
+                beat_obj["camera_move"] = "static"
+                beat_obj["lock_static_camera"] = True
+                beat_obj["force_native_camera_motion"] = False
+                beat_obj["allow_camera_motion"] = False
+                beat_obj.pop("intentional_camera_motion", None)
+                beat_obj["camera_angle"] = _clean_static_angle_text(str(beat_obj.get("camera_angle") or ""))
             beat_obj["scene_cast"] = list(on_stage)
             beat_obj["characters_present"] = list(in_f)
 
@@ -1179,7 +1194,7 @@ def apply_cinema_staging_v2_pass(
             is_v3_env_req = bool(
                 v3_on
                 and isinstance(b.get("camera_craft"), Mapping)
-                and str(b["camera_craft"].get("technique") or "").strip() == "environment_static"
+                and str(b["camera_craft"].get("technique") or "").strip() in ("environment_static", "environment_lateral_slider")
             )
             entering_now = (
                 []
@@ -1322,7 +1337,7 @@ def apply_cinema_staging_v2_pass(
                     b.pop("foreground_element", None)
                     frag_v3 = _cg3.craft_key_fragment(rc_v3)
 
-                    if tech_v3 == "environment_static":
+                    if tech_v3 in ("environment_static", "environment_lateral_slider"):
                         blk["tier"] = "environment"
                         blk["plate"] = "detail"
                         blk["in_frame"] = []
@@ -1331,8 +1346,8 @@ def apply_cinema_staging_v2_pass(
                         b["characters_present"] = []
                         b["primary_character_id"] = ""
                         b["lead_face_required"] = False
-                        b["framing"] = "Medium Shot" if int(rc_v3["lens_mm"]) >= 50 else "Wide Shot"
-                        b["shot_craft"] = "pillow_atmospheric_cutaway"
+                        b["framing"] = "Wide Shot" if tech_v3 == "environment_lateral_slider" else ("Medium Shot" if int(rc_v3["lens_mm"]) >= 50 else "Wide Shot")
+                        b["shot_craft"] = "environment_lateral_slider" if tech_v3 == "environment_lateral_slider" else "pillow_atmospheric_cutaway"
                         env_safe_clause = str(
                             rc_v3.get("setting_clause")
                             or "Quiet unoccupied architectural frame under steady ambient lighting; zero people, zero silhouettes, zero glass reflections."
@@ -1409,7 +1424,7 @@ def apply_cinema_staging_v2_pass(
                         _finalize_and_append(b, f"{frag_v3}_{'_'.join(hd_cids) or 'ROOM'}", postures)
                         continue
 
-                    if tech_v3 == "authority_low_static":
+                    if tech_v3 in ("authority_low_static", "dolly_push_in_slow", "rack_focus_static"):
                         auth_cid = str(b.get("speaker_id") or b.get("primary_character_id") or (on_stage[0] if on_stage else "")).strip()
                         if auth_cid not in on_stage and on_stage:
                             auth_cid = on_stage[0]
@@ -1420,10 +1435,14 @@ def apply_cinema_staging_v2_pass(
                         blk["bank_side"] = auth_side
                         blk["in_frame"] = [auth_cid] if auth_cid else []
                         blk["same_bank_cluster"] = False
-                        blk["z_depth"] = {auth_cid: "mid"} if auth_cid else {}
+                        blk["z_depth"] = {auth_cid: ("fore" if tech_v3 == "dolly_push_in_slow" else "mid")} if auth_cid else {}
                         b["primary_character_id"] = auth_cid
-                        b["framing"] = "Medium Shot"
-                        b["shot_craft"] = "low_angle_authority"
+                        b["framing"] = "Medium Close-up" if tech_v3 in ("dolly_push_in_slow", "rack_focus_static") else "Medium Shot"
+                        b["shot_craft"] = (
+                            "dolly_push_in_slow"
+                            if tech_v3 == "dolly_push_in_slow"
+                            else ("rack_focus_static" if tech_v3 == "rack_focus_static" else "low_angle_authority")
+                        )
                         b["lead_face_required"] = True
                         b["gaze"] = b.get("gaze") or f"looking screen-{auth_opp}"
                         b["lip_visibility"] = "on_camera" if has_spoken_dlg else "none"
@@ -2181,7 +2200,23 @@ def audit_cinema_staging_v2(
         role = str(sh.get("continuity_role") or "")
         blk = sh.get("blocking") if isinstance(sh.get("blocking"), Mapping) else {}
 
-        if (
+        is_v3_moving_sh = _cg3.enabled(bible) and _cg3.is_moving_craft(sh)
+        if is_v3_moving_sh:
+            if (
+                post_m != "static"
+                or sub_m != "static"
+                or sh.get("allow_post_zoom") is True
+                or re.search(r"(?<!\bno\s)(?<!\bzero\s)\bzoom[- ]in\b", cp, re.I)
+            ):
+                findings.append(
+                    {
+                        "code": "CS2_ZOOM_OR_CAMERA_DRIFT_LEAK",
+                        "severity": "HARD",
+                        "shot_id": sid,
+                        "detail": f"v3 moving shot leaked post zoom/crop: post={post_m}, subpx={sub_m}, allow_post_zoom={sh.get('allow_post_zoom')}",
+                    }
+                )
+        elif (
             cam_m not in ("static", "locked", "none", "")
             or post_m != "static"
             or sub_m != "static"
@@ -2200,7 +2235,7 @@ def audit_cinema_staging_v2(
             "insert" in str(sh.get("framing") or "").lower()
             or sh.get("cutaway_type") == "prop_insert"
             or sh.get("empty_scene") is True
-            or str(sh.get("continuity_role") or "") == "v3_environment_cutaway"
+            or str(sh.get("continuity_role") or "") in ("v3_environment_cutaway", "v3_environment_slider")
         )
         if not is_ins:
             char_shots += 1

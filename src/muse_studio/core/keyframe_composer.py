@@ -873,7 +873,8 @@ class KeyframeComposer:
                     chars_for_still = [str(shot["primary_character_id"])]
             rc_kf = _cg3_kf.get_resolved_craft(shot) if v3_craft_on else None
             v3_tech_kf = str(rc_kf.get("technique") or "") if rc_kf else ""
-            v3_env_kf = v3_tech_kf == "environment_static"
+            v3_env_kf = v3_tech_kf in ("environment_static", "environment_lateral_slider")
+            v3_env_slider_kf = v3_tech_kf == "environment_lateral_slider"
             v3_fw_kf = v3_tech_kf == "footwear_detail_static"
             v3_high_diag_kf = v3_tech_kf == "high_diagonal_35_static"
             v3_auth_low_kf = v3_tech_kf == "authority_low_static"
@@ -1482,13 +1483,24 @@ class KeyframeComposer:
                 opening = shot.get("opening_state")
                 if v3_env_kf and rc_kf:
                     env_set_note = str(rc_kf.get("setting_clause") or "").strip()
-                    subject_desc = (
-                        "Static atmospheric architectural cutaway: strictly empty frame with ZERO people, ZERO silhouettes, "
-                        "ZERO distant figures, and ZERO reflections of people in glass or mirrors."
-                        + (f" {env_set_note}" if env_set_note else "")
-                        + (f" Opening state: {str(opening).rstrip('.')}." if opening else "")
-                    )
-                    scene_context = "Environmental stillness: steady practical lighting matching scene time of day, fixed furniture, zero unattended motion."
+                    if v3_env_slider_kf:
+                        subject_desc = (
+                            "Unoccupied architectural two-layer parallax opening frame for a slow horizontal slider: "
+                            "place a clean vertical foreground architectural edge (doorframe jamb or window casing) along one outer margin "
+                            "with clear receding room/window depth behind; strictly ZERO people, ZERO silhouettes, ZERO distant figures, "
+                            "and ZERO reflections of people in glass or mirrors."
+                            + (f" {env_set_note}" if env_set_note else "")
+                            + (f" Opening state: {str(opening).rstrip('.')}." if opening else "")
+                        )
+                        scene_context = "Architectural parallax lock: crisp foreground edge separation, steady practical lighting matching scene time of day, fixed furniture, strictly unoccupied space."
+                    else:
+                        subject_desc = (
+                            "Static atmospheric architectural cutaway: strictly empty frame with ZERO people, ZERO silhouettes, "
+                            "ZERO distant figures, and ZERO reflections of people in glass or mirrors."
+                            + (f" {env_set_note}" if env_set_note else "")
+                            + (f" Opening state: {str(opening).rstrip('.')}." if opening else "")
+                        )
+                        scene_context = "Environmental stillness: steady practical lighting matching scene time of day, fixed furniture, zero unattended motion."
                 else:
                     subject_desc = "An empty scene: no people, no figures and no silhouettes anywhere in frame." + (
                         f" Opening state: {opening.rstrip('.')}." if opening else ""

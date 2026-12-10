@@ -71,6 +71,21 @@ _PROMPT_MOTION_LEAK_RE = re.compile(
     re.I,
 )
 
+_SLIDER_FORBIDDEN_MOTION_RE = re.compile(
+    r"(?<!\bno\s)(?<!\bzero\s)(?<!\bwithout\s)\b(?:zoom[- ]in|dolly\s+push-in|push[- ]in|"
+    r"tilt[- ]?up|tilt[- ]?down|pedestal[- ]?up|handheld\s+camera|orbiting\s+camera|whip\s+pan)\b",
+    re.I,
+)
+
+_DOLLY_FORBIDDEN_MOTION_RE = re.compile(
+    r"(?<!\bno\s)(?<!\bzero\s)(?<!\bwithout\s)\b(?:tilt[- ]?up|tilt[- ]?down|pedestal[- ]?up|"
+    r"handheld\s+camera|orbiting\s+camera|whip\s+pan|lateral\s+slider)\b",
+    re.I,
+)
+
+_SLIDER_DIRECTIONS = frozenset({"left", "right"})
+_RACK_FOCUS_DIRECTIONS = frozenset({"fg_to_bg", "bg_to_fg"})
+
 
 @dataclass(frozen=True)
 class CraftProfileSpec:
@@ -89,6 +104,7 @@ class CraftProfileSpec:
     max_source_end_s: float
     default_framing: str
     plate_kind: str
+    allow_native_motion: bool = False
 
 
 CRAFT_PROFILES_V3: Dict[str, CraftProfileSpec] = {
@@ -108,6 +124,25 @@ CRAFT_PROFILES_V3: Dict[str, CraftProfileSpec] = {
         max_source_end_s=4.0,
         default_framing="Wide Shot",
         plate_kind="detail",
+        allow_native_motion=False,
+    ),
+    "environment_lateral_slider": CraftProfileSpec(
+        technique="environment_lateral_slider",
+        shot_class="environment",
+        continuity_role="v3_environment_slider",
+        lens_mm=35,
+        height_m=1.4,
+        pitch_deg=0,
+        roll_deg=0,
+        azimuth_deg=0,
+        motion="lateral_slider",
+        faces="forbidden",
+        max_keep_s=4.0,
+        max_dialogue_keep_s=4.0,
+        max_source_end_s=4.0,
+        default_framing="Wide Shot",
+        plate_kind="detail",
+        allow_native_motion=True,
     ),
     "high_diagonal_35_static": CraftProfileSpec(
         technique="high_diagonal_35_static",
@@ -125,6 +160,7 @@ CRAFT_PROFILES_V3: Dict[str, CraftProfileSpec] = {
         max_source_end_s=4.0,
         default_framing="Wide Shot",
         plate_kind="elev_diag_35",
+        allow_native_motion=False,
     ),
     "authority_low_static": CraftProfileSpec(
         technique="authority_low_static",
@@ -142,6 +178,7 @@ CRAFT_PROFILES_V3: Dict[str, CraftProfileSpec] = {
         max_source_end_s=8.0,
         default_framing="Medium Shot",
         plate_kind="bank_side",
+        allow_native_motion=False,
     ),
     "footwear_detail_static": CraftProfileSpec(
         technique="footwear_detail_static",
@@ -159,6 +196,43 @@ CRAFT_PROFILES_V3: Dict[str, CraftProfileSpec] = {
         max_source_end_s=2.5,
         default_framing="Close-up Detail",
         plate_kind="detail",
+        allow_native_motion=False,
+    ),
+    "dolly_push_in_slow": CraftProfileSpec(
+        technique="dolly_push_in_slow",
+        shot_class="motivated_dolly",
+        continuity_role="v3_dolly_push_in",
+        lens_mm=50,
+        height_m=1.45,
+        pitch_deg=0,
+        roll_deg=0,
+        azimuth_deg=0,
+        motion="dolly_push_in",
+        faces="required",
+        max_keep_s=4.5,
+        max_dialogue_keep_s=4.5,
+        max_source_end_s=4.5,
+        default_framing="Medium Close-up",
+        plate_kind="bank_side",
+        allow_native_motion=True,
+    ),
+    "rack_focus_static": CraftProfileSpec(
+        technique="rack_focus_static",
+        shot_class="optical_focus",
+        continuity_role="v3_rack_focus",
+        lens_mm=85,
+        height_m=1.45,
+        pitch_deg=0,
+        roll_deg=0,
+        azimuth_deg=0,
+        motion="rack_focus",
+        faces="required",
+        max_keep_s=4.0,
+        max_dialogue_keep_s=6.0,
+        max_source_end_s=6.0,
+        default_framing="Medium Close-up",
+        plate_kind="bank_side",
+        allow_native_motion=False,
     ),
 }
 
@@ -197,7 +271,30 @@ def is_footwear_detail(beat_or_shot: Mapping[str, Any]) -> bool:
 
 def is_environment_cutaway(beat_or_shot: Mapping[str, Any]) -> bool:
     rc = get_resolved_craft(beat_or_shot)
-    return bool(rc and rc.get("technique") == "environment_static")
+    return bool(rc and rc.get("technique") in ("environment_static", "environment_lateral_slider"))
+
+
+def is_environment_slider(beat_or_shot: Mapping[str, Any]) -> bool:
+    rc = get_resolved_craft(beat_or_shot)
+    return bool(rc and rc.get("technique") == "environment_lateral_slider")
+
+
+def is_moving_craft(beat_or_shot: Mapping[str, Any]) -> bool:
+    rc = get_resolved_craft(beat_or_shot)
+    if not rc:
+        return False
+    prof = CRAFT_PROFILES_V3.get(str(rc.get("technique") or ""))
+    return bool(prof and prof.allow_native_motion)
+
+
+def is_dolly_push_in(beat_or_shot: Mapping[str, Any]) -> bool:
+    rc = get_resolved_craft(beat_or_shot)
+    return bool(rc and rc.get("technique") == "dolly_push_in_slow")
+
+
+def is_rack_focus(beat_or_shot: Mapping[str, Any]) -> bool:
+    rc = get_resolved_craft(beat_or_shot)
+    return bool(rc and rc.get("technique") == "rack_focus_static")
 
 
 def is_high_diagonal(beat_or_shot: Mapping[str, Any]) -> bool:
@@ -212,10 +309,73 @@ def is_authority_low(beat_or_shot: Mapping[str, Any]) -> bool:
 
 _TECH_SHORT_TAG: Dict[str, str] = {
     "environment_static": "ENV",
+    "environment_lateral_slider": "ENVSL",
     "high_diagonal_35_static": "HD35",
     "authority_low_static": "AUTH",
     "footwear_detail_static": "FW",
+    "dolly_push_in_slow": "DOLLY",
+    "rack_focus_static": "RACK",
 }
+
+
+def trajectory_contract_for(beat_or_shot: Mapping[str, Any]) -> Optional[Dict[str, Any]]:
+    """Return the Motion-Aware QC trajectory & visibility contract for a resolved v3 shot, else None."""
+    rc = get_resolved_craft(beat_or_shot)
+    if rc is None:
+        return None
+    tech = str(rc.get("technique") or "")
+    if tech == "environment_lateral_slider":
+        direction = str(rc.get("direction") or "right").strip().lower()
+        # Camera sliding right makes background features move screen-left (negative tx), and vice versa.
+        expected_tx_sign = -1 if direction == "right" else 1
+        return {
+            "kind": "lateral_slider",
+            "direction": direction,
+            "expected_tx_sign": expected_tx_sign,
+            "min_tx_px": 8.0,
+            "max_ty_ratio": 0.45,
+            "max_zoom_pct": 6.5,
+            "max_roll_deg": 2.5,
+            "min_monotonicity": 0.65,
+            "max_bg_residual_l1": 18.0,
+            "forbid_faces": True,
+            "require_face_continuous": False,
+            "check_focus_shift": False,
+        }
+    if tech == "dolly_push_in_slow":
+        return {
+            "kind": "dolly_push_in",
+            "direction": "forward",
+            "min_scale_pct": 2.0,
+            "max_scale_pct": 22.0,
+            "max_lateral_drift_px": 42.0,
+            "max_roll_deg": 2.5,
+            "min_monotonicity": 0.60,
+            "max_bg_residual_l1": 20.0,
+            "forbid_faces": False,
+            "require_face_continuous": True,
+            "check_focus_shift": False,
+        }
+    if tech == "rack_focus_static":
+        return {
+            "kind": "rack_focus",
+            "focus_direction": str(rc.get("focus_direction") or "fg_to_bg"),
+            "max_drift_px": 18.0,
+            "max_zoom_pct": 5.0,
+            "max_roll_deg": 1.8,
+            "forbid_faces": False,
+            "require_face_continuous": False,
+            "check_focus_shift": True,
+        }
+    if tech in ("environment_static", "footwear_detail_static"):
+        return {
+            "kind": "static_face_free",
+            "technique": tech,
+            "forbid_faces": True,
+            "require_face_continuous": False,
+            "check_focus_shift": False,
+        }
+    return None
 
 
 def craft_key_fragment(resolved: Mapping[str, Any]) -> str:
@@ -223,7 +383,9 @@ def craft_key_fragment(resolved: Mapping[str, Any]) -> str:
     tech_raw = str(resolved.get("technique") or "").strip().lower()
     short_tag = _TECH_SHORT_TAG.get(tech_raw) or re.sub(r"[^A-Z0-9]+", "", tech_raw.upper())[:8] or "CRAFT"
     view_raw = str(resolved.get("view_id") or "DEFAULT").strip().upper()
-    digest = hashlib.sha256(f"{tech_raw}|{view_raw}".encode("utf-8")).hexdigest()[:8].upper()
+    dir_raw = str(resolved.get("direction") or resolved.get("focus_direction") or "").strip().upper()
+    sig = f"{tech_raw}|{view_raw}" if not dir_raw else f"{tech_raw}|{view_raw}|{dir_raw}"
+    digest = hashlib.sha256(sig.encode("utf-8")).hexdigest()[:8].upper()
     return f"V3_{short_tag}_{digest}"
 
 
@@ -255,23 +417,61 @@ def _detect_unsafe_face_blind_reveal(beat_or_shot: Mapping[str, Any]) -> Optiona
     return None
 
 
-def _detect_contradictory_raw_motion(beat_or_shot: Mapping[str, Any]) -> List[str]:
+def _detect_contradictory_raw_motion(
+    beat_or_shot: Mapping[str, Any],
+    prof: Optional[CraftProfileSpec] = None,
+) -> List[str]:
     issues: List[str] = []
     req = beat_or_shot.get("camera_craft") if isinstance(beat_or_shot.get("camera_craft"), Mapping) else {}
+    rc = get_resolved_craft(beat_or_shot)
+    if prof is None:
+        tech_guess = str((rc or req).get("technique") or "").strip()
+        prof = CRAFT_PROFILES_V3.get(tech_guess)
+
+    allow_native = bool(prof and prof.allow_native_motion)
     req_motion = str(req.get("motion") or "").strip().lower()
-    if req_motion and req_motion not in _STATIC_MOTION_WORDS:
-        issues.append(f"camera_craft.motion={req_motion!r} is not permitted in Phase 1 static profiles")
-    for k in ("camera_motion", "camera_move", "post_camera_motion", "subpixel_move"):
-        v = str(beat_or_shot.get(k) or "").strip().lower()
-        if v and v not in _STATIC_MOTION_WORDS:
-            issues.append(f"{k}={v!r} contradicts static v3 profile")
+    if not allow_native:
+        allowed_req_motions = _STATIC_MOTION_WORDS | ({prof.motion} if (prof and prof.motion == "rack_focus") else set())
+        if req_motion and req_motion not in allowed_req_motions:
+            issues.append(f"camera_craft.motion={req_motion!r} is not permitted in static v3 profile {prof.technique if prof else ''!r}")
+        for k in ("camera_motion", "camera_move", "post_camera_motion", "subpixel_move"):
+            v = str(beat_or_shot.get(k) or "").strip().lower()
+            if v and v not in _STATIC_MOTION_WORDS:
+                issues.append(f"{k}={v!r} contradicts static v3 profile")
+        if beat_or_shot.get("allow_post_zoom") is True:
+            issues.append("allow_post_zoom=True is forbidden under cinema_camera_craft_v3")
+        if beat_or_shot.get("force_native_camera_motion") is True:
+            issues.append("force_native_camera_motion=True contradicts static v3 profile")
+        icm = beat_or_shot.get("intentional_camera_motion")
+        if isinstance(icm, Mapping) and icm.get("native_3d") is True:
+            issues.append("intentional_camera_motion.native_3d=True contradicts static v3 profile")
+        return issues
+
+    # Moving Phase 2A profile (`environment_lateral_slider` or `dolly_push_in_slow`):
+    # Post 2D crop/zoom remains strictly forbidden, and raw motion may only match this profile's single axis.
     if beat_or_shot.get("allow_post_zoom") is True:
         issues.append("allow_post_zoom=True is forbidden under cinema_camera_craft_v3")
-    if beat_or_shot.get("force_native_camera_motion") is True:
-        issues.append("force_native_camera_motion=True contradicts Phase 1 static v3 profile")
-    icm = beat_or_shot.get("intentional_camera_motion")
-    if isinstance(icm, Mapping) and icm.get("native_3d") is True:
-        issues.append("intentional_camera_motion.native_3d=True contradicts Phase 1 static v3 profile")
+    for pk in ("post_camera_motion", "subpixel_move"):
+        pv = str(beat_or_shot.get(pk) or "").strip().lower()
+        if pv and pv not in _STATIC_MOTION_WORDS:
+            issues.append(f"{pk}={pv!r} (post 2D virtual move) is forbidden on native v3 profile {prof.technique!r}")
+
+    if prof is not None and prof.technique == "environment_lateral_slider":
+        ok_tokens = _STATIC_MOTION_WORDS | {"lateral_slider", "slider", "slider_left", "slider_right", "truck_left", "truck_right"}
+        if req_motion and req_motion not in ok_tokens:
+            issues.append(f"camera_craft.motion={req_motion!r} contradicts environment_lateral_slider")
+        for mk in ("camera_motion", "camera_move"):
+            mv = str(beat_or_shot.get(mk) or "").strip().lower()
+            if mv and mv not in ok_tokens and "horizontal camera slider" not in mv and "lateral slider" not in mv:
+                issues.append(f"{mk}={mv!r} contradicts environment_lateral_slider")
+    elif prof is not None and prof.technique == "dolly_push_in_slow":
+        ok_tokens = _STATIC_MOTION_WORDS | {"dolly_push_in", "dolly_in", "dolly_push_in_slow", "slow_dolly_in"}
+        if req_motion and req_motion not in ok_tokens:
+            issues.append(f"camera_craft.motion={req_motion!r} contradicts dolly_push_in_slow")
+        for mk in ("camera_motion", "camera_move"):
+            mv = str(beat_or_shot.get(mk) or "").strip().lower()
+            if mv and mv not in ok_tokens and "dolly push-in" not in mv:
+                issues.append(f"{mk}={mv!r} contradicts dolly_push_in_slow")
     return issues
 
 
@@ -381,7 +581,7 @@ def validate_and_resolve_craft_request(
             }
         )
 
-    for cm_issue in _detect_contradictory_raw_motion(beat):
+    for cm_issue in _detect_contradictory_raw_motion(beat, prof):
         errors.append(
             {
                 "code": "CGV3_CONTRADICTORY_CAMERA_MOTION",
@@ -392,6 +592,54 @@ def validate_and_resolve_craft_request(
 
     if prof is None:
         return None, errors
+
+    direction = ""
+    focus_direction = ""
+    motion_prompt = ""
+    if prof.technique == "environment_lateral_slider":
+        direction = str(req.get("direction") or "right").strip().lower()
+        if direction not in _SLIDER_DIRECTIONS:
+            errors.append(
+                {
+                    "code": "CGV3_INVALID_CRAFT_REQUEST",
+                    "severity": "HARD",
+                    "detail": f"environment_lateral_slider direction must be 'left' or 'right', got {direction!r}.",
+                }
+            )
+            direction = "right"
+        motion_prompt = (
+            f"slow steady horizontal camera slider gliding smoothly {direction} across the unoccupied space "
+            "past a subtle foreground architectural edge at constant 35mm focal length with natural 3D depth parallax, "
+            "zero optical zoom, zero tilt, and zero roll"
+        )
+    elif prof.technique == "dolly_push_in_slow":
+        dlg_words = len(str(beat.get("dialogue") or "").strip().split())
+        if dlg_words > 12 and not bool(beat.get("offscreen_narrator")):
+            errors.append(
+                {
+                    "code": "CGV3_DOLLY_SUBJECT_CONTRACT",
+                    "severity": "HARD",
+                    "detail": (
+                        f"dolly_push_in_slow is reserved for silent realization or short single-line beats (<= 12 words), "
+                        f"got {dlg_words} spoken words."
+                    ),
+                }
+            )
+        motion_prompt = (
+            "slow, imperceptibly steady physical 50mm dolly push-in creeping forward toward the subject with "
+            "subtle background depth parallax, constant lens perspective, zero abrupt optical zoom, zero lateral pan, and zero roll"
+        )
+    elif prof.technique == "rack_focus_static":
+        focus_direction = str(req.get("focus_direction") or "fg_to_bg").strip().lower()
+        if focus_direction not in _RACK_FOCUS_DIRECTIONS:
+            errors.append(
+                {
+                    "code": "CGV3_INVALID_CRAFT_REQUEST",
+                    "severity": "HARD",
+                    "detail": f"rack_focus_static focus_direction must be 'fg_to_bg' or 'bg_to_fg', got {focus_direction!r}.",
+                }
+            )
+            focus_direction = "fg_to_bg"
 
     req_view_id = str(req.get("view_id") or "").strip()
     view_res = _pd.resolve_craft_camera_view(loc_obj, tech, req_view_id, slots or {})
@@ -420,6 +668,10 @@ def validate_and_resolve_craft_request(
         "roll_deg": int(prof.roll_deg),
         "azimuth_deg": int(prof.azimuth_deg),
         "motion": prof.motion,
+        "allow_native_motion": bool(prof.allow_native_motion),
+        **({"direction": direction} if direction else {}),
+        **({"focus_direction": focus_direction} if focus_direction else {}),
+        **({"motion_prompt": motion_prompt} if motion_prompt else {}),
         "faces": prof.faces,
         "max_keep_s": float(max_keep),
         "max_source_end_s": float(prof.max_source_end_s),
@@ -540,7 +792,7 @@ def audit_cinema_grammar_v3(
             continue
 
         # Contradictory camera motion on resolved v3 shot
-        for cm_issue in _detect_contradictory_raw_motion(sh):
+        for cm_issue in _detect_contradictory_raw_motion(sh, prof):
             findings.append(
                 {
                     "code": "CGV3_CONTRADICTORY_CAMERA_MOTION",
@@ -550,15 +802,34 @@ def audit_cinema_grammar_v3(
                 }
             )
         cp = str(sh.get("compiled_prompt") or "")
-        if cp and _PROMPT_MOTION_LEAK_RE.search(cp):
-            findings.append(
-                {
-                    "code": "CGV3_CONTRADICTORY_CAMERA_MOTION",
-                    "severity": "HARD",
-                    "shot_id": sid,
-                    "detail": "compiled_prompt contains camera movement wording forbidden by static Phase 1 profile.",
-                }
-            )
+        if cp:
+            if not prof.allow_native_motion and _PROMPT_MOTION_LEAK_RE.search(cp):
+                findings.append(
+                    {
+                        "code": "CGV3_CONTRADICTORY_CAMERA_MOTION",
+                        "severity": "HARD",
+                        "shot_id": sid,
+                        "detail": "compiled_prompt contains camera movement wording forbidden by static v3 profile.",
+                    }
+                )
+            elif tech == "environment_lateral_slider" and _SLIDER_FORBIDDEN_MOTION_RE.search(cp):
+                findings.append(
+                    {
+                        "code": "CGV3_CONTRADICTORY_CAMERA_MOTION",
+                        "severity": "HARD",
+                        "shot_id": sid,
+                        "detail": "compiled_prompt on environment_lateral_slider contains off-axis or zoom motion wording.",
+                    }
+                )
+            elif tech == "dolly_push_in_slow" and _DOLLY_FORBIDDEN_MOTION_RE.search(cp):
+                findings.append(
+                    {
+                        "code": "CGV3_CONTRADICTORY_CAMERA_MOTION",
+                        "severity": "HARD",
+                        "shot_id": sid,
+                        "detail": "compiled_prompt on dolly_push_in_slow contains off-axis compound motion wording.",
+                    }
+                )
 
         # Duration cap enforcement
         caps = effective_window_caps(sh)
@@ -580,7 +851,7 @@ def audit_cinema_grammar_v3(
                     pass
 
         # Profile-specific visibility & reference checks
-        if tech == "environment_static":
+        if tech in ("environment_static", "environment_lateral_slider"):
             extra_refs = [str(r or "") for r in (sh.get("extra_refs") or [])]
             ff_ref = str(sh.get("first_frame_path") or "")
             has_cast_ref = _is_anchor_ref(ff_ref) or any(_is_anchor_ref(r) for r in extra_refs)
@@ -608,10 +879,33 @@ def audit_cinema_grammar_v3(
                         "severity": "HARD",
                         "shot_id": sid,
                         "detail": (
-                            f"environment_static must stay empty_scene=True with zero in_frame/cast refs/character prose "
+                            f"{tech} must stay empty_scene=True with zero in_frame/cast refs/character prose "
                             f"(in_frame={in_now}, characters_present={sh.get('characters_present')}, "
                             f"has_cast_ref={has_cast_ref}, leaked_name={leaked_char_name!r})."
                         ),
+                    }
+                )
+        elif tech == "dolly_push_in_slow":
+            if len(in_now) != 1 or sh.get("lead_face_required") is not True or sh.get("empty_scene") is True:
+                findings.append(
+                    {
+                        "code": "CGV3_DOLLY_SUBJECT_CONTRACT",
+                        "severity": "HARD",
+                        "shot_id": sid,
+                        "detail": (
+                            f"dolly_push_in_slow requires exactly 1 face-anchored subject in Frame 0 "
+                            f"(in_frame={in_now}, lead_face_required={sh.get('lead_face_required')})."
+                        ),
+                    }
+                )
+            dlg_words_d = len(str(sh.get("dialogue") or "").strip().split())
+            if dlg_words_d > 12 and not bool(sh.get("offscreen_narrator")):
+                findings.append(
+                    {
+                        "code": "CGV3_DOLLY_SUBJECT_CONTRACT",
+                        "severity": "HARD",
+                        "shot_id": sid,
+                        "detail": f"dolly_push_in_slow spoken dialogue ({dlg_words_d} words) exceeds 12-word limit.",
                     }
                 )
         elif tech == "footwear_detail_static":

@@ -936,6 +936,67 @@ def resolve_craft_camera_view(
     arch = detect_location_archetype(loc_obj)
     tech = str(technique or "").strip()
     vid = str(view_id or "").strip().upper()
+    if tech == "environment_lateral_slider":
+        base_env = resolve_craft_camera_view(loc_obj, "environment_static", vid, slots)
+        if not base_env.get("supported"):
+            return {
+                **base_env,
+                "error": str(base_env.get("error") or "").replace("environment_static", "environment_lateral_slider"),
+            }
+        return {
+            **base_env,
+            "lens_mm": 35,
+            "camera_clause": (
+                "35mm eye-level horizontal camera slider framing two clean depth layers "
+                "(subtle foreground architectural edge + unoccupied room/window background, roll 0 degrees, zero optical zoom)"
+            ),
+        }
+    if tech == "dolly_push_in_slow":
+        allowed_dolly = ("DOLLY_PUSH_EYELINE", "BANK_SINGLE_DOLLY", "DEFAULT")
+        chosen = vid or allowed_dolly[0]
+        if vid and vid not in allowed_dolly:
+            return {
+                "supported": False,
+                "archetype": arch,
+                "view_id": vid,
+                "error": f"Unknown dolly view_id={vid!r} on archetype={arch}; allowed={list(allowed_dolly)}.",
+            }
+        return {
+            "supported": True,
+            "archetype": arch,
+            "view_id": chosen,
+            "plate_suffix": "bank_side",
+            "lens_mm": 50,
+            "camera_clause": (
+                "50mm eye-level slow physical dolly push-in on a single anchored subject (roll 0 degrees, "
+                "subtle background parallax, zero abrupt optical zoom)"
+            ),
+            "topology_lock": "",
+            "setting_clause": "",
+        }
+    if tech == "rack_focus_static":
+        allowed_rf = ("RACK_FOCUS_FG_TO_FACE", "RACK_FOCUS_FACE_TO_FG", "DEFAULT")
+        chosen = vid or allowed_rf[0]
+        if vid and vid not in allowed_rf:
+            return {
+                "supported": False,
+                "archetype": arch,
+                "view_id": vid,
+                "error": f"Unknown rack_focus view_id={vid!r} on archetype={arch}; allowed={list(allowed_rf)}.",
+            }
+        return {
+            "supported": True,
+            "archetype": arch,
+            "view_id": chosen,
+            "plate_suffix": "bank_side",
+            "lens_mm": 85,
+            "camera_clause": (
+                "85mm locked-off eye-level tripod with shallow depth of field framing foreground cue and "
+                "midground subject together for a smooth optical rack focus (roll 0 degrees, zero camera movement)"
+            ),
+            "topology_lock": "",
+            "setting_clause": "",
+        }
     arch_views = _CRAFT_VIEW_CATALOG.get(arch)
     if arch_views and tech in arch_views:
         entry = arch_views[tech]

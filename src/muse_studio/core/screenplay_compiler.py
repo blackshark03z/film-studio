@@ -1597,9 +1597,11 @@ class ScreenplayCompiler:
                 rc_sc, fresh_errs = _cg3_sc.validate_and_resolve_craft_request(b, loc_map.get(loc_id))
                 if fresh_errs:
                     v3_sc_errs.extend(fresh_errs)
-            v3_env_sc = bool(rc_sc and rc_sc.get("technique") == "environment_static")
+            v3_env_sc = bool(rc_sc and rc_sc.get("technique") in ("environment_static", "environment_lateral_slider"))
             v3_fw_sc = bool(rc_sc and rc_sc.get("technique") == "footwear_detail_static")
             v3_hd_sc = bool(rc_sc and rc_sc.get("technique") == "high_diagonal_35_static")
+            v3_moving_sc = bool(rc_sc and rc_sc.get("allow_native_motion") is True)
+            v3_rack_sc = bool(rc_sc and rc_sc.get("technique") == "rack_focus_static")
 
             # A beat with nobody present (or empty blocking.in_frame) is an empty setting: no cast, no character reference.
             empty_scene = (not state_insert) and (
@@ -1960,11 +1962,16 @@ class ScreenplayCompiler:
 
             lighting_directive = (b.get("lighting_directive") or "").strip() or None
             look_room_grammar = (b.get("look_room_grammar") or "").strip() or None
-            if cinema_staging_v2_on or b.get("lock_static_camera") is True:
+            if (cinema_staging_v2_on and not v3_moving_sc) or b.get("lock_static_camera") is True:
                 raw_cam_motion = "static"
                 is_static_motion = True
                 allow_camera_motion = False
                 force_native_cam = False
+            elif v3_moving_sc and rc_sc is not None:
+                raw_cam_motion = str(rc_sc.get("motion_prompt") or raw_cam_motion or "controlled camera motion")
+                is_static_motion = False
+                allow_camera_motion = True
+                force_native_cam = True
             elif (
                 (editorial_v5_on or live_grammar_on or cinema_v2_on)
                 and _eff_action_cast
@@ -2299,19 +2306,37 @@ class ScreenplayCompiler:
                 else:
                     subject_block = f"Subject: {char_desc_punct}{persona_cue}"
 
-                dlg_cam_clause = (
-                    f"Controlled stabilized camera motion ({raw_cam_motion}) from fluid cinema dolly rig of exactly 10 seconds, "
-                    f"in exactly 16:9 aspect ratio: smooth continuous {raw_cam_motion} with zero jitter and zero abrupt zoom."
-                    if allow_camera_motion
-                    else (
-                        "Locked-off static tripod shot of exactly 10 seconds, in exactly 16:9 aspect ratio: "
-                        "the camera does not move, pan, tilt or zoom, and framing stays identical from first frame to last."
-                    )
-                )
                 dur_dlg_int = int(round(shot_duration_s))
-                if dur_dlg_int != 10:
-                    _sec_u = "second" + "s"
-                    dlg_cam_clause = dlg_cam_clause.replace("10 " + _sec_u, f"{dur_dlg_int} {_sec_u}")
+                if allow_camera_motion and v3_moving_sc and rc_sc is not None:
+                    dlg_cam_clause = (
+                        f"Controlled slow physical dolly rig motion of exactly {dur_dlg_int} seconds, in exactly 16:9 aspect ratio: "
+                        "slow, imperceptibly steady physical 50mm dolly push-in creeping forward toward the subject's eyes "
+                        "with subtle natural background depth parallax; strictly zero abrupt optical zoom, zero lateral pan, and zero roll."
+                    )
+                elif v3_rack_sc and rc_sc is not None:
+                    rf_dir_d = str(rc_sc.get("focus_direction") or "fg_to_bg")
+                    rf_desc_d = (
+                        "shifting crisp focus smoothly from the foreground plane onto the subject's eyes"
+                        if rf_dir_d == "fg_to_bg"
+                        else "shifting crisp focus smoothly from the subject's eyes back onto the foreground plane"
+                    )
+                    dlg_cam_clause = (
+                        f"Locked-off static 85mm cinema tripod shot of exactly {dur_dlg_int} seconds, in exactly 16:9 aspect ratio: "
+                        f"the camera chassis does not move, pan, tilt, or zoom; execute one smooth slow optical rack focus {rf_desc_d}."
+                    )
+                else:
+                    dlg_cam_clause = (
+                        f"Controlled stabilized camera motion ({raw_cam_motion}) from fluid cinema dolly rig of exactly 10 seconds, "
+                        f"in exactly 16:9 aspect ratio: smooth continuous {raw_cam_motion} with zero jitter and zero abrupt zoom."
+                        if allow_camera_motion
+                        else (
+                            "Locked-off static tripod shot of exactly 10 seconds, in exactly 16:9 aspect ratio: "
+                            "the camera does not move, pan, tilt or zoom, and framing stays identical from first frame to last."
+                        )
+                    )
+                    if dur_dlg_int != 10:
+                        _sec_u = "second" + "s"
+                        dlg_cam_clause = dlg_cam_clause.replace("10 " + _sec_u, f"{dur_dlg_int} {_sec_u}")
                 subtext_clause = f"; emotional subtext: {subtext_note}" if subtext_note else ""
                 if is_offscreen_vo:
                     gaze_lead = ""
@@ -2644,11 +2669,41 @@ class ScreenplayCompiler:
                             "with zero duplicate vehicles."
                         ).strip()
                 dur_int = int(shot_duration_s)
-                if allow_camera_motion:
+                if allow_camera_motion and v3_moving_sc and rc_sc is not None:
+                    if str(rc_sc.get("technique") or "") == "environment_lateral_slider":
+                        sl_dir = str(rc_sc.get("direction") or "right")
+                        cam_motion_clause = (
+                            f"Controlled horizontal slider camera motion of exactly {dur_int} seconds, "
+                            f"the clip must end after {dur_int} seconds, in exactly 16:9 aspect ratio: "
+                            f"slow, steady horizontal camera glide moving smoothly {sl_dir} past a subtle foreground architectural edge "
+                            "at constant 35mm focal length with natural 3D depth parallax; strictly zero optical zoom, zero vertical drift, "
+                            "zero whip-pan, and zero horizon roll."
+                        )
+                    else:
+                        cam_motion_clause = (
+                            f"Controlled slow physical dolly rig motion of exactly {dur_int} seconds, "
+                            f"the clip must end after {dur_int} seconds, in exactly 16:9 aspect ratio: "
+                            f"slow, imperceptibly steady physical 50mm dolly push-in creeping forward toward the subject's eyes "
+                            "with subtle natural background depth parallax; strictly zero abrupt optical zoom, zero lateral pan, "
+                            "zero jitter, and zero horizon roll."
+                        )
+                elif allow_camera_motion:
                     cam_motion_clause = (
                         f"Controlled stabilized camera motion ({raw_cam_motion}) from fluid tripod rig of exactly {dur_int} seconds, "
                         f"the clip must end after {dur_int} seconds, in exactly 16:9 aspect ratio: "
                         f"smooth continuous {raw_cam_motion} with zero jitter, zero whip-pan, and zero abrupt zoom."
+                    )
+                elif v3_rack_sc and rc_sc is not None:
+                    rf_dir = str(rc_sc.get("focus_direction") or "fg_to_bg")
+                    rf_desc = (
+                        "shifting crisp focus smoothly from the foreground plane onto the midground subject's eyes"
+                        if rf_dir == "fg_to_bg"
+                        else "shifting crisp focus smoothly from the subject's eyes back onto the foreground plane"
+                    )
+                    cam_motion_clause = (
+                        f"Locked-off static 85mm cinema tripod shot of exactly {dur_int} seconds, the clip must end after {dur_int} seconds, "
+                        f"in exactly 16:9 aspect ratio: the camera chassis does not move, pan, tilt, or zoom; execute one smooth slow optical "
+                        f"rack focus {rf_desc} with shallow depth of field."
                     )
                 else:
                     cam_motion_clause = (
