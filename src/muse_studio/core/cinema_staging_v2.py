@@ -926,7 +926,7 @@ def apply_cinema_staging_v2_pass(
                 blk_f.pop("ots_shoulder_cid", None)
 
             is_v3_env_f = v3_on and _cg3.is_environment_cutaway(beat_obj)
-            is_v3_fw_f = v3_on and _cg3.is_footwear_detail(beat_obj)
+            is_v3_fw_f = v3_on and (_cg3.is_footwear_detail(beat_obj) or _cg3.is_arrival_tilt(beat_obj))
             is_v3_moving_f = v3_on and _cg3.is_moving_craft(beat_obj)
             rc_v3_f = _cg3.get_resolved_craft(beat_obj) if v3_on else None
             if is_v3_env_f:
@@ -1036,7 +1036,7 @@ def apply_cinema_staging_v2_pass(
                     beat_obj,
                 )
                 role_f = str(beat_obj.get("continuity_role") or "")
-                if role_f not in ("character_exit", "v3_footwear_detail"):
+                if role_f not in ("character_exit", "v3_footwear_detail", "v3_arrival_tilt_feet_to_hand"):
                     beat_obj["anchored_prop_context"] = _pd.compose_anchored_prop_context(
                         in_f,
                         beat_slots_now,
@@ -1190,15 +1190,26 @@ def apply_cinema_staging_v2_pass(
                 if pre_v3_errs:
                     b["camera_craft_errors"] = list(pre_v3_errs)
 
-            # STEP A: Scheduled 3-Phase Causal Locomotion (`door_cue -> character_entrance -> character_cross`)
-            is_v3_env_req = bool(
-                v3_on
-                and isinstance(b.get("camera_craft"), Mapping)
-                and str(b["camera_craft"].get("technique") or "").strip() in ("environment_static", "environment_lateral_slider")
+            # STEP A: Scheduled 3-Phase / Dramatic 4-Beat Causal Locomotion (`[arrival_tilt] -> character_entrance -> [occupant_turn_reaction] -> character_cross`)
+            req_v3_tech_now = (
+                str(b["camera_craft"].get("technique") or "").strip()
+                if (v3_on and isinstance(b.get("camera_craft"), Mapping))
+                else ""
             )
+            is_v3_pre_entry_req = req_v3_tech_now in (
+                "environment_static",
+                "environment_lateral_slider",
+                "arrival_tilt_feet_to_hand",
+                "footwear_detail_static",
+            )
+            if is_v3_pre_entry_req and arrivals_at_idx.get(loc_i) and (loc_i + 1) < len(sc_beats):
+                nxt_arr = arrivals_at_idx.setdefault(loc_i + 1, [])
+                for _dc in arrivals_at_idx[loc_i]:
+                    if _dc not in nxt_arr:
+                        nxt_arr.append(_dc)
             entering_now = (
                 []
-                if is_v3_env_req
+                if is_v3_pre_entry_req
                 else [c for c in arrivals_at_idx.get(loc_i, []) if c not in on_stage and c not in departed_cids]
             )
             just_crossed_cids.clear()
@@ -1221,10 +1232,21 @@ def apply_cinema_staging_v2_pass(
                         )
                         prev_eb["action_summary"] = (prev_act.rstrip(".") + "." + cue_tail).strip()
 
+                pre_on_stage = [c for c in on_stage if c not in entering_now]
                 pre_dest_allies = [
                     c for c in (floorplan.bank_left if target_ent_side == "left" else floorplan.bank_right)
                     if c in on_stage and c not in entering_now
                 ]
+                prev_was_arr_tilt = bool(
+                    v3_on and expanded_beats and _cg3.is_arrival_tilt(expanded_beats[-1])
+                )
+                dramatic_arrival = bool(
+                    v3_on
+                    and (
+                        str(b.get("arrival_profile") or "").strip().lower() == "dramatic_4beat"
+                        or prev_was_arr_tilt
+                    )
+                )
 
                 beat_cids_raw = [str(c) for c in (b.get("characters_present") or []) if c]
                 already_arrival_beat = (
@@ -1255,6 +1277,13 @@ def apply_cinema_staging_v2_pass(
                         )
                     if not has_spoken_dlg and not vo_txt:
                         _finalize_and_append(b, f"DOOR_ENTER_{'_'.join(entering_now[:2])}", postures, allow_step=True)
+                        if dramatic_arrival and pre_on_stage:
+                            rxn_b = _seq.make_occupant_turn_reaction_beat(
+                                b, entering_now, pre_on_stage, floorplan, postures, bible_char_map, char_names, loc_obj=loc_obj_sc
+                            )
+                            _finalize_and_append(
+                                rxn_b, f"DOOR_REACT_{lead_ent}_{e_side.upper()}", postures
+                            )
                         if e_side != target_ent_side and pre_dest_allies:
                             crs_b = _seq.make_floor_crossing_beat(
                                 b, entering_now, pre_dest_allies, floorplan, postures, bible_char_map, char_names, loc_obj=loc_obj_sc
@@ -1269,6 +1298,14 @@ def apply_cinema_staging_v2_pass(
                         b, entering_now, floorplan, bible_char_map, char_names, loc_obj=loc_obj_sc
                     )
                     _finalize_and_append(ent_beat, f"DOOR_ENTER_{'_'.join(entering_now[:2])}", postures, allow_step=True)
+                    # Phase 1.5 (opt-in dramatic 4-beat arrival): Occupants turn heads toward opening doorway before cross
+                    if dramatic_arrival and pre_on_stage:
+                        rxn_beat = _seq.make_occupant_turn_reaction_beat(
+                            b, entering_now, pre_on_stage, floorplan, postures, bible_char_map, char_names, loc_obj=loc_obj_sc
+                        )
+                        _finalize_and_append(
+                            rxn_beat, f"DOOR_REACT_{lead_ent}_{e_side.upper()}", postures
+                        )
                     # Phase 2: Mandatory Room Floor Crossing (`character_cross`) when entering from opposite doorway to join an occupied bank
                     if e_side != target_ent_side and pre_dest_allies:
                         crs_beat = _seq.make_floor_crossing_beat(
@@ -1385,7 +1422,11 @@ def apply_cinema_staging_v2_pass(
                         b["lip_visibility"] = "none"
                         raw_fw_act = str(b.get("action_summary") or "").strip()
                         if not raw_fw_act or _cg3._FACE_PROSE_FORBIDDEN_RE.search(raw_fw_act):
-                            b["action_summary"] = "One deliberate weight-bearing footstep settles cleanly across the floor surface; shoes and lower hems only."
+                            b["action_summary"] = (
+                                "Trailing footwear takes one crisp step forward and plants into a complete motionless stop "
+                                "on the exact floor tile while the bolted floor camera, walls, and baseboards stay 100% frozen; "
+                                "shoes and lower hems only."
+                            )
                         if not str(b.get("opening_state") or "").strip():
                             act_lbl = _human_label(actor_fw, char_names) if actor_fw else "subject"
                             b["opening_state"] = (
@@ -1394,6 +1435,43 @@ def apply_cinema_staging_v2_pass(
                             )
                         b["blocking"] = blk
                         _finalize_and_append(b, f"{frag_v3}_{actor_fw or 'ACTOR'}", postures, allow_step=True)
+                        continue
+
+                    if tech_v3 == "arrival_tilt_feet_to_hand":
+                        at_cids = [str(c) for c in (b.get("characters_present") or []) if c]
+                        actor_at = str(b.get("primary_character_id") or (at_cids[0] if at_cids else (on_stage[0] if on_stage else ""))).strip()
+                        in_at = [actor_at] if actor_at else []
+                        at_dir = str(rc_v3.get("direction") or "left").strip().lower()
+                        travel_dir = "left-to-right" if at_dir == "left" else "right-to-left"
+                        blk["tier"] = "arrival_tilt"
+                        blk["plate"] = "detail"
+                        blk["in_frame"] = list(in_at)
+                        blk["door_side"] = at_dir
+                        blk["same_bank_cluster"] = False
+                        b["primary_character_id"] = actor_at
+                        b["characters_present"] = list(in_at)
+                        b["lead_face_required"] = False
+                        b["framing"] = "Close-up Detail"
+                        b["shot_craft"] = "arrival_tilt_feet_to_hand"
+                        b["gaze"] = ""
+                        b["lip_visibility"] = "none"
+                        act_lbl_at = _human_label(actor_at, char_names) if actor_at else "subject"
+                        raw_at_act = str(b.get("action_summary") or "").strip()
+                        if not raw_at_act or _cg3._FACE_ONLY_FORBIDDEN_RE.search(raw_at_act):
+                            b["action_summary"] = (
+                                f"From a three-quarter rear-side exterior angle moving {travel_dir} toward the wooden room door, "
+                                f"{act_lbl_at}'s shoes plant cleanly to a halt at the doorway threshold as the camera executes one smooth "
+                                "vertical tilt-up from floor footwear (0.25m) to waist height (1.05m) where a flat palm gently pushes the "
+                                "unlatched wooden door panel slightly ajar; camera stops strictly below chest height with zero face or head visible."
+                            )
+                        if not str(b.get("opening_state") or "").strip():
+                            b["opening_state"] = (
+                                f"Three-quarter rear-side floor-level exterior framing (0.25m height) showing ONLY {act_lbl_at}'s "
+                                f"shoes, ankles, and lower garment hem stopped immediately beside the wooden room door threshold on screen-"
+                                f"{'right' if at_dir == 'left' else 'left'} (upper torso and face completely out of frame)."
+                            )
+                        b["blocking"] = blk
+                        _finalize_and_append(b, f"{frag_v3}_{actor_at or 'ACTOR'}", postures, allow_step=True)
                         continue
 
                     if tech_v3 == "high_diagonal_35_static":
@@ -2294,7 +2372,7 @@ def audit_cinema_staging_v2(
             # Gate 2: 3D Barrier Topology invariance within scene
             b_slots = blk.get("barrier_slots") if isinstance(blk.get("barrier_slots"), Mapping) else {}
             sc_barriers = barrier_seen_by_scene.setdefault(sk, {})
-            if role not in ("character_entrance", "character_cross", "character_exit"):
+            if role not in ("character_entrance", "character_cross", "character_exit", "v3_arrival_tilt_feet_to_hand"):
                 for cid_b, b_info in b_slots.items():
                     if not isinstance(b_info, Mapping):
                         continue
@@ -2326,7 +2404,14 @@ def audit_cinema_staging_v2(
                     ]
                     if tgt_s and tgt_s != door_s and dest_occ:
                         nxt_sh = shots[idx_sh + 1] if (idx_sh + 1) < len(shots) else None
-                        if not nxt_sh or str(nxt_sh.get("continuity_role") or "") != "character_cross":
+                        nxt2_sh = shots[idx_sh + 2] if (idx_sh + 2) < len(shots) else None
+                        nxt_role = str(nxt_sh.get("continuity_role") or "") if nxt_sh else ""
+                        nxt2_role = str(nxt2_sh.get("continuity_role") or "") if nxt2_sh else ""
+                        has_valid_cross = (
+                            nxt_role == "character_cross"
+                            or (nxt_role == "occupant_turn_reaction" and nxt2_role == "character_cross")
+                        )
+                        if not has_valid_cross:
                             findings.append(
                                 {
                                     "code": "CS2_MISSING_CROSS_AFTER_OPPOSITE_PORTAL",

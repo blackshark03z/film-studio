@@ -67,7 +67,7 @@ def _run_qc_subprocess(cmd: List[str], **kwargs: Any) -> subprocess.CompletedPro
 # so BUMP IT (any new string) whenever a change can alter what `evaluate_generated_clip` returns for the same clip and
 # shot: a threshold, a gate, a defect rule, the quality score, a metric, the ASR model or its normalisation. Pure
 # refactors, logging and selection-only changes (`choose_best_result`) need no bump.
-QC_ENGINE_VERSION = "2026-12-10.13"
+QC_ENGINE_VERSION = "2026-12-11.14"
 
 # --- Burned-in text (lesson L66): a take with a subtitle drawn into the picture is a QC_REJECT ---------------------
 # Native-audio dialogue takes sometimes burn the spoken line into the frame ("Msr. Quinna" typo, farmer25 S910). The
@@ -545,7 +545,11 @@ class FilmQCEngine:
             elif seq_axis_on and isinstance(blk, dict) and blk.get("scene"):
                 ch = str(blk["scene"])
             side = shot_screen_side(shot)
-            is_threshold_turn = str(shot.get("continuity_role") or "") in ("character_entrance", "character_exit")
+            is_threshold_turn = str(shot.get("continuity_role") or "") in (
+                "character_entrance",
+                "character_exit",
+                "occupant_turn_reaction",
+            )
             if cid and side and not is_threshold_turn:
                 key = (ch, cid)
                 scene_mark_gaze: Optional[str] = None
@@ -1620,6 +1624,13 @@ class FilmQCEngine:
             if sig_tx
             else 0.0
         )
+        sig_ty = [v for v in ty_steps if abs(v) >= 0.5]
+        exp_y_sign = int(contract.get("expected_ty_sign") or (1 if ty_cum_px >= 0 else -1))
+        ty_mono = (
+            round(sum(1 for v in sig_ty if (v * exp_y_sign) > 0) / float(len(sig_ty)), 3)
+            if sig_ty
+            else 0.0
+        )
         sig_sc = [s - 1.0 for s in scale_steps if abs(s - 1.0) >= 0.0012]
         scale_mono = (
             round(sum(1 for ds in sig_sc if ds > 0) / float(len(sig_sc)), 3)
@@ -1749,7 +1760,15 @@ class FilmQCEngine:
         tech_name = str((shot_spec.get("resolved_camera_craft") or {}).get("technique") or kind)
 
         if forbid_faces and max_faces_det > 0:
-            code_f = "DEFECT_FOOTWEAR_FACE_LEAK" if tech_name == "footwear_detail_static" else "DEFECT_ENVIRONMENT_PERSON_LEAK"
+            code_f = (
+                "DEFECT_FOOTWEAR_FACE_LEAK"
+                if tech_name == "footwear_detail_static"
+                else (
+                    "DEFECT_ARRIVAL_TILT_FACE_LEAK"
+                    if tech_name == "arrival_tilt_feet_to_hand"
+                    else "DEFECT_ENVIRONMENT_PERSON_LEAK"
+                )
+            )
             tr_defects.append(
                 f"{code_f}: Phát hiện {max_faces_det} khuôn mặt trong shot cấm mặt ({tech_name}, ratio={face_present_ratio})."
             )
@@ -1818,6 +1837,39 @@ class FilmQCEngine:
                     f"DEFECT_MOVING_BG_ANOMALY: Phát hiện nền biến dạng/đồ vật tự dịch chuyển bất thường khi dolly đang chạy "
                     f"(max_residual={max_bg_res:.1f} > {res_thresh:.1f} tại {peak_anom_t}s)."
                 )
+        elif kind == "vertical_tilt_up_face_free":
+            min_ty = float(contract["min_ty_px"])
+            signed_y_proj = ty_cum_px * exp_y_sign
+            if signed_y_proj < min_ty:
+                tr_defects.append(
+                    f"DEFECT_CAMERA_TRAJECTORY_MISMATCH: arrival_tilt_feet_to_hand không lia dọc lên như thiết kế "
+                    f"(ty={ty_cum_px:+.1f}px, proj={signed_y_proj:+.1f}px < {min_ty:.1f}px)."
+                )
+            if abs(ty_cum_px) >= min_ty and abs(tx_cum_px) > abs(ty_cum_px) * float(contract["max_tx_ratio"]):
+                tr_defects.append(
+                    f"DEFECT_CAMERA_TRAJECTORY_MISMATCH: Trôi ngang quá mức trên vertical tilt-up "
+                    f"(tx={tx_cum_px:+.1f}px vs ty={ty_cum_px:+.1f}px)."
+                )
+            if abs(scale_cum_pct) > float(contract["max_zoom_pct"]):
+                tr_defects.append(
+                    f"DEFECT_CAMERA_UNINTENDED_ZOOM: Vertical tilt-up tự zoom/pullback "
+                    f"({scale_cum_pct:+.1f}% > ±{contract['max_zoom_pct']:.1f}%)."
+                )
+            if roll_max_deg > float(contract["max_roll_deg"]):
+                tr_defects.append(
+                    f"DEFECT_CAMERA_HORIZON_ROLL: Nghiêng chân trời trên vertical tilt-up "
+                    f"({roll_max_deg:.2f}° > {contract['max_roll_deg']:.1f}°)."
+                )
+            if sig_ty and ty_mono < float(contract["min_monotonicity"]):
+                tr_defects.append(
+                    f"DEFECT_CAMERA_TRAJECTORY_REVERSAL: Chuyển động tilt-up giật/đảo chiều "
+                    f"(ty_monotonicity={ty_mono:.2f} < {contract['min_monotonicity']:.2f})."
+                )
+            if sustained_anom_count > 0:
+                tr_defects.append(
+                    f"DEFECT_MOVING_BG_ANOMALY: Phát hiện cánh cửa/tường biến dạng bất thường khi tilt-up "
+                    f"(max_residual={max_bg_res:.1f} > {res_thresh:.1f} tại {peak_anom_t}s)."
+                )
         elif kind == "rack_focus":
             drift_tot = float(np.hypot(tx_cum_px, ty_cum_px))
             if drift_tot > float(contract["max_drift_px"]):
@@ -1849,6 +1901,7 @@ class FilmQCEngine:
             "scale_cum_pct": scale_cum_pct,
             "roll_max_deg": roll_max_deg,
             "tx_monotonicity": tx_mono,
+            "ty_monotonicity": ty_mono,
             "scale_monotonicity": scale_mono,
             "max_bg_residual_l1": max_bg_res,
             "max_bg_blob_area": max_blob_area,

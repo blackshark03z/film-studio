@@ -1117,6 +1117,21 @@ def _write_synthetic_camera_video(
                 fg_y = int(H * 0.65)
                 frm[fg_y:, :] = cv2.addWeighted(base[fg_y:, :], max(0.0, 1.0 - u), blur_fg[fg_y:, :], min(1.0, u), 0)
                 frm[:fg_y, :] = cv2.addWeighted(blur_bg[:fg_y, :], max(0.0, 1.0 - u), base[:fg_y, :], min(1.0, u), 0)
+            elif mode == "tilt_up":
+                # Camera tilts UP -> crop window moves UP on canvas -> static background moves DOWN (+ty)
+                dy = int(round(u * 84.0))
+                frm = canvas[oy0 - dy : oy0 - dy + H, ox0 : ox0 + W].copy()
+            elif mode == "tilt_down":
+                dy = int(round(u * 84.0))
+                frm = canvas[oy0 + dy : oy0 + dy + H, ox0 : ox0 + W].copy()
+            elif mode == "tilt_up_pullback":
+                dy = int(round(u * 60.0))
+                scale = 1.0 - 0.28 * u
+                win_w = min(cw - 4, int(round(W / scale)))
+                win_h = min(ch - 4, int(round(H / scale)))
+                x0 = max(0, (cw - win_w) // 2)
+                y0 = max(0, min(ch - win_h, (ch - win_h) // 2 - dy))
+                frm = cv2.resize(canvas[y0 : y0 + win_h, x0 : x0 + win_w], (W, H), interpolation=cv2.INTER_LINEAR)
             else:  # static
                 frm = canvas[oy0 : oy0 + H, ox0 : ox0 + W].copy()
 
@@ -1692,6 +1707,191 @@ def test_kf_insert_exempts_v3_environment_slider_wide() -> None:
     }
     res_ins = kf_insert.plate_item(prop_insert, 329)
     assert isinstance(res_ins, dict) and res_ins["status"] == "FAIL" and "INSERT_DRAWN_AS_WIDE" in res_ins["reasons"]
+
+
+def test_phase2b_dramatic_4beat_arrival_grammar_and_end_mark_lock(tmp_path: Path) -> None:
+    """Phase 2B: arrival_tilt_feet_to_hand + 4-beat arrival (tilt -> entrance -> occupant_turn_reaction -> cross),
+    End-Mark Continuity Lock, footwear 1-step-stop calibration, face-blind rejection, and flag-OFF parity."""
+    bible = _hospital_bible(v3_flag=True, cs2_flag=True)
+    # Add 3rd character (Nurse Miriam) on Walter's right bank to test cross-room End-Mark Continuity Lock!
+    bible["characters"].append(
+        {
+            "id": "CHAR_MIRIAM",
+            "name": "Miriam Hollis",
+            "role": "charge nurse",
+            "anchor_image": "CHAR_MIRIAM.png",
+            "look_verbatim": "49-year-old Black woman in navy nursing scrubs and white nursing sneakers",
+            "axis_gaze": "looking screen-left",
+        }
+    )
+    bible["locations"][0]["bank_cast_locks"] = {
+        "left": ["CHAR_GAVIN"],
+        "right": ["CHAR_WALTER", "CHAR_MIRIAM"],
+    }
+    cn = {c["id"]: c["name"] for c in bible["characters"]}
+
+    beats: List[Dict[str, Any]] = [
+        {
+            "beat_id": "B001", "scene_id": "S01", "chapter_id": "CH01", "location": "LOC_ROOM_214",
+            "time_of_day": "NIGHT", "characters_present": ["CHAR_GAVIN", "CHAR_WALTER"],
+            "speaker_id": "CHAR_GAVIN", "addressee": "CHAR_WALTER",
+            "dialogue": "Sign the transfer tonight, Uncle Walt.",
+            "action_summary": "Gavin stands beside the bed pressing Walter.",
+        },
+        {
+            "beat_id": "B002", "scene_id": "S01", "chapter_id": "CH01", "location": "LOC_ROOM_214",
+            "time_of_day": "NIGHT", "characters_present": ["CHAR_WALTER", "CHAR_GAVIN"],
+            "speaker_id": "CHAR_WALTER", "addressee": "CHAR_GAVIN",
+            "dialogue": "My house is not for sale, Gavin.",
+            "action_summary": "Walter stays calm in the armchair.",
+        },
+        # Beat 1 of Dramatic Arrival: exterior 3/4 rear-side tilt from feet to hand pushing door
+        {
+            "beat_id": "B003", "scene_id": "S02", "chapter_id": "CH01", "location": "LOC_CORRIDOR",
+            "time_of_day": "NIGHT", "characters_present": ["CHAR_MIRIAM"], "primary_character_id": "CHAR_MIRIAM",
+            "target_trim_duration_s": 3.0,
+            "action_summary": (
+                "Miriam's white nursing sneakers plant to a crisp halt beside the wooden room door threshold as the "
+                "camera tilts smoothly up to waist height where her flat palm pushes the unlatched door slightly ajar."
+            ),
+            "camera_craft": {
+                "version": 3,
+                "technique": "arrival_tilt_feet_to_hand",
+                "direction": "left",
+                "motivation": "Build tactile anticipation from footsteps to hand pushing door open without revealing face.",
+                "view_id": "CORRIDOR_DOOR_THRESHOLD",
+            },
+        },
+        # Entering scene in Room 214: Gavin & Walter already inside; Miriam enters on B005 after B004 establish
+        {
+            "beat_id": "B004", "scene_id": "S03", "chapter_id": "CH01", "location": "LOC_ROOM_214",
+            "time_of_day": "NIGHT", "characters_present": ["CHAR_GAVIN", "CHAR_WALTER"],
+            "speaker_id": "CHAR_GAVIN", "addressee": "CHAR_WALTER",
+            "dialogue": "You do not have another choice.",
+            "action_summary": "Gavin leans forward waiting for an answer.",
+        },
+        {
+            "beat_id": "B005", "scene_id": "S03", "chapter_id": "CH01", "location": "LOC_ROOM_214",
+            "time_of_day": "NIGHT", "characters_present": ["CHAR_MIRIAM", "CHAR_GAVIN", "CHAR_WALTER"],
+            "arrival_profile": "dramatic_4beat",
+            "speaker_id": "CHAR_MIRIAM", "addressee": "CHAR_GAVIN",
+            "dialogue": "Visiting hours ended at nine, Gavin.",
+            "action_summary": "Miriam speaks firmly from Walter's side.",
+        },
+        {
+            "beat_id": "B006", "scene_id": "S03", "chapter_id": "CH01", "location": "LOC_ROOM_214",
+            "time_of_day": "NIGHT", "characters_present": ["CHAR_WALTER", "CHAR_MIRIAM", "CHAR_GAVIN"],
+            "speaker_id": "CHAR_WALTER", "addressee": "CHAR_MIRIAM",
+            "dialogue": "Thank you, Nurse.",
+            "action_summary": "Walter nods toward Miriam.",
+        },
+    ]
+
+    proj = tmp_path / "p2b_arrival"
+    dirs = kc.KeyframeComposer.ensure_asset_dirs(proj)
+    for anc in ("CHAR_WALTER.png", "CHAR_GAVIN.png", "CHAR_MIRIAM.png"):
+        _make_noise_png(dirs["anchors"] / anc, seed=71)
+    for pl in ("LOC_ROOM_214__master_plate.png", "LOC_ROOM_214__detail_plate.png", "LOC_CORRIDOR__detail_plate.png"):
+        _make_noise_png(dirs["setups"] / pl, seed=72)
+
+    cs2.apply_cinema_staging_v2_pass(beats, bible, char_names=cn)
+    man = ScreenplayCompiler.compile_shots(bible, beats, strict_bible=False, anchors_dir=dirs["anchors"])
+    ok_pf, pf_findings = FilmQCEngine.validate_manifest_preflight(man, bible=bible)
+    hard_pf = [f for f in pf_findings if str(f.get("severity") or "").upper() == "HARD"]
+    assert ok_pf and not hard_pf, f"Unexpected preflight hard findings: {hard_pf}"
+
+    roles = [str(s.get("continuity_role") or "") for s in man["shots"]]
+    assert "v3_arrival_tilt_feet_to_hand" in roles, roles
+    idx_ent = roles.index("character_entrance")
+    assert roles[idx_ent + 1] == "occupant_turn_reaction", roles
+    assert roles[idx_ent + 2] == "character_cross", roles
+
+    sh_tilt = next(s for s in man["shots"] if s.get("continuity_role") == "v3_arrival_tilt_feet_to_hand")
+    assert sh_tilt["allow_camera_motion"] is True
+    assert sh_tilt["lead_face_required"] is False
+    assert "vertical tilt-up" in sh_tilt["compiled_prompt"].lower()
+
+    # Keyframe composer keeps portrait anchors out of arrival_tilt_feet_to_hand and auto-plans detail plate
+    kf_items = kc.KeyframeComposer.plan_missing_scene_keyframes(bible, man, proj)
+    tilt_kf = next(it for it in kf_items if it.kf_id == sh_tilt["keyframe_key"])
+    assert not any("CHAR_MIRIAM" in r.name for r in tilt_kf.reference_images), tilt_kf.reference_images
+    assert "three-quarter rear-side exterior doorway" in tilt_kf.prompt.lower()
+    proj_empty_pl = tmp_path / "p2b_pl_check"
+    kc.KeyframeComposer.ensure_asset_dirs(proj_empty_pl)
+    stills_plan = kc.KeyframeComposer.plan_missing_location_plates(bible, proj_empty_pl, manifest=man)
+    assert any(it.kf_id == "LOC_CORRIDOR__detail_plate" for it in stills_plan)
+
+    # Occupant reaction shot faces door_side (screen-left), uses bank-scoped side plate, and excludes entering Miriam
+    sh_rxn = man["shots"][idx_ent + 1]
+    assert sh_rxn["gaze"] == "looking screen-left"
+    assert sh_rxn["blocking"].get("plate") in ("side_left", "side_right")
+    assert "CHAR_MIRIAM" not in (sh_rxn["blocking"].get("in_frame") or [])
+    assert len(sh_rxn["blocking"].get("in_frame") or []) >= 1
+
+    # End-Mark Continuity Lock: bank_right = [CHAR_WALTER, CHAR_MIRIAM] => Miriam stops on Walter's screen-right
+    sh_crs = man["shots"][idx_ent + 2]
+    assert sh_crs["blocking"].get("cross_end_side_of_ally") == "screen-right"
+    assert sh_crs["blocking"].get("in_frame") == ["CHAR_WALTER", "CHAR_MIRIAM"]
+    assert "walter mercer's screen-right" in sh_crs["action_summary"].lower()
+
+    # Gate 3 still fails HARD if character_cross is dropped after occupant_turn_reaction!
+    shots_missing_cross = [s for s in man["shots"] if s.get("continuity_role") != "character_cross"]
+    cs2_findings = cs2.audit_cinema_staging_v2(shots_missing_cross, bible)
+    assert any(f["code"] == "CS2_MISSING_CROSS_AFTER_OPPOSITE_PORTAL" for f in cs2_findings), cs2_findings
+
+    # Unsafe face-blind reveal ("from shoes up to face") STILL fails closed even with technique=arrival_tilt_feet_to_hand
+    bad_beat = {
+        "beat_id": "B_BAD", "scene_id": "S01", "location": "LOC_CORRIDOR",
+        "action_summary": "Tilt up from her shoes revealing her face at the door.",
+        "camera_craft": {
+            "version": 3, "technique": "arrival_tilt_feet_to_hand", "direction": "left",
+            "motivation": "Reveal face from shoes.", "view_id": "CORRIDOR_DOOR_THRESHOLD",
+        },
+    }
+    _, bad_errs = cg3.validate_and_resolve_craft_request(bad_beat, bible["locations"][1])
+    assert any(e["code"] == "CGV3_UNSAFE_FACE_BLIND_REVEAL" for e in bad_errs), bad_errs
+
+    # Flag-OFF parity: cinema_camera_craft_v3=False does NOT emit occupant_turn_reaction
+    bible_off = _hospital_bible(v3_flag=False, cs2_flag=True)
+    bible_off["characters"] = copy.deepcopy(bible["characters"])
+    bible_off["locations"][0]["bank_cast_locks"] = copy.deepcopy(bible["locations"][0]["bank_cast_locks"])
+    beats_off = copy.deepcopy([b for b in beats if b["beat_id"] != "B003"])
+    cs2.apply_cinema_staging_v2_pass(beats_off, bible_off, char_names=cn)
+    assert not any(b.get("continuity_role") == "occupant_turn_reaction" for b in beats_off)
+
+
+def test_phase2b_gate3e_vertical_tilt_up_face_free_synthetic_videos(tmp_path: Path) -> None:
+    """Gate 3E vertical_tilt_up_face_free passes true upward tilt and rejects downward tilt, pullback zoom, and door morphs."""
+    shot_tilt = {
+        "shot_id": "S_ARVTILT",
+        "resolved_camera_craft": {
+            "version": 3,
+            "technique": "arrival_tilt_feet_to_hand",
+            "direction": "left",
+            "allow_native_motion": True,
+            "faces": "forbidden",
+        },
+        "blocking": {"in_frame": ["CHAR_MIRIAM"]},
+    }
+
+    p_ok = _write_synthetic_camera_video(tmp_path / "tilt_up_ok.mp4", mode="tilt_up")
+    r_ok = FilmQCEngine.analyze_camera_trajectory(p_ok, shot_tilt, min_t=0.0, max_t=3.0)
+    assert r_ok["valid"] is True and r_ok["kind"] == "vertical_tilt_up_face_free"
+    assert r_ok["ty_cum_px"] > 10.0 and r_ok["ty_monotonicity"] >= 0.85
+    assert r_ok["defects"] == [], r_ok
+
+    p_down = _write_synthetic_camera_video(tmp_path / "tilt_down.mp4", mode="tilt_down")
+    r_down = FilmQCEngine.analyze_camera_trajectory(p_down, shot_tilt, min_t=0.0, max_t=3.0)
+    assert any("DEFECT_CAMERA_TRAJECTORY_MISMATCH" in d for d in r_down["defects"]), r_down
+
+    p_pull = _write_synthetic_camera_video(tmp_path / "tilt_pullback.mp4", mode="tilt_up_pullback")
+    r_pull = FilmQCEngine.analyze_camera_trajectory(p_pull, shot_tilt, min_t=0.0, max_t=3.0)
+    assert any("DEFECT_CAMERA_UNINTENDED_ZOOM" in d for d in r_pull["defects"]), r_pull
+
+    p_morph = _write_synthetic_camera_video(tmp_path / "tilt_morph.mp4", mode="tilt_up", inject_bg_anomaly=True)
+    r_morph = FilmQCEngine.analyze_camera_trajectory(p_morph, shot_tilt, min_t=0.0, max_t=3.0)
+    assert any("DEFECT_MOVING_BG_ANOMALY" in d for d in r_morph["defects"]), r_morph
+
 
 
 

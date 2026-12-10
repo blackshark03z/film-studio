@@ -896,8 +896,8 @@ _CRAFT_VIEW_CATALOG: Dict[str, Dict[str, Dict[str, Any]]] = {
             "plate_suffix": "detail",
             "lens_mm": 50,
             "camera_clause": (
-                "50mm locked-off floor-level detail camera at 0.20m height (pitch 0 degrees, roll 0 degrees) "
-                "framing ONLY footwear, ankles, and lower trouser/coat hems advancing cleanly along the corridor tile"
+                "50mm bolted locked-off floor-level detail camera at 0.20m height (pitch 0 degrees, roll 0 degrees, "
+                "zero pullback) framing ONLY footwear, ankles, and lower trouser/coat hems planting cleanly onto the corridor tile"
             ),
         },
         "authority_low_static": {
@@ -970,6 +970,30 @@ def resolve_craft_camera_view(
             "camera_clause": (
                 "50mm eye-level slow physical dolly push-in on a single anchored subject (roll 0 degrees, "
                 "subtle background parallax, zero abrupt optical zoom)"
+            ),
+            "topology_lock": "",
+            "setting_clause": "",
+        }
+    if tech == "arrival_tilt_feet_to_hand":
+        allowed_at = ("CORRIDOR_DOOR_THRESHOLD", "EXTERIOR_DOOR_THRESHOLD", "THRESHOLD_FLOOR", "DEFAULT")
+        chosen = vid or allowed_at[0]
+        if vid and vid not in allowed_at:
+            return {
+                "supported": False,
+                "archetype": arch,
+                "view_id": vid,
+                "error": f"Unknown arrival_tilt view_id={vid!r} on archetype={arch}; allowed={list(allowed_at)}.",
+            }
+        return {
+            "supported": True,
+            "archetype": arch,
+            "view_id": chosen,
+            "plate_suffix": "detail",
+            "lens_mm": 50,
+            "camera_clause": (
+                "50mm three-quarter rear-side exterior doorway camera starting at 0.25m floor height beside the "
+                "wooden door threshold and executing one smooth vertical tilt-up to 1.05m waist height on the wooden "
+                "door panel (roll 0 degrees, zero pullback, strictly stopping below chest/shoulders with zero face in frame)"
             ),
             "topology_lock": "",
             "setting_clause": "",

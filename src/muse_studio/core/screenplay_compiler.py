@@ -1599,6 +1599,8 @@ class ScreenplayCompiler:
                     v3_sc_errs.extend(fresh_errs)
             v3_env_sc = bool(rc_sc and rc_sc.get("technique") in ("environment_static", "environment_lateral_slider"))
             v3_fw_sc = bool(rc_sc and rc_sc.get("technique") == "footwear_detail_static")
+            v3_arr_tilt_sc = bool(rc_sc and rc_sc.get("technique") == "arrival_tilt_feet_to_hand")
+            v3_face_free_detail_sc = v3_fw_sc or v3_arr_tilt_sc
             v3_hd_sc = bool(rc_sc and rc_sc.get("technique") == "high_diagonal_35_static")
             v3_moving_sc = bool(rc_sc and rc_sc.get("allow_native_motion") is True)
             v3_rack_sc = bool(rc_sc and rc_sc.get("technique") == "rack_focus_static")
@@ -1671,16 +1673,16 @@ class ScreenplayCompiler:
             voice_char = listen_cast[1] if listen_cast else primary_char
             voice_prof = voice_char.get("voice_profile", "calm, natural measured English voice")
             # Ưu tiên hướng nhìn DOP dàn dựng riêng theo cảnh (b["gaze"]), fallback về axis_gaze mặc định của nhân vật
-            if empty_scene or v3_fw_sc:
+            if empty_scene or v3_face_free_detail_sc:
                 locked_gaze = ""
             else:
                 locked_gaze = b.get("gaze") or primary_char.get("axis_gaze") or "looking screen-right"
             if (
                 (cinematic_cam_on or (bible.get("world_rules") or {}).get("spatial_continuity_v1") is True)
                 and not empty_scene
-                and not v3_fw_sc
+                and not v3_face_free_detail_sc
                 and str(b.get("look_room_grammar") or "").strip() != "short_sided_tension"
-                and str(b.get("continuity_role") or "") not in ("character_entrance", "character_exit")
+                and str(b.get("continuity_role") or "") not in ("character_entrance", "character_exit", "occupant_turn_reaction")
             ):
                 _blk_pre = blk_states[idx - 1] if blk_states is not None else (b.get("blocking") if isinstance(b.get("blocking"), dict) else {})
                 _pres_pre = list((_blk_pre or {}).get("present") or b.get("scene_cast") or frame_chars or [])
@@ -1725,6 +1727,11 @@ class ScreenplayCompiler:
                     )
             elif v3_fw_sc and _cg3_sc._FACE_PROSE_FORBIDDEN_RE.search(str(action_raw)):
                 action_raw = "One deliberate weight-bearing footstep settles cleanly across the floor surface; shoes and lower hems only."
+            elif v3_arr_tilt_sc and _cg3_sc._FACE_ONLY_FORBIDDEN_RE.search(str(action_raw)):
+                action_raw = (
+                    "Footwear plants cleanly to a halt beside the wooden room door threshold as the camera executes one smooth "
+                    "vertical tilt-up to waist height where a flat palm gently pushes the unlatched door panel slightly ajar."
+                )
             action_safe = action_raw if source_action else cls.sanitize_hand_action(action_raw)
             if cinema_staging_v2_on and (bible.get("world_rules") or {}).get("blank_sign_v1") is True:
                 from muse_studio.core import sequence_continuity as _seq_sc_act
@@ -2698,6 +2705,15 @@ class ScreenplayCompiler:
                             "at constant 35mm focal length with natural 3D depth parallax; strictly zero optical zoom, zero vertical drift, "
                             "zero whip-pan, and zero horizon roll."
                         )
+                    elif v3_arr_tilt_sc:
+                        cam_motion_clause = (
+                            f"Controlled single-axis vertical tilt-up camera motion of exactly {dur_int} seconds, "
+                            f"the clip must end after {dur_int} seconds, in exactly 16:9 aspect ratio: "
+                            "starting locked at 0.25m floor height beside the wooden door threshold as the shoes plant to a stop, "
+                            "execute one smooth steady vertical tilt-up to 1.05m waist height where a flat palm gently pushes the "
+                            "unlatched wooden door panel slightly ajar (stopping strictly below chest/shoulders so NO face, head, or "
+                            "eyes ever enter frame); strictly zero camera pullback, zero zoom, zero lateral pan, and zero horizon roll."
+                        )
                     else:
                         cam_motion_clause = (
                             f"Controlled slow physical dolly rig motion of exactly {dur_int} seconds, "
@@ -2723,6 +2739,13 @@ class ScreenplayCompiler:
                         f"Locked-off static 85mm cinema tripod shot of exactly {dur_int} seconds, the clip must end after {dur_int} seconds, "
                         f"in exactly 16:9 aspect ratio: the camera chassis does not move, pan, tilt, or zoom; execute one smooth slow optical "
                         f"rack focus {rf_desc} with shallow depth of field."
+                    )
+                elif v3_fw_sc:
+                    cam_motion_clause = (
+                        f"Bolted immovable floor-tripod shot of exactly {dur_int} seconds, the clip must end after {dur_int} seconds, "
+                        "in exactly 16:9 aspect ratio: the camera is bolted motionless to the floor tile with ZERO pullback, ZERO backward "
+                        "dolly, ZERO pan, ZERO tilt, and ZERO zoom; walls, baseboards, and floor lines stay 100% stationary while the "
+                        "footwear takes one crisp step and plants into a complete motionless stop."
                     )
                 else:
                     cam_motion_clause = (
@@ -3085,14 +3108,14 @@ class ScreenplayCompiler:
             elif shot_bind == "stale" and kf_key not in keyframes_map and not is_prop_insert:
                 if blk:
                     blk["warnings"].append("BLOCKING_STILL_PREDATES")   # unbound: redraw under this key
-                if v3_fw_sc or v3_env_sc:
+                if v3_face_free_detail_sc or v3_env_sc:
                     resolved_first_frame = ""
                 else:
                     resolved_first_frame = (str(anchors_dir / Path(anchor_file).name) if anchors_dir and anchor_file
                                             else anchor_file)
             elif keyframes_map and kf_key in keyframes_map:
                 resolved_first_frame = keyframes_map[kf_key]
-            elif is_prop_insert or v3_fw_sc or v3_env_sc:
+            elif is_prop_insert or v3_face_free_detail_sc or v3_env_sc:
                 resolved_first_frame = ""
             elif anchors_dir and anchor_file:
                 cand = anchors_dir / Path(anchor_file).name
@@ -3125,7 +3148,7 @@ class ScreenplayCompiler:
 
                 if _pd_vid.detect_location_archetype(loc_map.get(loc_id)) == _pd_vid.ARCHETYPE_NURSES_STATION:
                     _suppress_ots_plate_v = True
-            if anchors_dir and not _suppress_ots_plate_v and not v3_fw_sc:
+            if anchors_dir and not _suppress_ots_plate_v and not v3_face_free_detail_sc:
                 setups_dir_v = anchors_dir.parent / "setups"
                 plate_cand = setups_dir_v / f"{loc_id}__master_plate.png"
                 if v3_hd_sc:
@@ -3151,7 +3174,7 @@ class ScreenplayCompiler:
                         plate_cand = setups_dir_v / "__omit_occupied_master__.png"
                 if plate_cand.exists() and str(plate_cand) != str(resolved_first_frame):
                     extra_refs.append(str(plate_cand))
-            if v3_fw_sc or v3_env_sc:
+            if v3_face_free_detail_sc or v3_env_sc:
                 def _norm_anc_bname(raw_p: Any) -> str:
                     return str(raw_p or "").replace("\\", "/").rsplit("/", 1)[-1].strip().lower()
 

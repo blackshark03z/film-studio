@@ -710,6 +710,8 @@ def shot_blocking(state: Mapping[str, Any], beat: Mapping[str, Any], *, framing:
         out["bank_side"] = str(bk_in["bank_side"])
     if bk_in.get("door_side") in ("left", "right"):
         out["door_side"] = str(bk_in["door_side"])
+    if bk_in.get("cross_end_side_of_ally") in ("screen-left", "screen-right"):
+        out["cross_end_side_of_ally"] = str(bk_in["cross_end_side_of_ally"])
     if isinstance(bk_in.get("open_plan_corridor"), bool):
         out["open_plan_corridor"] = bk_in["open_plan_corridor"]
     for k_ev in ("enters", "exits"):

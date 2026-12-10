@@ -573,8 +573,12 @@ def detect_deferred_opening_arrivals(
         if first_idx is not None and first_idx > b0_idx:
             sb_first = scene_beats[first_idx]
             act_first = str(sb_first.get("action_summary") or "")
-            has_arrival_cue = cid in b0_explicit_enter or bool(
-                re.search(r"\b(?:step|steps|stepping|walk|walks|walking|stride|strides|enter|enters|entering|approach|approaches|return|returns|push|pushes|knock|knocks|arrive|arrives)\b", act_first, re.I)
+            has_arrival_cue = (
+                cid in b0_explicit_enter
+                or str(sb_first.get("arrival_profile") or "").strip().lower() == "dramatic_4beat"
+                or bool(
+                    re.search(r"\b(?:step|steps|stepping|walk|walks|walking|stride|strides|enter|enters|entering|approach|approaches|return|returns|push|pushes|knock|knocks|arrive|arrives)\b", act_first, re.I)
+                )
             )
             if has_arrival_cue:
                 deferred[cid] = first_idx
@@ -745,6 +749,121 @@ def make_threshold_entrance_beat(
     return ent
 
 
+def make_occupant_turn_reaction_beat(
+    template_beat: Mapping[str, Any],
+    entering_cids: Sequence[str],
+    pre_on_stage: Sequence[str],
+    floorplan: SceneFloorplan,
+    postures: Mapping[str, str],
+    char_map: Mapping[str, Mapping[str, Any]],
+    char_names: Optional[Mapping[str, str]],
+    *,
+    loc_obj: Optional[Mapping[str, Any]] = None,
+) -> Dict[str, Any]:
+    """Synthesize Phase-1.5 interior occupant turn reaction (`occupant_turn_reaction`):
+    existing room occupants turn their heads cleanly toward `door_side` as the newcomer opens the door."""
+    rxn = copy.deepcopy(dict(template_beat))
+    base_bid = str(template_beat.get("beat_id") or "B000")
+    rxn["beat_id"] = f"{base_bid}_RXN"
+    rxn.pop("shot_id", None)
+    rxn.pop("scene_card_overlay", None)
+    rxn.pop("camera_craft", None)
+    rxn.pop("resolved_camera_craft", None)
+
+    ent_set = {str(c) for c in entering_cids if c}
+    occ_all = [str(c) for c in pre_on_stage if c and str(c) not in ent_set]
+    lead_ent = str(entering_cids[0]) if entering_cids else ""
+    target_side = floorplan.side_by_cid.get(lead_ent, "right")
+    door_side = infer_doorway_side(loc_obj) or _spatial.opposite_side(target_side)
+
+    # Bank-scoped interior reaction setup (never use full-room `master` plate while entering cast is off-frame):
+    # prefer a bank with >= 2 existing occupants (e.g. confronting pair turning together toward doorway),
+    # otherwise frame the occupant on the bank opposite `door_side` looking straight toward the doorway.
+    occ_left = [c for c in occ_all if floorplan.side_by_cid.get(c) == "left"]
+    occ_right = [c for c in occ_all if floorplan.side_by_cid.get(c) == "right"]
+    occ_opp_door = occ_right if door_side == "left" else occ_left
+    occ_same_door = occ_left if door_side == "left" else occ_right
+    if len(occ_same_door) >= 2 and len(occ_same_door) > len(occ_opp_door):
+        in_frame = list(occ_same_door[:2])
+        occ_side = door_side
+    elif occ_opp_door:
+        in_frame = list(occ_opp_door[:2])
+        occ_side = _spatial.opposite_side(door_side)
+    else:
+        in_frame = list(occ_all[:2])
+        occ_side = floorplan.side_by_cid.get(in_frame[0], target_side) if in_frame else target_side
+    plate = f"side_{occ_side}"
+    bank_side = occ_side
+    tier = "two" if len(in_frame) >= 2 else "medium"
+    same_bank = len(in_frame) >= 2
+    lens_mm = 35 if len(in_frame) >= 2 else 50
+    framing = "Medium Two-Shot" if len(in_frame) >= 2 else "Medium Shot"
+
+    names_list = [_human_label(c, char_names, char_map) for c in in_frame]
+    names = ", ".join(names_list[:-1]) + f" and {names_list[-1]}" if len(names_list) > 1 else (names_list[0] if names_list else "the occupants")
+    posture_notes = ", ".join(
+        f"{_human_label(c, char_names, char_map)} ({postures.get(c, 'standing')})" for c in in_frame
+    )
+    verb_turn = "turn their heads smoothly" if len(in_frame) >= 2 else "turns their head smoothly"
+    verb_stay = "stay planted" if len(in_frame) >= 2 else "stays planted"
+
+    rxn["dialogue"] = ""
+    rxn["narration"] = ""
+    rxn["voiceover_text"] = ""
+    rxn["voiceover_utt_ids"] = []
+    rxn["dialogue_utterances"] = []
+    rxn["speaker"] = ""
+    rxn["speaker_id"] = ""
+    rxn["addressee"] = None
+    rxn["offscreen_narrator"] = False
+    rxn["audio_mode"] = "SILENT_ACTION"
+    rxn["is_scene_turn"] = False
+    rxn["characters_present"] = list(in_frame)
+    rxn["primary_character_id"] = in_frame[0] if in_frame else ""
+    rxn["ots_shoulder_cid"] = ""
+    for _stale_r in ("on_camera_listener", "foreground_element", "spatial_anchor", "kf_context", "prop_continuity", "prop_state_carried"):
+        rxn.pop(_stale_r, None)
+    rxn["lip_visibility"] = "none"
+    rxn["lead_face_required"] = True
+    rxn["framing"] = framing
+    rxn["lens_mm"] = lens_mm
+    rxn["continuity_role"] = "occupant_turn_reaction"
+    rxn["shot_craft"] = "occupant_doorway_reaction"
+    rxn["camera_craft_v4"] = "occupant_doorway_reaction"
+    rxn["gaze"] = f"looking screen-{door_side}"
+    rxn["camera_angle"] = (
+        f"{lens_mm}mm locked-off interior reaction setup staying strictly on the Master camera side of the 180-degree "
+        f"axis, framing {names} inside the room as they turn their heads toward the opening doorway on screen-{door_side}"
+    )
+    rxn["opening_state"] = (
+        f"Inside the room on their exact established 3D marks ({posture_notes}), {names} pause mid-conversation at "
+        f"the sound of the screen-{door_side} wooden door opening; mouths closed."
+    )
+    rxn["action_summary"] = (
+        f"Reacting to the wooden door swinging open on screen-{door_side}, {names} {verb_turn} to look sharply "
+        f"toward screen-{door_side} in quiet alertness; bodies and postures {verb_stay} on their exact marks, mouths closed."
+    )
+    rxn["duration_s"] = 4
+    rxn["target_trim_duration_s"] = 2.0
+    rxn["needed_duration_s"] = 2.0
+    rxn["estimated_screen_s"] = 2.0
+    rxn["camera_motion"] = "static"
+    rxn["camera_move"] = "static"
+    rxn["post_camera_motion"] = "static"
+    rxn["subpixel_move"] = "static"
+    rxn["lock_static_camera"] = True
+    rxn["blocking"] = {
+        "tier": tier,
+        "in_frame": list(in_frame),
+        "plate": plate,
+        "bank_side": bank_side,
+        "door_side": door_side,
+        "same_bank_cluster": same_bank,
+        "z_depth": {c: "mid" for c in in_frame},
+    }
+    return rxn
+
+
 def make_floor_crossing_beat(
     template_beat: Mapping[str, Any],
     entering_cids: Sequence[str],
@@ -756,28 +875,44 @@ def make_floor_crossing_beat(
     *,
     loc_obj: Optional[Mapping[str, Any]] = None,
 ) -> Dict[str, Any]:
-    """Synthesize Phase-2 room floor crossing shot (`character_cross`) walking from `door_side` up beside `dest_allies`."""
+    """Synthesize Phase-2 room floor crossing shot (`character_cross`) walking from `door_side` up beside `dest_allies`,
+    locking the exact final side relative to `dest_allies` to match `floorplan` bank order in the following dialogue shots."""
     crs = copy.deepcopy(dict(template_beat))
     base_bid = str(template_beat.get("beat_id") or "B000")
     crs["beat_id"] = f"{base_bid}_CRS"
     crs.pop("shot_id", None)
     crs.pop("scene_card_overlay", None)
+    crs.pop("camera_craft", None)
+    crs.pop("resolved_camera_craft", None)
 
     lead = str(entering_cids[0])
     target_side = floorplan.side_by_cid.get(lead, "right")
     door_side = infer_doorway_side(loc_obj) or _spatial.opposite_side(target_side)
     opp_target = _spatial.opposite_side(target_side)
     allies = [str(c) for c in dest_allies if c and str(c) != lead][:2]
-    in_frame = [lead, *allies][:3]
+
+    # End-Mark Continuity Lock: align left-to-right visual order & final resting side relative to ally with floorplan bank order
+    bank_list = list(floorplan.bank_left if target_side == "left" else floorplan.bank_right)
+    ally_lead = allies[0] if allies else ""
+    if ally_lead and lead in bank_list and ally_lead in bank_list:
+        end_side_of_ally = "screen-right" if bank_list.index(lead) > bank_list.index(ally_lead) else "screen-left"
+    else:
+        end_side_of_ally = f"screen-{target_side}"
+    if ally_lead and end_side_of_ally == "screen-right":
+        in_frame = [ally_lead, lead, *[c for c in allies[1:] if c not in (ally_lead, lead)]][:3]
+    else:
+        in_frame = [lead, *allies][:3]
 
     nm = _human_label(lead, char_names, char_map)
-    ally_lead = allies[0] if allies else ""
     ally_nm = _human_label(ally_lead, char_names, char_map) if ally_lead else "the target mark"
     ally_seated = bool(ally_lead and postures.get(ally_lead) == _spatial.POSTURE_SEATED)
     ally_clause = (
         f"{ally_nm} sits upright in the padded armchair on screen-{target_side}"
         if ally_seated
         else (f"{ally_nm} stands on mark on screen-{target_side}" if ally_lead else f"the screen-{target_side} mark")
+    )
+    end_mark_phrase = (
+        f"directly on {ally_nm}'s {end_side_of_ally}" if ally_lead else f"on the screen-{target_side} mark"
     )
 
     crs["dialogue"] = ""
@@ -806,15 +941,15 @@ def make_floor_crossing_beat(
     crs["gaze"] = f"looking screen-{target_side}" if door_side != target_side else f"looking screen-{opp_target}"
     crs["camera_angle"] = (
         f"35mm locked-off medium-wide room approach on the screen-{target_side} zone framing {nm} walking across the "
-        f"floor from screen-{door_side} to stop protectively beside {ally_nm} while {ally_clause}"
+        f"floor from screen-{door_side} to stop {end_mark_phrase} while {ally_clause}"
     )
     crs["opening_state"] = (
         f"On the screen-{target_side} half of the room, {ally_clause}; {nm} enters from the screen-{door_side} frame "
-        f"edge in mid-stride walking briskly across the floor toward {ally_nm}, mouths closed."
+        f"edge in mid-stride walking briskly across the floor toward {end_mark_phrase}, mouths closed."
     )
     crs["action_summary"] = (
         f"{nm} walks briskly across the room floor with measured footsteps from screen-{door_side} and comes to a "
-        f"grounded halt immediately beside {ally_nm} on screen-{target_side}, turning to face screen-{opp_target}."
+        f"grounded halt {end_mark_phrase}, turning to face screen-{opp_target} while {ally_nm} remains on mark."
     )
     crs["duration_s"] = 4
     crs["target_trim_duration_s"] = 2.6
@@ -832,6 +967,7 @@ def make_floor_crossing_beat(
         "bank_side": target_side,
         "door_side": door_side,
         "same_bank_cluster": len(in_frame) >= 2,
+        "cross_end_side_of_ally": end_side_of_ally,
         "z_depth": {c: "mid" for c in in_frame},
     }
     return crs

@@ -475,10 +475,15 @@ class KeyframeComposer:
                         f"Camera: {cam_p}. Setting ({loc_name_p}): {loc_desc_p}. {topo_p} {tod_p} "
                         "Strictly NO duplicated armchairs or furniture, NO people, NO text, NO subtitles, NO watermarks."
                     )
-                elif tech_pl == "footwear_detail_static":
+                elif tech_pl in ("footwear_detail_static", "arrival_tilt_feet_to_hand"):
                     ref_intro = " matching the floor material and lighting of Reference Image 1" if p_refs else ""
+                    door_extra = (
+                        " with the closed oak wooden patient-room doorway threshold and lower vertical door panel clearly visible ahead"
+                        if tech_pl == "arrival_tilt_feet_to_hand"
+                        else ""
+                    )
                     v3_prompt = (
-                        f"16:9 widescreen floor-level architectural detail plate of {loc_name_p}{ref_intro}, empty unoccupied floor "
+                        f"16:9 widescreen floor-level architectural detail plate of {loc_name_p}{ref_intro}, empty unoccupied floor{door_extra} "
                         f"with strictly ZERO people, ZERO shoes, ZERO silhouettes, {visual_style}. "
                         f"Camera: 50mm lens at 0.20m height (level pitch 0 degrees, roll 0 degrees) over the clean floor surface. "
                         f"Setting: {loc_desc_p}. {tod_p} "
@@ -957,6 +962,8 @@ class KeyframeComposer:
             v3_env_kf = v3_tech_kf in ("environment_static", "environment_lateral_slider")
             v3_env_slider_kf = v3_tech_kf == "environment_lateral_slider"
             v3_fw_kf = v3_tech_kf == "footwear_detail_static"
+            v3_arr_tilt_kf = v3_tech_kf == "arrival_tilt_feet_to_hand"
+            v3_face_free_detail_kf = v3_fw_kf or v3_arr_tilt_kf
             v3_high_diag_kf = v3_tech_kf == "high_diagonal_35_static"
             v3_auth_low_kf = v3_tech_kf == "authority_low_static"
 
@@ -1115,7 +1122,7 @@ class KeyframeComposer:
                     marks_ = blk.get("marks") or {}
                     placement = {cid: f"screen-{marks_[cid]['side']} {marks_[cid].get('depth', 'front')}" for cid in kept_ids
                                  if cid in marks_}
-                if rest_insert or v3_env_kf or v3_fw_kf:
+                if rest_insert or v3_env_kf or v3_face_free_detail_kf:
                     pack_ids = []
                 elif is_prop_insert or state_insert:
                     pack_ids = [primary_cid] if primary_cid else []
@@ -1147,7 +1154,7 @@ class KeyframeComposer:
                 hand_appearance_ref = cls._resolve_character_ref(primary_char, "", anchors_dir, view_gate_on)
                 if hand_appearance_ref:
                     refs.append(hand_appearance_ref)
-            elif rest_insert or v3_env_kf or v3_fw_kf:
+            elif rest_insert or v3_env_kf or v3_face_free_detail_kf:
                 pass   # WP-O & v3 face-free profiles take no character portrait reference
             else:
                 kept_ids, dropped_ids = still_kept, still_dropped
@@ -1230,7 +1237,7 @@ class KeyframeComposer:
                 else:
                     plate_path = scene_anchored_plate or tod_plate or blk_plate or (
                         setups_dir / f"{loc_id}__master_plate.png")  # scene-anchored bank/master crop beats generic plate
-                    if authored_insert or is_threshold_role or is_tight_closeup_role or v3_env_kf or v3_fw_kf:   # D22 + threshold/closeup/v3 detail isolation
+                    if authored_insert or is_threshold_role or is_tight_closeup_role or v3_env_kf or v3_face_free_detail_kf:   # D22 + threshold/closeup/v3 detail isolation
                         plate_path = setups_dir / f"{loc_id}__detail_plate.png"
                 if plate_path is not None and plate_path.exists() and plate_path.stat().st_size >= BatchPackager.MIN_IMAGE_BYTES:
                     if plate_path not in refs:
@@ -1261,7 +1268,7 @@ class KeyframeComposer:
             hide_footwear_kf = (
                 cinema_staging_v2_kf
                 and str((raw_shot_blk or {}).get("tier") or "") != "wide"
-                and not v3_fw_kf
+                and not v3_face_free_detail_kf
             )
 
             char_look = primary_char.get("look_verbatim", "")
@@ -1548,6 +1555,24 @@ class KeyframeComposer:
                 opening = shot.get("opening_state")
                 if opening:
                     subject_desc += f" Opening state: {opening.rstrip('.')}."
+            elif v3_arr_tilt_kf:
+                opening = shot.get("opening_state")
+                at_wardrobe = wardrobe or str(primary_char.get("look_verbatim") or "")
+                at_lower = ScreenplayCompiler.strip_face_traits(at_wardrobe) if at_wardrobe else "established lower trousers and footwear"
+                at_dir_kf = str((rc_kf or {}).get("direction") or "left").strip().lower()
+                door_edge_side = "screen-right" if at_dir_kf == "left" else "screen-left"
+                subject_desc = (
+                    f"Three-quarter rear-side exterior doorway low-angle opening frame (0.25m camera height, 50mm level pitch, "
+                    f"roll 0 degrees): frame ONLY the arriving subject's shoes, ankles, and lower trouser/scrub hems planted "
+                    f"at a calm stop immediately outside the oak wooden room door panel visible along {door_edge_side} — "
+                    f"strictly NO face, NO head, NO upper chest, NO eyes, NO dangling lanyards or ID badges. "
+                    f"Match exact footwear and lower hem continuity: {at_lower}."
+                    + (f" Opening state: {str(opening).rstrip('.')}." if opening else "")
+                )
+                scene_context = (
+                    "Arrival tilt-up start frame lock: 3/4 rear-side alignment with clear vertical wooden door panel ahead "
+                    "for upward vertical tilt to waist-level hand push, grounded floor contact, strictly zero face visibility."
+                )
             elif v3_fw_kf:
                 opening = shot.get("opening_state")
                 fw_wardrobe = wardrobe or str(primary_char.get("look_verbatim") or "")
@@ -1718,7 +1743,7 @@ class KeyframeComposer:
                     and not is_prop_insert
                     and not empty_scene
                     and not authored_insert
-                    and not v3_fw_kf
+                    and not v3_face_free_detail_kf
                     and not v3_env_kf
                 ):
                     # L68d: night/dim keyframes came out under-exposed (master mean Y 67); keep faces readable
@@ -1793,7 +1818,7 @@ class KeyframeComposer:
                 kf_cinema_notes.append(f"Restrained low authority camera lock: {rc_kf['camera_clause']}.")
             if shot.get("prop_state_carried"):  # D2: a prop already gone must not be drawn again
                 kf_cinema_notes.append(f"Continuity: {str(shot['prop_state_carried']).rstrip('.')}; do not draw it.")
-            if cinema_v2_on and not (state_insert or is_prop_insert or rest_insert or empty_scene or authored_insert or v3_fw_kf or v3_env_kf):
+            if cinema_v2_on and not (state_insert or is_prop_insert or rest_insert or empty_scene or authored_insert or v3_face_free_detail_kf or v3_env_kf):
                 f_low_v2 = (framing or "").lower()
                 if "wide" in f_low_v2 and "medium" not in f_low_v2:
                     if is_ext_kf:
@@ -1839,7 +1864,7 @@ class KeyframeComposer:
                         "of the 180-degree axis with upright head posture, unobstructed faces, and clear key light across eyes and cheekbones."
                     )
             kf_cinema_str = " ".join(kf_cinema_notes)
-            anatomy_note = "" if (state_insert or empty_scene or rest_insert or v3_fw_kf or v3_env_kf or (authored_insert and not insert_hand)) else "Five distinct fingers on visible hands, no extra fingers. "
+            anatomy_note = "" if (state_insert or empty_scene or rest_insert or v3_face_free_detail_kf or v3_env_kf or (authored_insert and not insert_hand)) else "Five distinct fingers on visible hands, no extra fingers. "
 
             ref_label = ref_pack.label_sentence(packed) if pack_on else ""
             if authored_insert:   # the layout facts and the full set description describe the wide, not the detail
@@ -1923,12 +1948,12 @@ class KeyframeComposer:
                 sc_clause = _sc.still_clause(shot, bible, sc_locks.get(str(shot.get("shot_id"))), people=not (
                     state_insert or rest_insert or empty_scene or (authored_insert and not insert_hand)),
                     beats=sc_beats.get(str(shot.get("shot_id"))))
-            if cinema_staging_v2_kf and not (is_prop_insert or state_insert or authored_insert or v3_env_kf or v3_fw_kf):
+            if cinema_staging_v2_kf and not (is_prop_insert or state_insert or authored_insert or v3_env_kf or v3_face_free_detail_kf):
                 scene_context = str(
                     shot.get("anchored_prop_context")
                     or "Posture & hands: natural grounded occupational poise with calm hands settled at rest."
                 )
-            no_lens_tail = "" if (v3_env_kf or v3_fw_kf) else ", nobody looks into the lens"
+            no_lens_tail = "" if (v3_env_kf or v3_face_free_detail_kf) else ", nobody looks into the lens"
             prompt = (
                 f"16:9 widescreen cinematic film still, {framing_p}, {visual_style}. {kf_cinema_str} {ref_label} "
                 f"{setting_clause} {set_str} "
