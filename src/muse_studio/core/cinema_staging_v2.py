@@ -1167,6 +1167,14 @@ def apply_cinema_staging_v2_pass(
                 or b.get("cutaway_type") == "prop_insert"
             )
 
+            # Pre-validate raw v3 camera_craft & unsafe reveals BEFORE any early branch (STEP A/B/C) normalizes motion
+            pre_v3_rc: Optional[Dict[str, Any]] = None
+            pre_v3_errs: List[Dict[str, Any]] = []
+            if v3_on and (isinstance(b.get("camera_craft"), Mapping) or _cg3._detect_unsafe_face_blind_reveal(b)):
+                pre_v3_rc, pre_v3_errs = _cg3.validate_and_resolve_craft_request(b, loc_obj_sc, beat_slots)
+                if pre_v3_errs:
+                    b["camera_craft_errors"] = list(pre_v3_errs)
+
             # STEP A: Scheduled 3-Phase Causal Locomotion (`door_cue -> character_entrance -> character_cross`)
             is_v3_env_req = bool(
                 v3_on
@@ -1292,10 +1300,8 @@ def apply_cinema_staging_v2_pass(
 
             # STEP C2 (`cinema_camera_craft_v3`, opt-in): Resolve authored v3 specialty camera profiles BEFORE
             # ordinary coverage overwrites them, preserving locked 3D world state, barrier slots, and fail-closed errors.
-            if v3_on and (isinstance(b.get("camera_craft"), Mapping) or _cg3._detect_unsafe_face_blind_reveal(b)):
-                rc_v3, v3_errs = _cg3.validate_and_resolve_craft_request(b, loc_obj_sc, beat_slots)
-                if v3_errs:
-                    b["camera_craft_errors"] = list(v3_errs)
+            if v3_on and (pre_v3_rc is not None or pre_v3_errs):
+                rc_v3 = pre_v3_rc
                 if rc_v3 is not None:
                     b["resolved_camera_craft"] = rc_v3
                     tech_v3 = str(rc_v3["technique"])
@@ -1327,8 +1333,22 @@ def apply_cinema_staging_v2_pass(
                         b["lead_face_required"] = False
                         b["framing"] = "Medium Shot" if int(rc_v3["lens_mm"]) >= 50 else "Wide Shot"
                         b["shot_craft"] = "pillow_atmospheric_cutaway"
-                        if not str(b.get("opening_state") or "").strip():
-                            b["opening_state"] = str(rc_v3.get("setting_clause") or "Unoccupied quiet architectural frame with zero people, zero silhouettes, and zero glass reflections.")
+                        env_safe_clause = str(
+                            rc_v3.get("setting_clause")
+                            or "Quiet unoccupied architectural frame under steady ambient lighting; zero people, zero silhouettes, zero glass reflections."
+                        )
+                        raw_env_act = str(b.get("action_summary") or "").strip()
+                        has_cast_in_env_act = any(
+                            any(len(t) >= 3 and re.search(rf"\b{re.escape(t)}\b", raw_env_act, re.I) for t in str(cm.get("name") or "").split()[:1])
+                            for cm in bible_char_map.values()
+                        )
+                        if not raw_env_act or has_cast_in_env_act:
+                            b["action_summary"] = env_safe_clause
+                        if not str(b.get("opening_state") or "").strip() or any(
+                            any(len(t) >= 3 and re.search(rf"\b{re.escape(t)}\b", str(b.get("opening_state") or ""), re.I) for t in str(cm.get("name") or "").split()[:1])
+                            for cm in bible_char_map.values()
+                        ):
+                            b["opening_state"] = env_safe_clause
                         b["blocking"] = blk
                         _finalize_and_append(b, frag_v3, postures)
                         continue
@@ -1348,6 +1368,9 @@ def apply_cinema_staging_v2_pass(
                         b["shot_craft"] = "footwear_detail_static"
                         b["gaze"] = ""
                         b["lip_visibility"] = "none"
+                        raw_fw_act = str(b.get("action_summary") or "").strip()
+                        if not raw_fw_act or _cg3._FACE_PROSE_FORBIDDEN_RE.search(raw_fw_act):
+                            b["action_summary"] = "One deliberate weight-bearing footstep settles cleanly across the floor surface; shoes and lower hems only."
                         if not str(b.get("opening_state") or "").strip():
                             act_lbl = _human_label(actor_fw, char_names) if actor_fw else "subject"
                             b["opening_state"] = (

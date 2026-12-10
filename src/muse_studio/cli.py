@@ -3127,7 +3127,14 @@ def cmd_take_verdict(args) -> int:
             if not _trim_quality.enabled(_bible):
                 raise ValueError("--window-start/--window-end need world_rules.trim_by_quality_v1")
             facts = _trim_quality.facts_of_record((reports or {}).get(args.shot or ""))
-            problems = _trim_quality.validate_window(facts, w_start, w_end, reason=w_reason, evidence=own)
+            from muse_studio.core import cinema_grammar_v3 as _cg3_tv
+
+            _shot_tv = (
+                next((s for s in (manifest.get("shots") or []) if isinstance(s, dict) and s.get("shot_id") == args.shot), None)
+                if _cg3_tv.enabled(_bible)
+                else None
+            )
+            problems = _trim_quality.validate_window(facts, w_start, w_end, reason=w_reason, evidence=own, shot=_shot_tv)
             if problems:
                 raise ValueError("TRIM_WINDOW_REJECTED: " + "; ".join(problems))
             window = _trim_quality.window_record(facts or {}, w_start, w_end, w_reason)
@@ -3374,10 +3381,17 @@ def _assemble(args) -> int:
             }, indent=2, ensure_ascii=False))
             return 1
         if _trim_quality.enabled(bible):   # trim_by_quality_v1: the reviewer's picked window, validated again now
+            from muse_studio.core import cinema_grammar_v3 as _cg3_aw
+
+            _v3_shots_aw = (
+                {str(s.get("shot_id")): s for s in (manifest.get("shots") or []) if isinstance(s, dict) and s.get("shot_id")}
+                if _cg3_aw.enabled(bible)
+                else None
+            )
             qc_reports, tq_held = _trim_quality.apply_windows(
                 qc_reports, statuses, {sid: _take_verdict._read(_take_verdict.verdict_path(pdir, sid)) or {}
                                        for sid in statuses}, _take_verdict.OK_STATUSES, cap_reports=tq_cap_reports,
-                shots_by_id={str(s.get("shot_id")): s for s in (manifest.get("shots") or []) if isinstance(s, dict) and s.get("shot_id")})
+                shots_by_id=_v3_shots_aw)
             if tq_held and not prewarm:
                 print(json.dumps({"success": False, "error": "TRIM_WINDOW_REJECTED", "shots": tq_held,
                                   "message": f"{len(tq_held)} picked window(s) fail validation; record a valid window "

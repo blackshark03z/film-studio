@@ -488,7 +488,7 @@ def test_authority_low_static_angle_face_and_distinct_key(tmp_path: Path) -> Non
     assert sh_auth["resolved_camera_craft"]["technique"] == "authority_low_static"
     assert sh_auth["resolved_camera_craft"]["pitch_deg"] == 10
     assert sh_auth["lead_face_required"] is True
-    assert "v3_authority_low_static" in sh_auth["keyframe_key"].lower()
+    assert cg3.craft_key_fragment(sh_auth["resolved_camera_craft"]).lower() in sh_auth["keyframe_key"].lower()
     planned = kc.KeyframeComposer.plan_missing_scene_keyframes(bible, man, proj)
     auth_kf = next(it for it in planned if it.kf_id == sh_auth["keyframe_key"])
     assert g_anc in auth_kf.reference_images
@@ -528,7 +528,7 @@ def test_elevated_diagonal_view_plate_topology_sole_armchair_and_unsupported_arc
 
     assert sh_hd["resolved_camera_craft"]["technique"] == "high_diagonal_35_static"
     assert sh_hd["keyframe_key"] != sh_open["keyframe_key"]
-    assert "v3_high_diagonal_35_static" in sh_hd["keyframe_key"].lower()
+    assert cg3.craft_key_fragment(sh_hd["resolved_camera_craft"]).lower() in sh_hd["keyframe_key"].lower()
     assert sh_hd["target_trim_duration_s"] <= 4.0
     # Preserves Bank L/R marks and sole rehab armchair
     assert sh_hd["blocking"]["marks"]["CHAR_WALTER"]["side"] == sh_open["blocking"]["marks"]["CHAR_WALTER"]["side"]
@@ -803,3 +803,219 @@ def test_end_to_end_15_shot_sequence_integration_and_assembly_duration_caps(tmp_
     assert by_tech["environment_static"] <= 4.05, by_tech
     assert by_tech["footwear_detail_static"] <= 2.55, by_tech
     assert by_tech["high_diagonal_35_static"] <= 4.05, by_tech
+
+    # Flag-OFF parity in MasterAssembler: stale resolved_camera_craft on a shot must NOT clamp when v3 is False!
+    bible_off_ma = copy.deepcopy(bible)
+    bible_off_ma["world_rules"]["cinema_camera_craft_v3"] = False
+    stale_fw = copy.deepcopy(next(s for s in spec_shots if s["resolved_camera_craft"]["technique"] == "footwear_detail_static"))
+    stale_fw["target_trim_duration_s"] = 5.0
+    out_off_mp4 = tmp_path / "out_off" / "off_master.mp4"
+    rep_off = ma.MasterAssembler.assemble_project(
+        shots_manifest={"shots": [stale_fw]},
+        clip_paths_by_shot={stale_fw["shot_id"]: raw_6s},
+        output_mp4=out_off_mp4,
+        story_bible=bible_off_ma,
+        export_stems=True,
+    )
+    assert rep_off["success"] is True and rep_off["shot_timeline"][0]["duration_s"] >= 4.5, rep_off["shot_timeline"]
+
+
+def test_gpt_sol_v3_review_regressions_all_8_fixes(tmp_path: Path) -> None:
+    """Regressions for all 8 code findings from GPT Sol 6.1 review of c1b4c0d6:
+    1. Missing elev_diag_35 plate fails closed (ValueError CGV3_MISSING_ELEVATED_PLATE) for BOTH pack_on=False and pack_on=True.
+    2. Flag-OFF preserves CS2 subpixel_move='static' (never overwritten by authored pan_left) and MasterAssembler ignores stale resolved_camera_craft when v3 is False.
+    3. Footwear detail with anchors_dir=None never falls back to portrait anchor in first_frame_path; audit catches portrait anchors in first_frame_path.
+    4. Face-free prompt isolation: converted environment_static scrubs character names from video prompt; footwear keyframe omits 'Readable exposure on faces' and 'Five distinct fingers'.
+    5. Early staging branches (insert + camera_motion='tilt_up' / camera_move='footstep_tilt_up') preserve validation errors before motion normalization.
+    6. Compiler-generated v3 key (without canonical_kf_override) finalizes BEFORE keyframes_map lookup so recompiling binds approved elevated still.
+    7. Unconditional hard <= 20% budget ceiling catches 1/4 (25%) and 1/1 (100%) specialty timelines.
+    8. `take-verdict record` passes manifest shot into validate_window and rejects over-cap footwear windows immediately.
+    """
+    from muse_studio import cli
+
+    # 1. Missing elevated plate fails closed for pack_on=False AND pack_on=True
+    for pack_flag in (False, True):
+        b_hd = _hospital_bible(v3_flag=True, cs2_flag=True)
+        b_hd["world_rules"]["ref_pack_v1"] = pack_flag
+        proj_miss = tmp_path / f"miss_elev_{pack_flag}"
+        dirs_m = kc.KeyframeComposer.ensure_asset_dirs(proj_miss)
+        _make_noise_png(dirs_m["setups"] / "LOC_ROOM_214__master_plate.png", seed=41)
+        _make_noise_png(dirs_m["anchors"] / "CHAR_WALTER.png", seed=42)
+        _make_noise_png(dirs_m["anchors"] / "CHAR_GAVIN.png", seed=43)
+        beats_m = _baseline_beats()
+        beats_m.append(
+            {
+                "beat_id": "B003", "scene_id": "S01", "chapter_id": "CH01", "location": "LOC_ROOM_214",
+                "characters_present": ["CHAR_WALTER", "CHAR_GAVIN"],
+                "action_summary": "Silent standoff.",
+                "camera_craft": {
+                    "version": 3,
+                    "technique": "high_diagonal_35_static",
+                    "motivation": "Show institutional isolation.",
+                    "view_id": "PATIENT_ROOM_CORNER_HIGH35",
+                },
+            }
+        )
+        cs2.apply_cinema_staging_v2_pass(beats_m, b_hd, char_names={"CHAR_WALTER": "Walter Mercer", "CHAR_GAVIN": "Gavin Mercer"})
+        man_m = ScreenplayCompiler.compile_shots(b_hd, beats_m, strict_bible=False, anchors_dir=dirs_m["anchors"])
+        with pytest.raises(ValueError, match="CGV3_MISSING_ELEVATED_PLATE"):
+            kc.KeyframeComposer.plan_missing_scene_keyframes(b_hd, man_m, proj_miss)
+
+    # 2. Flag-OFF parity: subpixel_move stays 'static' under CS2 even if authored beat had subpixel_move='pan_left'
+    b_off = _hospital_bible(v3_flag=False, cs2_flag=True)
+    beats_off = _baseline_beats()
+    beats_off[0]["subpixel_move"] = "pan_left"
+    man_off = ScreenplayCompiler.compile_shots(b_off, beats_off, strict_bible=False)
+    assert man_off["shots"][0]["subpixel_move"] == "static"
+
+    # 3 & 4. Footwear with anchors_dir=None has empty first_frame_path (no portrait!), no dim-face or fingers text in KF;
+    #        converted environment_static scrubs character names from video prompt!
+    b_on = _hospital_bible(v3_flag=True, cs2_flag=True)
+    beats_iso = [
+        {
+            "beat_id": "B001", "scene_id": "S01", "chapter_id": "CH01", "location": "LOC_ROOM_214",
+            "time_of_day": "NIGHT",
+            "characters_present": ["CHAR_WALTER", "CHAR_GAVIN"],
+            "action_summary": "Gavin stands beside the hospital bed facing Walter seated in the armchair.",
+            "camera_craft": {
+                "version": 3,
+                "technique": "environment_static",
+                "motivation": "Hold empty window after Gavin leaves.",
+                "view_id": "PATIENT_ROOM_WINDOW_NIGHT",
+            },
+        },
+        {
+            "beat_id": "B002", "scene_id": "S02", "chapter_id": "CH01", "location": "LOC_CORRIDOR",
+            "time_of_day": "NIGHT",
+            "characters_present": ["CHAR_GAVIN"],
+            "action_summary": "Gavin takes one slow step forward.",
+            "camera_craft": {
+                "version": 3,
+                "technique": "footwear_detail_static",
+                "motivation": "Establish arrival through footwear before anchored cut.",
+                "view_id": "CORRIDOR_FLOOR",
+            },
+        },
+    ]
+    cs2.apply_cinema_staging_v2_pass(beats_iso, b_on, char_names={"CHAR_WALTER": "Walter Mercer", "CHAR_GAVIN": "Gavin Mercer"})
+    man_iso = ScreenplayCompiler.compile_shots(b_on, beats_iso, strict_bible=False, anchors_dir=None)
+    sh_env, sh_fw = man_iso["shots"][0], man_iso["shots"][1]
+    assert "gavin" not in sh_env["compiled_prompt"].lower() and "walter" not in sh_env["compiled_prompt"].lower()
+    assert sh_fw["first_frame_path"] == ""
+    proj_iso = tmp_path / "proj_iso"
+    dirs_iso = kc.KeyframeComposer.ensure_asset_dirs(proj_iso)
+    _make_noise_png(dirs_iso["setups"] / "LOC_CORRIDOR__detail_plate.png", seed=44)
+    planned_iso = kc.KeyframeComposer.plan_missing_scene_keyframes(b_on, man_iso, proj_iso)
+    fw_kf = next(it for it in planned_iso if it.kf_id == sh_fw["keyframe_key"])
+    assert "readable exposure on faces" not in fw_kf.prompt.lower()
+    assert "five distinct fingers" not in fw_kf.prompt.lower()
+
+    # Audit catches portrait anchor in first_frame_path on footwear_detail_static
+    sh_fw_bad = {**sh_fw, "first_frame_path": "CHAR_GAVIN.png"}
+    assert any(f["code"] == "CGV3_FOOTWEAR_FACE_LEAK" for f in cg3.audit_cinema_grammar_v3([sh_fw_bad], b_on))
+
+    # 5. Early insert branch preserves invalid tilt_up / camera_move='footstep_tilt_up' errors before normalization
+    beats_early = [
+        {
+            "beat_id": "B001", "scene_id": "S01", "chapter_id": "CH01", "location": "LOC_ROOM_214",
+            "framing": "Static Prop Insert",
+            "cutaway_type": "prop_insert",
+            "camera_motion": "tilt_up",
+            "force_native_camera_motion": True,
+            "action_summary": "Still night window.",
+            "camera_craft": {
+                "version": 3,
+                "technique": "environment_static",
+                "motivation": "Quiet room window.",
+                "view_id": "PATIENT_ROOM_WINDOW_NIGHT",
+            },
+        },
+        {
+            "beat_id": "B002", "scene_id": "S01", "chapter_id": "CH01", "location": "LOC_CORRIDOR",
+            "framing": "Static Prop Insert",
+            "camera_move": "footstep_tilt_up",
+            "action_summary": "Low floor move.",
+        },
+    ]
+    cs2.apply_cinema_staging_v2_pass(beats_early, b_on, char_names={"CHAR_WALTER": "Walter Mercer"})
+    man_early = ScreenplayCompiler.compile_shots(b_on, beats_early, strict_bible=False)
+    codes_early = {f["code"] for f in cg3.audit_cinema_grammar_v3(man_early["shots"], b_on)}
+    assert "CGV3_CONTRADICTORY_CAMERA_MOTION" in codes_early
+    assert "CGV3_UNSAFE_FACE_BLIND_REVEAL" in codes_early
+
+    # 6. Compiler-generated v3 key (without canonical_kf_override) binds approved still on recompile
+    b_rebind = _baseline_beats()[0]
+    b_rebind["camera_craft"] = {
+        "version": 3,
+        "technique": "high_diagonal_35_static",
+        "motivation": "Show institutional isolation.",
+        "view_id": "PATIENT_ROOM_CORNER_HIGH35",
+    }
+    man_k1 = ScreenplayCompiler.compile_shots(b_on, [copy.deepcopy(b_rebind)], strict_bible=False)
+    emitted_k = man_k1["shots"][0]["keyframe_key"]
+    assert cg3.craft_key_fragment(man_k1["shots"][0]["resolved_camera_craft"]).lower() in emitted_k.lower()
+    approved_still = str(tmp_path / "approved_elevated.png")
+    man_k2 = ScreenplayCompiler.compile_shots(
+        b_on, [copy.deepcopy(b_rebind)], strict_bible=False, keyframes_map={emitted_k: approved_still}
+    )
+    assert man_k2["shots"][0]["first_frame_path"] == approved_still
+
+    # 7. Unconditional hard <= 20% budget ceiling catches 1/4 (25%) and 1/1 (100%)
+    sh_ord = {"shot_id": "SO", "scene_id": "S01", "location": "LOC_ROOM_214", "blocking": {"in_frame": ["CHAR_WALTER"]}}
+    codes_1_of_4 = {f["code"] for f in cg3.audit_cinema_grammar_v3([sh_env, sh_ord, sh_ord, sh_ord], b_on)}
+    assert "CGV3_SPECIALTY_BUDGET_EXCEEDED" in codes_1_of_4
+    codes_1_of_1 = {f["code"] for f in cg3.audit_cinema_grammar_v3([sh_env], b_on)}
+    assert "CGV3_SPECIALTY_BUDGET_EXCEEDED" in codes_1_of_1
+
+    # 8. CLI take-verdict record rejects over-cap 5.0s footwear window immediately
+    from types import SimpleNamespace
+
+    tv_proj = tmp_path / "tv_proj"
+    tv_proj.mkdir()
+    b_tv = _hospital_bible(v3_flag=True, cs2_flag=True)
+    b_tv["world_rules"]["trim_by_quality_v1"] = True
+    (tv_proj / "story_bible.json").write_text(json.dumps(b_tv), encoding="utf-8")
+    (tv_proj / "shots_manifest.json").write_text(json.dumps({"shots": [sh_fw]}), encoding="utf-8")
+    clip_dummy = tv_proj / "verified_clips" / f"{sh_fw['shot_id']}.mp4"
+    clip_dummy.parent.mkdir(parents=True, exist_ok=True)
+    clip_dummy.write_bytes(b"\x00" * 1024)
+    (tv_proj / "qc_audit_report.json").write_text(
+        json.dumps(
+            {
+                "passed_clips": {sh_fw["shot_id"]: str(clip_dummy)},
+                "per_shot_qc": {
+                    sh_fw["shot_id"]: {
+                        "metrics": {
+                            tq.FACTS_KEY: {
+                                "version": tq.VERSION,
+                                "duration_s": 10.0,
+                                "current": {"start_s": 0.0, "end_s": 2.0},
+                                "measured": {"start_s": 0.0, "end_s": 10.0},
+                                "forbidden": [],
+                                "speech_words": [],
+                                "lines": [],
+                            }
+                        }
+                    }
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    args_tv = SimpleNamespace(
+        project_dir=str(tv_proj),
+        action="record",
+        shot=sh_fw["shot_id"],
+        verdict="APPROVED",
+        reviewer="qa",
+        evidence=[f"{i}-{i + 1}|floor|clean step|ok" for i in range(5)],
+        kept_start=None,
+        kept_end=None,
+        self_review=False,
+        window_start=0.0,
+        window_end=5.0,
+        window_reason="",
+    )
+    rc_tv = cli.cmd_take_verdict(args_tv)
+    assert rc_tv == 2  # rejected immediately by validate_window with specialty shot context!
+

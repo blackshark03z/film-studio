@@ -883,10 +883,15 @@ class KeyframeComposer:
             scene_anchored_plate: Optional[Path] = None
             if is_tight_closeup_role:
                 blk_plate = None
-            elif v3_high_diag_kf and loc_id:
-                elev_p = setups_dir / f"{loc_id}__elev_diag_35.png"
-                blk_plate = elev_p if (elev_p.is_file() and elev_p.stat().st_size >= BatchPackager.MIN_IMAGE_BYTES) else None
-                scene_anchored_plate = blk_plate
+            elif v3_high_diag_kf:
+                elev_p = (setups_dir / f"{loc_id}__elev_diag_35.png") if loc_id else None
+                if not (elev_p and elev_p.is_file() and elev_p.stat().st_size >= BatchPackager.MIN_IMAGE_BYTES):
+                    raise ValueError(
+                        f"CGV3_MISSING_ELEVATED_PLATE ({shot.get('shot_id') or kf_key}): "
+                        f"high_diagonal_35_static requires approved elevated view plate {elev_p}; refusing eye-level fallback."
+                    )
+                blk_plate = elev_p
+                scene_anchored_plate = elev_p
             elif seq_cont_on and blk is not None and blk.get("plate") in ("side_left", "side_right"):
                 sk_now = _seq_kf._shot_scene_key(shot)
                 minfo = scene_master_info.get(sk_now)
@@ -1614,7 +1619,15 @@ class KeyframeComposer:
             )
             if combined_light:
                 kf_cinema_notes.append(f"Lighting: {combined_light.rstrip('.')}.")
-                if _DIM_LIGHT_RE.search(combined_light) and not state_insert and not is_prop_insert and not empty_scene and not authored_insert:
+                if (
+                    _DIM_LIGHT_RE.search(combined_light)
+                    and not state_insert
+                    and not is_prop_insert
+                    and not empty_scene
+                    and not authored_insert
+                    and not v3_fw_kf
+                    and not v3_env_kf
+                ):
                     # L68d: night/dim keyframes came out under-exposed (master mean Y 67); keep faces readable
                     kf_cinema_notes.append("Readable exposure on faces, motivated key light.")
             elif shot.get("is_flashback"):
@@ -1687,7 +1700,7 @@ class KeyframeComposer:
                 kf_cinema_notes.append(f"Restrained low authority camera lock: {rc_kf['camera_clause']}.")
             if shot.get("prop_state_carried"):  # D2: a prop already gone must not be drawn again
                 kf_cinema_notes.append(f"Continuity: {str(shot['prop_state_carried']).rstrip('.')}; do not draw it.")
-            if cinema_v2_on and not (state_insert or is_prop_insert or rest_insert or empty_scene or authored_insert):
+            if cinema_v2_on and not (state_insert or is_prop_insert or rest_insert or empty_scene or authored_insert or v3_fw_kf or v3_env_kf):
                 f_low_v2 = (framing or "").lower()
                 if "wide" in f_low_v2 and "medium" not in f_low_v2:
                     if is_ext_kf:
@@ -1727,13 +1740,13 @@ class KeyframeComposer:
                         "Balanced 35mm-50mm waist-to-chest distance with clear environmental background depth and natural headroom, "
                         "never a tight face close-up."
                     )
-                if not ots_shd_cid and not is_exit_role and "profile" not in f_low_v2 and ("wide" in f_low_v2 or "two-shot" in f_low_v2 or "two shot" in f_low_v2):
+                if not ots_shd_cid and not is_exit_role and not v3_high_diag_kf and "profile" not in f_low_v2 and ("wide" in f_low_v2 or "two-shot" in f_low_v2 or "two shot" in f_low_v2):
                     kf_cinema_notes.append(
                         "Open three-quarter facial clarity: angle visible characters in an open 3/4 turn toward the camera side "
                         "of the 180-degree axis with upright head posture, unobstructed faces, and clear key light across eyes and cheekbones."
                     )
             kf_cinema_str = " ".join(kf_cinema_notes)
-            anatomy_note = "" if (state_insert or empty_scene or rest_insert or (authored_insert and not insert_hand)) else "Five distinct fingers on visible hands, no extra fingers. "
+            anatomy_note = "" if (state_insert or empty_scene or rest_insert or v3_fw_kf or v3_env_kf or (authored_insert and not insert_hand)) else "Five distinct fingers on visible hands, no extra fingers. "
 
             ref_label = ref_pack.label_sentence(packed) if pack_on else ""
             if authored_insert:   # the layout facts and the full set description describe the wide, not the detail

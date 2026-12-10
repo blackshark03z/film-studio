@@ -1710,6 +1710,19 @@ class ScreenplayCompiler:
             narration = b.get("narration")
             pre_s, pre_text = cls.pre_action_plan(b, request_10s or editorial_v5_on or flow_dur_on)
             action_raw = b.get("action_summary") or "Character maintains composed presence in the scene."
+            if v3_env_sc and rc_sc is not None:
+                _has_cast_act_sc = any(
+                    any(len(t) >= 3 and re.search(rf"\b{re.escape(t)}\b", str(action_raw), re.I) for t in str(cm.get("name") or "").split()[:1])
+                    for cm in char_map.values()
+                    if isinstance(cm, Mapping)
+                )
+                if _has_cast_act_sc or not str(b.get("action_summary") or "").strip():
+                    action_raw = str(
+                        rc_sc.get("setting_clause")
+                        or "Quiet unoccupied architectural frame holding steady ambient lighting with zero people."
+                    )
+            elif v3_fw_sc and _cg3_sc._FACE_PROSE_FORBIDDEN_RE.search(str(action_raw)):
+                action_raw = "One deliberate weight-bearing footstep settles cleanly across the floor surface; shoes and lower hems only."
             action_safe = action_raw if source_action else cls.sanitize_hand_action(action_raw)
             if cinema_staging_v2_on and (bible.get("world_rules") or {}).get("blank_sign_v1") is True:
                 from muse_studio.core import sequence_continuity as _seq_sc_act
@@ -2961,10 +2974,12 @@ class ScreenplayCompiler:
             if prop_state_carried: # D2: a prop gone since an earlier beat must not reuse a keyframe drawn with it
                 ctx_parts.append("ps_" + hashlib.sha256(prop_state_carried.encode("utf-8")).hexdigest()[:8])
             ctx_suffix = ("__" + "__".join(ctx_parts)) if ctx_parts else ""
-            if cinema_staging_v2_on and b.get("canonical_kf_override") and not _is_any_insert_shot:
+            if cinema_staging_v2_on and b.get("canonical_kf_override") and (not _is_any_insert_shot or v3_env_sc):
                 kf_key = str(b["canonical_kf_override"]).strip()
             else:
                 kf_key = f"{loc_id}__{framing_slug}__{cast_slug}{ctx_suffix}__{prop_tag}"
+                if v3_craft_sc and rc_sc is not None:
+                    kf_key = f"{kf_key}__{_cg3_sc.craft_key_fragment(rc_sc).lower()}"
             rekey = None
             if (
                 not (cinema_staging_v2_on and b.get("canonical_kf_override"))
@@ -3000,7 +3015,7 @@ class ScreenplayCompiler:
                                         else anchor_file)
             elif keyframes_map and kf_key in keyframes_map:
                 resolved_first_frame = keyframes_map[kf_key]
-            elif is_prop_insert:
+            elif is_prop_insert or v3_fw_sc or v3_env_sc:
                 resolved_first_frame = ""
             elif anchors_dir and anchor_file:
                 cand = anchors_dir / Path(anchor_file).name
@@ -3060,11 +3075,18 @@ class ScreenplayCompiler:
                 if plate_cand.exists() and str(plate_cand) != str(resolved_first_frame):
                     extra_refs.append(str(plate_cand))
             if v3_fw_sc or v3_env_sc:
-                extra_refs = [
-                    r for r in extra_refs
-                    if not (anchors_dir and str(r).startswith(str(anchors_dir)))
-                ]
-                if v3_fw_sc and resolved_first_frame and anchors_dir and str(resolved_first_frame).startswith(str(anchors_dir)):
+                _all_char_ancs = {
+                    str(c.get("anchor_image") or "").strip().lower()
+                    for c in char_map.values()
+                    if isinstance(c, Mapping) and c.get("anchor_image")
+                }
+
+                def _is_char_anc_path(p_str: str) -> bool:
+                    bname = str(p_str or "").replace("\\", "/").rsplit("/", 1)[-1].strip().lower()
+                    return bool((bname and bname in _all_char_ancs) or (anchors_dir and str(p_str).startswith(str(anchors_dir))))
+
+                extra_refs = [r for r in extra_refs if not _is_char_anc_path(str(r))]
+                if resolved_first_frame and _is_char_anc_path(str(resolved_first_frame)):
                     resolved_first_frame = ""
             if resolved_first_frame:
                 cls._check_ascii_reference(resolved_first_frame, shot_id, "first-frame reference")
@@ -3103,8 +3125,6 @@ class ScreenplayCompiler:
             lens_label = f", {lens_clean or resolved_lens_mm}mm"
             camera_desc = f"{cam_base}, {angle_label}{lens_label}, 16:9"
 
-            if v3_craft_sc and rc_sc is not None and not b.get("canonical_kf_override"):
-                kf_key = f"{kf_key}__{_cg3_sc.craft_key_fragment(rc_sc).lower()}"
             if v3_craft_sc and rc_sc is not None:
                 caps_sc = _cg3_sc.effective_window_caps({"resolved_camera_craft": rc_sc, "dialogue": dialogue, "offscreen_narrator": b.get("offscreen_narrator")})
                 if caps_sc is not None and target_trim_s is not None:
@@ -3207,6 +3227,8 @@ class ScreenplayCompiler:
                 shots[-1]["lock_static_camera"] = True
             if cinema_staging_v2_on:
                 shots[-1]["subpixel_move"] = "static"
+            elif b.get("subpixel_move"):
+                shots[-1]["subpixel_move"] = str(b["subpixel_move"])
             if v3_craft_sc:
                 if isinstance(b.get("camera_craft"), Mapping):
                     shots[-1]["camera_craft"] = dict(b["camera_craft"])
@@ -3214,8 +3236,6 @@ class ScreenplayCompiler:
                     shots[-1]["resolved_camera_craft"] = dict(rc_sc)
                 if v3_sc_errs:
                     shots[-1]["camera_craft_errors"] = list(v3_sc_errs)
-            elif b.get("subpixel_move"):
-                shots[-1]["subpixel_move"] = str(b["subpixel_move"])
             for k_kul in (
                 "kuleshov_role",
                 "continuity_link_in",

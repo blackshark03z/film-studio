@@ -19,6 +19,7 @@ and ``motion = "static"``. Single-clip face-blind reveals (e.g. shoes-to-face ti
 from __future__ import annotations
 
 from dataclasses import dataclass
+import hashlib
 import re
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
@@ -29,7 +30,6 @@ FLAG = "cinema_camera_craft_v3"
 SCHEMA_VERSION = 3
 
 _SPECIALTY_RATIO_CAP = 0.20
-_MIN_TIMELINE_FOR_RATIO = 5
 _WINDOW_TOL_S = 0.01
 
 _STATIC_MOTION_WORDS = frozenset({"", "static", "locked", "locked-off", "none"})
@@ -59,6 +59,7 @@ _FACE_PROSE_FORBIDDEN_RE = re.compile(
     r"(?<!\bno\s)(?<!\bwithout\s)(?<!\bzero\s)\b("
     r"eyes\s+open|eye\s+contact|facial\s+expression|jaw\s+tension|mouth\s+closed|"
     r"lips\s+closed|close[- ]up\s+portrait|sharp\s+focus\s+on\s+[\w\s']{0,24}\bface\b|"
+    r"readable\s+exposure\s+on\s+faces|five\s+distinct\s+fingers|hand\s+anatomy|"
     r"looking\s+screen-(?:left|right)"
     r")\b",
     re.I,
@@ -209,11 +210,21 @@ def is_authority_low(beat_or_shot: Mapping[str, Any]) -> bool:
     return bool(rc and rc.get("technique") == "authority_low_static")
 
 
+_TECH_SHORT_TAG: Dict[str, str] = {
+    "environment_static": "ENV",
+    "high_diagonal_35_static": "HD35",
+    "authority_low_static": "AUTH",
+    "footwear_detail_static": "FW",
+}
+
+
 def craft_key_fragment(resolved: Mapping[str, Any]) -> str:
-    """Deterministic key fragment folded into both ``canonical_kf_override`` and compiler keyframe keys."""
-    tech = re.sub(r"[^A-Z0-9]+", "_", str(resolved.get("technique") or "").upper()).strip("_")
-    view = re.sub(r"[^A-Z0-9]+", "_", str(resolved.get("view_id") or "DEFAULT").upper()).strip("_")
-    return f"V3_{tech}_{view}"
+    """Compact deterministic key fragment (Windows MAX_PATH-safe) folded into canonical and compiler keyframe keys."""
+    tech_raw = str(resolved.get("technique") or "").strip().lower()
+    short_tag = _TECH_SHORT_TAG.get(tech_raw) or re.sub(r"[^A-Z0-9]+", "", tech_raw.upper())[:8] or "CRAFT"
+    view_raw = str(resolved.get("view_id") or "DEFAULT").strip().upper()
+    digest = hashlib.sha256(f"{tech_raw}|{view_raw}".encode("utf-8")).hexdigest()[:8].upper()
+    return f"V3_{short_tag}_{digest}"
 
 
 def _detect_unsafe_face_blind_reveal(beat_or_shot: Mapping[str, Any]) -> Optional[str]:
@@ -221,12 +232,17 @@ def _detect_unsafe_face_blind_reveal(beat_or_shot: Mapping[str, Any]) -> Optiona
     tech = str(req.get("technique") or "").strip().lower()
     if tech in _UNSAFE_FACE_BLIND_TECHNIQUES:
         return f"technique={tech!r} requests a face-blind shoes/silhouette-to-face reveal"
+    for mk in ("camera_motion", "camera_move"):
+        mv = str(beat_or_shot.get(mk) or "").strip().lower()
+        if mv in _UNSAFE_FACE_BLIND_TECHNIQUES:
+            return f"{mk}={mv!r} requests a face-blind shoes/silhouette-to-face reveal"
     req_motion = str(req.get("motion") or "").strip().lower()
     if req_motion and req_motion not in _STATIC_MOTION_WORDS:
         if tech == "footwear_detail_static" or "tilt" in req_motion or "reveal" in req_motion:
             return f"camera_craft.motion={req_motion!r} requests an unanchored reveal/motion on {tech or 'shot'}"
     probe_parts = [
         str(beat_or_shot.get("camera_motion") or ""),
+        str(beat_or_shot.get("camera_move") or ""),
         str(beat_or_shot.get("camera_angle") or ""),
         str(beat_or_shot.get("action_summary") or ""),
         str(beat_or_shot.get("opening_state") or ""),
@@ -450,6 +466,15 @@ def audit_cinema_grammar_v3(
         for c in ((bible or {}).get("characters") or [])
         if isinstance(c, Mapping) and c.get("anchor_image")
     }
+    bible_char_names = [
+        str(c.get("name") or "").strip()
+        for c in ((bible or {}).get("characters") or [])
+        if isinstance(c, Mapping) and str(c.get("name") or "").strip()
+    ]
+
+    def _is_anchor_ref(ref_str: str) -> bool:
+        bname = str(ref_str or "").replace("\\", "/").rsplit("/", 1)[-1].strip().lower()
+        return bool(bname and bname in bible_char_anchors)
 
     specialty_indices: List[int] = []
     for idx, sh in enumerate(shots):
@@ -548,23 +573,50 @@ def audit_cinema_grammar_v3(
         # Profile-specific visibility & reference checks
         if tech == "environment_static":
             extra_refs = [str(r or "") for r in (sh.get("extra_refs") or [])]
-            has_cast_ref = any(
-                any(anc and r.lower().endswith(anc) for anc in bible_char_anchors)
-                for r in extra_refs
+            ff_ref = str(sh.get("first_frame_path") or "")
+            has_cast_ref = _is_anchor_ref(ff_ref) or any(_is_anchor_ref(r) for r in extra_refs)
+            env_prose = f"{sh.get('action_summary') or ''} {cp}"
+            leaked_char_name = next(
+                (
+                    nm for nm in bible_char_names
+                    if any(
+                        len(tok) >= 3 and re.search(rf"\b{re.escape(tok)}\b", env_prose, re.I)
+                        for tok in nm.split()[:1]
+                    )
+                ),
+                None,
             )
-            if in_now or (sh.get("characters_present") or []) or sh.get("empty_scene") is not True or has_cast_ref:
+            if (
+                in_now
+                or (sh.get("characters_present") or [])
+                or sh.get("empty_scene") is not True
+                or has_cast_ref
+                or leaked_char_name
+            ):
                 findings.append(
                     {
                         "code": "CGV3_ENVIRONMENT_CONTAMINATION",
                         "severity": "HARD",
                         "shot_id": sid,
                         "detail": (
-                            f"environment_static must stay empty_scene=True with zero in_frame/cast refs "
-                            f"(in_frame={in_now}, characters_present={sh.get('characters_present')}, has_cast_ref={has_cast_ref})."
+                            f"environment_static must stay empty_scene=True with zero in_frame/cast refs/character prose "
+                            f"(in_frame={in_now}, characters_present={sh.get('characters_present')}, "
+                            f"has_cast_ref={has_cast_ref}, leaked_name={leaked_char_name!r})."
                         ),
                     }
                 )
         elif tech == "footwear_detail_static":
+            extra_refs_fw = [str(r or "") for r in (sh.get("extra_refs") or [])]
+            ff_ref_fw = str(sh.get("first_frame_path") or "")
+            if _is_anchor_ref(ff_ref_fw) or any(_is_anchor_ref(r) for r in extra_refs_fw):
+                findings.append(
+                    {
+                        "code": "CGV3_FOOTWEAR_FACE_LEAK",
+                        "severity": "HARD",
+                        "shot_id": sid,
+                        "detail": f"footwear_detail_static retains character portrait anchor in first_frame/extra_refs ({ff_ref_fw!r}).",
+                    }
+                )
             if not in_now:
                 findings.append(
                     {
@@ -660,8 +712,8 @@ def audit_cinema_grammar_v3(
                 }
             )
 
-    # Hard <= 20% specialty ratio ceiling on final expanded timeline
-    if len(shots) >= _MIN_TIMELINE_FOR_RATIO and specialty_indices:
+    # Unconditional hard <= 20% specialty ratio ceiling on the final expanded timeline
+    if shots and specialty_indices:
         ratio = len(specialty_indices) / float(len(shots))
         if ratio > _SPECIALTY_RATIO_CAP + 1e-9:
             findings.append(

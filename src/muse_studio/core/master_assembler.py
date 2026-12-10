@@ -2168,7 +2168,8 @@ class MasterAssembler:
             if isinstance(s.get("resolved_camera_craft"), dict):
                 from . import cinema_grammar_v3 as _cg3_ma
 
-                v3_caps = _cg3_ma.effective_window_caps(s)
+                if _cg3_ma.enabled(story_bible):
+                    v3_caps = _cg3_ma.effective_window_caps(s)
             if v3_caps is not None:
                 v3_max_keep, v3_max_end = v3_caps
                 trim_out = min(trim_out, raw_dur, v3_max_end, trim_in + v3_max_keep)
