@@ -979,9 +979,14 @@ class AccountManager:
             dlg = AccountManager._open_settings_dialog_sync(page)
             if dlg.count() > 0 and dlg.is_visible():
                 # The Usage block renders after the dialog opens (2026-12 layout): only the "Usage" heading shows
-                # at first, so poll until a "% used" figure appears (bounded) before parsing.
+                # at first, and under slow proxies the subscription action can take ~25-35s to populate, so poll
+                # until a "% used" figure appears (bounded, default 45s) before parsing.
+                try:
+                    wait_s = max(5.0, float(os.environ.get("MUSE_USAGE_DIALOG_WAIT_S", "45")))
+                except (TypeError, ValueError):
+                    wait_s = 45.0
                 txt = dlg.inner_text(timeout=2500)
-                deadline = time.time() + 15.0
+                deadline = time.time() + wait_s
                 while "% used" not in txt and time.time() < deadline:
                     time.sleep(1.0)
                     txt = dlg.inner_text(timeout=2500)
