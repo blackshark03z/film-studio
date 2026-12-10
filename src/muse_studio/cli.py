@@ -1737,7 +1737,8 @@ def _take_drift_key(bible: Any) -> Optional[str]:
 
 def _with_face_gate(shot: Dict[str, Any], pdir: Path, chars: List[Dict[str, Any]], lead: Optional[str],
                     setup_error: Optional[str] = None,
-                    lead_counts: Optional[Dict[str, int]] = None, identity_v1: bool = False) -> Dict[str, Any]:
+                    lead_counts: Optional[Dict[str, int]] = None, identity_v1: bool = False,
+                    v3_on: bool = False) -> Dict[str, Any]:
     """A copy of ``shot`` carrying the ``face_gate`` context (anchor images + SHA-256, keyframe, lead) the QC engine's
     take identity gate reads; being part of the shot record it is part of the QC cache key, so a new anchor re-audits.
     A shot that lists characters whose context cannot be prepared gets an explicit NOT_RUN block (reason recorded by the
@@ -1747,7 +1748,7 @@ def _with_face_gate(shot: Dict[str, Any], pdir: Path, chars: List[Dict[str, Any]
     if not shot.get("characters_present"):
         return shot
     rc_fg = shot.get("resolved_camera_craft")
-    if isinstance(rc_fg, dict) and rc_fg.get("faces") == "forbidden":
+    if v3_on and isinstance(rc_fg, dict) and rc_fg.get("faces") == "forbidden":
         return shot
 
     def not_run(reason: str) -> Dict[str, Any]:   # plain dict: must work even when face_identity cannot be imported
@@ -1778,18 +1779,19 @@ def _qc_eval_shot(resolved_shot: Dict[str, Any], pdir: Path, bible: Any, bible_c
     """The shot record a candidate is evaluated against (and so part of its QC cache key)."""
     FilmQCEngine = _lazy("FilmQCEngine")
     _trim_quality = _lazy("_trim_quality")
+    _b_wr = (bible.get("world_rules") if isinstance(bible, dict) else None) or {}
+    v3_bible_on = isinstance(_b_wr, dict) and _b_wr.get("cinema_camera_craft_v3") is True
     qc_shot = _with_face_gate(resolved_shot, pdir, bible_chars, lead_id, gate_setup_error, lead_counts,
-                              identity_v1=_identity_v1_on(bible))
+                              identity_v1=_identity_v1_on(bible), v3_on=v3_bible_on)
     if turn_tail:   # part of the QC cache key, so switching the flag re-evaluates the take
         qc_shot = {**qc_shot, "reaction_tail_s": FilmQCEngine.REACTION_TAIL_S}
     if (drift_key := _take_drift_key(bible)):   # take_drift_gate_v1: kept window vs keyframe / plan (default OFF)
         qc_shot = {**qc_shot, "take_drift_gate": drift_key}
     if _gap_g7_on(bible):   # gap_g7_v1: contraction-aware negation + silent-shot trim candidate (default OFF)
         qc_shot = {**qc_shot, "world_rules": {**(qc_shot.get("world_rules") or {}), "gap_g7_v1": True}, "gap_g7": FilmQCEngine.GAP_G7_VERSION}
-    _b_wr = (bible.get("world_rules") if isinstance(bible, dict) else None) or {}
     if isinstance(_b_wr, dict) and _b_wr.get("asr_currency_norm_v1") is True and str(resolved_shot.get("dialogue") or "").strip():
         qc_shot = {**qc_shot, "world_rules": {**(qc_shot.get("world_rules") or {}), "asr_currency_norm_v1": True}}
-    if isinstance(_b_wr, dict) and _b_wr.get("cinema_camera_craft_v3") is True and isinstance(resolved_shot.get("resolved_camera_craft"), dict):
+    if v3_bible_on and isinstance(resolved_shot.get("resolved_camera_craft"), dict):
         qc_shot = {**qc_shot, "world_rules": {**(qc_shot.get("world_rules") or {}), "cinema_camera_craft_v3": True}}
     if _trim_quality.enabled(bible):   # trim_by_quality_v1: record whole-take trim facts (default OFF, cache key)
         qc_shot = {**qc_shot, _trim_quality.SHOT_KEY: _trim_quality.VERSION}

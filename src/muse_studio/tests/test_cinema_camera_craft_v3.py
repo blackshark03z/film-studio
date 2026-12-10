@@ -1344,3 +1344,165 @@ def test_phase2a_motion_aware_qc_trajectory_homography_residual_and_face_guard(t
     assert any("DEFECT_FOOTWEAR_FACE_LEAK" in d for d in res_leak_fw["defects"]), res_leak_fw
 
 
+def _write_two_plane_parallax_slider_video(out_path: Path, *, n_frames: int = 72, fps: float = 24.0) -> Path:
+    """Create a 1280x720 synthetic 2-depth-plane horizontal slider video (distant background + faster foreground edge)."""
+    rng = np.random.default_rng(909)
+    W, H = 1280, 720
+    bw, bh = 1600, 720
+    bg = np.full((bh, bw, 3), 82, dtype=np.uint8)
+    for x in range(40, bw, 80):
+        cv2.line(bg, (x, 0), (x, bh), (145, 140, 132), 3)
+    for y in range(40, bh, 80):
+        cv2.line(bg, (0, y), (bw, y), (135, 130, 125), 3)
+    for _ in range(260):
+        px, py = int(rng.integers(40, bw - 40)), int(rng.integers(40, bh - 40))
+        rad = int(rng.integers(8, 22))
+        col = tuple(int(c) for c in rng.integers(50, 215, size=3))
+        cv2.rectangle(bg, (px - rad, py - rad), (px + rad, py + rad), col, -1)
+
+    # Textured foreground pillar on the right third moving at 2.3x horizontal speed (pure horizontal parallax, sy == 1.0)
+    pw = 220
+    pillar = np.full((H, pw, 3), 55, dtype=np.uint8)
+    for y in range(20, H, 36):
+        cv2.line(pillar, (0, y), (pw, y), (105, 88, 72), 4)
+    for _ in range(80):
+        px, py = int(rng.integers(12, pw - 12)), int(rng.integers(12, H - 12))
+        cv2.circle(pillar, (px, py), 6, (165, 145, 120), -1)
+
+    vw = cv2.VideoWriter(str(out_path), cv2.VideoWriter_fourcc(*"mp4v"), fps, (W, H))
+    assert vw.isOpened()
+    try:
+        for fi in range(n_frames):
+            u = fi / float(max(1, n_frames - 1))
+            bg_dx = int(round(u * 100.0))
+            frm = bg[:, bg_dx : bg_dx + W].copy()
+            # Foreground pillar translates 2.3x faster leftward across the frame
+            fg_x0 = int(round(980 - u * 230.0))
+            x_a = max(0, fg_x0)
+            x_b = min(W, fg_x0 + pw)
+            if x_b > x_a:
+                frm[:, x_a:x_b] = pillar[:, x_a - fg_x0 : x_b - fg_x0]
+            vw.write(frm)
+    finally:
+        vw.release()
+    return out_path
+
+
+@needs_ffmpeg
+def test_phase2a_gpt_sol_all_6_review_regressions(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Regressions for all 6 findings from GPT Sol 6.1 audit of Phase 2A (42236b78):
+    1. Stale resolved_camera_craft.faces='forbidden' does NOT disable _with_face_gate when v3 is OFF.
+    2. Specialty duration clamp rejects verified speech overflow (speech_end=5.6s vs 4.5s cap) instead of silent truncation.
+    3. Reaction-tail extension respects v3 specialty caps (cannot stretch 4.5s cap to 5.1s).
+    4. Two-depth-plane horizontal parallax slider (720p) passes Motion-Aware QC without fake zoom or parallax anomaly.
+    5. Every 6Hz frame is scanned for faces so a brief frames 9-15 leak in footwear_detail_static is caught.
+    6. Gate 3E exceptions or invalid results fail closed with DEFECT_CAMERA_TRAJECTORY_UNVERIFIED.
+    """
+    from muse_studio import cli
+
+    # 1. Flag-OFF stale faces='forbidden' still attaches face_gate
+    b_off = _hospital_bible(v3_flag=False, cs2_flag=True)
+    stale_fw = {
+        "shot_id": "S_STALE_FW",
+        "characters_present": ["CHAR_WALTER"],
+        "resolved_camera_craft": {"version": 3, "technique": "footwear_detail_static", "faces": "forbidden"},
+    }
+    qc_off = cli._qc_eval_shot(stale_fw, tmp_path, b_off, b_off["characters"], "CHAR_WALTER", "MOCK_SETUP_ERR", None, False)
+    assert "face_gate" in qc_off  # NOT skipped when v3 flag is OFF!
+
+    # 4. Two-depth-plane 720p horizontal parallax slider passes cleanly without false zoom or anomaly
+    monkeypatch.setattr(FilmQCEngine, "_get_yunet_bg_detector", classmethod(lambda cls, w=384, h=216: False))
+    monkeypatch.setattr(FilmQCEngine, "_detect_face_rects", staticmethod(lambda frm: []))
+    p2_clip = _write_two_plane_parallax_slider_video(tmp_path / "parallax_2plane.mp4")
+    spec_p2 = {
+        "shot_id": "S_P2",
+        "empty_scene": True,
+        "resolved_camera_craft": {
+            "version": 3,
+            "technique": "environment_lateral_slider",
+            "direction": "right",
+            "allow_native_motion": True,
+            "max_keep_s": 4.0,
+            "max_source_end_s": 4.0,
+        },
+    }
+    res_p2 = FilmQCEngine.analyze_camera_trajectory(p2_clip, spec_p2)
+    assert res_p2["valid"] is True and res_p2["defects"] == [], res_p2
+    assert abs(res_p2["scale_cum_pct"]) <= 4.0, res_p2
+
+    # 5. Brief face leak ONLY on 6Hz frame index 2 (frames 8-12 at 24fps) is caught
+    static_clip = _write_synthetic_camera_video(tmp_path / "fw_flash.mp4", mode="static", n_frames=60)
+    call_counter = {"n": 0}
+
+    def _flash_face(frm: np.ndarray) -> List[tuple]:
+        idx_c = call_counter["n"]
+        call_counter["n"] += 1
+        return [(140, 40, 60, 60)] if idx_c == 3 else []
+
+    monkeypatch.setattr(FilmQCEngine, "_detect_face_rects", staticmethod(_flash_face))
+    spec_fw = {
+        "shot_id": "S_FW_FLASH",
+        "resolved_camera_craft": {"version": 3, "technique": "footwear_detail_static", "max_keep_s": 2.5, "max_source_end_s": 2.5},
+    }
+    res_flash = FilmQCEngine.analyze_camera_trajectory(static_clip, spec_fw)
+    assert any("DEFECT_FOOTWEAR_FACE_LEAK" in d for d in res_flash["defects"]), res_flash
+    assert call_counter["n"] >= 14  # scanned every 6Hz frame over 2.5s (~15 frames), not just 8!
+
+    # 2, 3, 6: Full evaluate_generated_clip tests with a valid 6.5s H.264+AAC clip
+    monkeypatch.setattr(FilmQCEngine, "_detect_face_rects", staticmethod(lambda frm: []))
+    dolly_raw = _write_synthetic_camera_video(tmp_path / "dolly_6s_raw.mp4", mode="dolly_in_slow", n_frames=156)
+    dolly_mp4 = tmp_path / "dolly_6s_av.mp4"
+    subprocess.run(
+        [
+            "ffmpeg", "-y", "-v", "error",
+            "-i", str(dolly_raw),
+            "-f", "lavfi", "-i", "sine=frequency=330:sample_rate=48000:d=6.5",
+            "-c:v", "libx264", "-pix_fmt", "yuv420p", "-b:v", "1500k",
+            "-c:a", "aac", "-shortest", str(dolly_mp4),
+        ],
+        check=True,
+    )
+
+    # 2. Speech ending at 5.6s exceeds dolly 4.5s cap -> REJECT with DEFECT_SPECIALTY_SPEECH_OVERFLOW
+    monkeypatch.setattr(
+        FilmQCEngine,
+        "verify_native_dialogue",
+        classmethod(lambda cls, *a, **kw: {"passed": True, "wer": 0.0, "transcript": "Check the chart.", "speech_start_s": 0.4, "speech_end_s": 5.6, "pauses": []}),
+    )
+    monkeypatch.setattr(FilmQCEngine, "detect_hard_cuts", staticmethod(lambda *a, **kw: {"cuts": [], "fps": 24.0, "frames": 156}))
+    spec_ov = {
+        "shot_id": "S_DOLLY_OV",
+        "dialogue": "Check the chart.",
+        "audio_mode": "NATIVE_DIALOGUE",
+        "duration_s": 6.5,
+        "target_trim_duration_s": 4.5,
+        "allow_camera_motion": True,
+        "world_rules": {"cinema_staging_v2": True, "cinema_camera_craft_v3": True},
+        "resolved_camera_craft": {"version": 3, "technique": "dolly_push_in_slow", "allow_native_motion": True, "max_keep_s": 4.5, "max_source_end_s": 4.5},
+    }
+    res_ov = FilmQCEngine.evaluate_generated_clip(dolly_mp4, spec_ov, min_duration_s=2.0)
+    assert res_ov["verdict"] == "REJECT"
+    assert any("DEFECT_SPECIALTY_SPEECH_OVERFLOW" in d for d in res_ov["defects"]), res_ov["defects"]
+
+    # 3. Reaction-tail cannot stretch dolly trim_out past 4.5s cap (speech ends at 3.8s, reaction_tail_s=1.4 -> capped <= 4.5s)
+    monkeypatch.setattr(
+        FilmQCEngine,
+        "verify_native_dialogue",
+        classmethod(lambda cls, *a, **kw: {"passed": True, "wer": 0.0, "transcript": "Check the chart.", "speech_start_s": 0.4, "speech_end_s": 3.8, "pauses": []}),
+    )
+    spec_rt = {**spec_ov, "reaction_tail_s": 1.4}
+    res_rt = FilmQCEngine.evaluate_generated_clip(dolly_mp4, spec_rt, min_duration_s=2.0)
+    assert res_rt["metrics"]["trim_window"]["trim_out_s"] <= 4.50, res_rt["metrics"]["trim_window"]
+
+    # 6. Gate 3E exception fails closed with DEFECT_CAMERA_TRAJECTORY_UNVERIFIED
+    monkeypatch.setattr(
+        FilmQCEngine,
+        "analyze_camera_trajectory",
+        classmethod(lambda cls, *a, **kw: (_ for _ in ()).throw(RuntimeError("simulated tracker crash"))),
+    )
+    res_boom = FilmQCEngine.evaluate_generated_clip(dolly_mp4, spec_rt, min_duration_s=2.0)
+    assert res_boom["verdict"] == "REJECT"
+    assert any("DEFECT_CAMERA_TRAJECTORY_UNVERIFIED" in d for d in res_boom["defects"]), res_boom["defects"]
+
+
+

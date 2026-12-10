@@ -1417,12 +1417,13 @@ class FilmQCEngine:
         clip_path: Path,
         shot_spec: Dict[str, Any],
         *,
+        min_t: float = 0.0,
         max_t: Optional[float] = None,
     ) -> Dict[str, Any]:
-        """Gate 3E (`cinema_camera_craft_v3` Phase 2A): Motion-Aware QC combining global background
-        RANSAC similarity/homography decomposition (`tx, ty, scale, roll, monotonicity`),
-        homography-compensated background residual anomaly detection, continuous YuNet face guard,
-        and rack-focus sharpness-shift diagnostics.
+        """Gate 3E (`cinema_camera_craft_v3` Phase 2A): Motion-Aware QC combining depth-coherent
+        affine/homography decomposition (`tx, ty, isotropic scale, roll, monotonicity`),
+        2-layer parallax-aware homography-compensated background residual anomaly detection,
+        every-6Hz-frame face guard, and rack-focus sharpness-shift diagnostics.
         """
         from muse_studio.core import cinema_grammar_v3 as _cg3_tr
 
@@ -1445,9 +1446,11 @@ class FilmQCEngine:
         px_scale = 1280.0 / float(W)
 
         caps_v3 = _cg3_tr.effective_window_caps(shot_spec)
+        eff_min_t = max(0.0, float(min_t or 0.0))
         eff_max_t = float(max_t) if max_t is not None else None
         if caps_v3 is not None:
-            eff_max_t = min(eff_max_t, caps_v3[1]) if eff_max_t is not None else caps_v3[1]
+            cap_out = min(caps_v3[1], eff_min_t + caps_v3[0])
+            eff_max_t = min(eff_max_t, cap_out) if eff_max_t is not None else cap_out
 
         bgr_frames: List[np.ndarray] = []
         gray_frames: List[np.ndarray] = []
@@ -1459,7 +1462,7 @@ class FilmQCEngine:
                 t_cur = f_idx / fps
                 if eff_max_t is not None and t_cur > eff_max_t + 0.05:
                     break
-                if f_idx % step == 0:
+                if t_cur + 0.05 >= eff_min_t and (f_idx % step == 0):
                     ok, frm = cap.retrieve()
                     if ok and frm is not None:
                         sm = cv2.resize(frm, (W, H), interpolation=cv2.INTER_AREA)
@@ -1482,15 +1485,14 @@ class FilmQCEngine:
                 "warnings": [],
             }
 
-        # Layer 4: Continuous face visibility scan across sampled frames
+        # Layer 4: Continuous face visibility scan across EVERY collected 6Hz frame (catches brief flashes)
         forbid_faces = bool(contract.get("forbid_faces"))
         require_face_cont = bool(contract.get("require_face_continuous"))
         occupied_cols: set = set()
         face_counts: List[int] = []
         n_fr = len(bgr_frames)
-        sample_indices = sorted({int(round(i * (n_fr - 1) / max(1, min(7, n_fr - 1)))) for i in range(min(8, n_fr))})
         det = cls._get_yunet_bg_detector(W, H)
-        for si in sample_indices:
+        for si in range(n_fr):
             frm_u8 = bgr_frames[si]
             f_here = 0
             if det:
@@ -1545,18 +1547,18 @@ class FilmQCEngine:
             for gx in occupied_cols:
                 bg_mask[:, gx * cw : (gx + 1) * cw] = 0
             if int((bg_mask > 0).sum()) < int(0.25 * W * H):
-                # Keep outer border bands so dolly on a close-up still has background anchors
                 bg_mask[:, : int(W * 0.22)] = 255
                 bg_mask[:, int(W * 0.78) :] = 255
                 bg_mask[: int(H * 0.22), :] = 255
 
-        # Layer 1: Step-to-step RANSAC similarity transform decoupled around image center (cx, cy)
+        # Layer 1: Step-to-step depth-coherent affine decomposition (separates isotropic zoom from horizontal parallax!)
         cx_i, cy_i = W * 0.5, H * 0.5
         tx_steps: List[float] = []
         ty_steps: List[float] = []
         scale_steps: List[float] = []
         roll_cum = 0.0
         roll_max = 0.0
+        kind = str(contract.get("kind") or "")
         for i in range(1, n_fr):
             g_prev = gray_frames[i - 1]
             g_cur = gray_frames[i]
@@ -1569,17 +1571,29 @@ class FilmQCEngine:
             good = st.ravel() == 1
             if int(good.sum()) < 8:
                 continue
-            M, _ = cv2.estimateAffinePartial2D(
-                pts0[good], pts1[good], method=cv2.RANSAC, ransacReprojThreshold=3.0
-            )
-            if M is None:
+            p0_g = pts0[good]
+            p1_g = pts1[good]
+            M_aff, inl_aff = cv2.estimateAffine2D(p0_g, p1_g, method=cv2.RANSAC, ransacReprojThreshold=2.5)
+            M_sim, _ = cv2.estimateAffinePartial2D(p0_g, p1_g, method=cv2.RANSAC, ransacReprojThreshold=2.5)
+            M_use = M_aff if M_aff is not None else M_sim
+            if M_use is None:
                 continue
-            s_step = float(np.hypot(M[0, 0], M[1, 0]))
-            if not (0.85 <= s_step <= 1.18):
+            sx = float(np.hypot(M_use[0, 0], M_use[1, 0]))
+            sy = float(np.hypot(M_use[0, 1], M_use[1, 1]))
+            if not (0.85 <= sx <= 1.18 and 0.85 <= sy <= 1.18):
                 continue
-            dx_c = (M[0, 0] * cx_i + M[0, 1] * cy_i + M[0, 2] - cx_i) * px_scale
-            dy_c = (M[1, 0] * cx_i + M[1, 1] * cy_i + M[1, 2] - cy_i) * px_scale
-            r_step = float(np.degrees(np.arctan2(M[1, 0], M[0, 0])))
+            # True optical zoom / forward dolly scales BOTH X and Y in the same direction.
+            # Two-plane horizontal depth parallax leaves sy ≈ 1.0, preventing fake zoom positives!
+            dsx, dsy = sx - 1.0, sy - 1.0
+            if dsx * dsy > 0.0:
+                mag_iso = min(abs(dsx), abs(dsy))
+                s_step = 1.0 + (mag_iso if dsx > 0.0 else -mag_iso)
+            else:
+                s_step = 1.0
+            dx_c = (M_use[0, 0] * cx_i + M_use[0, 1] * cy_i + M_use[0, 2] - cx_i) * px_scale
+            dy_c = (M_use[1, 0] * cx_i + M_use[1, 1] * cy_i + M_use[1, 2] - cy_i) * px_scale
+            M_rot = M_sim if M_sim is not None else M_use
+            r_step = float(np.degrees(np.arctan2(M_rot[1, 0], M_rot[0, 0])))
             tx_steps.append(float(dx_c))
             ty_steps.append(float(dy_c))
             scale_steps.append(s_step)
@@ -1608,7 +1622,7 @@ class FilmQCEngine:
             else 0.0
         )
 
-        # Layer 3: Homography-compensated background residual (catches self-opening fixtures/morph even while moving)
+        # Layer 3: 2-layer parallax-aware homography-compensated background residual
         max_bg_res = 0.0
         sustained_anom_count = 0
         peak_anom_t: Optional[float] = None
@@ -1628,13 +1642,42 @@ class FilmQCEngine:
                 consec_hi = 0
                 continue
             gb_mask = st_b.ravel() == 1
-            H_mat, _ = cv2.findHomography(pts_a[gb_mask], pts_b[gb_mask], cv2.RANSAC, 4.0)
+            pa_g = pts_a[gb_mask]
+            pb_g = pts_b[gb_mask]
+            H_mat, inl_h1 = cv2.findHomography(pa_g, pb_g, cv2.RANSAC, 3.5)
             if H_mat is None or not np.all(np.isfinite(H_mat)):
                 consec_hi = 0
                 continue
             warped_a = cv2.warpPerspective(blur_frames[i - 2], H_mat, (W, H), flags=cv2.INTER_LINEAR)
             valid_w = cv2.warpPerspective(ones_mask, H_mat, (W, H), flags=cv2.INTER_NEAREST)
             diff_map = np.mean(np.abs(blur_frames[i] - warped_a), axis=2)
+
+            # Secondary stationary depth plane (e.g. foreground architectural edge sliding cleanly along horizontal epipolar line)
+            if kind == "lateral_slider" and inl_h1 is not None:
+                out_mask = ~(inl_h1.ravel().astype(bool))
+                if int(out_mask.sum()) >= 8:
+                    pa_o, pb_o = pa_g[out_mask], pb_g[out_mask]
+                    M2, inl_m2 = cv2.estimateAffinePartial2D(pa_o, pb_o, method=cv2.RANSAC, ransacReprojThreshold=2.5)
+                    if M2 is not None and inl_m2 is not None and int(inl_m2.sum()) >= 6:
+                        s2 = float(np.hypot(M2[0, 0], M2[1, 0]))
+                        r2 = abs(float(np.degrees(np.arctan2(M2[1, 0], M2[0, 0]))))
+                        dx2 = float(M2[0, 0] * cx_i + M2[0, 1] * cy_i + M2[0, 2] - cx_i)
+                        dy2 = float(M2[1, 0] * cx_i + M2[1, 1] * cy_i + M2[1, 2] - cy_i)
+                        # Accept 2nd rigid depth plane ONLY when it moves purely horizontally along the intended slider sign
+                        if (
+                            0.95 <= s2 <= 1.05
+                            and r2 <= 2.5
+                            and (dx2 * exp_sign) > 0.5
+                            and abs(dy2) <= max(2.0, 0.40 * abs(dx2))
+                        ):
+                            H2 = np.vstack([M2, [0.0, 0.0, 1.0]]).astype(np.float64)
+                            warped_2 = cv2.warpPerspective(blur_frames[i - 2], H2, (W, H), flags=cv2.INTER_LINEAR)
+                            valid_2 = cv2.warpPerspective(ones_mask, H2, (W, H), flags=cv2.INTER_NEAREST)
+                            diff_2 = np.mean(np.abs(blur_frames[i] - warped_2), axis=2)
+                            both_v = (valid_w >= 250) & (valid_2 >= 250)
+                            diff_map = np.where(both_v, np.minimum(diff_map, diff_2), diff_map)
+                            valid_w = np.maximum(valid_w, valid_2)
+
             frame_peak = 0.0
             for gy in range(GY):
                 y0_c, y1_c = max(my0, gy * ch), min(my1, (gy + 1) * ch)
@@ -1649,7 +1692,9 @@ class FilmQCEngine:
                     vw_cell = valid_w[y0_c:y1_c, x0_c:x1_c] >= 250
                     if int(vw_cell.sum()) < int(0.60 * (y1_c - y0_c) * (x1_c - x0_c)):
                         continue
-                    cell_val = float(np.mean(diff_map[y0_c:y1_c, x0_c:x1_c][vw_cell]))
+                    # 65th percentile ignores narrow boundary disocclusion slivers (<35% of cell) while catching
+                    # genuine localized anomalies (self-opening cabinet / morphing fixtures) reliably.
+                    cell_val = float(np.percentile(diff_map[y0_c:y1_c, x0_c:x1_c][vw_cell], 65))
                     if cell_val > frame_peak:
                         frame_peak = cell_val
             if frame_peak > max_bg_res:
@@ -4301,7 +4346,7 @@ class FilmQCEngine:
             except Exception as bge:
                 metrics["unattended_bg_motion_error"] = str(bge)
 
-        # Gate 3E (`cinema_camera_craft_v3` Phase 2A): Motion-Aware Trajectory, Homography Residual & Face-Leak Guard
+        # Resolve v3 specialty window caps up front (enforced before and after reaction tail, never silently truncating speech)
         v3_qc_on = (
             isinstance(world_rules, dict)
             and world_rules.get("cinema_camera_craft_v3") is True
@@ -4311,18 +4356,10 @@ class FilmQCEngine:
         if v3_qc_on:
             try:
                 from muse_studio.core import cinema_grammar_v3 as _cg3_eval
-
                 v3_caps_eval = _cg3_eval.effective_window_caps(shot_spec)
-                if v3_caps_eval is not None:
-                    trim_out = round(min(trim_out, v3_caps_eval[1], trim_in + v3_caps_eval[0]), 2)
-                traj_res = cls.analyze_camera_trajectory(clip_path, shot_spec, max_t=trim_out)
-                metrics["camera_trajectory_v3"] = traj_res
-                for td in traj_res.get("defects") or []:
-                    defects.append(str(td))
-                for tw in traj_res.get("warnings") or []:
-                    warnings.append(str(tw))
-            except Exception as tre:
-                metrics["camera_trajectory_v3_error"] = str(tre)
+            except Exception as _ce:
+                metrics["camera_trajectory_v3_error"] = str(_ce)
+                defects.append(f"DEFECT_CAMERA_TRAJECTORY_UNVERIFIED: Không đọc được hợp đồng v3 ({_ce}).")
 
         early_cut_s = motion_res.get("early_transition_cut_s")
         if staging_kind != "source_action" and not keeps_business and early_cut_s is not None and (
@@ -4413,7 +4450,13 @@ class FilmQCEngine:
                 drift_exc = te
 
         if v3_caps_eval is not None:
-            trim_out = round(min(trim_out, v3_caps_eval[1], trim_in + v3_caps_eval[0]), 2)
+            v3_max_out = round(min(v3_caps_eval[1], trim_in + v3_caps_eval[0]), 2)
+            if has_dialogue and speech_end_s is not None and float(speech_end_s) > v3_max_out + 0.05:
+                defects.append(
+                    f"DEFECT_SPECIALTY_SPEECH_OVERFLOW: Thoại kết thúc tại {float(speech_end_s):.2f}s vượt trần "
+                    f"shot specialty ({v3_max_out:.2f}s; max_keep={v3_caps_eval[0]:.2f}s, max_end={v3_caps_eval[1]:.2f}s)."
+                )
+            trim_out = round(min(trim_out, v3_max_out), 2)
             if trim_out <= trim_in:
                 trim_in = max(0.0, round(trim_out - min(1.0, v3_caps_eval[0]), 2))
 
@@ -4475,10 +4518,11 @@ class FilmQCEngine:
         tail_s = shot_spec.get("reaction_tail_s")
         if (tail_s and has_dialogue and speech_end_s is not None and staging_kind != "source_action" and not defects
                 and "hard_cuts_error" not in metrics):
+            v3_tail_caps = (v3_caps_eval[1], round(trim_in + v3_caps_eval[0], 3)) if v3_caps_eval is not None else ()
             out_s = cls.reaction_tail_out_s(
                 trim_out, speech_end_s=speech_end_s, tail_s=float(tail_s), duration=duration,
                 caps=(defensive_trim_out_s, repeat_cap_out_s, metrics.get("face_identity_suggested_trim_out_s"),
-                      drift_cap_s),
+                      drift_cap_s, *v3_tail_caps),
                 cuts=(metrics.get("hard_cuts") or {}).get("cuts") or [],
                 pauses=(metrics.get("dialogue_qc") or {}).get("pauses") or [])
             if out_s > trim_out and (face_gate_raw or {}).get("characters"):
@@ -4499,6 +4543,27 @@ class FilmQCEngine:
                 trim_out = out_s
                 metrics["trim_window"]["trim_out_s"] = round(trim_out, 2)
                 metrics["trim_window"]["trimmed_duration_s"] = round(max(0.1, trim_out - trim_in), 2)
+
+        # Gate 3E (`cinema_camera_craft_v3` Phase 2A): evaluate over FINAL `[trim_in, trim_out]` (fail closed on error/invalid)
+        if v3_qc_on:
+            from muse_studio.core import cinema_grammar_v3 as _cg3_e3
+            needs_contract = _cg3_e3.trajectory_contract_for(shot_spec) is not None
+            try:
+                traj_res = cls.analyze_camera_trajectory(clip_path, shot_spec, min_t=trim_in, max_t=trim_out)
+                metrics["camera_trajectory_v3"] = traj_res
+                if needs_contract and not traj_res.get("valid"):
+                    defects.append(
+                        f"DEFECT_CAMERA_TRAJECTORY_UNVERIFIED: Không thể kiểm chứng quỹ đạo camera v3 "
+                        f"(reason={traj_res.get('reason') or 'invalid'})."
+                    )
+                for td in traj_res.get("defects") or []:
+                    defects.append(str(td))
+                for tw in traj_res.get("warnings") or []:
+                    warnings.append(str(tw))
+            except Exception as tre:
+                metrics["camera_trajectory_v3_error"] = str(tre)
+                if needs_contract:
+                    defects.append(f"DEFECT_CAMERA_TRAJECTORY_UNVERIFIED: Lỗi ngoại lệ khi kiểm chứng camera v3 ({tre}).")
 
         # Gate 3F: take drift (world_rules.take_drift_gate_v1, per-shot key `take_drift_gate`; absent = OFF, nothing runs).
         # The KEPT window (after trim / reaction tail) is judged against the keyframe / plan: size by chained ORB zoom since
