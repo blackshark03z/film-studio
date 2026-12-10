@@ -421,6 +421,87 @@ class KeyframeComposer:
                 items.append(KeyframeItem(
                     kf_id=kf_id, prompt=prompt, reference_images=list(refs), aspect_ratio="16:9", output_format="png",
                 ))
+        # cinema_camera_craft_v3 (default OFF): auto-plan required elevated (elev_diag_35) & detail plates from manifest
+        from muse_studio.core import cinema_grammar_v3 as _cg3_pl
+
+        if _cg3_pl.enabled(bible) and isinstance(manifest, dict):
+            loc_by_id_pl = {
+                str(l.get("id")): l
+                for l in (bible.get("locations") or [])
+                if isinstance(l, dict) and l.get("id")
+            }
+            seen_v3_plates: set = set()
+            for sh_pl in (manifest.get("shots") or []):
+                if not isinstance(sh_pl, dict):
+                    continue
+                rc_pl = _cg3_pl.get_resolved_craft(sh_pl)
+                if rc_pl is None:
+                    continue
+                lid_pl = str(sh_pl.get("location") or "").strip()
+                if not lid_pl or lid_pl not in loc_by_id_pl:
+                    continue
+                psuf = str(rc_pl.get("plate_suffix") or "").strip()
+                tech_pl = str(rc_pl.get("technique") or "").strip()
+                if psuf == "elev_diag_35":
+                    pkf_id = f"{lid_pl}__elev_diag_35"
+                elif psuf == "detail":
+                    pkf_id = f"{lid_pl}__detail_plate"
+                else:
+                    continue
+                if pkf_id in seen_v3_plates or any(i.kf_id == pkf_id for i in items):
+                    continue
+                seen_v3_plates.add(pkf_id)
+                ptarget = setups_dir / f"{pkf_id}.png"
+                if ptarget.exists() and ptarget.stat().st_size >= BatchPackager.MIN_IMAGE_BYTES:
+                    continue
+                loc_p = loc_by_id_pl[lid_pl]
+                loc_name_p = str(loc_p.get("name") or lid_pl)
+                loc_desc_p = str(loc_p.get("look_verbatim") or loc_name_p)
+                tod_p = ""
+                if ((bible.get("world_rules") or {}).get("cinema_staging_v2")) is True:
+                    from muse_studio.core import cinema_staging_v2 as _cs2_pl3
+
+                    tod_p = _cs2_pl3.infer_location_time_of_day_lock(loc_p, bible, manifest)
+                master_p = setups_dir / f"{lid_pl}__master_plate.png"
+                p_refs = [master_p] if (master_p.exists() and master_p.stat().st_size >= BatchPackager.MIN_IMAGE_BYTES) else []
+                cam_p = str(rc_pl.get("camera_clause") or "").strip()
+                topo_p = str(rc_pl.get("topology_lock") or "").strip()
+                set_p = str(rc_pl.get("setting_clause") or "").strip()
+                if psuf == "elev_diag_35":
+                    ref_intro = " matching the EXACT room shown in Reference Image 1" if p_refs else ""
+                    v3_prompt = (
+                        f"16:9 widescreen architectural elevated 35-degree downward diagonal corner plate{ref_intro}, "
+                        f"empty unoccupied set with strictly ZERO people, ZERO silhouettes, {visual_style}. "
+                        f"Camera: {cam_p}. Setting ({loc_name_p}): {loc_desc_p}. {topo_p} {tod_p} "
+                        "Strictly NO duplicated armchairs or furniture, NO people, NO text, NO subtitles, NO watermarks."
+                    )
+                elif tech_pl == "footwear_detail_static":
+                    ref_intro = " matching the floor material and lighting of Reference Image 1" if p_refs else ""
+                    v3_prompt = (
+                        f"16:9 widescreen floor-level architectural detail plate of {loc_name_p}{ref_intro}, empty unoccupied floor "
+                        f"with strictly ZERO people, ZERO shoes, ZERO silhouettes, {visual_style}. "
+                        f"Camera: 50mm lens at 0.20m height (level pitch 0 degrees, roll 0 degrees) over the clean floor surface. "
+                        f"Setting: {loc_desc_p}. {tod_p} "
+                        "Strictly NO people, NO shoes, NO text, NO subtitles, NO watermarks."
+                    )
+                else:
+                    ref_intro = " matching the EXACT room in Reference Image 1" if p_refs else ""
+                    v3_prompt = (
+                        f"16:9 widescreen architectural detail plate{ref_intro}, empty unoccupied space with strictly ZERO "
+                        f"people, ZERO silhouettes, ZERO reflections of people in glass, {visual_style}. "
+                        f"Camera: {cam_p}. Setting ({loc_name_p}): {loc_desc_p}. {set_p} {tod_p} "
+                        "Strictly NO people, NO text, NO subtitles, NO watermarks."
+                    )
+                v3_prompt = re.sub(r"\s+", " ", v3_prompt).strip()
+                items.append(
+                    KeyframeItem(
+                        kf_id=pkf_id,
+                        prompt=v3_prompt,
+                        reference_images=p_refs,
+                        aspect_ratio="16:9",
+                        output_format="png",
+                    )
+                )
         if ((bible.get("world_rules") or {}).get("blocking_v1")) is True:
             from muse_studio.core.plate_gate import reverse_plate_warnings
 

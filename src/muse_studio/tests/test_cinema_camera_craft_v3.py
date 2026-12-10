@@ -1627,5 +1627,45 @@ def test_phase2a_finding4_adversarial_parallax_zoom_and_blob_anomalies(tmp_path:
     assert any("DEFECT_MOVING_BG_ANOMALY" in d for d in res_a180["defects"]), res_a180
 
 
+def test_v3_auto_plans_elevated_and_detail_plates_without_scene_deadlock(tmp_path: Path) -> None:
+    """`lane_plan.plan(..., groups=('plates',))` & `lane_plan.spec(kind='stills', ids=[elev_plate])` auto-plan
+    missing v3 elevated/detail plates without deadlocking on `CGV3_MISSING_ELEVATED_PLATE` from scene keyframe planning."""
+    from muse_studio.core import lane_plan as lp
+
+    bible = _hospital_bible(v3_flag=True, cs2_flag=True)
+    proj = tmp_path / "v3_plate_plan"
+    dirs = kc.KeyframeComposer.ensure_asset_dirs(proj)
+    _make_noise_png(dirs["setups"] / "LOC_ROOM_214__master_plate.png", seed=81)
+    for anc in ("CHAR_WALTER.png", "CHAR_GAVIN.png"):
+        _make_noise_png(dirs["anchors"] / anc, seed=82)
+    beats = _baseline_beats()
+    beats.append(
+        {
+            "beat_id": "B003", "scene_id": "S01", "chapter_id": "CH01", "location": "LOC_ROOM_214",
+            "characters_present": ["CHAR_WALTER", "CHAR_GAVIN"],
+            "action_summary": "Silent standoff.",
+            "camera_craft": {
+                "version": 3, "technique": "high_diagonal_35_static",
+                "motivation": "Elevated standoff view.", "view_id": "PATIENT_ROOM_CORNER_HIGH35",
+            },
+        }
+    )
+    cs2.apply_cinema_staging_v2_pass(beats, bible, char_names={"CHAR_WALTER": "Walter Mercer", "CHAR_GAVIN": "Gavin Mercer"})
+    man = ScreenplayCompiler.compile_shots(bible, beats, strict_bible=False, anchors_dir=dirs["anchors"])
+    (proj / "story_bible.json").write_text(json.dumps(bible), encoding="utf-8")
+    (proj / "shots_manifest.json").write_text(json.dumps(man), encoding="utf-8")
+
+    res_pl = lp.plan(proj, groups=("plates",))
+    assert "LOC_ROOM_214__elev_diag_35" in res_pl["planned"], res_pl
+    spec_res = lp.spec(
+        proj, kind="stills", ids=["LOC_ROOM_214__elev_diag_35"],
+        film_root=tmp_path / "film", wave_id="w1", account_id="acc_test",
+        lease_key="L-1", epoch=1, muse_tag="studio-rt-test",
+    )
+    assert spec_res["ok"] is True
+    assert spec_res["spec"]["slots"][0]["slot_id"] == "LOC_ROOM_214__elev_diag_35"
+
+
+
 
 

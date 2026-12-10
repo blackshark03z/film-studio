@@ -325,7 +325,8 @@ def spec(project: Path, *, kind: str, ids: Iterable[str], film_root: Path, wave_
         raise LanePlanError("DESIGN_STILLS_INVALID", f"{type(exc).__name__}: {exc}") from None
     fresh: Dict[str, Dict[str, Any]] = {}
     if kind == "stills":  # the recorded prompt/refs must still be what the planner writes now (L45)
-        fresh = _current_plan(project)
+        check_groups = GROUPS if any(str(s).startswith("KF_") for s in ids) else ("anchors", "plates", "turnarounds")
+        fresh = _current_plan(project, check_groups)
     slots: List[Dict[str, Any]] = []
     children: List[str] = []
     for sid in ids:
