@@ -67,7 +67,7 @@ def _run_qc_subprocess(cmd: List[str], **kwargs: Any) -> subprocess.CompletedPro
 # so BUMP IT (any new string) whenever a change can alter what `evaluate_generated_clip` returns for the same clip and
 # shot: a threshold, a gate, a defect rule, the quality score, a metric, the ASR model or its normalisation. Pure
 # refactors, logging and selection-only changes (`choose_best_result`) need no bump.
-QC_ENGINE_VERSION = "2026-11-26.10"
+QC_ENGINE_VERSION = "2026-12-10.11"
 
 # --- Burned-in text (lesson L66): a take with a subtitle drawn into the picture is a QC_REJECT ---------------------
 # Native-audio dialogue takes sometimes burn the spoken line into the frame ("Msr. Quinna" typo, farmer25 S910). The
@@ -576,9 +576,19 @@ class FilmQCEngine:
             findings.extend(cls._pair_facing_findings(sid, shot, bible))
             prev_shot = shot
 
+        from muse_studio.core import cinema_staging_v2 as _cs2_qc
         from muse_studio.core import sequence_continuity as _seq_qc
 
-        if _seq_qc.enabled(bible):
+        if _cs2_qc.enabled(bible):
+            for cf in _cs2_qc.audit_cinema_staging_v2(shots, bible):
+                findings.append(
+                    {
+                        "shot_id": cf.get("shot_id") or "?",
+                        "severity": cf.get("severity") or "HARD",
+                        "error": f"{cf.get('code')}: {cf.get('detail')}",
+                    }
+                )
+        elif _seq_qc.enabled(bible):
             for sf in _seq_qc.audit_sequence_continuity(shots, bible):
                 findings.append(
                     {
@@ -588,7 +598,8 @@ class FilmQCEngine:
                     }
                 )
 
-        return len(findings) == 0, findings
+        hard_findings = [f for f in findings if str(f.get("severity") or "HARD").upper() != "WARN"]
+        return len(hard_findings) == 0, findings
 
     @staticmethod
     def _pair_facing_findings(sid: Any, shot: Dict[str, Any], bible: Optional[Dict[str, Any]]) -> List[Dict[str, Any]]:
@@ -2194,11 +2205,29 @@ class FilmQCEngine:
         return " ".join(rw), " ".join(hw)
 
     @staticmethod
-    def _expand_currency_shorthand(text: str) -> str:
+    def _ordinal_suffix(n: int) -> str:
+        if 11 <= (n % 100) <= 13:
+            return f"{n}th"
+        return f"{n}" + {1: "st", 2: "nd", 3: "rd"}.get(n % 10, "th")
+
+    @staticmethod
+    def _ordinal_values(text: str) -> List[int]:
+        """Extract explicit ordinal tokens (`1st`, `2nd`, `3rd`, `4th`, `28th`, ...) as integer ranks."""
+        return [int(m.group(1)) for m in re.finditer(r"\b(\d+)(?:st|nd|rd|th)\b", text or "", flags=re.IGNORECASE)]
+
+    @classmethod
+    def _expand_currency_shorthand(cls, text: str) -> str:
         """Expand `$10k` / `$37.8k` / `10k dollars` and clock meridiem (`A.M.` / `6am`) before ASR/number comparison."""
         def _k_repl(m: re.Match) -> str:
             val = int(round(float(m.group(1)) * 1000.0))
             return str(val)
+
+        def _preserve_case(src: str, dst: str) -> str:
+            if src.isupper():
+                return dst.upper()
+            if src and src[0].isupper():
+                return dst[0].upper() + dst[1:]
+            return dst
 
         s = text or ""
         s = re.sub(r"\$\s*(\d+(?:\.\d+)?)\s*[kK]\b", _k_repl, s)
@@ -2213,37 +2242,75 @@ class FilmQCEngine:
         s = re.sub(r"\b[sS]t\.(?=\s+[A-Z])", "Saint", s)
         # Normalize sibilant singular possessives ("Marcus's" <-> "Marcus'") so ASR punctuation stripping doesn't emit a stray "s" token.
         s = re.sub(r"\b([A-Za-z]{2,}s)[’']s\b", r"\1'", s)
-        # Normalize calendar/compound ordinals ("twenty-eighth" <-> "28th" -> "twenty-eight" / "28") for meaning_guard & WER.
-        ord_unambiguous = {
-            "fourth": "four", "fifth": "five", "sixth": "six", "seventh": "seven", "eighth": "eight", "ninth": "nine",
-            "tenth": "ten", "eleventh": "eleven", "twelfth": "twelve", "thirteenth": "thirteen", "fourteenth": "fourteen",
-            "fifteenth": "fifteen", "sixteenth": "sixteen", "seventeenth": "seventeen", "eighteenth": "eighteen",
-            "nineteenth": "nineteen", "twentieth": "twenty", "thirtieth": "thirty", "fortieth": "forty",
-            "fiftieth": "fifty", "sixtieth": "sixty", "seventieth": "seventy", "eightieth": "eighty", "ninetieth": "ninety",
+        # Normalize spelled ordinals to explicit ordinal tokens (`28th`, `4th`) WITHOUT stripping ordinal suffixes
+        # to bare cardinals, so `"fourth tablet"` (`4th`) never collapses onto `"four tablets"` (`4`).
+        tens_val = {
+            "twenty": 20, "thirty": 30, "forty": 40, "fifty": 50,
+            "sixty": 60, "seventy": 70, "eighty": 80, "ninety": 90,
         }
-        ord_123 = {"first": "one", "second": "two", "third": "three"}
-        tens_pat = r"(?:twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety)"
+        ord_units = {
+            "first": 1, "second": 2, "third": 3, "fourth": 4, "fifth": 5,
+            "sixth": 6, "seventh": 7, "eighth": 8, "ninth": 9,
+        }
+        ord_single = {
+            "fourth": 4, "fifth": 5, "sixth": 6, "seventh": 7, "eighth": 8, "ninth": 9,
+            "tenth": 10, "eleventh": 11, "twelfth": 12, "thirteenth": 13, "fourteenth": 14,
+            "fifteenth": 15, "sixteenth": 16, "seventeenth": 17, "eighteenth": 18, "nineteenth": 19,
+            "twentieth": 20, "thirtieth": 30, "fortieth": 40, "fiftieth": 50,
+            "sixtieth": 60, "seventieth": 70, "eightieth": 80, "ninetieth": 90,
+        }
+        cal_cardinals = {
+            "one": 1, "two": 2, "three": 3, "four": 4, "five": 5, "six": 6, "seven": 7, "eight": 8, "nine": 9,
+            "ten": 10, "eleven": 11, "twelve": 12, "thirteen": 13, "fourteen": 14, "fifteen": 15, "sixteen": 16,
+            "seventeen": 17, "eighteen": 18, "nineteen": 19, "twenty": 20, "thirty": 30,
+        }
+        tens_pat = "|".join(tens_val.keys())
         months_pat = r"(?:january|february|march|april|may|june|july|august|september|october|november|december)"
+        # Compound ordinals ("twenty-eighth" -> "28th", "twenty-first" -> "21st")
         s = re.sub(
-            rf"\b({tens_pat})[-\s]+(first|second|third)\b",
-            lambda m: f"{m.group(1)} {ord_123[m.group(2).lower()]}",
+            rf"\b({tens_pat})[-\s]+({'|'.join(ord_units.keys())})\b",
+            lambda m: cls._ordinal_suffix(tens_val[m.group(1).lower()] + ord_units[m.group(2).lower()]),
+            s,
+            flags=re.IGNORECASE,
+        )
+        # Explicit calendar date equivalence ("November first" / "November twenty-eight" / "November 28" <-> "November 28th")
+        s = re.sub(
+            rf"\b({months_pat})\s+(?:the\s+)?(first|second|third)\b",
+            lambda m: f"{m.group(1)} {cls._ordinal_suffix(ord_units[m.group(2).lower()])}",
             s,
             flags=re.IGNORECASE,
         )
         s = re.sub(
-            rf"\b({months_pat})\s+(first|second|third)\b",
-            lambda m: f"{m.group(1)} {ord_123[m.group(2).lower()]}",
+            rf"\b({months_pat})\s+(?:the\s+)?(twenty|thirty)[-\s]+(one|two|three|four|five|six|seven|eight|nine)\b",
+            lambda m: (
+                f"{m.group(1)} {cls._ordinal_suffix(tens_val[m.group(2).lower()] + cal_cardinals[m.group(3).lower()])}"
+                if (tens_val[m.group(2).lower()] + cal_cardinals[m.group(3).lower()]) <= 31
+                else m.group(0)
+            ),
             s,
             flags=re.IGNORECASE,
         )
         s = re.sub(
-            r"\b(" + "|".join(ord_unambiguous.keys()) + r")\b",
-            lambda m: ord_unambiguous[m.group(1).lower()],
+            rf"\b({months_pat})\s+(?:the\s+)?({'|'.join(cal_cardinals.keys())})\b(?!\s+(?:hundred|thousand|million|billion)\b)",
+            lambda m: f"{m.group(1)} {cls._ordinal_suffix(cal_cardinals[m.group(2).lower()])}",
             s,
             flags=re.IGNORECASE,
         )
-        s = re.sub(r"\b(\d+)(?:st|nd|rd|th)\b", r"\1", s, flags=re.IGNORECASE)
-        # Normalize British/Commonwealth Whisper spellings to US English.
+        s = re.sub(
+            rf"\b({months_pat})\s+(?:the\s+)?(\d{{1,2}})(?:st|nd|rd|th)?\b",
+            lambda m: f"{m.group(1)} {cls._ordinal_suffix(int(m.group(2)))}" if 1 <= int(m.group(2)) <= 31 else m.group(0),
+            s,
+            flags=re.IGNORECASE,
+        )
+        # Standalone spelled ordinals ("fourth" -> "4th", "twentieth" -> "20th") keep ordinal identity
+        s = re.sub(
+            r"\b(" + "|".join(ord_single.keys()) + r")\b",
+            lambda m: cls._ordinal_suffix(ord_single[m.group(1).lower()]),
+            s,
+            flags=re.IGNORECASE,
+        )
+        # Normalize British/Commonwealth Whisper spellings to US English while preserving original capitalization
+        # so proper names like "Mr. Grey" -> "Mister Gray" retain their capital letter for required-name checks.
         uk_to_us = {
             "defence": "defense",
             "defences": "defenses",
@@ -2266,7 +2333,7 @@ class FilmQCEngine:
         }
         s = re.sub(
             r"\b(" + "|".join(uk_to_us.keys()) + r")\b",
-            lambda m: uk_to_us[m.group(1).lower()],
+            lambda m: _preserve_case(m.group(1), uk_to_us[m.group(1).lower()]),
             s,
             flags=re.IGNORECASE,
         )
@@ -2493,7 +2560,16 @@ class FilmQCEngine:
         num_expected = cls._expand_currency_shorthand(expected) if curr_on else expected
         num_transcript = cls._expand_currency_shorthand(transcript) if curr_on else transcript
         has_currency_cue = curr_on
-        ref_grps, hyp_grps = cls._number_groups(num_expected), cls._number_groups(num_transcript)
+        if curr_on:
+            # Keep ordinals (`4th`, `28th`) strictly separate from cardinals (`4`, `four`) so position != quantity.
+            card_expected = re.sub(r"\b\d+(?:st|nd|rd|th)\b", " ", num_expected, flags=re.IGNORECASE)
+            card_transcript = re.sub(r"\b\d+(?:st|nd|rd|th)\b", " ", num_transcript, flags=re.IGNORECASE)
+            ref_ords = cls._ordinal_values(num_expected)
+            hyp_ords = cls._ordinal_values(num_transcript)
+        else:
+            card_expected, card_transcript = num_expected, num_transcript
+            ref_ords, hyp_ords = [], []
+        ref_grps, hyp_grps = cls._number_groups(card_expected), cls._number_groups(card_transcript)
         ref_val = [v for g in ref_grps for v in g]
         hyp_val = [v for g in hyp_grps for v in g]
         if ref_val or hyp_val:
@@ -2519,7 +2595,16 @@ class FilmQCEngine:
                 ref_s = " ".join(f"{v:g}" for v in ref_val) or "-"
                 hyp_s = " ".join(f"{v:g}" for v in hyp_val) or "-"
                 reasons.append(f"NUMBER_MISMATCH: expected {ref_s}, heard {hyp_s}")
-        names = [n.lower() for n in (required_names or [])] or cls._name_tokens(num_expected if curr_on else expected)
+        if curr_on and (ref_ords or hyp_ords):
+            if not any(hyp_ords == ref_ords * k for k in reps):
+                ref_os = " ".join(cls._ordinal_suffix(v) for v in ref_ords) or "-"
+                hyp_os = " ".join(cls._ordinal_suffix(v) for v in hyp_ords) or "-"
+                reasons.append(f"ORDINAL_MISMATCH: expected {ref_os}, heard {hyp_os}")
+        names = (
+            [cls._expand_currency_shorthand(n).lower() if curr_on else n.lower() for n in required_names]
+            if required_names
+            else cls._name_tokens(num_expected if curr_on else expected)
+        )
         if curr_on and names:
             num_vocab = frozenset(
                 "zero oh one two three four five six seven eight nine ten eleven twelve thirteen fourteen "

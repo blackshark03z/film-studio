@@ -962,7 +962,12 @@ def cmd_preflight(args) -> int:
             all_errors.append({"shot_id": "STORY_BIBLE", "severity": "HARD", "error": e})
 
     ok_m, m_findings = FilmQCEngine.validate_manifest_preflight(manifest, bible=bible)
-    all_errors.extend(m_findings)
+    manifest_warnings: List[str] = []
+    for mf in m_findings:
+        if str(mf.get("severity") or "HARD").upper() == "WARN":
+            manifest_warnings.append(f"{mf.get('shot_id') or '?'}: {mf.get('error') or ''}")
+        else:
+            all_errors.append(mf)
 
     keyframe_gate, kf_errors = _keyframe_gate_errors(pdir, manifest)
     all_errors.extend(kf_errors)
@@ -1122,7 +1127,7 @@ def cmd_preflight(args) -> int:
             else:
                 spatial_continuity_warnings.append(f"{sf['shot_id']}: {s_msg}")
 
-    cov_warnings = list(manifest.get("coverage_warnings") or [])
+    cov_warnings = list(manifest.get("coverage_warnings") or []) + manifest_warnings
     report_payload: Dict[str, Any] = {
         "passed": len(all_errors) == 0,
         "errors": all_errors,

@@ -123,6 +123,96 @@ def sanitize_character_shot_prop_physics(text: str) -> str:
     return re.sub(r"\s{2,}", " ", out).strip()
 
 
+_NAME_TITLE_WORDS = frozenset({
+    "dr", "mr", "mrs", "ms", "miss", "nurse", "doctor", "prof", "professor",
+    "detective", "officer", "judge", "saint", "st", "uncle", "aunt",
+})
+_STAGED_ACTOR_VERB_RE_STR = (
+    r"(?:is\s+seen|steps|enters|walks|stands|sits|leans|turns|crosses|holds|waits)"
+)
+
+
+def _name_identity_tokens(
+    cid: str,
+    bible_char_map: Mapping[str, Mapping[str, Any]],
+    char_names: Optional[Mapping[str, str]] = None,
+) -> Tuple[List[str], List[str]]:
+    """Return `(full_phrases, single_tokens)` identifying character `cid`."""
+    c_obj = bible_char_map.get(cid) or {}
+    full = str(c_obj.get("name") or (char_names.get(cid) if char_names else "") or "").strip()
+    phrases: List[str] = []
+    singles: List[str] = []
+    if full:
+        cleaned_full = re.sub(r"\s+", " ", full).strip()
+        words = [w.strip(".,;:'\"()") for w in cleaned_full.split() if w.strip(".,;:'\"()")]
+        content_words = [w for w in words if len(w) >= 3 and w.lower() not in _NAME_TITLE_WORDS]
+        if len(content_words) >= 2:
+            phrases.append(" ".join(content_words))
+            if cleaned_full.lower() != " ".join(content_words).lower():
+                phrases.append(cleaned_full)
+        singles.extend(content_words)
+    for al in (c_obj.get("aliases") or []):
+        al_s = re.sub(r"\s+", " ", str(al or "").strip())
+        if len(al_s) < 3:
+            continue
+        al_words = [w.strip(".,;:'\"()") for w in al_s.split() if w.strip(".,;:'\"()")]
+        al_content = [w for w in al_words if len(w) >= 3 and w.lower() not in _NAME_TITLE_WORDS]
+        if len(al_content) >= 2:
+            phrases.append(al_s)
+        singles.extend(al_content)
+    return phrases, singles
+
+
+def _unambiguous_off_frame_terms(
+    off_cid: str,
+    in_frame: Sequence[str],
+    bible_char_map: Mapping[str, Mapping[str, Any]],
+    char_names: Optional[Mapping[str, str]] = None,
+) -> List[str]:
+    """Return full names and unambiguous tokens for `off_cid`, excluding any token shared with an `in_frame` character."""
+    in_tokens: Set[str] = set()
+    for icid in in_frame:
+        if not icid:
+            continue
+        _, i_singles = _name_identity_tokens(str(icid), bible_char_map, char_names)
+        in_tokens.update(t.lower() for t in i_singles)
+    phrases, singles = _name_identity_tokens(off_cid, bible_char_map, char_names)
+    terms: List[str] = list(phrases)
+    for tok in singles:
+        if tok.lower() not in in_tokens:
+            terms.append(tok)
+    return sorted({t for t in terms if t}, key=len, reverse=True)
+
+
+def _find_off_frame_actor_in_opening_state(
+    opening_state: str,
+    in_frame: Sequence[str],
+    candidate_cids: Sequence[str],
+    bible_char_map: Mapping[str, Mapping[str, Any]],
+    char_names: Optional[Mapping[str, str]] = None,
+) -> Optional[Tuple[str, str]]:
+    """Return `(off_cid, char_name)` if `opening_state` physically stages an off-frame actor, else `None`.
+
+    Matches full names or unambiguous single-word aliases; shared surnames (e.g. 'Walter Mercer' in frame vs
+    'Gavin Mercer' off-frame) never trigger false positives.
+    """
+    if not opening_state or not in_frame:
+        return None
+    in_set = {str(c) for c in in_frame if c}
+    for cid_chk in candidate_cids:
+        cid_s = str(cid_chk or "").strip()
+        if not cid_s or cid_s in in_set:
+            continue
+        terms = _unambiguous_off_frame_terms(cid_s, in_frame, bible_char_map, char_names)
+        for term in terms:
+            tail = r"" if " " in term else r"(?:\s+[A-Z][a-z]+)?"
+            if re.search(rf"\b{re.escape(term)}\b{tail}\s+{_STAGED_ACTOR_VERB_RE_STR}\b", opening_state, re.I):
+                c_meta = bible_char_map.get(cid_s) or {}
+                c_nm = str(c_meta.get("name") or (char_names.get(cid_s) if char_names else "") or cid_s).strip()
+                return cid_s, c_nm
+    return None
+
+
 def sanitize_video_action_for_in_frame(
     action_text: str,
     *,
@@ -143,16 +233,7 @@ def sanitize_video_action_for_in_frame(
 
     off_tokens: List[str] = []
     for ocid in off_cids:
-        c_obj = bible_char_map.get(ocid) or {}
-        full = str(c_obj.get("name") or _human_label(ocid, char_names) or "").strip()
-        if full:
-            off_tokens.append(full)
-            parts = [p for p in full.split() if len(p) > 2 and p.lower() not in ("dr.", "mr.", "ms.", "mrs.", "nurse")]
-            off_tokens.extend(parts)
-        for al in (c_obj.get("aliases") or []):
-            al_s = str(al or "").strip()
-            if len(al_s) > 2:
-                off_tokens.append(al_s)
+        off_tokens.extend(_unambiguous_off_frame_terms(ocid, in_frame, bible_char_map, char_names))
     off_pat: Optional[re.Pattern[str]] = None
     if off_tokens:
         uniq = sorted({t for t in off_tokens if t}, key=len, reverse=True)
@@ -400,10 +481,11 @@ def _stage_bank_cluster_shot(
     if len(cids) >= 2:
         ordered = sorted(cids, key=lambda c: (0 if postures.get(c) == _spatial.POSTURE_SEATED else 1, c))
         base_slot = f"BANK_{bank_side.upper()}_CLUSTER_{'_'.join(ordered)}"
-        # L119b: Keep co-bank intra-bank exchanges anchored to `base_slot` (`BANK_<SIDE>_CLUSTER_<ORDERED>`)
-        # rather than fracturing into unanchored `INTRA_BANK_50MM_*` setup keys that mutate counters/walls mid-scene.
+        # L119b: Keep co-bank intra-bank exchanges inside the `BANK_<SIDE>_CLUSTER_<ORDERED>` family
+        # while giving the 50mm facing-each-other variant a distinct keyframe identity so KeyframeComposer
+        # plans its own composition anchored on the verified parent 35mm bank setup.
         if intra_bank_partner:
-            slot = base_slot
+            slot = f"{base_slot}_INTRA50_{lead_cid}_TO_{intra_bank_partner}"
         elif tier_variant == 1:
             slot = f"{base_slot}_T50_{lead_cid}"
         elif tier_variant >= 2:
@@ -826,6 +908,7 @@ def apply_cinema_staging_v2_pass(
                     "side": scene_barrier_slots[c_b].side,
                     "barrier_id": scene_barrier_slots[c_b].barrier_id,
                     "barrier_relation": scene_barrier_slots[c_b].barrier_relation,
+                    "landmark_phrase": scene_barrier_slots[c_b].landmark_phrase,
                 }
                 for c_b in in_f
                 if c_b in scene_barrier_slots
@@ -990,23 +1073,10 @@ def apply_cinema_staging_v2_pass(
                     )
                     # L118: Scrub stale opening_state that places an off-frame character physically in the shot
                     # (e.g. "Miriam steps across the threshold" or "Gavin is seen from behind" when absent from in_f).
-                    off_os_leak = False
-                    for cid_all in all_sc_cast:
-                        if cid_all in in_f:
-                            continue
-                        nm_all = str(char_names.get(cid_all) or "").strip()
-                        toks_all = [t for t in re.split(r"\s+", nm_all) if len(t) >= 3 and t.lower() not in ("dr.", "mr.", "mrs.", "ms.")]
-                        for tok_a in toks_all[:2]:
-                            if re.search(
-                                rf"\b{re.escape(tok_a)}\b(?:\s+[A-Z][a-z]+)?\s+(?:is\s+seen|steps|enters|walks|stands|sits|leans|turns|crosses|holds|waits)\b",
-                                os_clean,
-                                re.I,
-                            ):
-                                off_os_leak = True
-                                break
-                        if off_os_leak:
-                            break
-                    if off_os_leak:
+                    off_os_hit = _find_off_frame_actor_in_opening_state(
+                        os_clean, in_f, all_sc_cast, bible_char_map, char_names
+                    )
+                    if off_os_hit is not None:
                         vis_desc = ", ".join(
                             f"{char_names.get(c, c)} ({postures_map.get(c, 'standing')})"
                             for c in in_f
@@ -1961,29 +2031,19 @@ def audit_cinema_staging_v2(
                 )
             # L118: Reject stale opening_state placing an off-frame character physically inside the shot
             os_g0 = str(sh.get("opening_state") or "")
-            if in_now_g0 and os_g0:
-                for cid_chk, c_meta in bible_char_map.items():
-                    if cid_chk in in_now_g0:
-                        continue
-                    c_nm = str(c_meta.get("name") or "").strip()
-                    c_toks = [t for t in re.split(r"\s+", c_nm) if len(t) >= 3 and t.lower() not in ("dr.", "mr.", "mrs.", "ms.")]
-                    if any(
-                        re.search(
-                            rf"\b{re.escape(tk)}\b(?:\s+[A-Z][a-z]+)?\s+(?:is\s+seen|steps|enters|walks|stands|sits|leans|turns|crosses|holds|waits)\b",
-                            os_g0,
-                            re.I,
-                        )
-                        for tk in c_toks[:2]
-                    ):
-                        findings.append(
-                            {
-                                "code": "CS2_OPENING_STATE_OFF_FRAME_ACTOR",
-                                "severity": "HARD",
-                                "shot_id": sid,
-                                "detail": f"opening_state stages off-frame character {cid_chk} ('{c_nm}') absent from blocking.in_frame {in_now_g0} (L118).",
-                            }
-                        )
-                        break
+            off_hit = _find_off_frame_actor_in_opening_state(
+                os_g0, in_now_g0, list(bible_char_map.keys()), bible_char_map, None
+            )
+            if off_hit is not None:
+                cid_chk, c_nm = off_hit
+                findings.append(
+                    {
+                        "code": "CS2_OPENING_STATE_OFF_FRAME_ACTOR",
+                        "severity": "HARD",
+                        "shot_id": sid,
+                        "detail": f"opening_state stages off-frame character {cid_chk} ('{c_nm}') absent from blocking.in_frame {in_now_g0} (L118).",
+                    }
+                )
             kf_k = str(sh.get("keyframe_key") or sid)
             unique_kfs.add(kf_k)
 
@@ -2276,16 +2336,32 @@ def audit_cinema_staging_v2(
                     )
                     break
 
-        # Gate 12 (`L121`): Single-armchair hospital patient rooms must never assign 2+ characters to "in the armchair"
+        # Gate 12 (`L121`): Single-armchair hospital patient rooms must never assign 2+ characters to the sole armchair
         if _pd.detect_location_archetype(bible_loc_map.get(str(sh.get("location") or ""))) == _pd.ARCHETYPE_PATIENT_ROOM:
-            os_arm_low = str(sh.get("opening_state") or "").lower()
-            if len(re.findall(r"\bin\s+(?:the|an?)\s+(?:padded\s+)?(?:rehab\s+)?armchair\b", os_arm_low)) >= 2:
+            armchair_re = re.compile(r"\bin\s+(?:the|an?)\s+(?:[\w-]+\s+){0,5}armchair\b", re.I)
+            b_slots_arm = blk.get("barrier_slots") if isinstance(blk.get("barrier_slots"), Mapping) else {}
+            armchair_slot_holders = [
+                cid_arm
+                for cid_arm, s_info in b_slots_arm.items()
+                if isinstance(s_info, Mapping)
+                and (
+                    str(s_info.get("barrier_relation") or "") == "seated_armchair"
+                    or bool(armchair_re.search(str(s_info.get("landmark_phrase") or "")))
+                )
+            ]
+            os_arm_txt = str(sh.get("opening_state") or "")
+            if len(armchair_slot_holders) >= 2 or len(armchair_re.findall(os_arm_txt)) >= 2:
                 findings.append(
                     {
                         "code": "CS2_SINGLE_ARMCHAIR_DUPLICATE_SEATING",
                         "severity": "HARD",
                         "shot_id": sid,
-                        "detail": "Patient room opening_state assigns 2+ characters to the sole rehab armchair.",
+                        "detail": (
+                            f"Patient room assigns 2+ characters to the sole rehab armchair "
+                            f"(slots={armchair_slot_holders})."
+                            if len(armchair_slot_holders) >= 2
+                            else "Patient room opening_state assigns 2+ characters to the sole rehab armchair."
+                        ),
                     }
                 )
 

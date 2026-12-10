@@ -628,6 +628,8 @@ def build_scene_3d_slots(
     right_zone_id = str(spec.get("right_zone_id") or "right_world_zone")
 
     slots: Dict[str, BarrierSlot] = {}
+    armchair_claimed = False
+    left_bedside_chair_claimed = False
     for side, bank, rel, w_zone in (
         ("left", bank_left, left_rel, left_zone_id),
         ("right", bank_right, right_rel, right_zone_id),
@@ -638,11 +640,18 @@ def build_scene_3d_slots(
             c_obj = char_map.get(cid)
             poise = _occupational_hand_poise(cid, c_obj, post, arch, side, props_ledger, beat)
             asym = infer_wearer_asymmetry_lock(c_obj)
+            slot_rel = f"seated_{rel}" if post == "seated" else rel
 
             if arch == ARCHETYPE_PATIENT_ROOM:
                 if side == "left":
                     if post == "seated":
-                        lm = "seated upright on screen-left in the padded bedside chair"
+                        if not left_bedside_chair_claimed:
+                            left_bedside_chair_claimed = True
+                            lm = "seated upright on screen-left on the straight bedside visitor chair beside the hospital bed"
+                            slot_rel = "seated_bedside_chair"
+                        else:
+                            lm = "seated upright on screen-left on the side edge of the hospital bed"
+                            slot_rel = "seated_bed_edge"
                     elif idx == 0:
                         lm = (
                             "standing on screen-left in the unobstructed near camera-side floor lane directly in front of the "
@@ -656,10 +665,19 @@ def build_scene_3d_slots(
                         )
                 else:
                     if post == "seated":
-                        lm = (
-                            "seated upright on screen-right in the high-back padded rehab armchair beside the rolling "
-                            "overbed tray table and parked four-point aluminum walker"
-                        )
+                        if not armchair_claimed:
+                            armchair_claimed = True
+                            lm = (
+                                "seated upright on screen-right in the high-back padded rehab armchair beside the rolling "
+                                "overbed tray table and parked four-point aluminum walker"
+                            )
+                            slot_rel = "seated_armchair"
+                        else:
+                            lm = (
+                                "seated upright on screen-right on a straight visitor chair beside the overbed tray table "
+                                "(never sharing or duplicating the sole rehab armchair)"
+                            )
+                            slot_rel = "seated_visitor_chair"
                     else:
                         lm = (
                             "standing on screen-right immediately beside the high-back rehab armchair, rolling overbed "
@@ -703,7 +721,7 @@ def build_scene_3d_slots(
                 side=side,
                 world_zone_id=w_zone,
                 barrier_id=barrier_id,
-                barrier_relation="seated_armchair" if post == "seated" else rel,
+                barrier_relation=slot_rel,
                 elevation_cm=elev,
                 landmark_phrase=lm,
                 posture_anchor=poise,

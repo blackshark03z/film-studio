@@ -916,9 +916,14 @@ class KeyframeComposer:
                                 and str(sh_prev.get("continuity_role") or "") == "same_bank_cluster"
                                 and sh_prev.get("keyframe_key") != kf_key
                             ):
-                                cand_prev_kf = setups_dir / f"KF_{sh_prev.get('shot_id')}.png"
-                                if cand_prev_kf.is_file() and cand_prev_kf.stat().st_size >= BatchPackager.MIN_IMAGE_BYTES:
-                                    blk_plate = cand_prev_kf
+                                cand_prev_paths = [setups_dir / f"KF_{sh_prev.get('shot_id')}.png"]
+                                if sh_prev.get("keyframe_key"):
+                                    cand_prev_paths.append(kf_dir / f"{sh_prev.get('keyframe_key')}.png")
+                                for cand_prev_kf in cand_prev_paths:
+                                    if cand_prev_kf.is_file() and cand_prev_kf.stat().st_size >= BatchPackager.MIN_IMAGE_BYTES:
+                                        blk_plate = cand_prev_kf
+                                        break
+                                if blk_plate in cand_prev_paths:
                                     break
             if blk is not None:  # blocking v2: a wide group shot with 3+ in frame gets 3 identity refs
                 ots_filtered_shot = (
@@ -1243,9 +1248,15 @@ class KeyframeComposer:
                     refs.append(back_view)
                 opening = shot.get("opening_state")
                 postures_ots = (raw_shot_blk.get("postures") or {}) if raw_shot_blk else {}
+                b_slots_ots = (raw_shot_blk.get("barrier_slots") or {}) if raw_shot_blk else {}
                 raw_tgt_post = str(postures_ots.get(primary_cid) or "").strip()
                 if raw_tgt_post == "seated":
-                    tgt_post_ots = ", strictly seated upright in the chair/armchair (never standing)"
+                    slot_t_info = b_slots_ots.get(primary_cid) if isinstance(b_slots_ots, dict) else None
+                    slot_t_lm = str((slot_t_info or {}).get("landmark_phrase") or "").strip() if isinstance(slot_t_info, dict) else ""
+                    if slot_t_lm:
+                        tgt_post_ots = f", strictly {slot_t_lm} (never standing)"
+                    else:
+                        tgt_post_ots = ", strictly seated upright in the chair/armchair (never standing)"
                 elif raw_tgt_post:
                     tgt_post_ots = f", {raw_tgt_post} posture"
                 else:
@@ -1299,16 +1310,30 @@ class KeyframeComposer:
                     key=lambda c: (m_bank_ord.index(c) if c in m_bank_ord else (0 if postures_sb.get(c) != "seated" else 1)),
                 )
                 c_a, c_b = pair_ord[0], pair_ord[1]
-                p_a = (
-                    "strictly seated upright in the padded armchair (never standing)"
-                    if postures_sb.get(c_a) == "seated"
-                    else f"{postures_sb.get(c_a, 'standing')} beside on mark"
-                )
-                p_b = (
-                    "strictly seated upright in the padded armchair (never standing)"
-                    if postures_sb.get(c_b) == "seated"
-                    else f"{postures_sb.get(c_b, 'standing')} beside on mark"
-                )
+                b_slots_sb = (raw_shot_blk.get("barrier_slots") or {}) if raw_shot_blk else {}
+                armchair_claimed_kf = False
+
+                def _bank_posture_desc(cid_p: str) -> str:
+                    nonlocal armchair_claimed_kf
+                    post_p = str(postures_sb.get(cid_p) or "standing")
+                    if post_p != "seated":
+                        return f"{post_p} beside on mark"
+                    s_info = b_slots_sb.get(cid_p) if isinstance(b_slots_sb, dict) else None
+                    if isinstance(s_info, dict):
+                        s_rel = str(s_info.get("barrier_relation") or "")
+                        s_lm = str(s_info.get("landmark_phrase") or "").strip()
+                        uses_armchair = (s_rel == "seated_armchair") or ("armchair" in s_lm.lower() and "never sharing" not in s_lm.lower())
+                        if s_lm and (not uses_armchair or not armchair_claimed_kf):
+                            if uses_armchair:
+                                armchair_claimed_kf = True
+                            return f"strictly {s_lm} (never standing)"
+                    if not armchair_claimed_kf:
+                        armchair_claimed_kf = True
+                        return "strictly seated upright in the padded armchair (never standing)"
+                    return "strictly seated upright on a straight visitor chair beside on mark (never standing, never in a second armchair)"
+
+                p_a = _bank_posture_desc(c_a)
+                p_b = _bank_posture_desc(c_b)
                 opening = shot.get("opening_state")
                 if str(shot.get("continuity_role") or "") == "character_exit":
                     corr_phr_2 = (

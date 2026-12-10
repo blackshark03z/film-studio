@@ -691,7 +691,8 @@ def test_l119_l120_l121_counter_lock_unified_bank_slot_patient_ots_and_single_ar
     assert "windowless interior hospital corridor" in right_ov
     assert "no short truncated counter stub on screen-right" in right_ov
 
-    # L119b: Intra-bank dialogue keeps canonical slot anchored to BANK_LEFT_CLUSTER_*
+    # L119b + GPT Sol 6.1 Finding #3: Intra-bank dialogue stays inside the BANK_LEFT_CLUSTER_* family
+    # while keeping a distinct keyframe identity from the 35mm same_bank_cluster shot so both compositions plan.
     b_intra: Dict[str, Any] = {}
     blk_intra: Dict[str, Any] = {}
     _, slot = cs2._stage_bank_cluster_shot(
@@ -706,7 +707,8 @@ def test_l119_l120_l121_counter_lock_unified_bank_slot_patient_ots_and_single_ar
         intra_bank_partner="CHAR_MIRIAM",
         tier_variant=1,
     )
-    assert slot == "BANK_LEFT_CLUSTER_CHAR_MIRIAM_CHAR_ORTIZ"
+    assert slot.startswith("BANK_LEFT_CLUSTER_CHAR_MIRIAM_CHAR_ORTIZ")
+    assert slot != "BANK_LEFT_CLUSTER_CHAR_MIRIAM_CHAR_ORTIZ"
     assert b_intra["continuity_role"] == "intra_bank_dialogue"
 
     # L120: Patient room OTS sightlines lock bed headboard on far-left wall
@@ -716,7 +718,7 @@ def test_l119_l120_l121_counter_lock_unified_bank_slot_patient_ots_and_single_ar
     assert "anchored strictly along the far-left wall" in rev
     assert "no hospital bed headboard or pillow rotated onto the right wall" in rev
 
-    # L121: Duplicate armchair seating in patient room triggers HARD gate
+    # L121: Duplicate armchair seating in patient room triggers HARD gate (including "high-back padded rehab armchair")
     bible, _ = _raw_hospital_bible_and_beats()
     shot_dup_chair = {
         "shot_id": "SHOT_132_TEST",
@@ -728,10 +730,223 @@ def test_l119_l120_l121_counter_lock_unified_bank_slot_patient_ots_and_single_ar
         "subpixel_move": "static",
         "primary_character_id": "CHAR_WALTER",
         "blocking": {"in_frame": ["CHAR_WALTER", "CHAR_MIRIAM"]},
-        "opening_state": "Walter seated upright in the armchair on left; Miriam seated upright in the armchair on right.",
+        "opening_state": (
+            "Walter seated upright in the high-back padded rehab armchair on screen-right; "
+            "Miriam seated upright in the high-back padded rehab armchair beside him."
+        ),
     }
     codes_dup = [f["code"] for f in cs2.audit_cinema_staging_v2([shot_dup_chair], bible)]
     assert "CS2_SINGLE_ARMCHAIR_DUPLICATE_SEATING" in codes_dup
+
+
+def test_gpt_sol_review_preflight_cs2_wiring_shared_surname_single_armchair_and_intra_bank_kf(tmp_path: Path) -> None:
+    """Regressions for GPT Sol 6.1 review findings #1, #3, #4, #5:
+    1. Production `FilmQCEngine.validate_manifest_preflight()` executes `audit_cinema_staging_v2()` (catching
+       off-frame actor leaks and duplicate armchairs) without double-running sequence continuity.
+    3. A 6-beat nursing-station sequence containing both 35mm `same_bank_cluster` and 50mm `intra_bank_dialogue`
+       gives them distinct canonical keys so `KeyframeComposer` plans BOTH distinct compositions.
+    4. Two seated right-bank characters in a patient room allocate ONLY ONE rehab armchair in `build_scene_3d_slots()`,
+       carry that distinction into `KeyframeComposer`, and `audit_cinema_staging_v2` catches structured slot duplicates.
+    5. Shared surnames (`Walter Mercer` visible, `Gavin Mercer` off-frame) NEVER trigger false-positive
+       `CS2_OPENING_STATE_OFF_FRAME_ACTOR` or scrub valid blocking text.
+    """
+    from muse_studio.core import keyframe_composer as kc_mod
+    from muse_studio.core import production_design as pd
+    from muse_studio.core.film_qc_engine import FilmQCEngine
+    from muse_studio.core.screenplay_compiler import ScreenplayCompiler
+
+    bible, _ = _raw_hospital_bible_and_beats()
+    # Ensure Walter & Gavin share surname "Mercer"
+    for c in bible["characters"]:
+        if c["id"] == "CHAR_WALTER":
+            c["name"] = "Walter Mercer"
+        elif c["id"] == "CHAR_GAVIN":
+            c["name"] = "Gavin Mercer"
+
+    # Finding #5: Shared surname ("Walter Mercer" in-frame, "Gavin Mercer" off-frame) must NOT false-positive
+    shot_shared_surname_ok = {
+        "shot_id": "SHOT_001",
+        "order": 1,
+        "chapter_id": "CH01",
+        "scene_id": "S01",
+        "location": "LOC_ROOM_214",
+        "framing": "Medium Shot",
+        "compiled_prompt": "16:9 widescreen static medium shot of Walter Mercer beside the bedside table, five distinct fingers each.",
+        "camera_motion": "static",
+        "post_camera_motion": "static",
+        "subpixel_move": "static",
+        "primary_character_id": "CHAR_WALTER",
+        "characters_present": ["CHAR_WALTER"],
+        "blocking": {"in_frame": ["CHAR_WALTER"]},
+        "opening_state": "Walter Mercer stands beside the bedside table facing screen-left, mouth closed.",
+    }
+    ok_ss, find_ss = FilmQCEngine.validate_manifest_preflight({"shots": [shot_shared_surname_ok]}, bible=bible)
+    assert ok_ss is True, f"Shared surname falsely failed preflight: {find_ss}"
+    assert cs2._find_off_frame_actor_in_opening_state(
+        shot_shared_surname_ok["opening_state"],
+        ["CHAR_WALTER"],
+        ["CHAR_WALTER", "CHAR_GAVIN"],
+        {c["id"]: c for c in bible["characters"]},
+        None,
+    ) is None
+
+    # Finding #1: Production preflight catches CS2_OPENING_STATE_OFF_FRAME_ACTOR & CS2_SINGLE_ARMCHAIR_DUPLICATE_SEATING
+    shot_off_frame = {
+        **shot_shared_surname_ok,
+        "opening_state": "Gavin Mercer stands in the foreground while Walter Mercer faces screen-left.",
+    }
+    ok_off, find_off = FilmQCEngine.validate_manifest_preflight({"shots": [shot_off_frame]}, bible=bible)
+    assert ok_off is False
+    assert any("CS2_OPENING_STATE_OFF_FRAME_ACTOR" in f["error"] for f in find_off), find_off
+
+    shot_dup_slots = {
+        **shot_shared_surname_ok,
+        "characters_present": ["CHAR_WALTER", "CHAR_MIRIAM"],
+        "blocking": {
+            "in_frame": ["CHAR_WALTER", "CHAR_MIRIAM"],
+            "barrier_slots": {
+                "CHAR_WALTER": {"side": "right", "barrier_id": "room_axis", "barrier_relation": "seated_armchair"},
+                "CHAR_MIRIAM": {"side": "right", "barrier_id": "room_axis", "barrier_relation": "seated_armchair"},
+            },
+        },
+        "opening_state": "Walter and Miriam sit side by side on screen-right.",
+    }
+    ok_arm, find_arm = FilmQCEngine.validate_manifest_preflight({"shots": [shot_dup_slots]}, bible=bible)
+    assert ok_arm is False
+    assert any("CS2_SINGLE_ARMCHAIR_DUPLICATE_SEATING" in f["error"] for f in find_arm), find_arm
+
+    # Finding #4: build_scene_3d_slots allocates only ONE armchair when two right-bank actors are seated
+    loc_room = next(l for l in bible["locations"] if l["id"] == "LOC_ROOM_214")
+    char_map = {c["id"]: c for c in bible["characters"]}
+    slots_2seated = pd.build_scene_3d_slots(
+        loc_room,
+        bank_left=["CHAR_GAVIN"],
+        bank_right=["CHAR_WALTER", "CHAR_MIRIAM"],
+        postures={"CHAR_GAVIN": "standing", "CHAR_WALTER": "seated", "CHAR_MIRIAM": "seated"},
+        char_map=char_map,
+        props_ledger=[],
+    )
+    assert slots_2seated["CHAR_WALTER"].barrier_relation == "seated_armchair"
+    assert slots_2seated["CHAR_MIRIAM"].barrier_relation != "seated_armchair"
+    assert "visitor chair" in slots_2seated["CHAR_MIRIAM"].landmark_phrase.lower()
+
+    # KeyframeComposer must also respect single-armchair non-duplication for 2 seated right-bank actors
+    import copy as _copy
+    import re as _re
+
+    proj_arm = tmp_path / "proj_arm"
+    proj_arm.mkdir(parents=True, exist_ok=True)
+    man_2seated = {
+        "shots": [
+            {
+                "shot_id": "SHOT_ARM_01",
+                "scene_id": "S10",
+                "chapter_id": "CH01",
+                "location": "LOC_ROOM_214",
+                "framing": "Medium Two-Shot",
+                "continuity_role": "same_bank_cluster",
+                "keyframe_key": "LOC_ROOM_214__S10__BANK_RIGHT_CLUSTER_WALTER_MIRIAM",
+                "primary_character_id": "CHAR_WALTER",
+                "characters_present": ["CHAR_WALTER", "CHAR_MIRIAM"],
+                "blocking": {
+                    "plate": "side_right",
+                    "bank_side": "right",
+                    "same_bank_cluster": True,
+                    "in_frame": ["CHAR_WALTER", "CHAR_MIRIAM"],
+                    "postures": {"CHAR_WALTER": "seated", "CHAR_MIRIAM": "seated"},
+                    "barrier_slots": {
+                        cid_s: {
+                            "side": sl_s.side,
+                            "barrier_id": sl_s.barrier_id,
+                            "barrier_relation": sl_s.barrier_relation,
+                            "landmark_phrase": sl_s.landmark_phrase,
+                        }
+                        for cid_s, sl_s in slots_2seated.items()
+                        if cid_s in ("CHAR_WALTER", "CHAR_MIRIAM")
+                    },
+                },
+            }
+        ]
+    }
+    planned_arm = kc_mod.KeyframeComposer.plan_missing_scene_keyframes(bible, man_2seated, proj_arm)
+    assert len(planned_arm) == 1
+    arm_prompt_low = planned_arm[0].prompt.lower()
+    assert len(_re.findall(r"\bin\s+(?:the|an?)\s+(?:[\w-]+\s+){0,5}armchair\b", arm_prompt_low)) == 1, arm_prompt_low
+    assert "visitor chair" in arm_prompt_low, arm_prompt_low
+
+    # Finding #3: 6-beat nursing-station sequence with same_bank_cluster + intra_bank_dialogue plans BOTH keyframes
+    ns_bible = _copy.deepcopy(bible)
+    ns_bible["locations"].append(
+        {
+            "id": "LOC_NURSES_STATION",
+            "name": "Third-Floor Nurses' Station",
+            "look_verbatim": "Curved dark-slate hospital nurses' station counter with clinical EHR monitors.",
+            "set_facts": ["Curved dark-slate nursing counter runs along screen-left.", "Corridor floor on screen-right."],
+        }
+    )
+    ns_beats = [
+        {
+            "beat_id": "B001", "scene_id": "S11", "chapter_id": "CH01", "location": "LOC_NURSES_STATION",
+            "characters_present": ["CHAR_MIRIAM", "CHAR_ORTIZ", "CHAR_CLAIRE"],
+            "speaker_id": "CHAR_CLAIRE", "addressee": "CHAR_MIRIAM",
+            "dialogue": "Did you log the midnight transport order?",
+            "action_summary": "Claire stands outside the counter facing Miriam and Dr. Ortiz.",
+        },
+        {
+            "beat_id": "B002", "scene_id": "S11", "chapter_id": "CH01", "location": "LOC_NURSES_STATION",
+            "characters_present": ["CHAR_MIRIAM", "CHAR_ORTIZ", "CHAR_CLAIRE"],
+            "speaker_id": "CHAR_MIRIAM", "addressee": "CHAR_CLAIRE",
+            "dialogue": "No order was entered before shift change.",
+            "action_summary": "Miriam answers Claire from behind the nursing counter beside Dr. Ortiz.",
+        },
+        {
+            "beat_id": "B003", "scene_id": "S11", "chapter_id": "CH01", "location": "LOC_NURSES_STATION",
+            "characters_present": ["CHAR_MIRIAM", "CHAR_ORTIZ", "CHAR_CLAIRE"],
+            "speaker_id": "CHAR_CLAIRE", "addressee": "CHAR_ORTIZ",
+            "dialogue": "Check the timestamp on the pharmacy sheet.",
+            "action_summary": "Claire challenges Dr. Ortiz across the counter.",
+        },
+        {
+            "beat_id": "B004", "scene_id": "S11", "chapter_id": "CH01", "location": "LOC_NURSES_STATION",
+            "characters_present": ["CHAR_MIRIAM", "CHAR_ORTIZ", "CHAR_CLAIRE"],
+            "speaker_id": "CHAR_ORTIZ", "addressee": "CHAR_MIRIAM",
+            "dialogue": "Miriam, pull the night binder from shelf two.",
+            "action_summary": "Dr. Ortiz turns to co-bank ally Miriam beside her behind the counter.",
+        },
+        {
+            "beat_id": "B005", "scene_id": "S11", "chapter_id": "CH01", "location": "LOC_NURSES_STATION",
+            "characters_present": ["CHAR_MIRIAM", "CHAR_ORTIZ", "CHAR_CLAIRE"],
+            "speaker_id": "CHAR_CLAIRE", "addressee": "CHAR_MIRIAM",
+            "dialogue": "Show me the original signature page.",
+            "action_summary": "Claire waits across the counter.",
+        },
+        {
+            "beat_id": "B006", "scene_id": "S11", "chapter_id": "CH01", "location": "LOC_NURSES_STATION",
+            "characters_present": ["CHAR_MIRIAM", "CHAR_ORTIZ", "CHAR_CLAIRE"],
+            "speaker_id": "CHAR_MIRIAM", "addressee": "CHAR_ORTIZ",
+            "dialogue": "Doctor, page fourteen is already missing.",
+            "action_summary": "Miriam speaks directly to Dr. Ortiz beside her behind the counter.",
+        },
+    ]
+    char_names_ns = {c["id"]: c["name"] for c in ns_bible["characters"]}
+    cs2.apply_cinema_staging_v2_pass(ns_beats, ns_bible, char_names=char_names_ns)
+    man_ns = ScreenplayCompiler.compile_shots(ns_bible, ns_beats, strict_bible=False, anchors_dir=tmp_path / "anchors")
+    sb_shots = [s for s in man_ns["shots"] if s.get("continuity_role") == "same_bank_cluster"]
+    ib_shots = [s for s in man_ns["shots"] if s.get("continuity_role") == "intra_bank_dialogue"]
+    assert sb_shots and ib_shots, [(s.get("beat_id"), s.get("continuity_role")) for s in man_ns["shots"]]
+    sb_keys = {s["keyframe_key"] for s in sb_shots}
+    ib_keys = {s["keyframe_key"] for s in ib_shots}
+    assert sb_keys.isdisjoint(ib_keys), f"same_bank_cluster and intra_bank_dialogue collided on keyframe_key: {sb_keys & ib_keys}"
+
+    proj_ns = tmp_path / "proj_ns"
+    proj_ns.mkdir(parents=True, exist_ok=True)
+    planned = kc_mod.KeyframeComposer.plan_missing_scene_keyframes(ns_bible, man_ns, proj_ns)
+    planned_by_id = {it.kf_id: it for it in planned}
+    assert any(k in planned_by_id for k in sb_keys)
+    assert any(k in planned_by_id for k in ib_keys)
+    ib_item = next(planned_by_id[k] for k in ib_keys if k in planned_by_id)
+    assert "AT EACH OTHER" in ib_item.prompt
+
 
 
 

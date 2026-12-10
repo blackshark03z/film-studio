@@ -250,3 +250,108 @@ def test_l116_prune_scratch_reclaims_premix_wavs_and_concat_before_chapters(tmp_
     assert not (wdir / "concat_video.mp4").exists()
     assert not list((wdir / "audio").glob("*.wav"))
     assert not list((wdir / "audio" / "buses").glob("*.wav"))
+
+
+def test_gpt_sol_review_asr_name_and_ordinal_negatives_and_qc_version_bump(monkeypatch, tmp_path: Path):
+    """Regressions for GPT Sol 6.1 review findings #2 and #7:
+    - Proper names that appear in UK/US spelling map ("Mr. Grey") must NOT lose their capitalization
+      or disappear from `meaning_guard` when `asr_currency_norm_v1` is ON.
+    - Ordinals ("fourth tablet") must NOT collapse onto cardinals ("four tablets") outside calendar dates.
+    - Calendar date equivalence ("November twenty-eighth" <-> "November 28th" <-> "November 28") still passes.
+    - `QC_ENGINE_VERSION` is bumped past `"2026-11-26.10"` so previous `.10` QC caches invalidate cleanly.
+    """
+    from types import SimpleNamespace
+    from muse_studio import cli
+    from muse_studio.core.film_qc_engine import QC_ENGINE_VERSION
+
+    rules = {"asr_currency_norm_v1": True}
+
+    def _run_verify(expected: str, heard: str) -> dict:
+        class _FakeModel:
+            def transcribe(self, *_a, **_kw):
+                words = [SimpleNamespace(word=w, start=i * 0.2, end=(i + 1) * 0.2, probability=0.95) for i, w in enumerate(heard.split())]
+                return [SimpleNamespace(text=heard, words=words)], None
+
+        monkeypatch.setattr(FilmQCEngine, "get_whisper_model", classmethod(lambda cls: _FakeModel()))
+        return FilmQCEngine.verify_native_dialogue(tmp_path / "dummy.mp4", expected, max_wer=0.15, world_rules=rules)
+
+    # Finding #2A: Omitting "Grey" from "Mr. Grey..." must FAIL NAME_MISSING even with asr_currency_norm_v1=True
+    r_name_drop = _run_verify(
+        "Mr. Grey, sign the papers before the hearing begins this morning.",
+        "Mister, sign the papers before the hearing begins this morning.",
+    )
+    assert r_name_drop["passed"] is False, r_name_drop
+    assert any("NAME_MISSING" in reason for reason in r_name_drop["meaning_guard"]["reasons"]), r_name_drop
+
+    # Positive counterpart: "Mr. Grey" <-> "Mister Gray" still PASSES
+    r_name_ok = _run_verify(
+        "Mr. Grey, sign the papers before the hearing begins this morning.",
+        "Mister Gray, sign the papers before the hearing begins this morning.",
+    )
+    assert r_name_ok["passed"] is True, r_name_ok
+
+    # Finding #2B: "fourth tablet" (ordinal) vs "four tablets" (cardinal) must FAIL
+    r_ord_drop = _run_verify(
+        "Take the fourth tablet from the sealed bottle before breakfast this morning.",
+        "Take the four tablets from the sealed bottle before breakfast this morning.",
+    )
+    assert r_ord_drop["passed"] is False, r_ord_drop
+    assert any(
+        "NUMBER_MISMATCH" in reason or "ORDINAL_MISMATCH" in reason
+        for reason in r_ord_drop["meaning_guard"]["reasons"]
+    ), r_ord_drop
+
+    # Positive counterparts: ordinal-to-ordinal and calendar date equivalence still PASS
+    r_ord_ok = _run_verify(
+        "Take the fourth tablet from the sealed bottle before breakfast this morning.",
+        "Take the 4th tablet from the sealed bottle before breakfast this morning.",
+    )
+    assert r_ord_ok["passed"] is True, r_ord_ok
+
+    r_cal_ok = _run_verify(
+        "Issued Friday, November twenty-eighth at ten-fourteen. Four days before his fall.",
+        "Issued Friday, November 28 at 1014, four days before his fall.",
+    )
+    assert r_cal_ok["passed"] is True, r_cal_ok
+
+    # Finding #7: QC_ENGINE_VERSION bumped past 2026-11-26.10 and invalidates .10 cache keys
+    assert QC_ENGINE_VERSION == "2026-12-10.11"
+    shot = {"shot_id": "S1", "dialogue": "Mr. Grey, sign the papers."}
+    k_new = cli._qc_cache_key("sha1", shot, "fp1", 4.0)
+    monkeypatch.setattr(cli, "QC_ENGINE_VERSION", "2026-11-26.10", raising=False)
+    k_old = cli._qc_cache_key("sha1", shot, "fp1", 4.0)
+    assert k_new != k_old
+
+
+@needs_ffmpeg
+def test_gpt_sol_review_low_disk_prune_preserves_normalized_clips_when_otio_enabled(tmp_path: Path, monkeypatch):
+    """Regression for GPT Sol 6.1 review finding #6: low-disk early pruning must keep `normalized_clips/` when `otio_export_v1` is ON."""
+    import shutil
+    from collections import namedtuple
+
+    raw = tmp_path / "raw.mp4"
+    subprocess.run(
+        [
+            "ffmpeg", "-y", "-v", "error",
+            "-f", "lavfi", "-i", "testsrc=size=320x180:rate=24:d=2.0",
+            "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:d=2.0",
+            "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", "-shortest", str(raw),
+        ],
+        check=True,
+    )
+    monkeypatch.setenv("STUDIO_PRUNE_ASSEMBLE_SCRATCH", "1")
+    Usage = namedtuple("Usage", ["total", "used", "free"])
+    monkeypatch.setattr(shutil, "disk_usage", lambda _p: Usage(100 * 1024**3, 98 * 1024**3, 2 * 1024**3))
+
+    out_mp4 = tmp_path / "out" / "master.mp4"
+    rep = MasterAssembler.assemble_project(
+        shots_manifest={"shots": [{"shot_id": "S1", "chapter_id": "CH01", "location": "LOC_A", "audio_mode": "NATIVE_DIALOGUE"}]},
+        clip_paths_by_shot={"S1": raw},
+        output_mp4=out_mp4,
+        story_bible={"film_title": "OTIO Low Disk", "world_rules": {"assemble_fast_v1": True, "otio_export_v1": True}},
+        export_stems=True,
+    )
+    assert rep["success"] is True and rep.get("otio"), rep
+    norm_clips = list((out_mp4.parent / "_build_master" / "normalized_clips").glob("*.mp4"))
+    assert norm_clips and all(p.is_file() for p in norm_clips), "normalized_clips must survive low-disk pruning for OTIO export"
+

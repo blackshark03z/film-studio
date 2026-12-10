@@ -3264,8 +3264,8 @@ class MasterAssembler:
         )
         # L116: Once concat_video.mp4 is sealed, reclaim normalized_clips/ early when --prune-scratch is active
         # and free disk space on the target drive is below 6.5 GiB (nothing downstream reads norm_dir when
-        # capcut_draft and build_promo_kit are both off).
-        if prune_scratch_on and not capcut_draft and not build_promo_kit:
+        # capcut_draft, build_promo_kit, and otio_export_v1 are all off).
+        if prune_scratch_on and not capcut_draft and not build_promo_kit and not otio_export.enabled(story_bible):
             import shutil as _shutil
             try:
                 free_gb = _shutil.disk_usage(work_dir).free / (1024 ** 3)
