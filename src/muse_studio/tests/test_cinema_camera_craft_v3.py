@@ -914,6 +914,40 @@ def test_gpt_sol_v3_review_regressions_all_8_fixes(tmp_path: Path) -> None:
     sh_fw_bad = {**sh_fw, "first_frame_path": "CHAR_GAVIN.png"}
     assert any(f["code"] == "CGV3_FOOTWEAR_FACE_LEAK" for f in cg3.audit_cinema_grammar_v3([sh_fw_bad], b_on))
 
+    # 3b. Directory-qualified bible anchor_image ('anchors/CHAR_GAVIN.png') + anchors_dir=None + stale shot-ID binding
+    b_dir_anc = copy.deepcopy(b_on)
+    for ch in b_dir_anc["characters"]:
+        ch["anchor_image"] = f"anchors/{ch['anchor_image']}"
+    stale_still = tmp_path / "stale_shot_still.png"
+    _make_noise_png(stale_still, seed=45)
+    sid_env, sid_fw = sh_env["shot_id"], sh_fw["shot_id"]
+    stale_rec = {"keyframe_key": "OLD_STALE_KEY_BEFORE_V3", "still": str(stale_still)}
+    beats_stale = copy.deepcopy(beats_iso)
+    cs2.apply_cinema_staging_v2_pass(
+        beats_stale, b_dir_anc, char_names={"CHAR_WALTER": "Walter Mercer", "CHAR_GAVIN": "Gavin Mercer"}
+    )
+    man_stale = ScreenplayCompiler.compile_shots(
+        b_dir_anc,
+        beats_stale,
+        strict_bible=False,
+        anchors_dir=None,
+        keyframes_map={sid_env: str(stale_still), sid_fw: str(stale_still)},
+        keyframe_bindings={sid_env: stale_rec, sid_fw: stale_rec},
+    )
+    sh_env_stale, sh_fw_stale = man_stale["shots"][0], man_stale["shots"][1]
+    assert sh_env_stale["first_frame_path"] == "", sh_env_stale["first_frame_path"]
+    assert sh_fw_stale["first_frame_path"] == "", sh_fw_stale["first_frame_path"]
+    assert "BLOCKING_STILL_PREDATES" in ((sh_fw_stale.get("blocking") or {}).get("warnings") or [])
+    # And audit catches directory-qualified portrait anchors on both footwear_detail_static and environment_static
+    sh_fw_dir_bad = {**sh_fw_stale, "first_frame_path": "anchors/CHAR_GAVIN.png"}
+    assert any(
+        f["code"] == "CGV3_FOOTWEAR_FACE_LEAK" for f in cg3.audit_cinema_grammar_v3([sh_fw_dir_bad], b_dir_anc)
+    )
+    sh_env_dir_bad = {**sh_env_stale, "first_frame_path": "anchors\\CHAR_GAVIN.png"}
+    assert any(
+        f["code"] == "CGV3_ENVIRONMENT_CONTAMINATION" for f in cg3.audit_cinema_grammar_v3([sh_env_dir_bad], b_dir_anc)
+    )
+
     # 5. Early insert branch preserves invalid tilt_up / camera_move='footstep_tilt_up' errors before normalization
     beats_early = [
         {

@@ -3011,8 +3011,11 @@ class ScreenplayCompiler:
             elif shot_bind == "stale" and kf_key not in keyframes_map and not is_prop_insert:
                 if blk:
                     blk["warnings"].append("BLOCKING_STILL_PREDATES")   # unbound: redraw under this key
-                resolved_first_frame = (str(anchors_dir / Path(anchor_file).name) if anchors_dir and anchor_file
-                                        else anchor_file)
+                if v3_fw_sc or v3_env_sc:
+                    resolved_first_frame = ""
+                else:
+                    resolved_first_frame = (str(anchors_dir / Path(anchor_file).name) if anchors_dir and anchor_file
+                                            else anchor_file)
             elif keyframes_map and kf_key in keyframes_map:
                 resolved_first_frame = keyframes_map[kf_key]
             elif is_prop_insert or v3_fw_sc or v3_env_sc:
@@ -3075,15 +3078,26 @@ class ScreenplayCompiler:
                 if plate_cand.exists() and str(plate_cand) != str(resolved_first_frame):
                     extra_refs.append(str(plate_cand))
             if v3_fw_sc or v3_env_sc:
-                _all_char_ancs = {
-                    str(c.get("anchor_image") or "").strip().lower()
-                    for c in char_map.values()
-                    if isinstance(c, Mapping) and c.get("anchor_image")
-                }
+                def _norm_anc_bname(raw_p: Any) -> str:
+                    return str(raw_p or "").replace("\\", "/").rsplit("/", 1)[-1].strip().lower()
+
+                _all_char_ancs = set()
+                for c in char_map.values():
+                    if not isinstance(c, Mapping):
+                        continue
+                    _cand_ancs: List[Any] = [c.get("anchor_image")]
+                    if isinstance(c.get("view_anchors"), Mapping):
+                        _cand_ancs.extend(c["view_anchors"].values())
+                    for _av in _cand_ancs:
+                        _bn = _norm_anc_bname(_av)
+                        if _bn:
+                            _all_char_ancs.add(_bn)
+                _anc_dir_norm = (str(anchors_dir).replace("\\", "/").rstrip("/") + "/").lower() if anchors_dir else ""
 
                 def _is_char_anc_path(p_str: str) -> bool:
-                    bname = str(p_str or "").replace("\\", "/").rsplit("/", 1)[-1].strip().lower()
-                    return bool((bname and bname in _all_char_ancs) or (anchors_dir and str(p_str).startswith(str(anchors_dir))))
+                    p_norm = str(p_str or "").replace("\\", "/").strip().lower()
+                    bname = p_norm.rsplit("/", 1)[-1]
+                    return bool((bname and bname in _all_char_ancs) or (_anc_dir_norm and p_norm.startswith(_anc_dir_norm)))
 
                 extra_refs = [r for r in extra_refs if not _is_char_anc_path(str(r))]
                 if resolved_first_frame and _is_char_anc_path(str(resolved_first_frame)):

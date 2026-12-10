@@ -461,11 +461,20 @@ def audit_cinema_grammar_v3(
         for l in ((bible or {}).get("locations") or [])
         if isinstance(l, Mapping) and l.get("id")
     }
-    bible_char_anchors = {
-        str(c.get("anchor_image") or "").strip().lower()
-        for c in ((bible or {}).get("characters") or [])
-        if isinstance(c, Mapping) and c.get("anchor_image")
-    }
+    def _norm_anchor_basename(raw_p: Any) -> str:
+        return str(raw_p or "").replace("\\", "/").rsplit("/", 1)[-1].strip().lower()
+
+    bible_char_anchors = set()
+    for c in ((bible or {}).get("characters") or []):
+        if not isinstance(c, Mapping):
+            continue
+        cand_vals: List[Any] = [c.get("anchor_image")]
+        if isinstance(c.get("view_anchors"), Mapping):
+            cand_vals.extend(c["view_anchors"].values())
+        for val in cand_vals:
+            bn = _norm_anchor_basename(val)
+            if bn:
+                bible_char_anchors.add(bn)
     bible_char_names = [
         str(c.get("name") or "").strip()
         for c in ((bible or {}).get("characters") or [])
@@ -473,7 +482,7 @@ def audit_cinema_grammar_v3(
     ]
 
     def _is_anchor_ref(ref_str: str) -> bool:
-        bname = str(ref_str or "").replace("\\", "/").rsplit("/", 1)[-1].strip().lower()
+        bname = _norm_anchor_basename(ref_str)
         return bool(bname and bname in bible_char_anchors)
 
     specialty_indices: List[int] = []
