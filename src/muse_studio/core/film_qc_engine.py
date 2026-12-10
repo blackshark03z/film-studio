@@ -67,7 +67,7 @@ def _run_qc_subprocess(cmd: List[str], **kwargs: Any) -> subprocess.CompletedPro
 # so BUMP IT (any new string) whenever a change can alter what `evaluate_generated_clip` returns for the same clip and
 # shot: a threshold, a gate, a defect rule, the quality score, a metric, the ASR model or its normalisation. Pure
 # refactors, logging and selection-only changes (`choose_best_result`) need no bump.
-QC_ENGINE_VERSION = "2026-12-10.12"
+QC_ENGINE_VERSION = "2026-12-10.13"
 
 # --- Burned-in text (lesson L66): a take with a subtitle drawn into the picture is a QC_REJECT ---------------------
 # Native-audio dialogue takes sometimes burn the spoken line into the frame ("Msr. Quinna" typo, farmer25 S910). The
@@ -1551,7 +1551,9 @@ class FilmQCEngine:
                 bg_mask[:, int(W * 0.78) :] = 255
                 bg_mask[: int(H * 0.22), :] = 255
 
-        # Layer 1: Step-to-step depth-coherent affine decomposition (separates isotropic zoom from horizontal parallax!)
+        # Layer 1: Tight-RANSAC (1.0px) depth-coherent decomposition:
+        # On horizontal sliders, vertical focal scale `sy` is invariant to horizontal parallax yet catches true zoom;
+        # on dolly/rack-focus, tight RANSAC `M_sim` locks onto the dominant background plane cleanly.
         cx_i, cy_i = W * 0.5, H * 0.5
         tx_steps: List[float] = []
         ty_steps: List[float] = []
@@ -1562,7 +1564,7 @@ class FilmQCEngine:
         for i in range(1, n_fr):
             g_prev = gray_frames[i - 1]
             g_cur = gray_frames[i]
-            pts0 = cv2.goodFeaturesToTrack(g_prev, maxCorners=220, qualityLevel=0.01, minDistance=6, mask=bg_mask)
+            pts0 = cv2.goodFeaturesToTrack(g_prev, maxCorners=260, qualityLevel=0.01, minDistance=6, mask=bg_mask)
             if pts0 is None or len(pts0) < 10:
                 continue
             pts1, st, _ = cv2.calcOpticalFlowPyrLK(g_prev, g_cur, pts0, None, winSize=(19, 19), maxLevel=3)
@@ -1573,27 +1575,30 @@ class FilmQCEngine:
                 continue
             p0_g = pts0[good]
             p1_g = pts1[good]
-            M_aff, inl_aff = cv2.estimateAffine2D(p0_g, p1_g, method=cv2.RANSAC, ransacReprojThreshold=2.5)
-            M_sim, _ = cv2.estimateAffinePartial2D(p0_g, p1_g, method=cv2.RANSAC, ransacReprojThreshold=2.5)
+            M_aff, inl_aff = cv2.estimateAffine2D(p0_g, p1_g, method=cv2.RANSAC, ransacReprojThreshold=1.0)
+            M_sim, inl_sim = cv2.estimateAffinePartial2D(p0_g, p1_g, method=cv2.RANSAC, ransacReprojThreshold=1.0)
+            if M_aff is None and M_sim is None:
+                M_sim, inl_sim = cv2.estimateAffinePartial2D(p0_g, p1_g, method=cv2.RANSAC, ransacReprojThreshold=2.5)
             M_use = M_aff if M_aff is not None else M_sim
             if M_use is None:
                 continue
             sx = float(np.hypot(M_use[0, 0], M_use[1, 0]))
             sy = float(np.hypot(M_use[0, 1], M_use[1, 1]))
-            if not (0.85 <= sx <= 1.18 and 0.85 <= sy <= 1.18):
+            s_sim = float(np.hypot(M_sim[0, 0], M_sim[1, 0])) if M_sim is not None else sy
+            if not (0.85 <= sx <= 1.18 and 0.85 <= sy <= 1.18 and 0.85 <= s_sim <= 1.18):
                 continue
-            # True optical zoom / forward dolly scales BOTH X and Y in the same direction.
-            # Two-plane horizontal depth parallax leaves sy ≈ 1.0, preventing fake zoom positives!
-            dsx, dsy = sx - 1.0, sy - 1.0
-            if dsx * dsy > 0.0:
-                mag_iso = min(abs(dsx), abs(dsy))
-                s_step = 1.0 + (mag_iso if dsx > 0.0 else -mag_iso)
+            if kind == "lateral_slider":
+                # Horizontal depth parallax never alters vertical scale `sy`, whereas true optical zoom (or opposing
+                # vertical distortion) moves `sy` directly without being canceled by foreground horizontal shear.
+                s_step = sy
             else:
-                s_step = 1.0
-            dx_c = (M_use[0, 0] * cx_i + M_use[0, 1] * cy_i + M_use[0, 2] - cx_i) * px_scale
-            dy_c = (M_use[1, 0] * cx_i + M_use[1, 1] * cy_i + M_use[1, 2] - cy_i) * px_scale
-            M_rot = M_sim if M_sim is not None else M_use
-            r_step = float(np.degrees(np.arctan2(M_rot[1, 0], M_rot[0, 0])))
+                # On dolly / rack_focus: use tight-RANSAC dominant-plane similarity scale; if side parallax skews sx,
+                # prefer sy when its magnitude indicates real focal/forward scaling.
+                s_step = sy if abs(sx - sy) > 0.008 else s_sim
+            M_t = M_sim if (M_sim is not None and inl_sim is not None and int(inl_sim.sum()) >= 8) else M_use
+            dx_c = (M_t[0, 0] * cx_i + M_t[0, 1] * cy_i + M_t[0, 2] - cx_i) * px_scale
+            dy_c = (M_t[1, 0] * cx_i + M_t[1, 1] * cy_i + M_t[1, 2] - cy_i) * px_scale
+            r_step = float(np.degrees(np.arctan2(M_t[1, 0], M_t[0, 0])))
             tx_steps.append(float(dx_c))
             ty_steps.append(float(dy_c))
             scale_steps.append(s_step)
@@ -1622,18 +1627,28 @@ class FilmQCEngine:
             else 0.0
         )
 
-        # Layer 3: 2-layer parallax-aware homography-compensated background residual
+        # Layer 3: Grid-independent morphological blob residual on 2-plane parallax-compensated background
         max_bg_res = 0.0
+        max_blob_area = 0
         sustained_anom_count = 0
         peak_anom_t: Optional[float] = None
         ones_mask = np.ones((H, W), dtype=np.uint8) * 255
-        mx0, mx1 = int(W * 0.12), int(W * 0.88)
-        my0, my1 = int(H * 0.12), int(H * 0.88)
+        interior_mask = np.zeros((H, W), dtype=np.uint8)
+        mx0, mx1 = int(W * 0.10), int(W * 0.90)
+        my0, my1 = int(H * 0.10), int(H * 0.90)
+        interior_mask[my0:my1, mx0:mx1] = 255
+        for gx in occupied_cols:
+            interior_mask[:, gx * cw : (gx + 1) * cw] = 0
+        morph_k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
+        # Area threshold in 384x216 coordinates: ~240 px (~15.5x15.5 px -> ~52x52 px at 720p) catches compact
+        # 100x100 & grid-straddling 180x180 anomalies while 5x5 opening erases thin 2-4px parallax slivers.
+        min_anom_blob_area = 240
+        shock_blob_area = 480
         consec_hi = 0
         res_thresh = float(contract.get("max_bg_residual_l1") or 18.0)
         for i in range(2, n_fr):
             ga, gb = gray_frames[i - 2], gray_frames[i]
-            pts_a = cv2.goodFeaturesToTrack(ga, maxCorners=220, qualityLevel=0.01, minDistance=6, mask=bg_mask)
+            pts_a = cv2.goodFeaturesToTrack(ga, maxCorners=260, qualityLevel=0.01, minDistance=6, mask=bg_mask)
             if pts_a is None or len(pts_a) < 12:
                 consec_hi = 0
                 continue
@@ -1644,7 +1659,7 @@ class FilmQCEngine:
             gb_mask = st_b.ravel() == 1
             pa_g = pts_a[gb_mask]
             pb_g = pts_b[gb_mask]
-            H_mat, inl_h1 = cv2.findHomography(pa_g, pb_g, cv2.RANSAC, 3.5)
+            H_mat, inl_h1 = cv2.findHomography(pa_g, pb_g, cv2.RANSAC, 2.0)
             if H_mat is None or not np.all(np.isfinite(H_mat)):
                 consec_hi = 0
                 continue
@@ -1652,23 +1667,25 @@ class FilmQCEngine:
             valid_w = cv2.warpPerspective(ones_mask, H_mat, (W, H), flags=cv2.INTER_NEAREST)
             diff_map = np.mean(np.abs(blur_frames[i] - warped_a), axis=2)
 
-            # Secondary stationary depth plane (e.g. foreground architectural edge sliding cleanly along horizontal epipolar line)
+            # Secondary full-height architectural depth plane (e.g. doorway jamb / pillar spanning >= 45% of frame height)
             if kind == "lateral_slider" and inl_h1 is not None:
                 out_mask = ~(inl_h1.ravel().astype(bool))
-                if int(out_mask.sum()) >= 8:
+                if int(out_mask.sum()) >= 12:
                     pa_o, pb_o = pa_g[out_mask], pb_g[out_mask]
-                    M2, inl_m2 = cv2.estimateAffinePartial2D(pa_o, pb_o, method=cv2.RANSAC, ransacReprojThreshold=2.5)
-                    if M2 is not None and inl_m2 is not None and int(inl_m2.sum()) >= 6:
+                    M2, inl_m2 = cv2.estimateAffinePartial2D(pa_o, pb_o, method=cv2.RANSAC, ransacReprojThreshold=1.5)
+                    if M2 is not None and inl_m2 is not None and int(inl_m2.sum()) >= 10:
+                        inl_pts2 = pa_o[inl_m2.ravel().astype(bool)].reshape(-1, 2)
+                        y_span_frac = float(np.ptp(inl_pts2[:, 1])) / float(max(1, H)) if len(inl_pts2) >= 2 else 0.0
                         s2 = float(np.hypot(M2[0, 0], M2[1, 0]))
                         r2 = abs(float(np.degrees(np.arctan2(M2[1, 0], M2[0, 0]))))
                         dx2 = float(M2[0, 0] * cx_i + M2[0, 1] * cy_i + M2[0, 2] - cx_i)
                         dy2 = float(M2[1, 0] * cx_i + M2[1, 1] * cy_i + M2[1, 2] - cy_i)
-                        # Accept 2nd rigid depth plane ONLY when it moves purely horizontally along the intended slider sign
                         if (
-                            0.95 <= s2 <= 1.05
-                            and r2 <= 2.5
+                            y_span_frac >= 0.45
+                            and 0.96 <= s2 <= 1.04
+                            and r2 <= 2.0
                             and (dx2 * exp_sign) > 0.5
-                            and abs(dy2) <= max(2.0, 0.40 * abs(dx2))
+                            and abs(dy2) <= max(1.8, 0.35 * abs(dx2))
                         ):
                             H2 = np.vstack([M2, [0.0, 0.0, 1.0]]).astype(np.float64)
                             warped_2 = cv2.warpPerspective(blur_frames[i - 2], H2, (W, H), flags=cv2.INTER_LINEAR)
@@ -1678,28 +1695,28 @@ class FilmQCEngine:
                             diff_map = np.where(both_v, np.minimum(diff_map, diff_2), diff_map)
                             valid_w = np.maximum(valid_w, valid_2)
 
-            frame_peak = 0.0
-            for gy in range(GY):
-                y0_c, y1_c = max(my0, gy * ch), min(my1, (gy + 1) * ch)
-                if y1_c - y0_c < 8:
-                    continue
-                for gx in range(GX):
-                    if gx in occupied_cols:
-                        continue
-                    x0_c, x1_c = max(mx0, gx * cw), min(mx1, (gx + 1) * cw)
-                    if x1_c - x0_c < 8:
-                        continue
-                    vw_cell = valid_w[y0_c:y1_c, x0_c:x1_c] >= 250
-                    if int(vw_cell.sum()) < int(0.60 * (y1_c - y0_c) * (x1_c - x0_c)):
-                        continue
-                    # 65th percentile ignores narrow boundary disocclusion slivers (<35% of cell) while catching
-                    # genuine localized anomalies (self-opening cabinet / morphing fixtures) reliably.
-                    cell_val = float(np.percentile(diff_map[y0_c:y1_c, x0_c:x1_c][vw_cell], 65))
-                    if cell_val > frame_peak:
-                        frame_peak = cell_val
-            if frame_peak > max_bg_res:
-                max_bg_res = frame_peak
-            if frame_peak > res_thresh:
+            eval_mask = (valid_w >= 250) & (interior_mask > 0)
+            anom_bin = ((diff_map > res_thresh) & eval_mask).astype(np.uint8) * 255
+            opened = cv2.morphologyEx(anom_bin, cv2.MORPH_OPEN, morph_k)
+            n_lbl, labels_img, stats_cc, _ = cv2.connectedComponentsWithStats(opened, connectivity=8)
+            frame_best_area = 0
+            frame_best_res = 0.0
+            for cc_i in range(1, n_lbl):
+                area_cc = int(stats_cc[cc_i, cv2.CC_STAT_AREA])
+                if area_cc > frame_best_area:
+                    frame_best_area = area_cc
+                    frame_best_res = float(np.mean(diff_map[labels_img == cc_i]))
+            if frame_best_area > max_blob_area:
+                max_blob_area = frame_best_area
+            if frame_best_res > max_bg_res:
+                max_bg_res = frame_best_res
+            if frame_best_area >= shock_blob_area and frame_best_res >= (res_thresh + 10.0):
+                # Sudden high-contrast mid-clip pop-in/disappearance shock (caught even if it later moves rigidly)
+                sustained_anom_count += 1
+                if peak_anom_t is None:
+                    peak_anom_t = ts_list[i]
+                consec_hi += 1
+            elif frame_best_area >= min_anom_blob_area:
                 consec_hi += 1
                 if consec_hi >= 2:
                     sustained_anom_count += 1
@@ -1834,6 +1851,7 @@ class FilmQCEngine:
             "tx_monotonicity": tx_mono,
             "scale_monotonicity": scale_mono,
             "max_bg_residual_l1": max_bg_res,
+            "max_bg_blob_area": max_blob_area,
             "sustained_bg_anomalies": sustained_anom_count,
             "peak_anom_t": peak_anom_t,
             "max_faces_detected": max_faces_det,
@@ -4546,9 +4564,10 @@ class FilmQCEngine:
 
         # Gate 3E (`cinema_camera_craft_v3` Phase 2A): evaluate over FINAL `[trim_in, trim_out]` (fail closed on error/invalid)
         if v3_qc_on:
-            from muse_studio.core import cinema_grammar_v3 as _cg3_e3
-            needs_contract = _cg3_e3.trajectory_contract_for(shot_spec) is not None
+            needs_contract = True
             try:
+                from muse_studio.core import cinema_grammar_v3 as _cg3_e3
+                needs_contract = _cg3_e3.trajectory_contract_for(shot_spec) is not None
                 traj_res = cls.analyze_camera_trajectory(clip_path, shot_spec, min_t=trim_in, max_t=trim_out)
                 metrics["camera_trajectory_v3"] = traj_res
                 if needs_contract and not traj_res.get("valid"):

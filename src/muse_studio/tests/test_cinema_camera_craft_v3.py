@@ -1505,4 +1505,111 @@ def test_phase2a_gpt_sol_all_6_review_regressions(tmp_path: Path, monkeypatch: p
     assert any("DEFECT_CAMERA_TRAJECTORY_UNVERIFIED" in d for d in res_boom["defects"]), res_boom["defects"]
 
 
+def test_phase2a_finding4_adversarial_parallax_zoom_and_blob_anomalies(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Adversarial CV regressions for Finding 4A/4B:
+    - 2-plane horizontal slider + genuine +12% optical zoom is CAUGHT (not canceled by horizontal parallax!).
+    - 2-plane forward dolly (+6%) with side foreground pillar PASSES (not false-rejected!).
+    - Compact 100x100 anomaly AND 180x180 grid-corner anomaly on a 720p moving slider are BOTH caught!
+    """
+    monkeypatch.setattr(FilmQCEngine, "_get_yunet_bg_detector", classmethod(lambda cls, w=384, h=216: False))
+    monkeypatch.setattr(FilmQCEngine, "_detect_face_rects", staticmethod(lambda frm: []))
+
+    W, H, n_frames = 1280, 720, 72
+    rng = np.random.default_rng(1234)
+    bw, bh = 1600, 900
+    bg = np.full((bh, bw, 3), 85, dtype=np.uint8)
+    for x in range(40, bw, 76):
+        cv2.line(bg, (x, 0), (x, bh), (150, 145, 138), 3)
+    for y in range(40, bh, 76):
+        cv2.line(bg, (0, y), (bw, y), (138, 132, 128), 3)
+    for _ in range(300):
+        px, py = int(rng.integers(40, bw - 40)), int(rng.integers(40, bh - 40))
+        r = int(rng.integers(8, 22))
+        col = tuple(int(c) for c in rng.integers(45, 220, size=3))
+        cv2.rectangle(bg, (px - r, py - r), (px + r, py + r), col, -1)
+    pw = 220
+    pillar = np.full((H, pw, 3), 55, dtype=np.uint8)
+    for y in range(20, H, 36):
+        cv2.line(pillar, (0, y), (pw, y), (110, 92, 74), 4)
+    for _ in range(90):
+        px, py = int(rng.integers(12, pw - 12)), int(rng.integers(12, H - 12))
+        cv2.circle(pillar, (px, py), 6, (170, 148, 122), -1)
+
+    def _build_adv(out_p: Path, *, mode: str) -> Path:
+        vw = cv2.VideoWriter(str(out_p), cv2.VideoWriter_fourcc(*"mp4v"), 24.0, (W, H))
+        assert vw.isOpened()
+        oy0 = (bh - H) // 2
+        try:
+            for fi in range(n_frames):
+                u = fi / float(n_frames - 1)
+                if mode == "slider_2plane_plus_zoom12":
+                    bg_dx = int(round(u * 100.0))
+                    base = bg[oy0 : oy0 + H, bg_dx : bg_dx + W].copy()
+                    fg_x0 = int(round(980 - u * 230.0))
+                    xa, xb = max(0, fg_x0), min(W, fg_x0 + pw)
+                    if xb > xa:
+                        base[:, xa:xb] = pillar[:, xa - fg_x0 : xb - fg_x0]
+                    # Apply +12% genuine optical zoom on top of the 2-plane parallax slider!
+                    sc = 1.0 + 0.12 * u
+                    ww, wh = int(round(W / sc)), int(round(H / sc))
+                    x0, y0 = (W - ww) // 2, (H - wh) // 2
+                    frm = cv2.resize(base[y0 : y0 + wh, x0 : x0 + ww], (W, H), interpolation=cv2.INTER_LINEAR)
+                elif mode == "dolly_6pct_with_pillar":
+                    sc = 1.0 + 0.06 * u
+                    ww, wh = int(round(W / sc)), int(round(H / sc))
+                    x0, y0 = (bw - ww) // 2, (bh - wh) // 2
+                    frm = cv2.resize(bg[y0 : y0 + wh, x0 : x0 + ww], (W, H), interpolation=cv2.INTER_LINEAR)
+                    # Side pillar moves slightly faster outward on the right edge
+                    fg_x0 = int(round(1040 + u * 60.0))
+                    xa, xb = max(0, fg_x0), min(W, fg_x0 + pw)
+                    if xb > xa:
+                        frm[:, xa:xb] = pillar[:, xa - fg_x0 : xb - fg_x0]
+                elif mode in ("slider_anom_100", "slider_anom_180_corner"):
+                    bg_dx = int(round(u * 100.0))
+                    frm = bg[oy0 : oy0 + H, bg_dx : bg_dx + W].copy()
+                    if fi >= n_frames // 2:
+                        if mode == "slider_anom_100":
+                            cv2.rectangle(frm, (340, 220), (440, 320), (248, 248, 248), -1)
+                            cv2.rectangle(frm, (356, 236), (424, 304), (12, 12, 12), -1)
+                        else:
+                            # Straddles exact 4-cell boundary center (426, 360)
+                            cv2.rectangle(frm, (336, 270), (516, 450), (248, 248, 248), -1)
+                            cv2.rectangle(frm, (356, 290), (496, 430), (15, 15, 15), -1)
+                else:
+                    raise ValueError(mode)
+                vw.write(frm)
+        finally:
+            vw.release()
+        return out_p
+
+    spec_sl = {
+        "shot_id": "S_ADV_SL",
+        "empty_scene": True,
+        "resolved_camera_craft": {
+            "version": 3, "technique": "environment_lateral_slider", "direction": "right",
+            "allow_native_motion": True, "max_keep_s": 4.0, "max_source_end_s": 4.0,
+        },
+    }
+    res_z12 = FilmQCEngine.analyze_camera_trajectory(_build_adv(tmp_path / "sl_z12.mp4", mode="slider_2plane_plus_zoom12"), spec_sl)
+    assert any("DEFECT_CAMERA_UNINTENDED_ZOOM" in d for d in res_z12["defects"]), res_z12
+
+    spec_dl = {
+        "shot_id": "S_ADV_DL",
+        "blocking": {"in_frame": ["CHAR_WALTER"], "screen_positions": {"CHAR_WALTER": "screen-left"}},
+        "resolved_camera_craft": {
+            "version": 3, "technique": "dolly_push_in_slow",
+            "allow_native_motion": True, "max_keep_s": 4.5, "max_source_end_s": 4.5,
+        },
+    }
+    res_dl_pil = FilmQCEngine.analyze_camera_trajectory(_build_adv(tmp_path / "dl_pil.mp4", mode="dolly_6pct_with_pillar"), spec_dl)
+    assert res_dl_pil["valid"] is True and res_dl_pil["defects"] == [], res_dl_pil
+
+    res_a100 = FilmQCEngine.analyze_camera_trajectory(_build_adv(tmp_path / "sl_a100.mp4", mode="slider_anom_100"), spec_sl)
+    assert any("DEFECT_MOVING_BG_ANOMALY" in d for d in res_a100["defects"]), res_a100
+
+    res_a180 = FilmQCEngine.analyze_camera_trajectory(_build_adv(tmp_path / "sl_a180.mp4", mode="slider_anom_180_corner"), spec_sl)
+    assert any("DEFECT_MOVING_BG_ANOMALY" in d for d in res_a180["defects"]), res_a180
+
+
+
 
