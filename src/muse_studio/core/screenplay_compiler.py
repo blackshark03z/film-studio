@@ -2895,7 +2895,13 @@ class ScreenplayCompiler:
                         else ""
                     )
                     _custom_set_sil = ""
-                    if _role_sil in ("character_entrance", "character_exit"):
+                    if v3_arr_tilt_sc:
+                        _custom_set_sil = (
+                            "Setting: Exterior matte-cream interior hallway corridor outside the closed wooden room door with "
+                            "polished floor tile, baseboard trim, and the oak wooden door panel under soft warm recessed night "
+                            "hallway lighting; strictly hold exact exterior hallway threshold with zero interior beds, zero armchairs, and zero exterior windows."
+                        )
+                    elif _role_sil in ("character_entrance", "character_exit"):
                         _custom_set_sil = _pd_tod_sil.adapt_prose_to_time_of_day(
                             "Setting: Windowless interior hospital elevator corridor with smooth cream walls and recessed night fixtures; strictly no wooden bedroom doorframes, no exterior rainy windows, and no beds, armchairs, or station counters in frame."
                             if _open_corr_sil

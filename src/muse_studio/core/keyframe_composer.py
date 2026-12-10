@@ -1775,7 +1775,7 @@ class KeyframeComposer:
                 set_str = _pd_kf_tod.adapt_prose_to_time_of_day(set_str, _resolved_kf_tod)
                 if authored_insert or is_tight_closeup_role:
                     kf_tod_lock = ""
-                elif is_threshold_role and not is_ext_kf:
+                elif (is_threshold_role or v3_arr_tilt_kf) and not is_ext_kf:
                     kf_tod_lock = _pd_kf_tod.adapt_prose_to_time_of_day(
                         "Indoor night corridor lighting lock: warm low-key recessed ceiling fixtures and hallway sconces "
                         "on solid windowless cream interior walls (strictly zero exterior windows, zero outdoor pine trees, and zero daylight).",
@@ -1909,6 +1909,14 @@ class KeyframeComposer:
                         "(strictly flat indoor wall blur; NO circular outdoor street-light bokeh orbs, NO city traffic lights, "
                         "NO hospital beds, NO armchairs, NO desks or counters, NO windows, and NO other people in frame)."
                     )
+                )
+            elif v3_arr_tilt_kf and not is_ext_kf:
+                set_str = ""
+                setting_clause = (
+                    "Setting: Exterior matte-cream interior hallway corridor outside the closed wooden room door with "
+                    "polished vinyl/tile floor, maple baseboard trim, and the lower oak wooden door panel and doorframe "
+                    "under soft warm recessed hallway lighting (strictly NO interior bedroom/patient room furniture, "
+                    "NO hospital bed, NO padded armchair, NO desks, and NO exterior windows in frame)."
                 )
             elif is_threshold_role and not is_ext_kf:
                 set_str = ""
