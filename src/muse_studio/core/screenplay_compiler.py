@@ -1749,6 +1749,25 @@ class ScreenplayCompiler:
                                 or "insert" in framing.lower()))
                 if isinstance((b.get("blocking") or {}).get("barrier_slots"), dict):
                     blk["barrier_slots"] = dict(b["blocking"]["barrier_slots"])
+                if v3_hd_sc:
+                    blk["plate"] = "elev_diag_35"
+                    # Preserve CS2 bank side parity on elevated overview so blocking_v1 cannot collapse opposite banks
+                    _b_sp = (b.get("blocking") or {}).get("screen_positions") if isinstance(b.get("blocking"), Mapping) else None
+                    if isinstance(_b_sp, Mapping) and isinstance(blk.get("marks"), dict):
+                        for _cid_hd, _sp_hd in _b_sp.items():
+                            _sd_hd = "left" if "left" in str(_sp_hd).lower() else ("right" if "right" in str(_sp_hd).lower() else "")
+                            if _sd_hd and isinstance(blk["marks"].get(_cid_hd), dict):
+                                blk["marks"][_cid_hd]["side"] = _sd_hd
+                if v3_env_sc and isinstance(blk.get("set_facts"), list):
+                    _cast_first_names = [
+                        str(c.get("name") or "").split()[0]
+                        for c in char_map.values()
+                        if isinstance(c, Mapping) and len(str(c.get("name") or "").split()) > 0 and len(str(c.get("name") or "").split()[0]) >= 3
+                    ]
+                    blk["set_facts"] = [
+                        sf for sf in blk["set_facts"]
+                        if not any(re.search(rf"\b{re.escape(fn)}\b", str(sf), re.I) for fn in _cast_first_names)
+                    ]
                 set_facts_str = ("Set layout lock: " + "; ".join(blk["set_facts"]) + ".") if blk["set_facts"] else ""
                 if blk.get("cast_dropped"):  # the routed model's cast cap trimmed this wide: name who is out
                     cap_dropped.append((shot_id, blk))
@@ -1869,10 +1888,10 @@ class ScreenplayCompiler:
                 prop_notes = f"Prop: {_causal.end_sentence(stage['prop_description'], craft_s2)}"
                 if state_insert:
                     prop_notes += f" Established state: {_causal.end_sentence(stage['state'], craft_s2)}"
-            elif listener_reaction:
+            elif listener_reaction or v3_env_sc:
                 prop_notes, prop_tag = "", "default"
             prop_state_carried = ""
-            if not stage:
+            if not stage and not v3_env_sc:
                 carried_here = carried_props.at(
                     b.get("prop_source_beat_id") or beat_id,
                     chapter_id,

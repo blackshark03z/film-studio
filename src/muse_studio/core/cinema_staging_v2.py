@@ -1397,7 +1397,7 @@ def apply_cinema_staging_v2_pass(
                         continue
 
                     if tech_v3 == "high_diagonal_35_static":
-                        hd_cids = list(on_stage[:3]) or [str(c) for c in (b.get("characters_present") or []) if c][:3]
+                        hd_cids = list(on_stage[:4]) or [str(c) for c in (b.get("characters_present") or []) if c][:4]
                         blk["tier"] = "wide"
                         blk["plate"] = "elev_diag_35"
                         blk["in_frame"] = list(hd_cids)
