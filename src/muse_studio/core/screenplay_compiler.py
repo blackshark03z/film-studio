@@ -2057,7 +2057,7 @@ class ScreenplayCompiler:
                 opening_state = _rec_carry(opening_state, action_safe)
             cs = cs_states[idx - 1] if cs_states is not None else None
             kf_state_in = kf_context = ""
-            if cs is not None:  # causal_state_v1: the still gets state_in only, the video prompt the change
+            if cs is not None and not v3_env_sc:  # causal_state_v1: the still gets state_in only, the video prompt the change (never leak props onto empty v3 env)
                 cs_relevant = list(dict.fromkeys(cs_matched + [
                     str(k) for fld in ("state_in", "state_out") if isinstance(b.get(fld), dict) for k in b[fld]]))
                 char_state = _causal.character_state_enabled(bible)  # WP-E: character attributes + H12 merge

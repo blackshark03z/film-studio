@@ -1232,6 +1232,22 @@ def test_phase2a_camera_move_profiles_compile_preflight_and_cli_gating(tmp_path:
     assert not (qc_s_off.get("world_rules") or {}).get("cinema_camera_craft_v3")
 
     # Negative validation: dolly with >12 spoken words fails closed with CGV3_DOLLY_SUBJECT_CONTRACT
+    # Also verify causal_state_v1=True + character-owned props_ledger never leaks character names into empty v3 environment slider!
+    b_cs = _hospital_bible(v3_flag=True, cs2_flag=True)
+    b_cs["world_rules"]["causal_state_v1"] = True
+    b_cs["props_ledger"] = [
+        {
+            "id": "PROP_PIN",
+            "name": "Cardholder",
+            "description": "Tan leather cardholder",
+            "state_by_chapter": {"CH01": "Held against Walter's cardigan pocket."},
+        }
+    ]
+    b_cs_beats = [copy.deepcopy(beats[0])]
+    cs2.apply_cinema_staging_v2_pass(b_cs_beats, b_cs, char_names=cn)
+    man_cs = ScreenplayCompiler.compile_shots(b_cs, b_cs_beats, strict_bible=False, anchors_dir=dirs_2a["anchors"])
+    assert "walter" not in man_cs["shots"][0]["compiled_prompt"].lower()
+
     bad_dolly_beat = {
         "beat_id": "B_BAD", "scene_id": "S01", "location": "LOC_ROOM_214",
         "characters_present": ["CHAR_WALTER"],
