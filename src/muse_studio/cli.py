@@ -961,7 +961,7 @@ def cmd_preflight(args) -> int:
         for e in b_errs:
             all_errors.append({"shot_id": "STORY_BIBLE", "severity": "HARD", "error": e})
 
-    ok_m, m_findings = FilmQCEngine.validate_manifest_preflight(manifest, bible=bible)
+    ok_m, m_findings = FilmQCEngine.validate_manifest_preflight(manifest, bible=bible, project_dir=pdir)
     manifest_warnings: List[str] = []
     for mf in m_findings:
         if str(mf.get("severity") or "HARD").upper() == "WARN":

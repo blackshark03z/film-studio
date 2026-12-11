@@ -594,6 +594,7 @@ class CinemaAudioEngine:
         assets_audio_dir: Optional[Path] = None,
         crossfade_s: float = 0.5,
         pre_lap_s: float = 0.0,
+        pre_lap_per_cut: Optional[Sequence[float]] = None,
         sr: int = 48000,
         location_ambience: Optional[Mapping[str, str]] = None,
     ) -> Path:
@@ -627,13 +628,15 @@ class CinemaAudioEngine:
         half_cf_s = max(0.02, float(crossfade_s) * 0.5)
 
         # Compute per-cut center timestamps only when J-cut pre-lap is active; keep pre_lap_s<=0 bit-identical to golden
-        use_prelap = float(pre_lap_s) > 0.0
+        per_cut_list = [max(0.0, min(1.25, float(v))) for v in (pre_lap_per_cut or ())]
+        use_prelap = float(pre_lap_s) > 0.0 or any(v > 0.0 for v in per_cut_list)
         cut_centers: List[float] = []
         if use_prelap:
             for k in range(1, len(merged)):
                 prev_len = max(0.0, merged[k - 1][1] - merged[k - 1][0])
                 max_shift = max(0.0, 0.35 * prev_len - half_cf_s)
-                shift_k = min(float(pre_lap_s), max_shift)
+                req_k = per_cut_list[k - 1] if (k - 1) < len(per_cut_list) and per_cut_list[k - 1] > 0.0 else float(pre_lap_s)
+                shift_k = min(req_k, max_shift)
                 cut_centers.append(merged[k][0] - shift_k)
 
         for idx, (st_s, en_s, loc_str) in enumerate(merged):
@@ -1289,6 +1292,165 @@ class CinemaAudioEngine:
                 rel1 = i1 - c0
                 c_env[rel0:rel1] = np.minimum(c_env[rel0:rel1], seg_env)
             src_buf[c0:c1] *= c_env[:, None]
+        return _write_stereo_wav_48k(output_wav, src_buf[:, 0], src_buf[:, 1], sr=sr)
+
+    @staticmethod
+    def sound_spotting_enabled(story_bible: Optional[Mapping[str, Any]]) -> bool:
+        """Return True strictly when ``world_rules.sound_spotting_v1`` is literal JSON ``true``."""
+        if not isinstance(story_bible, Mapping):
+            return False
+        wr = story_bible.get("world_rules")
+        return isinstance(wr, Mapping) and wr.get("sound_spotting_v1") is True
+
+    @classmethod
+    def resolve_score_spotting_plan(
+        cls,
+        shot_timeline: Sequence[Mapping[str, Any]],
+        usable_shots: Sequence[Mapping[str, Any]],
+    ) -> Dict[str, Any]:
+        """Resolve per-shot ``music_cue`` state machine (``silent``|``enter``|``hold``|``swell``|``drop_to_silence``),
+        true-zero ``silence_pocket_s`` windows, and per-location-cut ``sound_bridge_prelap_s`` values.
+
+        When any shot authors an explicit ``music_cue`` (`enter`/`silent`/`drop_to_silence`), score starts muted
+        before the first ``enter``/``swell`` cue instead of running wall-to-wall from t=0.
+        """
+        cues_norm: List[str] = [str(s.get("music_cue") or "").strip().lower() for s in usable_shots]
+        has_explicit_entry = any(c in ("enter", "swell", "silent", "drop_to_silence") for c in cues_norm)
+        active = not has_explicit_entry
+
+        segments: List[Dict[str, Any]] = []
+        silence_pockets: List[Tuple[float, float]] = []
+        controlled_shot_ids: List[str] = []
+        per_loc_prelaps: List[float] = []
+        prev_loc: Optional[str] = None
+
+        for tl, s, cue in zip(shot_timeline, usable_shots, cues_norm):
+            sid = str(s.get("shot_id") or tl.get("shot_id") or "")
+            st_s = max(0.0, float(tl.get("start_s") or 0.0))
+            dur_s = max(0.0, float(tl.get("duration_s") or 0.0))
+            en_s = st_s + dur_s
+            loc_id = str(s.get("location") or "LOC_UNKNOWN")
+            if prev_loc is not None and loc_id != prev_loc:
+                try:
+                    pre_v = max(0.0, min(1.25, float(s.get("sound_bridge_prelap_s") or 0.0)))
+                except (TypeError, ValueError):
+                    pre_v = 0.0
+                per_loc_prelaps.append(pre_v)
+            prev_loc = loc_id
+
+            raw_pocket = s.get("silence_pocket_s")
+            try:
+                pocket_s = max(0.0, float(raw_pocket)) if raw_pocket is not None else 0.0
+            except (TypeError, ValueError):
+                pocket_s = 0.0
+            is_sil_flag = bool(s.get("is_silence") or s.get("silent_score"))
+
+            if cue == "enter":
+                active = True
+                gain = 1.0
+                controlled_shot_ids.append(sid)
+                if pocket_s > 0.0:
+                    silence_pockets.append((st_s, min(en_s, st_s + pocket_s)))
+            elif cue == "swell":
+                active = True
+                gain = 1.18
+                controlled_shot_ids.append(sid)
+                if pocket_s > 0.0:
+                    silence_pockets.append((st_s, min(en_s, st_s + pocket_s)))
+            elif cue == "drop_to_silence":
+                active = False
+                gain = 0.0
+                controlled_shot_ids.append(sid)
+                p_dur = pocket_s if pocket_s > 0.0 else dur_s
+                if p_dur > 0.0:
+                    silence_pockets.append((st_s, min(en_s, st_s + p_dur)))
+            elif cue == "silent" or is_sil_flag:
+                active = False
+                gain = 0.0
+                controlled_shot_ids.append(sid)
+                silence_pockets.append((st_s, en_s))
+            else:
+                gain = 1.0 if active else 0.0
+                if pocket_s > 0.0:
+                    controlled_shot_ids.append(sid)
+                    silence_pockets.append((st_s, min(en_s, st_s + pocket_s)))
+
+            segments.append(
+                {
+                    "shot_id": sid,
+                    "start_s": round(st_s, 3),
+                    "end_s": round(en_s, 3),
+                    "cue": cue or ("hold" if active else "silent"),
+                    "gain": round(gain, 3),
+                }
+            )
+
+        return {
+            "active_spotting": bool(has_explicit_entry or silence_pockets or any(v > 0.0 for v in per_loc_prelaps)),
+            "segments": segments,
+            "silence_pockets": [(round(a, 3), round(b, 3)) for a, b in silence_pockets if b > a],
+            "controlled_shot_ids": sorted(set(controlled_shot_ids)),
+            "per_location_prelaps": per_loc_prelaps,
+        }
+
+    @classmethod
+    def apply_score_spotting_envelope(
+        cls,
+        bgm_wav: Path,
+        spotting_plan: Mapping[str, Any],
+        output_wav: Path,
+        *,
+        ramp_s: float = 0.14,
+        sr: int = 48000,
+    ) -> Path:
+        """Apply spotted score gain state machine & true-zero ``0.0`` silence pockets upstream of bus mixing
+        (preserves ``dialogue + M&E == mix`` null-sum invariant)."""
+        src_buf = _load_audio_48k_stereo(Path(bgm_wav), sr=sr).copy()
+        n = len(src_buf)
+        if n <= 0:
+            return _write_stereo_wav_48k(output_wav, src_buf[:, 0], src_buf[:, 1], sr=sr)
+
+        segs = spotting_plan.get("segments") or []
+        pockets = spotting_plan.get("silence_pockets") or []
+        ramp_n = max(8, int(round(max(0.02, float(ramp_s)) * sr)))
+        env = np.ones(n, dtype=np.float32)
+
+        if segs:
+            # Build smooth piecewise target gain curve across timeline segments
+            env[:] = float(segs[0].get("gain", 1.0))
+            for idx_sg, sg in enumerate(segs):
+                i0 = max(0, min(n, int(round(float(sg.get("start_s", 0.0)) * sr))))
+                i1 = max(i0, min(n, int(round(float(sg.get("end_s", 0.0)) * sr))))
+                g_tgt = float(sg.get("gain", 1.0))
+                if idx_sg == len(segs) - 1:
+                    i1 = n
+                prev_g = float(segs[idx_sg - 1].get("gain", g_tgt)) if idx_sg > 0 else g_tgt
+                env[i0:i1] = g_tgt
+                if idx_sg > 0 and abs(g_tgt - prev_g) > 1e-4 and (i1 - i0) > 2:
+                    rn = min(ramp_n, max(2, (i1 - i0) // 2))
+                    u = np.linspace(0.0, 1.0, rn, dtype=np.float32)
+                    env[i0 : i0 + rn] = prev_g + (g_tgt - prev_g) * (0.5 * (1.0 - np.cos(np.pi * u)))
+
+        # Carve strict true-zero (0.0) silence pockets with cosine fade-out before & fade-in after pocket boundaries
+        for p0, p1 in pockets:
+            i0 = max(0, min(n, int(round(float(p0) * sr))))
+            i1 = max(i0, min(n, int(round(float(p1) * sr))))
+            if i1 <= i0:
+                continue
+            # Fade out approaching i0 so the entire [i0, i1] silence pocket hits true 0.0 RMS (< 1e-6)
+            pre0 = max(0, i0 - ramp_n)
+            if i0 > pre0 + 1:
+                u_out = np.linspace(0.0, 1.0, i0 - pre0, dtype=np.float32)
+                env[pre0:i0] *= 0.5 * (1.0 + np.cos(np.pi * u_out))
+            env[i0:i1] = 0.0
+            post1 = min(n, i1 + ramp_n)
+            if post1 > i1 + 1 and float(env[i1]) > 1e-4:
+                # Only apply pocket recovery fade-in when segment envelope isn't already ramping up from 0 at i1
+                if float(env[i1]) >= 0.85 * float(env[min(n - 1, post1 - 1)]):
+                    u_in = np.linspace(0.0, 1.0, post1 - i1, dtype=np.float32)
+                    env[i1:post1] *= 0.5 * (1.0 - np.cos(np.pi * u_in))
+
+        src_buf *= env[:, None]
         return _write_stereo_wav_48k(output_wav, src_buf[:, 0], src_buf[:, 1], sr=sr)
 
     @classmethod

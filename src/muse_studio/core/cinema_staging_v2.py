@@ -1502,7 +1502,13 @@ def apply_cinema_staging_v2_pass(
                         _finalize_and_append(b, f"{frag_v3}_{'_'.join(hd_cids) or 'ROOM'}", postures)
                         continue
 
-                    if tech_v3 in ("authority_low_static", "dolly_push_in_slow", "rack_focus_static"):
+                    if tech_v3 in (
+                        "authority_low_static",
+                        "dolly_push_in_slow",
+                        "rack_focus_static",
+                        "frame_within_frame_static",
+                        "short_sided_tension_static",
+                    ):
                         auth_cid = str(b.get("speaker_id") or b.get("primary_character_id") or (on_stage[0] if on_stage else "")).strip()
                         if auth_cid not in on_stage and on_stage:
                             auth_cid = on_stage[0]
@@ -1515,17 +1521,61 @@ def apply_cinema_staging_v2_pass(
                         blk["same_bank_cluster"] = False
                         blk["z_depth"] = {auth_cid: ("fore" if tech_v3 == "dolly_push_in_slow" else "mid")} if auth_cid else {}
                         b["primary_character_id"] = auth_cid
-                        b["framing"] = "Medium Close-up" if tech_v3 in ("dolly_push_in_slow", "rack_focus_static") else "Medium Shot"
-                        b["shot_craft"] = (
-                            "dolly_push_in_slow"
-                            if tech_v3 == "dolly_push_in_slow"
-                            else ("rack_focus_static" if tech_v3 == "rack_focus_static" else "low_angle_authority")
+                        b["framing"] = (
+                            "Medium Close-up"
+                            if tech_v3 in ("dolly_push_in_slow", "rack_focus_static", "short_sided_tension_static")
+                            else "Medium Shot"
                         )
+                        _sc_map_v3 = {
+                            "dolly_push_in_slow": "dolly_push_in_slow",
+                            "rack_focus_static": "rack_focus_static",
+                            "authority_low_static": "low_angle_authority",
+                            "frame_within_frame_static": "frame_within_frame_static",
+                            "short_sided_tension_static": "short_sided_entrapment_single",
+                        }
+                        b["shot_craft"] = _sc_map_v3[tech_v3]
+                        if tech_v3 == "short_sided_tension_static":
+                            b["look_room_grammar"] = "short_sided_tension"
+                        elif tech_v3 == "frame_within_frame_static" and not b.get("foreground_element"):
+                            view_info_fwf = _pd.resolve_craft_camera_view(loc_obj_sc, tech_v3, str(rc_v3.get("view_id") or ""), beat_slots)
+                            if view_info_fwf.get("foreground_element"):
+                                b["foreground_element"] = str(view_info_fwf["foreground_element"])
                         b["lead_face_required"] = True
                         b["gaze"] = b.get("gaze") or f"looking screen-{auth_opp}"
                         b["lip_visibility"] = "on_camera" if has_spoken_dlg else "none"
                         b["blocking"] = blk
                         _finalize_and_append(b, f"{frag_v3}_{auth_cid}_{auth_side.upper()}", postures)
+                        continue
+
+                    if tech_v3 == "depth_layer_two_shot_static":
+                        fg_cid = str(b.get("speaker_id") or b.get("primary_character_id") or (on_stage[0] if on_stage else "")).strip()
+                        if fg_cid not in on_stage and on_stage:
+                            fg_cid = on_stage[0]
+                        fg_side = screen_sides.get(fg_cid, "left")
+                        fg_opp = _spatial.opposite_side(fg_side)
+                        # Pick second figure preserving bank order: prefer same-bank ally else authored partner on stage
+                        own_b_dl = [c for c in (floorplan.bank_left if fg_side == "left" else floorplan.bank_right) if c in on_stage and c != fg_cid]
+                        req_chars_dl = [str(c) for c in (b.get("characters_present") or []) if str(c) in on_stage and str(c) != fg_cid]
+                        bg_cid = (own_b_dl[0] if own_b_dl else (req_chars_dl[0] if req_chars_dl else next((c for c in on_stage if c != fg_cid), "")))
+                        dl_in = [c for c in (fg_cid, bg_cid) if c]
+                        # Maintain exact Bank-L -> Bank-R left-to-right order in `in_frame`
+                        if len(dl_in) == 2 and screen_sides.get(dl_in[0]) == "right" and screen_sides.get(dl_in[1]) == "left":
+                            dl_in = [dl_in[1], dl_in[0]]
+                        blk["tier"] = "two" if len(dl_in) >= 2 else "medium"
+                        blk["plate"] = f"side_{fg_side}"
+                        blk["bank_side"] = fg_side
+                        blk["in_frame"] = dl_in
+                        blk["same_bank_cluster"] = bool(bg_cid and screen_sides.get(bg_cid) == fg_side)
+                        blk["z_depth"] = {fg_cid: "fore", **({bg_cid: "back"} if bg_cid else {})}
+                        b["primary_character_id"] = fg_cid
+                        b["characters_present"] = dl_in
+                        b["framing"] = "Medium Two-Shot" if len(dl_in) >= 2 else "Medium Shot"
+                        b["shot_craft"] = "depth_layer_two_shot_static"
+                        b["lead_face_required"] = True
+                        b["gaze"] = b.get("gaze") or f"looking screen-{fg_opp}"
+                        b["lip_visibility"] = "on_camera" if has_spoken_dlg else "none"
+                        b["blocking"] = blk
+                        _finalize_and_append(b, f"{frag_v3}_{'_'.join(dl_in) or 'PAIR'}", postures)
                         continue
 
             # Sanitize dynamic mid-shot prop handoffs while preserving resting/anchored occupational props
@@ -2609,6 +2659,33 @@ def audit_cinema_staging_v2(
                                 "severity": "HARD",
                                 "shot_id": sid,
                                 "detail": f"Axial jump-cut on solo subject {in_c1[0]} ({prev_ax.get('shot_id')} {l0_ax:g}mm/{p0_ax} -> {sid} {l1_ax:g}mm/{p1_ax}, ratio={l_ratio:.2f} < 1.75).",
+                            }
+                        )
+                elif (
+                    len(in_c1) >= 2
+                    and set(in_c1) == set(in_c0)
+                    and p0_ax
+                    and p0_ax == p1_ax
+                    and l_ratio < 1.75
+                    and isinstance(bible, Mapping)
+                    and isinstance(bible.get("world_rules"), Mapping)
+                    and bible["world_rules"].get("directing_craft_audit_v1") is True
+                ):
+                    # Gate 9C (opt-in `directing_craft_audit_v1`): identical-plate multi-person axial jump-cut
+                    # (e.g. 2-shot -> 2-shot or OTS -> OTS at <1.75x focal step with identical shoulder anchor).
+                    sh0_ots = str(prev_ax.get("ots_shoulder_cid") or "")
+                    sh1_ots = str(sh.get("ots_shoulder_cid") or "")
+                    if sh0_ots == sh1_ots:
+                        findings.append(
+                            {
+                                "code": "CS2_AXIAL_JUMPCUT_MULTI_SUBJECT",
+                                "severity": "HARD",
+                                "shot_id": sid,
+                                "detail": (
+                                    f"Identical-plate multi-person axial jump-cut on {in_c1} "
+                                    f"({prev_ax.get('shot_id')} {l0_ax:g}mm/{p0_ax} -> {sid} {l1_ax:g}mm/{p1_ax}, "
+                                    f"ratio={l_ratio:.2f} < 1.75); cut to opposite bank, change OTS shoulder, or step >=1.75x tighter."
+                                ),
                             }
                         )
                 elif p0_ax and p0_ax == p1_ax and in_c0 and in_c1:

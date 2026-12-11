@@ -925,8 +925,8 @@ _EXTENDED_CRAFT_ARCHETYPES = frozenset({
 def resolve_craft_camera_view(
     loc_obj: Optional[Mapping[str, Any]],
     technique: str,
-    view_id: str,
-    slots: Mapping[str, BarrierSlot],
+    view_id: str = "",
+    slots: Optional[Mapping[str, BarrierSlot]] = None,
 ) -> Dict[str, Any]:
     """Resolve an archetype-checked camera view contract for `cinema_camera_craft_v3`.
 
@@ -1017,6 +1017,81 @@ def resolve_craft_camera_view(
             "camera_clause": (
                 "85mm locked-off eye-level tripod with shallow depth of field framing foreground cue and "
                 "midground subject together for a smooth optical rack focus (roll 0 degrees, zero camera movement)"
+            ),
+            "topology_lock": "",
+            "setting_clause": "",
+        }
+    if tech == "frame_within_frame_static":
+        allowed_fwf = ("DOORWAY_JAMB_FRAME", "WINDOW_MULLION_FRAME", "CORRIDOR_PILLAR_FRAME", "DEFAULT")
+        chosen = vid or allowed_fwf[0]
+        if vid and vid not in allowed_fwf:
+            return {
+                "supported": False,
+                "archetype": arch,
+                "view_id": vid,
+                "error": f"Unknown frame_within_frame view_id={vid!r} on archetype={arch}; allowed={list(allowed_fwf)}.",
+            }
+        edge_prop = (
+            "vertical window mullion edge"
+            if chosen == "WINDOW_MULLION_FRAME"
+            else ("corridor structural pillar edge" if chosen == "CORRIDOR_PILLAR_FRAME" else "vertical wooden doorway jamb edge")
+        )
+        return {
+            "supported": True,
+            "archetype": arch,
+            "view_id": chosen,
+            "plate_suffix": "bank_side",
+            "lens_mm": 50,
+            "camera_clause": (
+                f"50mm locked-off architectural frame-within-a-frame setup (roll 0 degrees) using a softly defocused "
+                f"{edge_prop} along 10-18% of one frame border while keeping the subject's face and eyes 100% unobstructed"
+            ),
+            "topology_lock": "",
+            "setting_clause": "",
+            "foreground_element": f"softly defocused {edge_prop} framing 12-18% of one frame edge without obstructing the face",
+        }
+    if tech == "short_sided_tension_static":
+        allowed_ss = ("SHORT_SIDED_LEFT_EDGE", "SHORT_SIDED_RIGHT_EDGE", "SHORT_SIDED_TENSION", "DEFAULT")
+        chosen = vid or allowed_ss[0]
+        if vid and vid not in allowed_ss:
+            return {
+                "supported": False,
+                "archetype": arch,
+                "view_id": vid,
+                "error": f"Unknown short_sided_tension view_id={vid!r} on archetype={arch}; allowed={list(allowed_ss)}.",
+            }
+        return {
+            "supported": True,
+            "archetype": arch,
+            "view_id": chosen,
+            "plate_suffix": "bank_side",
+            "lens_mm": 65,
+            "camera_clause": (
+                "65mm locked-off short-sided tension framing (roll 0 degrees): place subject near their looked-at "
+                "frame edge with 55-65% uncluttered negative room space behind them preserving locked gaze direction"
+            ),
+            "topology_lock": "",
+            "setting_clause": "",
+        }
+    if tech == "depth_layer_two_shot_static":
+        allowed_dl = ("DEPTH_FG_BG_TWO_SHOT", "DEPTH_LAYER_BANK", "DEFAULT")
+        chosen = vid or allowed_dl[0]
+        if vid and vid not in allowed_dl:
+            return {
+                "supported": False,
+                "archetype": arch,
+                "view_id": vid,
+                "error": f"Unknown depth_layer_two_shot view_id={vid!r} on archetype={arch}; allowed={list(allowed_dl)}.",
+            }
+        return {
+            "supported": True,
+            "archetype": arch,
+            "view_id": chosen,
+            "plate_suffix": "bank_side",
+            "lens_mm": 50,
+            "camera_clause": (
+                "50mm locked-off deep-staged two-shot (roll 0 degrees) separating foreground primary figure "
+                "and deeper midground/background witness across clean Z-depth planes while preserving 180-degree bank order"
             ),
             "topology_lock": "",
             "setting_clause": "",

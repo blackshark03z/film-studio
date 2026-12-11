@@ -67,7 +67,7 @@ def _run_qc_subprocess(cmd: List[str], **kwargs: Any) -> subprocess.CompletedPro
 # so BUMP IT (any new string) whenever a change can alter what `evaluate_generated_clip` returns for the same clip and
 # shot: a threshold, a gate, a defect rule, the quality score, a metric, the ASR model or its normalisation. Pure
 # refactors, logging and selection-only changes (`choose_best_result`) need no bump.
-QC_ENGINE_VERSION = "2026-12-11.15"
+QC_ENGINE_VERSION = "2026-12-11.16"
 
 # --- Burned-in text (lesson L66): a take with a subtitle drawn into the picture is a QC_REJECT ---------------------
 # Native-audio dialogue takes sometimes burn the spoken line into the frame ("Msr. Quinna" typo, farmer25 S910). The
@@ -509,6 +509,7 @@ class FilmQCEngine:
         beats: Optional[List[Dict[str, Any]]] = None,
         approval_receipts: Optional[Dict[str, Dict[str, Any]]] = None,
         review_receipts: Optional[List[Dict[str, Any]]] = None,
+        project_dir: Optional[Path | str] = None,
     ) -> Tuple[bool, List[Dict[str, Any]]]:
         """Tiền kiểm toàn bộ `shots_manifest` (từng shot + trục 180° toàn cảnh).
 
@@ -655,6 +656,18 @@ class FilmQCEngine:
                         "error": f"{rf.get('code')}: {rf.get('detail')}",
                     }
                 )
+
+        from muse_studio.core import director_treatment as _dt_qc
+
+        eff_proj_dir = project_dir if project_dir is not None else manifest.get("project_dir")
+        for dtf in _dt_qc.audit_manifest_and_treatment(shots, bible, project_dir=eff_proj_dir):
+            findings.append(
+                {
+                    "shot_id": dtf.get("shot_id") or "?",
+                    "severity": dtf.get("severity") or "WARN",
+                    "error": f"{dtf.get('code')}: {dtf.get('detail')}",
+                }
+            )
 
         hard_findings = [f for f in findings if str(f.get("severity") or "HARD").upper() != "WARN"]
         return len(hard_findings) == 0, findings
@@ -1597,9 +1610,13 @@ class FilmQCEngine:
         max_faces_det = max(face_counts) if face_counts else 0
         face_present_ratio = round(sum(1 for c in face_counts if c > 0) / float(max(1, len(face_counts))), 3)
 
-        # Build background tracking mask (exclude actor columns on subject shots; keep full interior on empty scenes)
+        # Build background tracking mask (exclude actor columns on subject shots; on vertical_tilt_up_face_free exclude
+        # the moving central actor/door-leaf corridor [22%..78% W] so optical flow locks onto static outer jamb/wall strips)
+        kind = str(contract.get("kind") or "")
         bg_mask = np.ones((H, W), dtype=np.uint8) * 255
-        if not forbid_faces:
+        if kind == "vertical_tilt_up_face_free":
+            bg_mask[:, int(W * 0.24) : int(W * 0.76)] = 0
+        elif not forbid_faces:
             blk = shot_spec.get("blocking") if isinstance(shot_spec.get("blocking"), dict) else {}
             if not occupied_cols:
                 scr_pos = blk.get("screen_positions") if isinstance(blk.get("screen_positions"), dict) else {}
@@ -1620,18 +1637,21 @@ class FilmQCEngine:
 
         # Layer 1: Tight-RANSAC (1.0px) depth-coherent decomposition:
         # On horizontal sliders, vertical focal scale `sy` is invariant to horizontal parallax yet catches true zoom;
-        # on dolly/rack-focus, tight RANSAC `M_sim` locks onto the dominant background plane cleanly.
+        # on dolly/rack-focus, tight RANSAC `M_sim` locks onto the dominant background plane cleanly;
+        # on vertical_tilt_up_face_free, measure true camera horizon roll from architectural line-orientation drift vs
+        # Frame 0 (immune to perspective tilt shear and step-to-step affine error integration, yet catches real Dutch roll).
         cx_i, cy_i = W * 0.5, H * 0.5
         tx_steps: List[float] = []
         ty_steps: List[float] = []
         scale_steps: List[float] = []
         roll_cum = 0.0
         roll_max = 0.0
-        kind = str(contract.get("kind") or "")
         for i in range(1, n_fr):
             g_prev = gray_frames[i - 1]
             g_cur = gray_frames[i]
             pts0 = cv2.goodFeaturesToTrack(g_prev, maxCorners=260, qualityLevel=0.01, minDistance=6, mask=bg_mask)
+            if (pts0 is None or len(pts0) < 10) and kind == "vertical_tilt_up_face_free":
+                pts0 = cv2.goodFeaturesToTrack(g_prev, maxCorners=260, qualityLevel=0.01, minDistance=6)
             if pts0 is None or len(pts0) < 10:
                 continue
             pts1, st, _ = cv2.calcOpticalFlowPyrLK(g_prev, g_cur, pts0, None, winSize=(19, 19), maxLevel=3)
@@ -1671,6 +1691,72 @@ class FilmQCEngine:
             scale_steps.append(s_step)
             roll_cum += r_step
             roll_max = max(roll_max, abs(roll_cum))
+
+        if kind == "vertical_tilt_up_face_free" and n_fr >= 3:
+            # Architectural line-orientation roll measurement: measure median deviation of long near-horizontal and
+            # near-vertical edges relative to Frame 0 across the clip (tight <=12 deg window + strict angular
+            # coherence MAD <= 1.8 deg so diagonal railings or disjoint non-linear blob edges never forge fake
+            # architectural lines, while reliably catching true camera horizon roll >= 4 deg).
+            def _frame_ortho_angle_deg(g_img: np.ndarray) -> Optional[float]:
+                edges = cv2.Canny(cv2.GaussianBlur(g_img, (3, 3), 0), 55, 145)
+                lines = cv2.HoughLinesP(
+                    edges,
+                    1,
+                    np.pi / 180.0,
+                    threshold=32,
+                    minLineLength=int(min(W, H) * 0.20),
+                    maxLineGap=3,
+                )
+                if lines is None or len(lines) < 3:
+                    return None
+                errs: List[float] = []
+                for ln in lines[:, 0, :]:
+                    lx1, ly1, lx2, ly2 = int(ln[0]), int(ln[1]), int(ln[2]), int(ln[3])
+                    ang = float(np.degrees(np.arctan2(ly2 - ly1, lx2 - lx1)))
+                    dev = ((ang + 45.0) % 90.0) - 45.0
+                    if abs(dev) <= 12.0:
+                        errs.append(dev)
+                if len(errs) < 3:
+                    return None
+                med_e = float(np.median(errs))
+                mad_e = float(np.median([abs(e - med_e) for e in errs]))
+                if mad_e > 1.8:
+                    return None
+                return med_e
+
+            ortho_angles = [a for a in (_frame_ortho_angle_deg(gf) for gf in gray_frames) if a is not None]
+            if len(ortho_angles) >= max(4, n_fr // 2):
+                base_a = ortho_angles[0]
+                roll_max = max(abs(a - base_a) for a in ortho_angles[1:])
+            else:
+                # Sparse-line fallback (e.g. non-linear gravel/foliage texture without coherent Manhattan lines):
+                # estimate pure rotational component on static outer strips with wide horizontal lever-arm guard
+                # (ptp(x) >= 0.45*W) and sub-0.04 deg numerical noise suppression so level vertical tilts stay near
+                # 0 deg while gentle-to-strong genuine Dutch roll (>= 4 deg) still accumulates cleanly.
+                sparse_roll_cum = 0.0
+                sparse_roll_max = 0.0
+                for j_sp in range(1, n_fr):
+                    p0_sp = cv2.goodFeaturesToTrack(gray_frames[j_sp - 1], maxCorners=260, qualityLevel=0.01, minDistance=6, mask=bg_mask)
+                    if p0_sp is None or len(p0_sp) < 10:
+                        continue
+                    p1_sp, st_sp, _ = cv2.calcOpticalFlowPyrLK(gray_frames[j_sp - 1], gray_frames[j_sp], p0_sp, None, winSize=(19, 19), maxLevel=3)
+                    if p1_sp is None or st_sp is None:
+                        continue
+                    gm_sp = st_sp.ravel() == 1
+                    if int(gm_sp.sum()) < 10:
+                        continue
+                    M_sp, inl_sp = cv2.estimateAffinePartial2D(p0_sp[gm_sp], p1_sp[gm_sp], method=cv2.RANSAC, ransacReprojThreshold=1.5)
+                    if M_sp is None or inl_sp is None or int(inl_sp.sum()) < 10:
+                        continue
+                    # Reject degenerate frames where inliers cluster on one vertical strip (no horizontal lever arm)
+                    inl_pts = p0_sp[gm_sp][inl_sp.ravel() == 1].reshape(-1, 2)
+                    if float(np.ptp(inl_pts[:, 0])) < W * 0.45:
+                        continue
+                    r_sp = float(np.degrees(np.arctan2(M_sp[1, 0], M_sp[0, 0])))
+                    if abs(r_sp) >= 0.04:
+                        sparse_roll_cum += r_sp
+                        sparse_roll_max = max(sparse_roll_max, abs(sparse_roll_cum))
+                roll_max = sparse_roll_max
 
         tx_cum_px = round(float(sum(tx_steps)), 2)
         ty_cum_px = round(float(sum(ty_steps)), 2)

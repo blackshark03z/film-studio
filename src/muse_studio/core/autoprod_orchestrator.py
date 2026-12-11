@@ -671,7 +671,7 @@ class AutoprodOrchestrator:
             bible_errs = compiler.validate_story_bible(
                 bible, anchors_dir=project_dir / "assets" / "anchors", strict_files=True
             )
-            ok_pre, pre_findings = _lazy("FilmQCEngine").validate_manifest_preflight(manifest, bible=bible)
+            ok_pre, pre_findings = _lazy("FilmQCEngine").validate_manifest_preflight(manifest, bible=bible, project_dir=project_dir)
             if bible_errs or not ok_pre:
                 state["status"] = "BLOCKED_PREFLIGHT"
                 state["stage"] = "STAGE_3_PREFLIGHT"

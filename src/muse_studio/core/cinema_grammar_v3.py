@@ -269,6 +269,60 @@ CRAFT_PROFILES_V3: Dict[str, CraftProfileSpec] = {
         plate_kind="bank_side",
         allow_native_motion=False,
     ),
+    "frame_within_frame_static": CraftProfileSpec(
+        technique="frame_within_frame_static",
+        shot_class="architectural_framing",
+        continuity_role="v3_frame_within_frame",
+        lens_mm=50,
+        height_m=1.45,
+        pitch_deg=0,
+        roll_deg=0,
+        azimuth_deg=0,
+        motion="static",
+        faces="required",
+        max_keep_s=5.0,
+        max_dialogue_keep_s=6.0,
+        max_source_end_s=6.0,
+        default_framing="Medium Shot",
+        plate_kind="bank_side",
+        allow_native_motion=False,
+    ),
+    "short_sided_tension_static": CraftProfileSpec(
+        technique="short_sided_tension_static",
+        shot_class="negative_space_framing",
+        continuity_role="v3_short_sided_tension",
+        lens_mm=65,
+        height_m=1.45,
+        pitch_deg=0,
+        roll_deg=0,
+        azimuth_deg=0,
+        motion="static",
+        faces="required",
+        max_keep_s=5.5,
+        max_dialogue_keep_s=6.5,
+        max_source_end_s=6.5,
+        default_framing="Medium Close-up",
+        plate_kind="bank_side",
+        allow_native_motion=False,
+    ),
+    "depth_layer_two_shot_static": CraftProfileSpec(
+        technique="depth_layer_two_shot_static",
+        shot_class="deep_staging",
+        continuity_role="v3_depth_layer_two_shot",
+        lens_mm=50,
+        height_m=1.45,
+        pitch_deg=0,
+        roll_deg=0,
+        azimuth_deg=0,
+        motion="static",
+        faces="required",
+        max_keep_s=5.5,
+        max_dialogue_keep_s=7.0,
+        max_source_end_s=7.0,
+        default_framing="Medium Two-Shot",
+        plate_kind="bank_side",
+        allow_native_motion=False,
+    ),
 }
 
 
@@ -347,6 +401,21 @@ def is_authority_low(beat_or_shot: Mapping[str, Any]) -> bool:
     return bool(rc and rc.get("technique") == "authority_low_static")
 
 
+def is_frame_within_frame(beat_or_shot: Mapping[str, Any]) -> bool:
+    rc = get_resolved_craft(beat_or_shot)
+    return bool(rc and rc.get("technique") == "frame_within_frame_static")
+
+
+def is_short_sided_tension(beat_or_shot: Mapping[str, Any]) -> bool:
+    rc = get_resolved_craft(beat_or_shot)
+    return bool(rc and rc.get("technique") == "short_sided_tension_static")
+
+
+def is_depth_layer_two_shot(beat_or_shot: Mapping[str, Any]) -> bool:
+    rc = get_resolved_craft(beat_or_shot)
+    return bool(rc and rc.get("technique") == "depth_layer_two_shot_static")
+
+
 _TECH_SHORT_TAG: Dict[str, str] = {
     "environment_static": "ENV",
     "environment_lateral_slider": "ENVSL",
@@ -356,6 +425,9 @@ _TECH_SHORT_TAG: Dict[str, str] = {
     "arrival_tilt_feet_to_hand": "ARVTILT",
     "dolly_push_in_slow": "DOLLY",
     "rack_focus_static": "RACK",
+    "frame_within_frame_static": "FWF",
+    "short_sided_tension_static": "SHORT",
+    "depth_layer_two_shot_static": "DEPTH2",
 }
 
 
@@ -1095,7 +1167,12 @@ def audit_cinema_grammar_v3(
                         "detail": f"arrival_tilt_feet_to_hand contains forbidden face/gaze prose ({m_face_at.group(0)!r}).",
                     }
                 )
-        elif tech == "high_diagonal_35_static":
+        elif tech in (
+            "high_diagonal_35_static",
+            "frame_within_frame_static",
+            "short_sided_tension_static",
+            "depth_layer_two_shot_static",
+        ):
             view_check = _pd.resolve_craft_camera_view(
                 bible_loc_map.get(str(sh.get("location") or "")),
                 tech,

@@ -3308,6 +3308,17 @@ class MasterAssembler:
         )
 
         amb_pre_lap_s = 0.38 if editorial_v5_on else 0.0
+        sound_spotting_on = CinemaAudioEngine.sound_spotting_enabled(story_bible)
+        spotting_plan = (
+            CinemaAudioEngine.resolve_score_spotting_plan(shot_timeline, usable_shots)
+            if sound_spotting_on
+            else None
+        )
+        amb_pre_lap_per_cut = (
+            spotting_plan.get("per_location_prelaps")
+            if isinstance(spotting_plan, dict) and any(v > 0.0 for v in (spotting_plan.get("per_location_prelaps") or ()))
+            else None
+        )
         music_mode = music_info["policy"]
         bgm_wav: Optional[Path] = None
         need_synth_room = not (room_tone_path and Path(room_tone_path).exists())
@@ -3338,6 +3349,7 @@ class MasterAssembler:
                         total_duration_s=total_dur + 0.5,
                         assets_audio_dir=assets_audio_dir,
                         pre_lap_s=amb_pre_lap_s,
+                        **({"pre_lap_per_cut": amb_pre_lap_per_cut} if amb_pre_lap_per_cut else {}),
                         **({"location_ambience": loc_ambience_map} if editorial_v5_on and loc_ambience_map else {}),
                     )
                     if need_synth_room
@@ -3375,6 +3387,7 @@ class MasterAssembler:
                     total_duration_s=total_dur + 0.5,
                     assets_audio_dir=assets_audio_dir,
                     pre_lap_s=amb_pre_lap_s,
+                    **({"pre_lap_per_cut": amb_pre_lap_per_cut} if amb_pre_lap_per_cut else {}),
                     **({"location_ambience": loc_ambience_map} if editorial_v5_on and loc_ambience_map else {}),
                 )
             CinemaAudioEngine.build_foley_track(
@@ -3391,12 +3404,29 @@ class MasterAssembler:
                     assets_audio_dir=assets_audio_dir,
                     sub_bass_contrast=editorial_v5_on,
                 )
+        if sound_spotting_on and isinstance(spotting_plan, dict) and spotting_plan.get("active_spotting") and bgm_wav is not None and bgm_wav.exists():
+            spotted_bgm = audio_dir / "dynamic_score_spotted.wav"
+            bgm_wav = CinemaAudioEngine.apply_score_spotting_envelope(bgm_wav, spotting_plan, spotted_bgm)
         if editorial_v5_on and bgm_wav is not None and bgm_wav.exists():
-            drop_wins = CinemaAudioEngine.detect_punchline_drop_windows(shot_timeline, usable_shots)
-            if drop_wins:
-                shaped_bgm = audio_dir / "dynamic_score_punchline_shaped.wav"
-                bgm_wav = CinemaAudioEngine.apply_punchline_silence_drops(bgm_wav, drop_wins, shaped_bgm)
-        music_info = {**music_info, "policy": music_mode, "track": str(bgm_wav) if bgm_wav else None}
+            ctl_ids = set((spotting_plan or {}).get("controlled_shot_ids") or ())
+            uncontrolled_pairs = [
+                (tl_p, sh_p)
+                for tl_p, sh_p in zip(shot_timeline, usable_shots)
+                if str(sh_p.get("shot_id") or "") not in ctl_ids
+            ]
+            if uncontrolled_pairs:
+                drop_wins = CinemaAudioEngine.detect_punchline_drop_windows(
+                    [p[0] for p in uncontrolled_pairs], [p[1] for p in uncontrolled_pairs]
+                )
+                if drop_wins:
+                    shaped_bgm = audio_dir / "dynamic_score_punchline_shaped.wav"
+                    bgm_wav = CinemaAudioEngine.apply_punchline_silence_drops(bgm_wav, drop_wins, shaped_bgm)
+        music_info = {
+            **music_info,
+            "policy": music_mode,
+            "track": str(bgm_wav) if bgm_wav else None,
+            **({"sound_spotting": spotting_plan} if sound_spotting_on and isinstance(spotting_plan, dict) else {}),
+        }
         _log.info("music: %s -> %s", music_mode, bgm_wav or "no score track")
 
         _gov_trim()
@@ -3471,7 +3501,7 @@ class MasterAssembler:
             for pat in (
                 "dlg_*.wav", "pre_*.wav", "post_*.wav", "vo_lane_*.wav",
                 "dialogue_stem.wav", "scene_ambience.wav", "foley_sfx.wav",
-                "dynamic_score.wav", "dynamic_score_punchline_shaped.wav",
+                "dynamic_score.wav", "dynamic_score_punchline_shaped.wav", "dynamic_score_spotted.wav",
             ):
                 for fp in list(audio_dir.glob(pat)):
                     if fp.is_file():
@@ -3889,7 +3919,7 @@ class MasterAssembler:
             for pat in (
                 "dlg_*.wav", "pre_*.wav", "post_*.wav", "vo_lane_*.wav",
                 "dialogue_stem.wav", "scene_ambience.wav", "foley_sfx.wav",
-                "dynamic_score.wav", "dynamic_score_punchline_shaped.wav",
+                "dynamic_score.wav", "dynamic_score_punchline_shaped.wav", "dynamic_score_spotted.wav",
             ):
                 for fp in list(aud_d.glob(pat)):
                     _unlink(fp)

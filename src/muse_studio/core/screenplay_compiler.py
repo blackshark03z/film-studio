@@ -1448,8 +1448,11 @@ class ScreenplayCompiler:
         authored_beats = list(beats)  # before staging adds cutaways (their short trims are legitimate)
         beats, staging_review = plan_staging(bible, beats, include_optional=cinematic_cutaways)
         char_map: Dict[str, Dict[str, Any]] = {c["id"]: c for c in bible.get("characters", [])}
+        from muse_studio.core import director_treatment as _dt_top
         from muse_studio.core import genre_directing as _gd_top
 
+        if _dt_top.enabled(bible):
+            _dt_top.apply_treatment_guidance(beats, bible, project_dir=treatment_dir)
         if _gd_top.enabled(bible):
             _gd_top.apply_genre_directing_pass(
                 beats,
@@ -3359,9 +3362,15 @@ class ScreenplayCompiler:
                 "continuity_link_out",
                 "scene_entry_motivate",
                 "scene_exit_motivate",
+                "music_cue",
             ):
                 if b.get(k_kul):
                     shots[-1][k_kul] = str(b[k_kul])
+            for k_dt_num in ("silence_pocket_s", "sound_bridge_prelap_s", "reaction_hold_s", "dramatic_intensity"):
+                if b.get(k_dt_num) is not None and not isinstance(b.get(k_dt_num), bool):
+                    shots[-1][k_dt_num] = float(b[k_dt_num])
+            if "is_scene_turn" in b:
+                shots[-1]["is_scene_turn"] = bool(b["is_scene_turn"])
             if force_native_cam or "force_native_camera_motion" in b:
                 shots[-1]["force_native_camera_motion"] = bool(force_native_cam)
             if isinstance(b.get("scene_cast"), list):
