@@ -114,16 +114,31 @@ def _wanted_designs(project: Path, items: Dict[str, Dict[str, Any]]) -> Dict[str
     anchors |= {view_stem(stem, "front_neutral") for stem in anchors}
     locations = {loc["id"] for loc in bible["locations"]}
     first = {}
+    mfc_wanted_stems: set = set()
+    try:
+        from . import model_first_contracts as _mfc_wd
+    except ImportError:
+        from core import model_first_contracts as _mfc_wd  # type: ignore[no-redef]
+    mfc_active = _mfc_wd.enabled(bible)
+    if mfc_active:
+        for sp in _mfc_wd.load_scene_packages(bible, project):
+            views = sp.get("approved_views") if isinstance(sp.get("approved_views"), Mapping) else {}
+            for vinfo in views.values():
+                if isinstance(vinfo, Mapping) and vinfo.get("plate_ref"):
+                    mfc_wanted_stems.add(Path(str(vinfo["plate_ref"])).stem)
     for shot in manifest["shots"]:
         if isinstance(shot, dict) and shot.get("keyframe_key") and shot.get("shot_id"):
             first.setdefault(shot["keyframe_key"], "KF_" + shot["shot_id"])
+            if mfc_active and shot.get("first_frame_path"):
+                mfc_wanted_stems.add(Path(str(shot["first_frame_path"])).stem)
     wanted = {}
     for sid, item in items.items():
         stem = Path(item["design_target"]).stem
         if item["design_kind"] in ("anchor", "turnaround"):
             keep = any(stem == a or stem.startswith(a + "__") for a in anchors)
         else:
-            keep = (sid in first.values() or any(stem.startswith(loc + "__") for loc in locations)
+            keep = (sid in first.values() or stem in mfc_wanted_stems
+                    or any(stem.startswith(loc + "__") for loc in locations)
                     or stem.endswith("__sheet"))  # prop sheets have their own manifest-aware planner
         if keep:
             wanted[sid] = item
@@ -144,9 +159,29 @@ def _planned(project: Path, bible: Dict[str, Any], manifest: Dict[str, Any], gro
         for item in kc.plan_missing_character_turnarounds(bible, dirs["anchors"], manifest=manifest):
             yield "turnaround", item, dirs["anchors"] / f"{item.kf_id}.png", item.kf_id
     elif group == "plates":
+        try:
+            from . import model_first_contracts as _mfc_lp
+        except ImportError:
+            from core import model_first_contracts as _mfc_lp  # type: ignore[no-redef]
+        mfc_seen_sids: set = set()
+        if _mfc_lp.enabled(bible):
+            for kind_p, item_p, target_p, sid_p in _mfc_lp.plan_model_first_plates(project, bible, dirs["setups"]):
+                mfc_seen_sids.add(sid_p)
+                yield kind_p, item_p, target_p, sid_p
         for item in kc.plan_missing_location_plates(bible, dirs["setups"], manifest=manifest):
-            yield "plate", item, dirs["setups"] / f"{item.kf_id}.png", item.kf_id
+            if item.kf_id not in mfc_seen_sids:
+                yield "plate", item, dirs["setups"] / f"{item.kf_id}.png", item.kf_id
     elif group == "scenes":
+        try:
+            from . import model_first_contracts as _mfc_lp
+        except ImportError:
+            from core import model_first_contracts as _mfc_lp  # type: ignore[no-redef]
+        if _mfc_lp.enabled(bible):
+            mfc_scene_kfs = _mfc_lp.plan_model_first_scene_keyframes(project, manifest, dirs["setups"])
+            if mfc_scene_kfs is not None:
+                for kind_s, item_s, target_s, sid_s in mfc_scene_kfs:
+                    yield kind_s, item_s, target_s, sid_s
+                return
         # a scene keyframe is drawn as a plate-kind design still named after the first manifest shot of its key
         first_shot: Dict[str, str] = {}
         for shot in manifest["shots"]:

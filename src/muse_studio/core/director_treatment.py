@@ -633,7 +633,7 @@ def audit_post_turn_reactions(shots: Sequence[Mapping[str, Any]]) -> List[Dict[s
                     "shot_id": sid,
                     "detail": (
                         f"Turning-point dialogue shot {sid} cuts directly into spoken {nxt.get('shot_id') or nxt.get('beat_id')} "
-                        "without a silent listener reaction shot or >=0.8s reaction hold."
+                        "without a silent listener reaction shot or dedicated reaction hold."
                     ),
                 }
             )

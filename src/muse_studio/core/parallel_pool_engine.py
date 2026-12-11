@@ -1626,6 +1626,19 @@ class ParallelPoolEngine:
                                         canonical_strip.unlink()  # never leave another take's strip in place
 
                                 eval_shot = resolve_eval_shot(shots_by_id[sid], project_dir)
+                                try:
+                                    _sb_p = project_dir / "story_bible.json"
+                                    _sb_wr = (json.loads(_sb_p.read_text(encoding="utf-8")).get("world_rules") or {}) if _sb_p.is_file() else {}
+                                except Exception:
+                                    _sb_wr = {}
+                                if isinstance(_sb_wr, dict):
+                                    _inj_wr: Dict[str, Any] = {}
+                                    if _sb_wr.get("cinema_camera_craft_v3") is True and isinstance(eval_shot.get("resolved_camera_craft"), dict):
+                                        _inj_wr["cinema_camera_craft_v3"] = True
+                                    if _sb_wr.get("model_first_contracts_v1") is True and isinstance(eval_shot.get("camera_contract"), dict):
+                                        _inj_wr["model_first_contracts_v1"] = True
+                                    if _inj_wr:
+                                        eval_shot = {**eval_shot, "world_rules": {**(eval_shot.get("world_rules") or {}), **_inj_wr}}
                                 qc_res = self.qc_evaluator(
                                     cpath,
                                     eval_shot,

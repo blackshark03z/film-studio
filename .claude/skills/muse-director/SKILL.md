@@ -6,7 +6,9 @@ description: Direct a film through muse_studio stages 1-8 (SRT -> bible -> compi
 # Muse director (domain essentials)
 
 ## Order & Traps
-- Stage 3 runs twice: `compile --beats <abs beats.json> [--cinematic-cutaways]` -> `keyframes` -> `compile` (same flags) -> `preflight <P> --no-srt-gate` (for excerpts).
+- **Model-First Open Contract Lane (`world_rules.model_first_contracts_v1: true`, `docs/production/MODEL_FIRST_STUDIO_WORKFLOW.md`)**:
+  - Author `story_bible.json` + `treatment.json` + `scene_packages.json` + `authored_shots.json` -> `compile-contracts <P>` (`0` silent mutations, explicit `contract_adaptation_report.json`) -> render & inspect anchors/plates via `lane-design` & record pixel truth (`compile-contracts <P> --record-observed-plate ...`) -> render keyframes -> `animatic <P> --scratch-audio` (require `CREATIVE_ANIMATIC_ELIGIBLE`, `0` slates) -> runtime video waves -> `qc-audit <P>` -> `dailies-recut <P> packet` -> independent `gpt-6-astra` selects -> `dailies-recut <P> apply --selects <json>` -> `assemble <P>`.
+- **Legacy Compiler Lane (`model_first_contracts_v1` OFF)**: Stage 3 runs twice: `compile --beats <abs beats.json> [--cinematic-cutaways]` -> `keyframes` -> `compile` (same flags) -> `preflight <P> --no-srt-gate` (for excerpts).
 - Pass `--beats` / `--srt` / `--output` as **absolute paths** with `PYTHONIOENCODING=utf-8`.
 - Never hand-edit `compiled_prompt` or `shots_manifest.json`; fix `beats.json` / `story_bible.json` and recompile.
 - Strict compile requires `id`, `look_verbatim`, `anchor_image` (ASCII filename) per character, and `look_verbatim` per location.

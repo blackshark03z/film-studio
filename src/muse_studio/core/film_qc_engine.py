@@ -67,7 +67,7 @@ def _run_qc_subprocess(cmd: List[str], **kwargs: Any) -> subprocess.CompletedPro
 # so BUMP IT (any new string) whenever a change can alter what `evaluate_generated_clip` returns for the same clip and
 # shot: a threshold, a gate, a defect rule, the quality score, a metric, the ASR model or its normalisation. Pure
 # refactors, logging and selection-only changes (`choose_best_result`) need no bump.
-QC_ENGINE_VERSION = "2026-12-11.16"
+QC_ENGINE_VERSION = "2026-12-12.17"
 
 # --- Burned-in text (lesson L66): a take with a subtitle drawn into the picture is a QC_REJECT ---------------------
 # Native-audio dialogue takes sometimes burn the spoken line into the frame ("Msr. Quinna" typo, farmer25 S910). The
@@ -658,6 +658,7 @@ class FilmQCEngine:
                 )
 
         from muse_studio.core import director_treatment as _dt_qc
+        from muse_studio.core import model_first_contracts as _mfc_qc
 
         eff_proj_dir = project_dir if project_dir is not None else manifest.get("project_dir")
         for dtf in _dt_qc.audit_manifest_and_treatment(shots, bible, project_dir=eff_proj_dir):
@@ -666,6 +667,14 @@ class FilmQCEngine:
                     "shot_id": dtf.get("shot_id") or "?",
                     "severity": dtf.get("severity") or "WARN",
                     "error": f"{dtf.get('code')}: {dtf.get('detail')}",
+                }
+            )
+        for mfcf in _mfc_qc.audit_manifest_contracts(manifest, bible, project_dir=eff_proj_dir):
+            findings.append(
+                {
+                    "shot_id": mfcf.get("shot_id") or "?",
+                    "severity": mfcf.get("severity") or "HARD",
+                    "error": f"{mfcf.get('code')}: {mfcf.get('detail')}",
                 }
             )
 
@@ -1491,6 +1500,18 @@ class FilmQCEngine:
         contract = _cg3_tr.trajectory_contract_for(shot_spec)
         if contract is None:
             return {"valid": False, "skipped": True, "reason": "no_v3_contract", "defects": [], "warnings": []}
+        if contract.get("unverified"):
+            u_reason = str(contract.get("reason") or "uncalibrated_motion_primitive")
+            return {
+                "valid": False,
+                "skipped": False,
+                "unverified": True,
+                "trajectory_verdict": "UNVERIFIED",
+                "kind": str(contract.get("kind") or "unverified_custom_motion"),
+                "reason": u_reason,
+                "defects": [],
+                "warnings": [f"TRAJECTORY_UNVERIFIED ({u_reason}): requires independent visual dailies review."],
+            }
 
         cap = cv2.VideoCapture(str(clip_path))
         if not cap.isOpened():
@@ -4794,8 +4815,16 @@ class FilmQCEngine:
         # Resolve v3 specialty window caps up front (enforced before and after reaction tail, never silently truncating speech)
         v3_qc_on = (
             isinstance(world_rules, dict)
-            and world_rules.get("cinema_camera_craft_v3") is True
-            and isinstance(shot_spec.get("resolved_camera_craft"), dict)
+            and (
+                (
+                    world_rules.get("cinema_camera_craft_v3") is True
+                    and isinstance(shot_spec.get("resolved_camera_craft"), dict)
+                )
+                or (
+                    world_rules.get("model_first_contracts_v1") is True
+                    and isinstance(shot_spec.get("camera_contract"), dict)
+                )
+            )
         )
         v3_caps_eval: Optional[Tuple[float, float]] = None
         if v3_qc_on:

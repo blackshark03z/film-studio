@@ -1250,9 +1250,72 @@ def cmd_animatic(args) -> int:
     AnimaticBuilder = _lazy("AnimaticBuilder")
     pdir = Path(args.project_dir)
     out_p = Path(args.output) if args.output else None
-    rep = AnimaticBuilder.build_animatic(project_dir=pdir, output_mp4=out_p, fps=int(args.fps))
+    rep = AnimaticBuilder.build_animatic(
+        project_dir=pdir,
+        output_mp4=out_p,
+        fps=int(args.fps),
+        scratch_audio=getattr(args, "scratch_audio", None),
+    )
     print(json.dumps(rep, indent=2, ensure_ascii=False))
     return 0 if rep.get("success") else 1
+
+
+def cmd_compile_contracts(args) -> int:
+    try:
+        from muse_studio.core import model_first_contracts as mfc
+    except ImportError:
+        from core import model_first_contracts as mfc  # type: ignore[no-redef]
+    pdir = Path(args.project_dir)
+    if getattr(args, "record_observed_plate", None):
+        landmarks = [x.strip() for x in str(args.landmarks or "").split(",") if x.strip()]
+        rec = mfc.record_observed_plate(
+            pdir,
+            scene_id=str(args.scene),
+            plate_ref=str(args.record_observed_plate),
+            observed_landmarks=landmarks,
+            reviewed_by=str(args.reviewer or "agent:gpt-6-astra"),
+            notes=str(args.notes or ""),
+        )
+        print(json.dumps(rec, indent=2, ensure_ascii=False))
+        return 0
+    try:
+        res = mfc.compile_authored_contracts(
+            pdir,
+            require_observed_lock=bool(getattr(args, "require_observed_lock", False)),
+        )
+    except ValueError as exc:
+        print(str(exc), file=sys.stderr)
+        return 1
+    print(json.dumps(res, indent=2, ensure_ascii=False))
+    return 0
+
+
+def cmd_dailies_recut(args) -> int:
+    try:
+        from muse_studio.core import dailies_recut as dr
+    except ImportError:
+        from core import dailies_recut as dr  # type: ignore[no-redef]
+    pdir = Path(args.project_dir)
+    if args.action == "packet":
+        pkt = dr.build_dailies_packet(pdir, scene_id=getattr(args, "scene", None))
+        print(json.dumps({
+            "ok": True,
+            "packet_path": str(pdir / dr.DAILIES_PACKET_FILE),
+            "shots_count": pkt["shots_count"],
+            "missing_or_failed_shots": pkt["missing_or_failed_shots"],
+        }, indent=2, ensure_ascii=False))
+        return 0
+    if not getattr(args, "selects", None):
+        print("[-] dailies-recut apply requires --selects <path_to_selects.json>", file=sys.stderr)
+        return 2
+    sel_doc = json.loads(Path(args.selects).read_text(encoding="utf-8"))
+    try:
+        rep = dr.apply_scene_recut(pdir, sel_doc)
+    except ValueError as exc:
+        print(str(exc), file=sys.stderr)
+        return 1
+    print(json.dumps(rep, indent=2, ensure_ascii=False))
+    return 0
 
 
 _TAKE_SUFFIX_RE = re.compile(r"_T(\d+)(?:_FO\d+)*$")
@@ -1738,7 +1801,7 @@ def _take_drift_key(bible: Any) -> Optional[str]:
 def _with_face_gate(shot: Dict[str, Any], pdir: Path, chars: List[Dict[str, Any]], lead: Optional[str],
                     setup_error: Optional[str] = None,
                     lead_counts: Optional[Dict[str, int]] = None, identity_v1: bool = False,
-                    v3_on: bool = False) -> Dict[str, Any]:
+                    v3_on: bool = False, mfc_on: bool = False) -> Dict[str, Any]:
     """A copy of ``shot`` carrying the ``face_gate`` context (anchor images + SHA-256, keyframe, lead) the QC engine's
     take identity gate reads; being part of the shot record it is part of the QC cache key, so a new anchor re-audits.
     A shot that lists characters whose context cannot be prepared gets an explicit NOT_RUN block (reason recorded by the
@@ -1749,6 +1812,9 @@ def _with_face_gate(shot: Dict[str, Any], pdir: Path, chars: List[Dict[str, Any]
         return shot
     rc_fg = shot.get("resolved_camera_craft")
     if v3_on and isinstance(rc_fg, dict) and rc_fg.get("faces") == "forbidden":
+        return shot
+    cc_fg = shot.get("camera_contract")
+    if mfc_on and isinstance(cc_fg, dict) and bool(cc_fg.get("forbid_faces")):
         return shot
 
     def not_run(reason: str) -> Dict[str, Any]:   # plain dict: must work even when face_identity cannot be imported
@@ -1781,8 +1847,9 @@ def _qc_eval_shot(resolved_shot: Dict[str, Any], pdir: Path, bible: Any, bible_c
     _trim_quality = _lazy("_trim_quality")
     _b_wr = (bible.get("world_rules") if isinstance(bible, dict) else None) or {}
     v3_bible_on = isinstance(_b_wr, dict) and _b_wr.get("cinema_camera_craft_v3") is True
+    mfc_bible_on = isinstance(_b_wr, dict) and _b_wr.get("model_first_contracts_v1") is True
     qc_shot = _with_face_gate(resolved_shot, pdir, bible_chars, lead_id, gate_setup_error, lead_counts,
-                              identity_v1=_identity_v1_on(bible), v3_on=v3_bible_on)
+                              identity_v1=_identity_v1_on(bible), v3_on=v3_bible_on, mfc_on=mfc_bible_on)
     if turn_tail:   # part of the QC cache key, so switching the flag re-evaluates the take
         qc_shot = {**qc_shot, "reaction_tail_s": FilmQCEngine.REACTION_TAIL_S}
     if (drift_key := _take_drift_key(bible)):   # take_drift_gate_v1: kept window vs keyframe / plan (default OFF)
@@ -1793,6 +1860,8 @@ def _qc_eval_shot(resolved_shot: Dict[str, Any], pdir: Path, bible: Any, bible_c
         qc_shot = {**qc_shot, "world_rules": {**(qc_shot.get("world_rules") or {}), "asr_currency_norm_v1": True}}
     if v3_bible_on and isinstance(resolved_shot.get("resolved_camera_craft"), dict):
         qc_shot = {**qc_shot, "world_rules": {**(qc_shot.get("world_rules") or {}), "cinema_camera_craft_v3": True}}
+    if mfc_bible_on and isinstance(resolved_shot.get("camera_contract"), dict):
+        qc_shot = {**qc_shot, "world_rules": {**(qc_shot.get("world_rules") or {}), "model_first_contracts_v1": True}}
     if _trim_quality.enabled(bible):   # trim_by_quality_v1: record whole-take trim facts (default OFF, cache key)
         qc_shot = {**qc_shot, _trim_quality.SHOT_KEY: _trim_quality.VERSION}
     return qc_shot
@@ -3981,6 +4050,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_anim.add_argument("project_dir")
     p_anim.add_argument("--output", default=None, help="Đường dẫn xuất file Animatic MP4")
     p_anim.add_argument("--fps", type=int, default=12)
+    p_anim.add_argument("--scratch-audio", dest="scratch_audio", action=argparse.BooleanOptionalAction, default=None,
+                        help="Render timed per-character scratch dialogue + sound cues + animatic_report.json")
     p_anim.set_defaults(func=cmd_animatic)
 
     p_pkg = sub.add_parser("package")
@@ -4189,6 +4260,25 @@ def build_parser() -> argparse.ArgumentParser:
     p_ch = sub.add_parser("clear-halt", help="Remove the Muse halt file (AFP `halt clear`); markers are kept")
     p_ch.add_argument("--project", default=None, help="Also remove this project's own halt copy")
     p_ch.set_defaults(func=cmd_clear_halt)
+
+    p_mfc = sub.add_parser("compile-contracts", help="Model-First zero-mutation contract validator & manifest adapter")
+    p_mfc.add_argument("project_dir")
+    p_mfc.add_argument("--require-observed-lock", action="store_true",
+                       help="Require OBSERVED_VERIFIED pixel reconciliation on all ScenePackage plates")
+    p_mfc.add_argument("--record-observed-plate", default=None,
+                       help="Record OBSERVED_VERIFIED SHA-256 lock for <plate_ref> in scene_packages.json")
+    p_mfc.add_argument("--scene", default=None, help="Scene ID when recording observed plate")
+    p_mfc.add_argument("--landmarks", default="", help="Comma-separated observed landmarks in rendered plate")
+    p_mfc.add_argument("--reviewer", default="agent:gpt-6-astra", help="Independent reviewer token")
+    p_mfc.add_argument("--notes", default="", help="Optional pixel observation notes")
+    p_mfc.set_defaults(func=cmd_compile_contracts)
+
+    p_dr = sub.add_parser("dailies-recut", help="Post-generation Dailies -> Selects -> Scene Recut editorial loop")
+    p_dr.add_argument("project_dir")
+    p_dr.add_argument("action", choices=["packet", "apply"])
+    p_dr.add_argument("--scene", default=None, help="packet: optional scene_id filter")
+    p_dr.add_argument("--selects", default=None, help="apply: JSON file of independent reviewer selects & recut windows")
+    p_dr.set_defaults(func=cmd_dailies_recut)
 
     return parser
 

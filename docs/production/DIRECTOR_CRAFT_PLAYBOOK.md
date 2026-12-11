@@ -89,7 +89,19 @@ Modules: `cinema_audio_engine.py`, `master_assembler.py`
 
 ---
 
-## 7. Production Discipline & Acceptance Separation
+## 7. Model-First Open Contracts, Scratch-Audio Animatic & Dailies Recut (`world_rules.model_first_contracts_v1`)
+
+Modules: `model_first_contracts.py`, `animatic_builder.py`, `dailies_recut.py`, `lane_plan.py`, `film_qc_engine.py`  
+Full workflow guide: `docs/production/MODEL_FIRST_STUDIO_WORKFLOW.md`
+
+- **Zero Silent Semantic Mutation (`compile-contracts`)**: Validates open `ScenePackage` (`scene_packages.json`: custom world geography, motivated lighting polarity, dedicated reverse plates, Planned vs Observed `plate_sha256` reconciliation) and `authored_shots.json` (`state_pre` -> `state_post` replay, context-aware micro-action risk vs macro door/prop actions, non-truncating prompt budget, 2-round `BLOCKED_NO_PROGRESS` retry cap), writing `shots_manifest.json` + `contract_adaptation_report.json` (`total_semantic_mutations: 0`).
+- **Compositional Trajectory Primitives**: Open `camera_contract.motion_primitive` maps directly to calibrated Gate 3E verifiers; unsupported custom motions return `trajectory_verdict: "UNVERIFIED"` (`DEFECT_CAMERA_TRAJECTORY_UNVERIFIED`) rather than inheriting a preset's PASS.
+- **Scratch-Audio Creative Animatic Gate (`animatic --scratch-audio`)**: Synthesizes local per-character voice-contrasted scratch dialogue + procedural sound cues + J/L-cuts + true-zero `silence_pocket_s`; emits `CREATIVE_ANIMATIC_ELIGIBLE` only when `placeholder_slates_count == 0` and `speech_clipping_shots == []` (`PLACEHOLDER_TIMING_ONLY` otherwise).
+- **Dailies → Selects → Scene Recut (`dailies-recut packet` / `apply`)**: Evaluates adjacent-cut luma/chroma compatibility and speech spans so an independent reviewer (`gpt-6-astra`) trims for acting & rhythm inside `[qc_max_trim_in_s, qc_max_trim_out_s]` without clipping spoken ASR dialogue.
+
+---
+
+## 8. Production Discipline & Acceptance Separation
 
 - Always verify **Stills before Video** (contact sheets `<= 1280px` audited by an independent reviewer).
 - Always keep **`TECHNICAL PASS`**, **`PRODUCT PROOF`**, and **`OWNER ACCEPTANCE`** separate; never promote DEV changes to `stable` without Owner sign-off.

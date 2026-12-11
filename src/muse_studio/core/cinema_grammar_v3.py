@@ -432,7 +432,15 @@ _TECH_SHORT_TAG: Dict[str, str] = {
 
 
 def trajectory_contract_for(beat_or_shot: Mapping[str, Any]) -> Optional[Dict[str, Any]]:
-    """Return the Motion-Aware QC trajectory & visibility contract for a resolved v3 shot, else None."""
+    """Return the Motion-Aware QC trajectory & visibility contract for an open `camera_contract` or resolved v3 shot."""
+    if isinstance(beat_or_shot, Mapping) and isinstance(beat_or_shot.get("camera_contract"), Mapping):
+        try:
+            from muse_studio.core import model_first_contracts as _mfc_tr
+        except ImportError:
+            from core import model_first_contracts as _mfc_tr  # type: ignore[no-redef]
+        comp_tr = _mfc_tr.resolve_compositional_trajectory_contract(beat_or_shot)
+        if comp_tr is not None:
+            return comp_tr
     rc = get_resolved_craft(beat_or_shot)
     if rc is None:
         return None
