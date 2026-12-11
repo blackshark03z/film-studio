@@ -906,10 +906,16 @@ def make_floor_crossing_beat(
     nm = _human_label(lead, char_names, char_map)
     ally_nm = _human_label(ally_lead, char_names, char_map) if ally_lead else "the target mark"
     ally_seated = bool(ally_lead and postures.get(ally_lead) == _spatial.POSTURE_SEATED)
+    if ally_lead and end_side_of_ally == "screen-right":
+        ally_pos_phrase = "center-left of this frame with open floor space on their screen-right"
+    elif ally_lead and end_side_of_ally == "screen-left":
+        ally_pos_phrase = "center-right of this frame with open floor space on their screen-left"
+    else:
+        ally_pos_phrase = f"on screen-{target_side}"
     ally_clause = (
-        f"{ally_nm} sits upright in the padded armchair on screen-{target_side}"
+        f"{ally_nm} sits upright in the padded armchair positioned {ally_pos_phrase}"
         if ally_seated
-        else (f"{ally_nm} stands on mark on screen-{target_side}" if ally_lead else f"the screen-{target_side} mark")
+        else (f"{ally_nm} stands on mark positioned {ally_pos_phrase}" if ally_lead else f"the screen-{target_side} mark")
     )
     end_mark_phrase = (
         f"directly on {ally_nm}'s {end_side_of_ally}" if ally_lead else f"on the screen-{target_side} mark"

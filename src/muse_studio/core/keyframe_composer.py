@@ -1492,6 +1492,7 @@ class KeyframeComposer:
                     )
                 elif str(shot.get("continuity_role") or "") == "character_cross":
                     door_sd = str((raw_shot_blk or {}).get("door_side") or ("left" if b_side == "right" else "right"))
+                    end_side_of_ally = str((raw_shot_blk or {}).get("cross_end_side_of_ally") or "").strip().lower()
                     walker_cid = primary_cid if primary_cid in chars_for_still else c_a
                     ally_cid = c_b if walker_cid == c_a else c_a
                     p_ally = (
@@ -1500,14 +1501,36 @@ class KeyframeComposer:
                         else f"{postures_sb.get(ally_cid, 'standing')} on mark"
                     )
                     bank_zone_note = f" ({z_locks_kf[b_side]})" if z_locks_kf.get(b_side) else ""
-                    subject_desc = (
-                        f"Room-floor approach two-person cinema composition{bank_zone_note} — START OF WALK across open floor: "
-                        f"Far screen-{door_sd} floor edge (leftmost 10%-24% of frame, well separated by ~2 meters of open polished hospital floor "
-                        f"from the chair and rolling tray): {_bank_look(walker_cid)} caught in active mid-stride walking profile facing screen-{b_side} "
-                        f"(one leg stepping forward across the open floor toward screen-{b_side}, NOT yet standing beside the chair or behind the tray, mouth closed). "
-                        f"Far screen-{b_side} (rightmost 68%-88% of frame): {_bank_look(ally_cid)} ({p_ally}, looking screen-{door_sd} toward the approaching figure, mouth closed)."
-                        + (f" Opening state: {opening.rstrip('.')}." if opening else "")
-                    )
+                    if end_side_of_ally == "screen-right" and door_sd == "left":
+                        subject_desc = (
+                            f"Room-floor approach two-person cinema composition{bank_zone_note} — START OF WALK across open floor "
+                            f"preserving Bank-Right end-mark geometry: "
+                            f"Far screen-left background edge (leftmost 8%-22% of frame, stepping across open polished hospital floor behind/past the chair toward the empty right side of frame): "
+                            f"{_bank_look(walker_cid)} caught in active mid-stride walking profile heading toward screen-right "
+                            f"(NOT yet halted on screen-right, mouth closed). "
+                            f"Center-left of frame (30%-54% of frame, leaving wide open empty standing floor space across rightmost 64%-92% on their screen-right): "
+                            f"{_bank_look(ally_cid)} ({p_ally}, looking screen-left toward the approaching figure, mouth closed)."
+                            + (f" Opening state: {opening.rstrip('.')}." if opening else "")
+                        )
+                    elif end_side_of_ally == "screen-left" and door_sd == "right":
+                        subject_desc = (
+                            f"Room-floor approach two-person cinema composition{bank_zone_note} — START OF WALK across open floor "
+                            f"preserving Bank-Left end-mark geometry: "
+                            f"Far screen-right background edge (rightmost 78%-92% of frame, stepping across open floor toward the empty left side of frame): "
+                            f"{_bank_look(walker_cid)} caught in active mid-stride walking profile heading toward screen-left (mouth closed). "
+                            f"Center-right of frame (46%-70% of frame, leaving wide open empty standing floor space across leftmost 8%-36% on their screen-left): "
+                            f"{_bank_look(ally_cid)} ({p_ally}, looking screen-right toward the approaching figure, mouth closed)."
+                            + (f" Opening state: {opening.rstrip('.')}." if opening else "")
+                        )
+                    else:
+                        subject_desc = (
+                            f"Room-floor approach two-person cinema composition{bank_zone_note} — START OF WALK across open floor: "
+                            f"Far screen-{door_sd} floor edge (leftmost 10%-24% of frame, well separated by ~2 meters of open polished hospital floor "
+                            f"from the chair and rolling tray): {_bank_look(walker_cid)} caught in active mid-stride walking profile facing screen-{b_side} "
+                            f"(one leg stepping forward across the open floor toward screen-{b_side}, NOT yet standing beside the chair or behind the tray, mouth closed). "
+                            f"Far screen-{b_side} (rightmost 68%-88% of frame): {_bank_look(ally_cid)} ({p_ally}, looking screen-{door_sd} toward the approaching figure, mouth closed)."
+                            + (f" Opening state: {opening.rstrip('.')}." if opening else "")
+                        )
                 elif str(shot.get("continuity_role") or "") == "intra_bank_dialogue":
                     bank_zone_note = f" ({z_locks_kf[b_side]})" if z_locks_kf.get(b_side) else ""
                     subject_desc = (
