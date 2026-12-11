@@ -348,4 +348,50 @@ def test_static_prop_insert_caps_editorial_trim_before_veo_tail_drift_and_preser
     assert "Claire" not in cleaned
 
 
+def test_gate_9b_blocks_same_bank_partner_vanish_jumpcut_and_allows_tight_cu():
+    """Cutting on the same bank/plate from a 2-shot [Walter, Miriam] to a solo [Walter] at near-identical lens
+    (< 1.75x) leaves Miriam's empty mark visible and makes her vanish; stepping to a tight >=85mm CU (>= 1.75x)
+    or retaining Miriam as a foreground edge anchor passes cleanly."""
+    bible = _sample_bible()
+    sh_two = {
+        "shot_id": "SHOT_007_CH01",
+        "scene_id": "S01",
+        "chapter_id": "CH01",
+        "location": "LOC_ROOM_214",
+        "lens_mm": 50,
+        "framing": "Medium Two-Shot",
+        "continuity_role": "same_bank_cluster",
+        "blocking": {"plate": "side_right", "in_frame": ["CHAR_WALTER", "CHAR_MIRIAM"]},
+        "characters_present": ["CHAR_WALTER", "CHAR_MIRIAM"],
+        "compiled_prompt": "50mm two-shot on Walter and Miriam.",
+    }
+    sh_solo_50_bad = {
+        "shot_id": "SHOT_008_CH01",
+        "scene_id": "S01",
+        "chapter_id": "CH01",
+        "location": "LOC_ROOM_214",
+        "lens_mm": 50,
+        "framing": "Medium Shot",
+        "continuity_role": "dialogue_single",
+        "blocking": {"plate": "side_right", "in_frame": ["CHAR_WALTER"]},
+        "characters_present": ["CHAR_WALTER"],
+        "compiled_prompt": "50mm medium shot on Walter alone.",
+    }
+    f_bad = cs2.audit_cinema_staging_v2([sh_two, sh_solo_50_bad], bible)
+    assert any(x["code"] == "CS2_SAME_BANK_VANISH_JUMPCUT" for x in f_bad), f_bad
+
+    # Tight 90mm Close-Up (ratio 1.80 >= 1.75) cropping out partner's empty mark -> PASS
+    sh_solo_90_ok = {**sh_solo_50_bad, "lens_mm": 90, "framing": "Close-Up"}
+    f_ok_cu = cs2.audit_cinema_staging_v2([sh_two, sh_solo_90_ok], bible)
+    assert not any(x["code"] == "CS2_SAME_BANK_VANISH_JUMPCUT" for x in f_ok_cu), f_ok_cu
+
+    # Retaining partner as foreground edge co-presence anchor -> PASS
+    sh_solo_edge_ok = {
+        **sh_solo_50_bad,
+        "blocking": {"plate": "side_right", "in_frame": ["CHAR_WALTER"], "edge": ["CHAR_MIRIAM"]},
+    }
+    f_ok_edge = cs2.audit_cinema_staging_v2([sh_two, sh_solo_edge_ok], bible)
+    assert not any(x["code"] == "CS2_SAME_BANK_VANISH_JUMPCUT" for x in f_ok_edge), f_ok_edge
+
+
 

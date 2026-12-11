@@ -2596,12 +2596,12 @@ def audit_cinema_staging_v2(
             ):
                 in_c1 = _seq._shot_in_frame(sh)
                 in_c0 = _seq._shot_in_frame(prev_ax)
+                p0_ax = str(((prev_ax.get("blocking") or {}) if isinstance(prev_ax.get("blocking"), Mapping) else {}).get("plate") or "")
+                p1_ax = str(blk.get("plate") or "")
+                l0_ax = float(prev_ax.get("lens_mm") or 35)
+                l1_ax = float(sh.get("lens_mm") or 35)
+                l_ratio = max(l0_ax, l1_ax) / max(1.0, min(l0_ax, l1_ax))
                 if len(in_c1) == 1 and in_c1 == in_c0:
-                    p0_ax = str(((prev_ax.get("blocking") or {}) if isinstance(prev_ax.get("blocking"), Mapping) else {}).get("plate") or "")
-                    p1_ax = str(blk.get("plate") or "")
-                    l0_ax = float(prev_ax.get("lens_mm") or 35)
-                    l1_ax = float(sh.get("lens_mm") or 35)
-                    l_ratio = max(l0_ax, l1_ax) / max(1.0, min(l0_ax, l1_ax))
                     if p0_ax == p1_ax and l_ratio < 1.75:
                         findings.append(
                             {
@@ -2611,6 +2611,28 @@ def audit_cinema_staging_v2(
                                 "detail": f"Axial jump-cut on solo subject {in_c1[0]} ({prev_ax.get('shot_id')} {l0_ax:g}mm/{p0_ax} -> {sid} {l1_ax:g}mm/{p1_ax}, ratio={l_ratio:.2f} < 1.75).",
                             }
                         )
+                elif p0_ax and p0_ax == p1_ax and in_c0 and in_c1:
+                    # Gate 9B (arrival_4beat_pilot S007->S008 lesson): cutting on the SAME bank/plate from a 2-shot
+                    # [A, B] to a solo [A] (or [A] -> [A, B]) without a >=1.75x focal step (e.g. 50mm -> 90mm CU) leaves
+                    # B's empty mark visible in frame, making B visibly vanish/pop-in on a jump cut.
+                    s0_c, s1_c = set(in_c0), set(in_c1)
+                    if (s1_c < s0_c or s0_c < s1_c) and l_ratio < 1.75:
+                        edge_c = set(str(x) for x in (blk.get("edge") or []))
+                        dropped_or_popped = sorted((s0_c ^ s1_c) - edge_c)
+                        if dropped_or_popped:
+                            findings.append(
+                                {
+                                    "code": "CS2_SAME_BANK_VANISH_JUMPCUT",
+                                    "severity": "HARD",
+                                    "shot_id": sid,
+                                    "detail": (
+                                        f"Same-bank jump-cut drops/pops {dropped_or_popped} at near-identical framing "
+                                        f"({prev_ax.get('shot_id')} {l0_ax:g}mm/{p0_ax} {in_c0} -> {sid} {l1_ax:g}mm/{p1_ax} {in_c1}, "
+                                        f"ratio={l_ratio:.2f} < 1.75); step in to a tight >=85mm Close-Up (ratio >= 1.75x) "
+                                        f"cropping out the empty partner mark, keep the two-shot, or cut to the opposite bank."
+                                    ),
+                                }
+                            )
 
         # Gate 10: Ban screenplay stage-direction prose or internal shot IDs inside `readable_insert.text` (`L077`/`L081`)
         ri_obj = sh.get("readable_insert")
