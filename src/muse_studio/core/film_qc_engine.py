@@ -67,7 +67,7 @@ def _run_qc_subprocess(cmd: List[str], **kwargs: Any) -> subprocess.CompletedPro
 # so BUMP IT (any new string) whenever a change can alter what `evaluate_generated_clip` returns for the same clip and
 # shot: a threshold, a gate, a defect rule, the quality score, a metric, the ASR model or its normalisation. Pure
 # refactors, logging and selection-only changes (`choose_best_result`) need no bump.
-QC_ENGINE_VERSION = "2026-12-11.14"
+QC_ENGINE_VERSION = "2026-12-11.15"
 
 # --- Burned-in text (lesson L66): a take with a subtitle drawn into the picture is a QC_REJECT ---------------------
 # Native-audio dialogue takes sometimes burn the spoken line into the frame ("Msr. Quinna" typo, farmer25 S910). The
@@ -502,7 +502,13 @@ class FilmQCEngine:
 
     @classmethod
     def validate_manifest_preflight(
-        cls, manifest: Dict[str, Any], bible: Optional[Dict[str, Any]] = None
+        cls,
+        manifest: Dict[str, Any],
+        bible: Optional[Dict[str, Any]] = None,
+        *,
+        beats: Optional[List[Dict[str, Any]]] = None,
+        approval_receipts: Optional[Dict[str, Dict[str, Any]]] = None,
+        review_receipts: Optional[List[Dict[str, Any]]] = None,
     ) -> Tuple[bool, List[Dict[str, Any]]]:
         """Tiền kiểm toàn bộ `shots_manifest` (từng shot + trục 180° toàn cảnh).
 
@@ -609,6 +615,44 @@ class FilmQCEngine:
                         "shot_id": gf.get("shot_id") or "?",
                         "severity": gf.get("severity") or "HARD",
                         "error": f"{gf.get('code')}: {gf.get('detail')}",
+                    }
+                )
+
+        from muse_studio.core import machine_causality as _mc_qc
+
+        for mf_c in _mc_qc.audit_machine_causality(shots, bible):
+            findings.append(
+                {
+                    "shot_id": mf_c.get("shot_id") or "?",
+                    "severity": mf_c.get("severity") or "HARD",
+                    "error": f"{mf_c.get('code')}: {mf_c.get('detail')}",
+                }
+            )
+
+        if beats is not None or approval_receipts is not None:
+            sync_r = _mc_qc.verify_artifact_sync(
+                beats=beats or [],
+                manifest_shots=shots,
+                approval_receipts=approval_receipts,
+            )
+            for sf in sync_r.get("findings") or []:
+                findings.append(
+                    {
+                        "shot_id": sf.get("shot_id") or "?",
+                        "severity": sf.get("severity") or "HARD",
+                        "error": f"{sf.get('code')}: {sf.get('detail')}",
+                    }
+                )
+
+        if review_receipts is not None:
+            s_by_id = {str(s.get("shot_id")): s for s in shots if isinstance(s, dict) and s.get("shot_id")}
+            rec_r = _mc_qc.validate_review_receipts(review_receipts, shots_by_id=s_by_id)
+            for rf in rec_r.get("findings") or []:
+                findings.append(
+                    {
+                        "shot_id": rf.get("shot_id") or "?",
+                        "severity": rf.get("severity") or "HARD",
+                        "error": f"{rf.get('code')}: {rf.get('detail')}",
                     }
                 )
 
@@ -1529,6 +1573,25 @@ class FilmQCEngine:
                             for gx in range(GX):
                                 if (gx + 1) / GX >= (cx_f - hw_f) and (gx / GX) <= (cx_f + hw_f):
                                     occupied_cols.add(gx)
+            if forbid_faces and f_here == 0 and str(contract.get("kind") or "") == "vertical_tilt_up_face_free":
+                # Also catch side-profile faces missed by frontal detectors (arrival_4beat_pilot SHOT_003 lesson)
+                try:
+                    prof_xml = Path(cv2.data.haarcascades) / "haarcascade_profileface.xml"
+                    if prof_xml.is_file():
+                        prof_cas = cv2.CascadeClassifier(str(prof_xml))
+                        g_pr = cv2.cvtColor(frm_u8, cv2.COLOR_BGR2GRAY)
+                        for g_view in (g_pr, cv2.flip(g_pr, 1)):
+                            prects = prof_cas.detectMultiScale(
+                                g_view, scaleFactor=1.15, minNeighbors=5, minSize=(int(H * 0.10), int(H * 0.10))
+                            )
+                            for (_px, py, _pw, ph) in prects:
+                                if (ph / float(H)) >= 0.10 and (py / float(H)) <= 0.65:
+                                    f_here += 1
+                                    break
+                            if f_here > 0:
+                                break
+                except Exception:
+                    pass
             face_counts.append(f_here)
 
         max_faces_det = max(face_counts) if face_counts else 0
@@ -1912,6 +1975,231 @@ class FilmQCEngine:
             "focus_shift_ratio": focus_shift_ratio,
             "defects": tr_defects,
             "warnings": tr_warnings,
+        }
+
+    @classmethod
+    def analyze_moving_camera_object_motion(
+        cls,
+        clip_path: Path,
+        shot_spec: Dict[str, Any],
+        *,
+        min_t: float = 0.0,
+        max_t: Optional[float] = None,
+        res_thresh: float = 20.0,
+    ) -> Dict[str, Any]:
+        """Homography-compensated unattended object / parked-vehicle motion detector independent of valid camera moves.
+
+        Closes L-PREVIEW-002 Req 3 & 5: detects an independently translating/rolling parked vehicle or self-moving
+        object across the ENTIRE selected window `[min_t, max_t]` even when `allow_camera_motion=True` and without
+        disabling legitimate camera movement. Returns explicit `status='NOT_RUN'` when local media is missing.
+        """
+        cp = Path(clip_path) if clip_path else Path("")
+        if not clip_path or not cp.is_file() or cp.stat().st_size == 0:
+            return {
+                "status": "NOT_RUN",
+                "valid": False,
+                "reason": "LOCAL_MEDIA_MISSING",
+                "not_a_creative_pass": True,
+                "window_s": [round(float(min_t), 3), round(float(max_t), 3) if max_t is not None else None],
+                "defects": [],
+                "warnings": ["MOVING_CAM_OBJECT_QC_NOT_RUN: Local video media is missing; unverified."],
+            }
+
+        cap = cv2.VideoCapture(str(cp))
+        if not cap.isOpened():
+            return {
+                "status": "NOT_RUN",
+                "valid": False,
+                "reason": "LOCAL_MEDIA_UNREADABLE",
+                "not_a_creative_pass": True,
+                "window_s": [round(float(min_t), 3), round(float(max_t), 3) if max_t is not None else None],
+                "defects": [],
+                "warnings": ["MOVING_CAM_OBJECT_QC_NOT_RUN: Local video media could not be opened; unverified."],
+            }
+
+        fps = cap.get(cv2.CAP_PROP_FPS) or 24.0
+        if fps <= 0:
+            fps = 24.0
+        step = max(1, int(round(fps / 6.0)))
+        W, H = 384, 216
+        GX = 6
+        cw = W // GX
+
+        raw_frames: List[np.ndarray] = []
+        gray_frames: List[np.ndarray] = []
+        blur_frames: List[np.ndarray] = []
+        ts_list: List[float] = []
+        idx = 0
+        try:
+            while cap.grab():
+                t_cur = idx / float(fps)
+                if max_t is not None and t_cur > float(max_t) + 1e-3:
+                    break
+                if t_cur + 1e-3 >= float(min_t) and idx % step == 0:
+                    ok, bgr = cap.retrieve()
+                    if ok and bgr is not None:
+                        sm_u8 = cv2.resize(bgr, (W, H), interpolation=cv2.INTER_AREA)
+                        raw_frames.append(sm_u8)
+                        gray_frames.append(cv2.cvtColor(sm_u8, cv2.COLOR_BGR2GRAY))
+                        blur_frames.append(cv2.GaussianBlur(sm_u8, (5, 5), 0).astype(np.float32))
+                        ts_list.append(round(t_cur, 2))
+                idx += 1
+        finally:
+            cap.release()
+
+        n_fr = len(gray_frames)
+        if n_fr < 6:
+            return {
+                "status": "NOT_RUN",
+                "valid": False,
+                "reason": "WINDOW_TOO_SHORT",
+                "not_a_creative_pass": True,
+                "frames": n_fr,
+                "defects": [],
+                "warnings": ["MOVING_CAM_OBJECT_QC_NOT_RUN: Too few frames in selected window."],
+            }
+
+        # Mask ONLY detected human face + upper-torso bounding boxes (never the full vertical column!) so tractor
+        # hood/chassis/wheels directly underneath a seated driver remain fully monitored (TechLead Finding 2).
+        human_masks: List[np.ndarray] = [np.zeros((H, W), dtype=np.uint8) for _ in range(n_fr)]
+        bg_mask = np.ones((H, W), dtype=np.uint8) * 255
+        det = cls._get_yunet_bg_detector(W, H)
+        if det:
+            with cls._YUNET_BG_LOCK:
+                for fi_u, u8_fr in enumerate(raw_frames):
+                    try:
+                        _, faces = det.detect(u8_fr)
+                    except Exception:
+                        faces = None
+                    if faces is not None and len(faces) > 0:
+                        for f in faces:
+                            if float(f[-1]) >= 0.60:
+                                fx, fy, fw, fh = float(f[0]), float(f[1]), float(f[2]), float(f[3])
+                                if fh >= H * 0.05:
+                                    x0 = max(0, int(fx - 0.55 * fw))
+                                    x1 = min(W, int(fx + 1.55 * fw))
+                                    y0 = max(0, int(fy - 0.25 * fh))
+                                    y1 = min(H, int(fy + 2.10 * fh))
+                                    human_masks[fi_u][y0:y1, x0:x1] = 255
+                                    bg_mask[y0:y1, x0:x1] = 0
+        if int((bg_mask > 0).sum()) < int(0.30 * W * H):
+            bg_mask[:, : int(W * 0.20)] = 255
+            bg_mask[:, int(W * 0.80) :] = 255
+
+        ones_mask = np.ones((H, W), dtype=np.uint8) * 255
+        base_interior = np.zeros((H, W), dtype=np.uint8)
+        base_interior[int(H * 0.08) : int(H * 0.92), int(W * 0.08) : int(W * 0.92)] = 255
+        morph_k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
+
+        max_bg_res = 0.0
+        max_blob_area = 0
+        sustained_anom = 0
+        peak_anom_t: Optional[float] = None
+        consec_hi = 0
+        cx_i, cy_i = W * 0.5, H * 0.5
+        for i in range(2, n_fr):
+            ga, gb = gray_frames[i - 2], gray_frames[i]
+            pts_a = cv2.goodFeaturesToTrack(ga, maxCorners=260, qualityLevel=0.01, minDistance=6, mask=bg_mask)
+            if pts_a is None or len(pts_a) < 12:
+                consec_hi = 0
+                continue
+            pts_b, st_b, _ = cv2.calcOpticalFlowPyrLK(ga, gb, pts_a, None, winSize=(19, 19), maxLevel=3)
+            if pts_b is None or st_b is None or int((st_b.ravel() == 1).sum()) < 10:
+                consec_hi = 0
+                continue
+            gmask = st_b.ravel() == 1
+            pa_g, pb_g = pts_a[gmask], pts_b[gmask]
+            H_mat, inl_h = cv2.findHomography(pa_g, pb_g, cv2.RANSAC, 2.0)
+            if H_mat is None or not np.all(np.isfinite(H_mat)):
+                consec_hi = 0
+                continue
+            warped_a = cv2.warpPerspective(blur_frames[i - 2], H_mat, (W, H), flags=cv2.INTER_LINEAR)
+            valid_w = cv2.warpPerspective(ones_mask, H_mat, (W, H), flags=cv2.INTER_NEAREST)
+            diff_map = np.mean(np.abs(blur_frames[i] - warped_a), axis=2)
+
+            # 2nd rigid depth-plane parallax tolerance (mirrors analyze_camera_trajectory):
+            # A genuinely stationary object on a closer midground plane moves along the EXACT same pure camera
+            # translation direction as the background (same sign, ratio 0.35..2.8x, zero roll/zoom distortion, low
+            # perpendicular drift). An independently rolling vehicle moves against/off the camera vector or shears.
+            cam_vec = pb_g - pa_g
+            cam_dx = float(np.median(cam_vec[:, 0, 0]))
+            cam_dy = float(np.median(cam_vec[:, 0, 1]))
+            cam_mag = float(np.hypot(cam_dx, cam_dy))
+            if cam_mag >= 1.2 and inl_h is not None:
+                out_mask = (inl_h.ravel() == 0)
+                if int(out_mask.sum()) >= 8:
+                    po_a, po_b = pa_g[out_mask], pb_g[out_mask]
+                    M2, _ = cv2.estimateAffinePartial2D(po_a, po_b, method=cv2.RANSAC, ransacReprojThreshold=2.0)
+                    if M2 is not None and np.all(np.isfinite(M2)):
+                        s2 = float(np.hypot(M2[0, 0], M2[1, 0]))
+                        r2 = abs(float(np.degrees(np.arctan2(M2[1, 0], M2[0, 0]))))
+                        dx2 = float(M2[0, 0] * cx_i + M2[0, 1] * cy_i + M2[0, 2] - cx_i)
+                        dy2 = float(M2[1, 0] * cx_i + M2[1, 1] * cy_i + M2[1, 2] - cy_i)
+                        # Project plane-2 translation onto unit camera motion vector
+                        ux, uy = cam_dx / cam_mag, cam_dy / cam_mag
+                        par_proj = dx2 * ux + dy2 * uy
+                        perp_mag = abs(-dx2 * uy + dy2 * ux)
+                        depth_ratio = par_proj / cam_mag
+                        if (
+                            0.96 <= s2 <= 1.04
+                            and r2 <= 2.0
+                            and 0.35 <= depth_ratio <= 2.8
+                            and perp_mag <= max(2.0, 0.25 * cam_mag)
+                        ):
+                            H2 = np.vstack([M2, [0.0, 0.0, 1.0]]).astype(np.float64)
+                            warped_2 = cv2.warpPerspective(blur_frames[i - 2], H2, (W, H), flags=cv2.INTER_LINEAR)
+                            valid_2 = cv2.warpPerspective(ones_mask, H2, (W, H), flags=cv2.INTER_NEAREST)
+                            diff_2 = np.mean(np.abs(blur_frames[i] - warped_2), axis=2)
+                            both_v = (valid_w >= 250) & (valid_2 >= 250)
+                            diff_map = np.where(both_v, np.minimum(diff_map, diff_2), diff_map)
+                            valid_w = np.maximum(valid_w, valid_2)
+
+            actor_here = cv2.bitwise_or(human_masks[i - 2], human_masks[i])
+            eval_mask = (valid_w >= 250) & (base_interior > 0) & (actor_here == 0)
+            anom_bin = ((diff_map > float(res_thresh)) & eval_mask).astype(np.uint8) * 255
+            opened = cv2.morphologyEx(anom_bin, cv2.MORPH_OPEN, morph_k)
+            n_lbl, labels_img, stats_cc, _ = cv2.connectedComponentsWithStats(opened, connectivity=8)
+            frame_area = 0
+            frame_res = 0.0
+            for cc_i in range(1, n_lbl):
+                area_cc = int(stats_cc[cc_i, cv2.CC_STAT_AREA])
+                if area_cc > frame_area:
+                    frame_area = area_cc
+                    frame_res = float(np.mean(diff_map[labels_img == cc_i]))
+            max_blob_area = max(max_blob_area, frame_area)
+            max_bg_res = max(max_bg_res, frame_res)
+            if frame_area >= 480 and frame_res >= (float(res_thresh) + 10.0):
+                sustained_anom += 1
+                if peak_anom_t is None:
+                    peak_anom_t = ts_list[i]
+                consec_hi += 1
+            elif frame_area >= 240:
+                consec_hi += 1
+                if consec_hi >= 2:
+                    sustained_anom += 1
+                    if peak_anom_t is None:
+                        peak_anom_t = ts_list[i]
+            else:
+                consec_hi = 0
+
+        mc_defects: List[str] = []
+        if sustained_anom > 0:
+            mc_defects.append(
+                f"DEFECT_MOVING_CAM_UNATTENDED_OBJECT_MOTION: Phát hiện vật thể/xe đỗ tự dịch chuyển độc lập với "
+                f"chuyển động camera (max_residual={max_bg_res:.1f} > {res_thresh:.1f}, max_blob={max_blob_area}px tại {peak_anom_t}s)."
+            )
+        return {
+            "status": "REJECT" if mc_defects else "PASS",
+            "valid": True,
+            "frames": n_fr,
+            "window_s": [ts_list[0], ts_list[-1]],
+            "max_bg_residual_l1": round(float(max_bg_res), 2),
+            "max_bg_blob_area": int(max_blob_area),
+            "sustained_anomalies": int(sustained_anom),
+            "peak_anom_t": peak_anom_t,
+            "defects": mc_defects,
+            "warnings": [],
+            "not_a_creative_pass": True,
         }
 
     @staticmethod
@@ -4636,6 +4924,26 @@ class FilmQCEngine:
                 metrics["camera_trajectory_v3_error"] = str(tre)
                 if needs_contract:
                     defects.append(f"DEFECT_CAMERA_TRAJECTORY_UNVERIFIED: Lỗi ngoại lệ khi kiểm chứng camera v3 ({tre}).")
+
+        # Gate 3E-Object (`L-PREVIEW-002`): moving-camera unattended stationary object / parked-vehicle motion check
+        # Runs independently of `cinema_camera_craft_v3` so legitimate camera moves remain enabled while self-moving
+        # parked vehicles/machines are still caught across the full kept window `[trim_in, trim_out]`.
+        if shot_spec.get("allow_camera_motion") is True:
+            try:
+                from muse_studio.core import machine_causality as _mc_eval
+
+                if _mc_eval.requires_stationary_object_qc(shot_spec):
+                    mco_res = cls.analyze_moving_camera_object_motion(
+                        clip_path, shot_spec, min_t=trim_in, max_t=trim_out
+                    )
+                    metrics["moving_camera_object_qc"] = mco_res
+                    for mcd in mco_res.get("defects") or []:
+                        defects.append(str(mcd))
+                    for mcw in mco_res.get("warnings") or []:
+                        warnings.append(str(mcw))
+            except Exception as mce:
+                metrics["moving_camera_object_qc_error"] = str(mce)
+                warnings.append(f"MOVING_CAM_OBJECT_QC_ERROR: {mce}")
 
         # Gate 3F: take drift (world_rules.take_drift_gate_v1, per-shot key `take_drift_gate`; absent = OFF, nothing runs).
         # The KEPT window (after trim / reaction tail) is judged against the keyframe / plan: size by chained ORB zoom since

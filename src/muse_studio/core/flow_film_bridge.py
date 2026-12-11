@@ -678,8 +678,13 @@ def validate_flow_effective_request(
     duration_s: int,
     effective_prompt: str,
     story_bible: Mapping[str, Any] | None = None,
+    prev_shots_in_scene: Sequence[Mapping[str, Any]] = (),
+    beat: Mapping[str, Any] | None = None,
+    first_frame_path: Path | str | None = None,
+    approval_receipt: Mapping[str, Any] | None = None,
+    effective_request_binding: Mapping[str, Any] | None = None,
 ) -> list[dict[str, str]]:
-    """Stage 5 Effective Provider Request Preflight for Google Flow v2 (`L076`)."""
+    """Stage 5 Effective Provider Request Preflight for Google Flow v2 (`L076` + `L-PREVIEW-002`)."""
     findings: list[dict[str, str]] = []
     sid = str(shot.get("shot_id") or "UNKNOWN")
     m_low = str(model or "").strip().lower()
@@ -736,6 +741,42 @@ def validate_flow_effective_request(
                     "severity": "HARD",
                     "shot_id": sid,
                     "detail": f"Colliding character visual descriptors on max_refs=0 lane: {id_to_vis}",
+                }
+            )
+
+    from muse_studio.core import machine_causality as _mc_fb
+
+    for mc_f in _mc_fb.audit_shot_machine_causality(
+        shot,
+        prev_shots_in_scene=prev_shots_in_scene,
+        effective_prompt=effective_prompt,
+    ):
+        findings.append(
+            {
+                "code": str(mc_f.get("code") or "MACHINE_CAUSALITY_ERROR"),
+                "severity": str(mc_f.get("severity") or "HARD"),
+                "shot_id": str(mc_f.get("shot_id") or sid),
+                "detail": str(mc_f.get("detail") or ""),
+            }
+        )
+
+    if beat is not None or approval_receipt is not None or effective_request_binding is not None:
+        sync_shot = dict(shot)
+        if first_frame_path is not None and not sync_shot.get("first_frame_path"):
+            sync_shot["first_frame_path"] = str(first_frame_path)
+        sync_res = _mc_fb.verify_artifact_sync(
+            beats=[beat] if isinstance(beat, Mapping) else [],
+            manifest_shots=[sync_shot],
+            approval_receipts={sid: approval_receipt} if isinstance(approval_receipt, Mapping) else None,
+            effective_requests={sid: effective_request_binding} if isinstance(effective_request_binding, Mapping) else None,
+        )
+        for sf in sync_res.get("findings") or []:
+            findings.append(
+                {
+                    "code": str(sf.get("code") or "ARTIFACT_SYNC_ERROR"),
+                    "severity": str(sf.get("severity") or "HARD"),
+                    "shot_id": str(sf.get("shot_id") or sid),
+                    "detail": str(sf.get("detail") or ""),
                 }
             )
     return findings
@@ -1824,22 +1865,31 @@ def prepare_bridge_jobs(
         )
         if not prompt_text:
             raise ValueError(f"Shot {sid!r} has no compiled_prompt / video_prompt / prompt")
+        keyframe = resolve_shot_keyframe(shot, project_dir)
+        if keyframe is None:
+            raise FileNotFoundError(
+                f"Start keyframe not found for shot {sid!r} (checked keyframe_path, KEYFRAMES/{sid}.png, first_frame_path)"
+            )
+        cur_ch = str(shot.get("chapter_id") or "CH01")
+        prev_scene_shots = [
+            ps for ps in shots[:idx_sh]
+            if isinstance(ps, Mapping)
+            and str(ps.get("chapter_id") or "CH01") == cur_ch
+            and _shot_scene_id(ps, beat_scene_map) == sc_id
+        ]
         flow_pf_errs = validate_flow_effective_request(
             shot,
             model=eff_flow_model,
             duration_s=snapped_dur,
             effective_prompt=prompt_text,
             story_bible=story_bible,
+            prev_shots_in_scene=prev_scene_shots,
+            beat=beat_obj,
+            first_frame_path=keyframe,
         )
         hard_flow_errs = [e for e in flow_pf_errs if e.get("severity") == "HARD"]
         if hard_flow_errs:
             raise ValueError(f"Flow effective request preflight failed for {sid!r}: {hard_flow_errs}")
-
-        keyframe = resolve_shot_keyframe(shot, project_dir)
-        if keyframe is None:
-            raise FileNotFoundError(
-                f"Start keyframe not found for shot {sid!r} (checked keyframe_path, KEYFRAMES/{sid}.png, first_frame_path)"
-            )
         nxt_shot_obj = shots[idx_sh + 1] if (idx_sh + 1) < len(shots) else None
         end_frame = resolve_shot_end_frame(shot, project_dir, next_shot=nxt_shot_obj)
 
