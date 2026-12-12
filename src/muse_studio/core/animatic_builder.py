@@ -116,6 +116,17 @@ class AnimaticBuilder:
                     m -= 60
         return f"{h:02d}:{m:02d}:{s:02d},{ms:03d}"
 
+    @staticmethod
+    def _effective_vo_text(shot: Mapping[str, Any]) -> str:
+        """Return spoken VO text only when the shot actually owns voiceover (M02: SILENT_ACTION checked FIRST)."""
+        am = str(shot.get("audio_mode") or "").strip().upper()
+        if am == "SILENT_ACTION":
+            return ""
+        vo = str(shot.get("voiceover_text") or "").strip()
+        if vo:
+            return vo
+        return str(shot.get("narration") or "").strip()
+
     @classmethod
     def _synthesize_storyboard_slate(
         cls,
@@ -153,7 +164,7 @@ class AnimaticBuilder:
             draw.text((96, y_cursor), line, fill=(226, 232, 240), font=font_body)
             y_cursor += 32
 
-        dlg = (shot.get("dialogue") or shot.get("narration") or "").strip()
+        dlg = (shot.get("dialogue") or cls._effective_vo_text(shot)).strip()
         if dlg:
             y_cursor += 18
             speaker = shot.get("speaker") or "VO"
@@ -205,7 +216,8 @@ class AnimaticBuilder:
         shot_id = str(shot.get("shot_id") or "SHOT")
         chapter_id = str(shot.get("chapter_id") or "CH01")
         framing = str(shot.get("framing") or "MCU")
-        speaker = str(shot.get("speaker") or ("VO" if shot.get("narration") else "SILENT"))
+        vo_txt = cls._effective_vo_text(shot)
+        speaker = str(shot.get("speaker") or ("VO" if vo_txt else "SILENT"))
         hud_line = f"{shot_id} | {chapter_id} | {framing} | {speaker} | {dur_s:.1f}s"
         if shot.get("view_id"):
             hud_line += f" | {shot['view_id']}"
@@ -290,7 +302,7 @@ class AnimaticBuilder:
 
         jobs: List[Dict[str, Any]] = []
         for idx, sh in enumerate(shots):
-            line = str(sh.get("dialogue") or sh.get("narration") or sh.get("voiceover_text") or "").strip()
+            line = str(sh.get("dialogue") or cls._effective_vo_text(sh)).strip()
             if not line:
                 continue
             cid = str(sh.get("speaker_id") or "").strip()
@@ -669,7 +681,7 @@ class AnimaticBuilder:
                 cur_time += dur
 
                 dlg = (shot.get("dialogue") or "").strip()
-                narr = (shot.get("narration") or shot.get("voiceover_text") or "").strip()
+                narr = cls._effective_vo_text(shot)
                 spk = (shot.get("speaker") or "").strip()
                 if dlg:
                     cue_line = f"[{spk}] {dlg}" if spk else dlg

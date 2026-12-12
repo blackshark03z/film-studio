@@ -63,7 +63,8 @@ _NUM_WORDS = set(_SMALL) | set(_TENS) | {"hundred", "thousand", "million"}
 
 # stake words: prefix stems; a fact is carried when a carrier word starts with the same stem
 STAKE_STEMS = ("auction", "foreclos", "evict", "deadline", "notice", "debt", "owe", "mortgage", "loan", "lien",
-               "bankrupt", "repossess", "bet", "wager", "prize", "lawsuit", "court", "verdict", "ransom", "sue")
+               "bankrupt", "repossess", "bet", "wager", "prize", "lawsuit", "court", "verdict", "ransom", "sue",
+               "demolit", "unclaimed", "midnight", "forfeit", "condemn", "surrender")
 _STAKE_EXACT = {"bet", "bets", "owe", "owes", "owed", "sue", "sued", "court"}   # short stems: whole-word only
 _SHORT_STEMS = ("bet", "owe", "sue", "court")
 _NOTICE_KINDS = {"final", "last", "eviction", "foreclosure", "legal", "official", "tax", "county", "bank", "court"}
@@ -217,21 +218,30 @@ def shot_carriers(
     rendered_shot_ids: set[str] | None = None,
     planned_inserts: bool = False,
     rendered_insert_texts: dict[str, str] | None = None,
+    trimmed_spoken_texts: dict[str, str] | None = None,
 ) -> list[tuple[str, str]]:
     """``[(field, text)]`` the audience hears or reads in this shot. ``rendered_shot_ids`` (the master lock's
     shot_timeline): a shot that is not in the master carries nothing.
     ``planned_inserts`` / ``rendered_insert_texts`` (``world_rules.readable_insert_v1``, default off): the readable
     insert carrier. Before a master exists a valid ``readable_insert`` whose window can be read counts (planned); once
-    the lock is read only its ``insert_log`` counts (kept)."""
-    if rendered_shot_ids is not None and str(shot.get("shot_id") or "") not in rendered_shot_ids:
+    the lock is read only its ``insert_log`` counts (kept).
+    ``trimmed_spoken_texts`` (G17): when word-level ASR timestamps exist alongside a trim window, only words that
+    actually survive inside `[trim_in_s, trim_out_s]` are credited as spoken dialogue carriers."""
+    sid = str(shot.get("shot_id") or "")
+    if rendered_shot_ids is not None and sid not in rendered_shot_ids:
         return []
     mode = str(shot.get("audio_mode") or "").upper()
     out = []
     if shot.get("dialogue") and mode in SPOKEN_MODES:
-        out.append(("dialogue", str(shot["dialogue"])))
+        spoken_txt = (
+            trimmed_spoken_texts[sid]
+            if (trimmed_spoken_texts is not None and sid in trimmed_spoken_texts)
+            else str(shot["dialogue"])
+        )
+        if spoken_txt.strip():
+            out.append(("dialogue", spoken_txt))
     if shot.get("voiceover_text") and mode in VO_MODES:
         out.append(("voiceover_text", str(shot["voiceover_text"])))
-    sid = str(shot.get("shot_id") or "")
     if rendered_card_texts is not None:
         locked_txt = rendered_card_texts.get(sid, "")
         if locked_txt.strip():
@@ -337,6 +347,59 @@ def _fact_key(f: dict[str, Any]) -> tuple:
     return (f["kind"], f.get("stem") or f.get("key"))
 
 
+def _fountain_cues(script_path: Path) -> list[tuple[int, str]]:
+    """Extract dialogue and action lines from a Fountain or plain screenplay script for non-SRT fact auditing (G17)."""
+    raw_lines = Path(script_path).read_text(encoding="utf-8-sig").splitlines()
+    cues: list[tuple[int, str]] = []
+    in_title_block = True
+    for idx, raw in enumerate(raw_lines, start=1):
+        s = raw.strip()
+        if not s:
+            in_title_block = False
+            continue
+        if in_title_block and re.match(r"^[A-Za-z][A-Za-z0-9 _-]{0,24}:\s*", s):
+            continue
+        in_title_block = False
+        # Skip Fountain scene headings, transitions, parentheticals, and standalone ALL-CAPS character cues
+        if re.match(r"^(?:INT\.|EXT\.|INT/EXT\.|EXT/INT\.|I/E\.|EST\.)", s, re.I):
+            continue
+        if re.match(r"^[A-Z0-9 .'\-()]+TO:\s*$", s):
+            continue
+        if s.startswith("(") and s.endswith(")"):
+            continue
+        if re.fullmatch(r"[A-Z][A-Z0-9 .'\-]{1,36}(?:\s*\([^)]+\))?", s) and not any(ch in s for ch in "$0123456789"):
+            continue
+        cues.append((idx, s))
+    return cues
+
+
+def resolve_non_srt_source(project: Path, bible: dict[str, Any]) -> tuple[str, Path | None, list[tuple[int, str]] | None]:
+    """Fallback source resolver when no SRT exists: Fountain/screenplay file or explicit bible.story_facts (G17)."""
+    project = Path(project)
+    candidates: list[Path] = []
+    raw_script = str(bible.get("source_script_path") or "").strip() if isinstance(bible, dict) else ""
+    if raw_script:
+        candidates.append(Path(raw_script))
+    candidates.extend([
+        project / "source_original.fountain",
+        project / "preprod" / "source_script.fountain",
+        project / "preprod" / "source.fountain",
+    ])
+    for cand in candidates:
+        if cand.is_file():
+            return "fountain", cand, _fountain_cues(cand)
+    raw_facts = bible.get("story_facts") if isinstance(bible, dict) else None
+    if isinstance(raw_facts, list) and raw_facts:
+        cues: list[tuple[int, str]] = []
+        for i, item in enumerate(raw_facts, start=1):
+            txt = item.get("text") if isinstance(item, dict) else str(item or "")
+            if isinstance(txt, str) and txt.strip():
+                cues.append((i, txt.strip()))
+        if cues:
+            return "story_facts", None, cues
+    return "none", None, None
+
+
 def audit(
     shots: list[dict[str, Any]],
     chars: list[dict[str, Any]] | None = None,
@@ -347,6 +410,7 @@ def audit(
     rendered_shot_ids: set[str] | None = None,
     planned_inserts: bool = False,
     rendered_insert_texts: dict[str, str] | None = None,
+    trimmed_spoken_texts: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     chars = chars or []
     carriers = [
@@ -354,7 +418,8 @@ def audit(
         for s in shots
         for f, t in shot_carriers(s, rendered_card_texts=rendered_card_texts, trimmed_durations=trimmed_durations,
                                   rendered_shot_ids=rendered_shot_ids, planned_inserts=planned_inserts,
-                                  rendered_insert_texts=rendered_insert_texts)
+                                  rendered_insert_texts=rendered_insert_texts,
+                                  trimmed_spoken_texts=trimmed_spoken_texts)
     ]
     facts: list[dict[str, Any]] = []
     sources = [(s.get("shot_id"), str(s.get("narration") or ""), s) for s in shots if s.get("narration")]
@@ -590,6 +655,9 @@ def audit_project(project: Path, srt_path: Path | None = None, master_path: Path
                                   else _resolve_lock_cards(project, master_path, inserts_out=kept_entries))
     kept_inserts = {k: str(v["text"]) for k, v in kept_entries.items()} if kept_entries is not None else None
     trimmed_durs: dict[str, float] = {}
+    trimmed_spoken_texts: dict[str, str] = {}
+    trimmed_out_shots: list[str] = []
+    asr_unverified_shots: list[str] = []
     qc_p = project / "qc_audit_report.json"
     if qc_p.is_file():
         try:
@@ -597,35 +665,109 @@ def audit_project(project: Path, srt_path: Path | None = None, master_path: Path
             for sid, rec in ((qc_doc.get("per_shot_qc") if isinstance(qc_doc, dict) else None) or {}).items():
                 if not isinstance(rec, dict):
                     continue
-                tw = (rec.get("metrics") or {}).get("trim_window") if isinstance(rec.get("metrics"), dict) else None
+                metrics = rec.get("metrics") if isinstance(rec.get("metrics"), dict) else {}
+                tw = metrics.get("trim_window") if isinstance(metrics.get("trim_window"), dict) else None
+                t0_w: float | None = None
+                t1_w: float | None = None
                 if isinstance(tw, dict) and "trim_out_s" in tw:
                     t0, t1 = float(tw.get("trim_in_s", 0.0)), float(tw["trim_out_s"])
-                    if t1 > t0 + 0.5:
+                    if t1 > t0:
                         trimmed_durs[str(sid)] = t1 - t0
-                        continue
-                if isinstance(rec.get("recommended_trim"), (list, tuple)) and len(rec["recommended_trim"]) == 2:
+                        t0_w, t1_w = t0, t1
+                elif isinstance(rec.get("recommended_trim"), (list, tuple)) and len(rec["recommended_trim"]) == 2:
                     t0, t1 = float(rec["recommended_trim"][0]), float(rec["recommended_trim"][1])
                     if t1 > t0:
                         trimmed_durs[str(sid)] = t1 - t0
+                        t0_w, t1_w = t0, t1
+                # G17 / P0-06: whenever a QC record carries dialogue_qc / asr_words, NEVER silently fall back to
+                # unverified script text on empty/None ASR or missing trim_window, and require meaningful word overlap
+                # (>= min(word_dur, max(0.12s, 50% of word_dur))) inside [t0_w, t1_w].
+                dlg_qc = metrics.get("dialogue_qc") if isinstance(metrics.get("dialogue_qc"), dict) else None
+                has_asr_field = (
+                    (dlg_qc is not None and "words" in dlg_qc)
+                    or ("asr_words" in metrics)
+                    or ("asr_words" in rec)
+                )
+                if has_asr_field:
+                    raw_words = (
+                        dlg_qc.get("words") if (dlg_qc is not None and "words" in dlg_qc)
+                        else (metrics.get("asr_words") if "asr_words" in metrics else rec.get("asr_words"))
+                    )
+                    if not isinstance(raw_words, list) or len(raw_words) == 0:
+                        trimmed_spoken_texts[str(sid)] = ""
+                        asr_unverified_shots.append(str(sid))
+                    else:
+                        kept_words: list[str] = []
+                        total_timed = 0
+                        for w in raw_words:
+                            if not isinstance(w, dict):
+                                continue
+                            wtxt = str(w.get("word") or w.get("text") or "").strip()
+                            ws, we = w.get("start"), w.get("end")
+                            if not wtxt or not isinstance(ws, (int, float)) or not isinstance(we, (int, float)):
+                                continue
+                            total_timed += 1
+                            if t0_w is not None and t1_w is not None:
+                                wsf, wef = float(ws), float(we)
+                                wdur = max(0.0, wef - wsf)
+                                ov = min(wef, t1_w) - max(wsf, t0_w)
+                                min_ov = min(wdur, max(0.12, 0.50 * wdur)) if wdur > 0.0 else 0.0
+                                if ov > 0.0 and ov + 1e-6 >= min_ov:
+                                    kept_words.append(wtxt)
+                            else:
+                                kept_words.append(wtxt)
+                        if total_timed > 0:
+                            trimmed_spoken_texts[str(sid)] = " ".join(kept_words)
+                            if len(kept_words) < total_timed:
+                                trimmed_out_shots.append(str(sid))
+                        else:
+                            trimmed_spoken_texts[str(sid)] = ""
+                            asr_unverified_shots.append(str(sid))
         except (OSError, ValueError, TypeError):
             trimmed_durs = {}
+            trimmed_spoken_texts = {}
+            trimmed_out_shots = []
+            asr_unverified_shots = []
     cues, srt_error = None, None
+    source_kind = "srt" if srt_path else "none"
+    source_script: Path | None = None
     if srt_path:
         try:
             cues = _srt_cues(srt_path, span_s=excerpt_span if use_span else None)
         except (OSError, UnicodeDecodeError, ValueError) as e:   # reported, the shot audit still runs
             srt_error = f"{type(e).__name__}: {e}"[:200]
     else:
-        srt_error = "FileNotFoundError: no source_srt_path in story_bible.json and no final/*.srt found"
+        try:
+            source_kind, source_script, cues = resolve_non_srt_source(project, bible if isinstance(bible, dict) else {})
+        except (OSError, UnicodeDecodeError, ValueError) as e:
+            srt_error = f"{type(e).__name__}: {e}"[:200]
+        if source_kind == "none" and not srt_error:
+            srt_error = "FileNotFoundError: no source_srt_path in story_bible.json and no final/*.srt found"
+        elif source_kind == "fountain" and not cues and not srt_error:
+            srt_error = f"EmptySourceScript: {source_script} has no dialogue or action lines to audit"
     rendered_ids = _lock_shot_ids(Path(master_path)) if (master_path is not None and not lock_error) else None
     res = audit(shots, chars, cues, rendered_card_texts=rendered_cards, trimmed_durations=trimmed_durs or None,
                 rendered_shot_ids=rendered_ids, planned_inserts=insert_on,
-                rendered_insert_texts=kept_inserts if insert_on else None)
+                rendered_insert_texts=kept_inserts if insert_on else None,
+                trimmed_spoken_texts=trimmed_spoken_texts or None)
     res["source_srt"] = str(srt_path) if srt_path else None
+    res["source_kind"] = source_kind
+    if source_script is not None:
+        res["source_script"] = str(source_script)
+    if trimmed_out_shots:
+        res["trimmed_out_shots"] = sorted(trimmed_out_shots)
+    if asr_unverified_shots:
+        res["asr_unverified_shots"] = sorted(asr_unverified_shots)
     if use_span and excerpt_span is not None:
         res["source_span_s"] = [round(excerpt_span[0], 3), round(excerpt_span[1], 3)]
     if srt_error:
         res["srt_error"] = srt_error
     if lock_error:
         res["lock_error"] = lock_error
+    if res["missing_high"] > 0 or lock_error:
+        res["verification_status"] = "FAIL"
+    elif srt_error or asr_unverified_shots:
+        res["verification_status"] = "PARTIAL"
+    else:
+        res["verification_status"] = "PASS"
     return res

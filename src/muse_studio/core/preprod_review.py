@@ -96,22 +96,225 @@ def review_dir(project_dir: Path) -> Path:
     return P.preprod_dir(project_dir) / "review"
 
 
-def keyframes_block(project_dir: Path) -> str:
-    """Why scene keyframes may not be sent now ("" = they may): the last review report says ``keyframes_blocked``, or
-    the report cannot be read. No report (the review never ran) is not a block. Read only."""
-    path = Path(project_dir) / REPORT_FILE
+def _file_sha256_safe(path: Path) -> Optional[str]:
+    try:
+        return hashlib.sha256(path.read_bytes()).hexdigest() if path.is_file() else None
+    except OSError:
+        return None
+
+
+def _is_sha256_hex(val: Any) -> bool:
+    return isinstance(val, str) and len(val) == 64 and all(c in "0123456789abcdef" for c in val.lower())
+
+
+def _valid_lens_answer_file(path: Path, expected_lens: str = "") -> bool:
     if not path.is_file():
+        return False
+    try:
+        doc = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    if not isinstance(doc, dict):
+        return False
+    lens_v = str(doc.get("lens") or "").strip()
+    ch_v = str(doc.get("chapter_id") or "").strip()
+    if not lens_v or not ch_v or not isinstance(doc.get("findings"), list):
+        return False
+    if expected_lens and lens_v != expected_lens:
+        return False
+    return True
+
+
+def _collect_reviewed_hashes(project_dir: Path) -> Dict[str, Any]:
+    """Snapshot SHA-256 digests of beats, story_bible, shots_manifest, review_state, and all lens answer files (G10)."""
+    pdir = Path(project_dir)
+    out: Dict[str, Any] = {
+        "beats_sha256": _file_sha256_safe(pdir / "beats.json"),
+        "bible_sha256": _file_sha256_safe(pdir / "story_bible.json"),
+        "manifest_sha256": _file_sha256_safe(pdir / "shots_manifest.json"),
+    }
+    state_path = pdir / "preprod" / "review" / "review_state.json"
+    st_sha = _file_sha256_safe(state_path)
+    if st_sha:
+        out["review_state_sha256"] = st_sha
+    ans_dir = pdir / "preprod" / "answers"
+    ans_hashes: Dict[str, str] = {}
+    if state_path.is_file():
+        try:
+            st = json.loads(state_path.read_text(encoding="utf-8"))
+            for t in (st.get("lens_tasks") or []) if isinstance(st, dict) else []:
+                if isinstance(t, dict) and t.get("answer"):
+                    aname = Path(str(t["answer"])).name
+                    asha = _file_sha256_safe(ans_dir / aname)
+                    if asha:
+                        ans_hashes[aname] = asha
+        except (OSError, ValueError):
+            pass
+    if ans_hashes:
+        out["answers_sha256"] = dict(sorted(ans_hashes.items()))
+    return out
+
+
+def _pending_lens_tasks(project_dir: Path) -> Tuple[bool, int, List[str]]:
+    """Return (has_review_state, unanswered_or_invalid_count, expected_answer_names) from review_state.json."""
+    state_path = Path(project_dir) / "preprod" / "review" / "review_state.json"
+    if not state_path.is_file():
+        return False, 0, []
+    try:
+        st = json.loads(state_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return True, 1, []
+    tasks = st.get("lens_tasks") if isinstance(st, dict) else None
+    if not isinstance(tasks, list) or not tasks:
+        return True, 1, []
+    ans_dir = Path(project_dir) / "preprod" / "answers"
+    unanswered = 0
+    seen_pairs: Set[Tuple[str, str]] = set()
+    ans_names: List[str] = []
+    for t in tasks:
+        if not isinstance(t, dict):
+            unanswered += 1
+            continue
+        ch_id = str(t.get("chapter_id") or "").strip()
+        lens_name = str(t.get("lens") or "").strip()
+        if ch_id and lens_name:
+            seen_pairs.add((ch_id, lens_name))
+        raw_ans = str(t.get("answer") or "").strip()
+        ans_name = Path(raw_ans).name if raw_ans else ""
+        if ans_name:
+            ans_names.append(ans_name)
+        local_ans = (ans_dir / ans_name) if ans_name else None
+        if not (local_ans and _valid_lens_answer_file(local_ans, lens_name)):
+            unanswered += 1
+    chapters = st.get("chapters") if isinstance(st.get("chapters"), list) else []
+    for ch in chapters:
+        ch_s = str(ch or "").strip()
+        if not ch_s:
+            continue
+        for req_lens in LENSES:
+            if (ch_s, req_lens) not in seen_pairs:
+                unanswered += 1
+    return True, unanswered, sorted(set(ans_names))
+
+
+def keyframes_block(project_dir: Path) -> str:
+    """Why scene keyframes may not be sent now ("" = they may): fail-closed on unreadable/malformed report,
+    missing/non-bool keyframes_blocked, missing/non-int summary.hard_open, open HARD findings, pending/invalid
+    lens answers, deleted review_state.json, code-only reports without verified full lenses, or missing/tampered
+    reviewed_hashes across beats.json, story_bible.json, shots_manifest.json, review_state.json, and lens answers."""
+    pdir = Path(project_dir)
+    path = pdir / REPORT_FILE
+    has_state, unanswered, expected_answers = _pending_lens_tasks(pdir)
+    if not path.is_file():
+        if has_state:
+            return f"{REPORT_FILE} missing while preprod lens review tasks are pending"
+        if (pdir / "shots_manifest.json").is_file() and (
+            (pdir / "preprod" / "manifest.json").is_file()
+            or (pdir / "story_bible.json").is_file()
+            or (pdir / "cs_handoff_meta.json").is_file()
+        ):
+            return f"{REPORT_FILE} missing (film has not completed preprod review)"
         return ""
     try:
         rep = json.loads(path.read_text(encoding="utf-8"))
-        if not rep.get("keyframes_blocked"):
-            return ""
-        n = (rep.get("summary") or {}).get("hard_open")
-        if rep.get("lens_pending") and not n:
+        if not isinstance(rep, dict):
+            return f"{REPORT_FILE} cannot be read (TypeError)"
+        kb = rep.get("keyframes_blocked")
+        if not isinstance(kb, bool):
+            return f"{REPORT_FILE} is incomplete (missing or non-bool keyframes_blocked)"
+        is_real_film = (
+            (pdir / "beats.json").is_file()
+            or (pdir / "story_bible.json").is_file()
+            or (pdir / "preprod" / "manifest.json").is_file()
+            or (pdir / "cs_handoff_meta.json").is_file()
+            or has_state
+            or bool(rep.get("lenses_verified"))
+            or isinstance(rep.get("reviewed_hashes"), dict)
+        )
+        summary = rep.get("summary")
+        if summary is not None and not isinstance(summary, dict):
+            return f"{REPORT_FILE} is incomplete (invalid summary)"
+        if is_real_film and not isinstance(summary, dict):
+            return f"{REPORT_FILE} is incomplete (missing or invalid summary)"
+        hard_open_n = summary.get("hard_open") if isinstance(summary, dict) else None
+        if hard_open_n is not None and (not isinstance(hard_open_n, int) or isinstance(hard_open_n, bool)):
+            return f"{REPORT_FILE} is incomplete (non-int summary.hard_open)"
+        if is_real_film and not isinstance(hard_open_n, int):
+            return f"{REPORT_FILE} is incomplete (missing or non-int summary.hard_open)"
+        if kb:
+            if rep.get("lens_pending") and not hard_open_n:
+                return f"{REPORT_FILE}: lens review pending (beats or bible changed since the lens answers were asked)"
+            return f"{REPORT_FILE} has {'unresolved' if hard_open_n is None else hard_open_n} open HARD finding(s)"
+        if isinstance(hard_open_n, int) and hard_open_n > 0:
+            return f"{REPORT_FILE} has {hard_open_n} open HARD finding(s)"
+        if rep.get("lens_pending"):
             return f"{REPORT_FILE}: lens review pending (beats or bible changed since the lens answers were asked)"
+        if rep.get("exit_code") in (EXIT_REVIEW_WAITING, EXIT_REVIEW_REJECTED, EXIT_REVIEW_OPEN):
+            return f"{REPORT_FILE} exited {rep.get('exit_code')} (review incomplete or open)"
+        if not is_real_film:
+            if rep.get("code_only") is True:
+                return f"{REPORT_FILE}: lens review pending (code-only report cannot unblock keyframes)"
+            return ""
+        if rep.get("lenses_verified") is not True or rep.get("exit_code") != 0:
+            return f"{REPORT_FILE}: lens review pending (missing lenses_verified=True or exit_code=0)"
+        rev_hashes = rep.get("reviewed_hashes")
+        if not isinstance(rev_hashes, dict):
+            return f"{REPORT_FILE} is incomplete (missing reviewed_hashes)"
+        for fname, hkey in (
+            ("beats.json", "beats_sha256"),
+            ("story_bible.json", "bible_sha256"),
+            ("shots_manifest.json", "manifest_sha256"),
+        ):
+            want = rev_hashes.get(hkey)
+            exists_now = (pdir / fname).is_file()
+            cur = _file_sha256_safe(pdir / fname)
+            if want:
+                if not _is_sha256_hex(want):
+                    return f"{REPORT_FILE} is incomplete (invalid {hkey})"
+                if not cur:
+                    return f"{REPORT_FILE} is stale ({fname} missing after review)"
+                if cur != want:
+                    return f"{REPORT_FILE} is stale ({fname} changed after review)"
+            elif exists_now:
+                return f"{REPORT_FILE} is incomplete (missing {hkey})"
+        is_verify_pass = isinstance(rep.get("verify"), dict)
+        if not is_verify_pass:
+            if not has_state:
+                return f"{REPORT_FILE}: lens review pending (preprod review_state.json missing)"
+            if unanswered > 0:
+                return f"{REPORT_FILE}: lens review pending ({unanswered} unanswered or invalid lens answer(s))"
+            want_st = rev_hashes.get("review_state_sha256")
+            if want_st:
+                cur_st = _file_sha256_safe(pdir / "preprod" / "review" / "review_state.json")
+                if not _is_sha256_hex(want_st) or cur_st != want_st:
+                    return f"{REPORT_FILE} is stale (review_state.json changed after review)"
+            ans_hashes = rev_hashes.get("answers_sha256")
+            if not isinstance(ans_hashes, dict) or not ans_hashes:
+                return f"{REPORT_FILE} is incomplete (missing answers_sha256)"
+            ans_dir = pdir / "preprod" / "answers"
+            for aname in expected_answers:
+                if aname not in ans_hashes:
+                    return f"{REPORT_FILE} is incomplete (answer {aname} missing from reviewed_hashes)"
+            for aname, want_asha in ans_hashes.items():
+                if not _is_sha256_hex(want_asha):
+                    return f"{REPORT_FILE} is incomplete (invalid answer digest for {aname})"
+                cur_asha = _file_sha256_safe(ans_dir / Path(aname).name)
+                if not cur_asha:
+                    return f"{REPORT_FILE} is stale (lens answer {aname} missing after review)"
+                if cur_asha != want_asha:
+                    return f"{REPORT_FILE} is stale (lens answer {aname} changed after review)"
+        else:
+            if has_state and unanswered > 0:
+                return f"{REPORT_FILE}: lens review pending ({unanswered} unanswered or invalid lens answer(s))"
+            ans_hashes = rev_hashes.get("answers_sha256")
+            if isinstance(ans_hashes, dict):
+                ans_dir = pdir / "preprod" / "answers"
+                for aname, want_asha in ans_hashes.items():
+                    if not _is_sha256_hex(want_asha) or _file_sha256_safe(ans_dir / Path(aname).name) != want_asha:
+                        return f"{REPORT_FILE} is stale (lens answer {aname} changed after review)"
     except (OSError, ValueError, AttributeError) as exc:
         return f"{REPORT_FILE} cannot be read ({type(exc).__name__})"
-    return f"{REPORT_FILE} has {'unresolved' if n is None else n} open HARD finding(s)"
+    return ""
 
 
 def s1_enabled(bible: Any) -> bool:
@@ -495,6 +698,150 @@ def _dialogue_narration_leak(text: str) -> bool:
     return False
 
 
+_NEGATION_RE = re.compile(
+    r"\b(?:never|not|no\s+longer|does\s+not|did\s+not|doesn't|didn't|won't|cannot|can't|"
+    r"refuses?\s+to|refused\s+to|fails?\s+to)\b",
+    re.IGNORECASE,
+)
+_BENIGN_WITHOUT_RE = re.compile(
+    r"\bwithout\s+(?:speaking|saying|talking|accusing|looking|hesitating|pausing|blinking|moving|"
+    r"smiling|frowning|flinching|waving|answering|turning|stopping|raising|touching|disturbing|lifting)\b",
+    re.IGNORECASE,
+)
+_ACTION_WITHOUT_RE = re.compile(r"\bwithout\s+\w+ing\b", re.IGNORECASE)
+_TRANSFER_VERB = (
+    r"(?:gives?|hands?|passes?|offers?|shows?|returns?|sends?|slips?|delivers?|pays?|leaves?|entrusts?|hands?\s+over)"
+)
+_TRANSFER_TO_RE = re.compile(
+    rf"\b([A-Z][a-z]{{1,20}})\b[^.;\n]{{0,35}}?\b{_TRANSFER_VERB}\b"
+    rf"[^.;\n]{{0,65}}?\bto\s+([A-Z][a-z]{{1,20}})\b",
+)
+_TRANSFER_DITRANSITIVE_RE = re.compile(
+    rf"\b([A-Z][a-z]{{1,20}})\b[^.;\n]{{0,20}}?\b{_TRANSFER_VERB}\s+([A-Z][a-z]{{1,20}})\s+"
+    rf"(?:the|a|an|his|her|their|its|\d)\b",
+)
+_SPEAKER_PREFIX_LEAK_RE = re.compile(
+    r"^\s*(?:[A-Z][A-Z0-9 .'\-]{1,24}|[A-Z][a-z]{1,18}(?:\s+[A-Z][a-z]{1,18}){0,2}):\s*\S"
+)
+_SHORT_FACT_NOUNS = {
+    "key", "lot", "pen", "bus", "car", "gun", "box", "bag", "map", "doc",
+    "day", "tax", "fee", "law", "sum", "tag", "pin", "red", "ink", "lid",
+}
+_NUM_CODE_RE = re.compile(r"\b\d+(?:[:,./-]\d+)*\b")
+_LABELED_NUM_RE = re.compile(r"\b([a-z]{3,})\s*(?:#|no\.?|number)?\s*(\d+(?:[:,./-]\d+)*)\b", re.IGNORECASE)
+_STATE_OPPOSITION_PAIRS = (
+    (re.compile(r"\bopens?\b|\bopening\b|\bopened\b", re.I), re.compile(r"\bclosed\b|\bshut\b|\bunopened\b", re.I), "open vs closed"),
+    (re.compile(r"\blocks?\b|\blocking\b|\blocked\b", re.I), re.compile(r"\bunlocked\b|\bunlatched\b", re.I), "locked vs unlocked"),
+    (re.compile(r"\bsigns?\b|\bsigning\b|\bsigned\b", re.I), re.compile(r"\bunsigned\b|\brefuses?\s+to\s+sign\b", re.I), "signed vs unsigned"),
+    (re.compile(r"\bcloses?\b|\bclosing\b|\bshuts?\b", re.I), re.compile(r"\bremains?\s+open\b|\bstays?\s+open\b", re.I), "closed vs open"),
+)
+_CORE_ACTION_VERB_RE = re.compile(
+    r"\b(opens?|closes?|locks?|unlocks?|signs?|draws?|writes?|nudges?|slides?|pushes?|pulls?|"
+    r"lowers?|raises?|hands?|gives?|passes?|sets?|places?|turns?|pivots?|lifts?|drops?|entrusts?|"
+    r"clicks?|rings?|walks?|steps?|enters?|exits?|shakes?|nods?)\b",
+    re.IGNORECASE,
+)
+_COMPILED_ACTION_SEG_RE = re.compile(
+    r"\[0\.5-[^\]]+\]\s*(.*?)(?=\s*\[\d|\s*Lips remain|\s*Hands stay|\s*Sound design:|$)",
+    re.DOTALL,
+)
+_CLAUSE_SPLIT_MS_RE = re.compile(r"\s*(?:[,;]|\b(?:while|and|then|as)\b)\s*", re.IGNORECASE)
+
+
+def _must_show_tokens(text: str) -> Set[str]:
+    """Tokens for must_show matching: includes normal content stems, key 3-letter nouns, AND numeric/code tokens."""
+    toks = {_stem(t) for t in _tokens(text)}
+    low = (text or "").lower()
+    for w in re.findall(r"\b[a-z]{3}\b", low):
+        if w in _SHORT_FACT_NOUNS:
+            toks.add(w)
+    for num in _NUM_CODE_RE.findall(low):
+        toks.add(num)
+    return toks
+
+
+def _extract_transfer_pair(text: str) -> Optional[Tuple[str, str]]:
+    m = _TRANSFER_TO_RE.search(text or "")
+    if m:
+        return m.group(1), m.group(2)
+    m2 = _TRANSFER_DITRANSITIVE_RE.search(text or "")
+    if m2:
+        return m2.group(1), m2.group(2)
+    return None
+
+
+def _must_show_semantic_mismatch(required: str, candidate: str) -> Optional[Tuple[str, str]]:
+    """Detect negation, reversed/wrong transfer roles, state opposition, or swapped/changed numbers in must_show (G06)."""
+    req_s = str(required or "")
+    cand_s = str(candidate or "")
+    # 1. Exact numeric/code preservation AND labeled field-number binding ("Case 4187 Lot 12" != "Case 12 Lot 4187")
+    req_nums = _NUM_CODE_RE.findall(req_s)
+    if req_nums:
+        cand_nums = set(_NUM_CODE_RE.findall(cand_s))
+        missing_nums = [n for n in req_nums if n not in cand_nums]
+        if missing_nums:
+            return ("MUST_SHOW_NUMBER_MISMATCH", f"required number/code {missing_nums} missing from beat")
+        req_bindings: Dict[str, Set[str]] = {}
+        for lbl, num in _LABELED_NUM_RE.findall(req_s):
+            req_bindings.setdefault(lbl.lower(), set()).add(num)
+        cand_bindings: Dict[str, Set[str]] = {}
+        for lbl, num in _LABELED_NUM_RE.findall(cand_s):
+            cand_bindings.setdefault(lbl.lower(), set()).add(num)
+        for lbl, want_nums in req_bindings.items():
+            got_nums = cand_bindings.get(lbl)
+            if got_nums and not want_nums.issubset(got_nums):
+                return (
+                    "MUST_SHOW_NUMBER_MISMATCH",
+                    f"field '{lbl}' bound to {sorted(got_nums)} instead of required {sorted(want_nums)}",
+                )
+    # 2. Polarity / negation (ignoring benign manner clauses like "without speaking" / "without accusing")
+    cand_scrubbed = _BENIGN_WITHOUT_RE.sub(" ", cand_s)
+    req_scrubbed = _BENIGN_WITHOUT_RE.sub(" ", req_s)
+    req_neg = bool(_NEGATION_RE.search(req_scrubbed) or _ACTION_WITHOUT_RE.search(req_scrubbed))
+    m_neg = _NEGATION_RE.search(cand_scrubbed) or _ACTION_WITHOUT_RE.search(cand_scrubbed)
+    if not req_neg and m_neg:
+        return ("MUST_SHOW_NEGATED", f"negated by {m_neg.group(0)!r}")
+    # 3. Giver -> Recipient role preservation (reversed roles, wrong giver, or wrong recipient)
+    pair_r = _extract_transfer_pair(req_s)
+    if pair_r:
+        actor_r, recip_r = pair_r[0].lower(), pair_r[1].lower()
+        if actor_r != recip_r:
+            pair_c = _extract_transfer_pair(cand_s)
+            if pair_c:
+                actor_c, recip_c = pair_c[0].lower(), pair_c[1].lower()
+                if actor_c == recip_r and recip_c == actor_r:
+                    return (
+                        "MUST_SHOW_ROLE_REVERSAL",
+                        f"roles reversed (required {pair_r[0]}->{pair_r[1]}, beat has {pair_c[0]}->{pair_c[1]})",
+                    )
+                if actor_c != actor_r:
+                    return (
+                        "MUST_SHOW_GIVER_MISMATCH",
+                        f"giver mismatch (required {pair_r[0]}->{pair_r[1]}, beat has {pair_c[0]}->{pair_c[1]})",
+                    )
+                if recip_c != recip_r:
+                    return (
+                        "MUST_SHOW_RECIPIENT_MISMATCH",
+                        f"recipient mismatch (required {pair_r[0]}->{pair_r[1]}, beat has {pair_c[0]}->{pair_c[1]})",
+                    )
+    # 4. Action-state opposition ("Mara opens the ledger" != "Mara stands beside the closed ledger")
+    for pos_re, opp_re, label in _STATE_OPPOSITION_PAIRS:
+        if pos_re.search(req_s) and not opp_re.search(req_s):
+            if not pos_re.search(cand_s) and opp_re.search(cand_s):
+                return ("MUST_SHOW_STATE_OPPOSED", f"required action state opposed ({label})")
+    return None
+
+
+def _must_show_beat_matches(required: str, toks: Set[str], beat_text: str) -> Tuple[float, Optional[Tuple[str, str]]]:
+    req_toks = _must_show_tokens(required) if required else toks
+    use_toks = req_toks or toks
+    have = _must_show_tokens(beat_text)
+    ratio = (len(use_toks & have) / len(use_toks)) if use_toks else 0.0
+    if ratio < 0.5:
+        return ratio, None
+    return ratio, _must_show_semantic_mismatch(required, beat_text)
+
+
 def code_checks(beats: List[Dict[str, Any]], bible: Dict[str, Any], manifest: Optional[Dict[str, Any]] = None,
                 unsure_segments: Sequence[str] = ()) -> List[Dict[str, Any]]:
     """Deterministic review of the compiled package. HARD = blocks keyframes; WARN = reported."""
@@ -546,6 +893,23 @@ def code_checks(beats: List[Dict[str, Any]], bible: Dict[str, Any], manifest: Op
                 out.append(_finding("LOCATION_JUMP", "HARD", bid,
                                     f"scene {b.get('scene_id')} changes location {prev.get('location')} -> "
                                     f"{b.get('location')} without a new scene"))
+            elif not same_scene and prev.get("location") and b.get("location") and prev.get("location") != b.get("location") and not (
+                    _is_intercut(prev) or _is_intercut(b)):
+                from . import sequence_continuity as _seq_cc
+                x_issues = [x for x in _seq_cc.detect_pair_transition_issues(prev, b)
+                            if x.startswith("SEQ_CROSS_SCENE_UNMOTIVATED_JUMP")]
+                if x_issues:
+                    wr_cc = bible.get("world_rules") if isinstance(bible.get("world_rules"), dict) else {}
+                    sev_cc = "HARD" if (
+                        wr_cc.get("model_first_preprod_v1") is True
+                        or _seq_cc.enabled(bible)
+                        or s1_enabled(bible)
+                    ) else "WARN"
+                    out.append(_finding(
+                        "CROSS_SCENE_LOCATION_JUMP", sev_cc, bid,
+                        f"unmotivated cross-scene location jump {prev.get('location')} -> {b.get('location')} "
+                        f"({x_issues[0]}); add an exit/departure, establishing wide bridge, or time ellipsis",
+                    ))
             ps, cs = prev.get("source_start_s"), b.get("source_start_s")
             if (isinstance(ps, (int, float)) and isinstance(cs, (int, float)) and cs < ps - 2.0
                     and not b.get("is_flashback") and not prev.get("is_flashback")):
@@ -588,28 +952,85 @@ def code_checks(beats: List[Dict[str, Any]], bible: Dict[str, Any], manifest: Op
                 out.append(_finding("PROP_NO_SIZE_WORD", "WARN", None,
                                     f"{prop.get('id')}: author physical size in the prop description"))
 
-    # must_show: each item needs one beat whose text covers at least half of its significant words
+    # must_show: each item needs one beat whose text covers >=50% of its significant words WITHOUT negation or role reversal
     for item in bible.get("must_show") or []:
         item = item.get("what", "") if isinstance(item, dict) else str(item)
         toks = {_stem(t) for t in _tokens(item)}
         if not toks:
             continue
-        best = 0.0
+        best_clean = 0.0
+        best_any = 0.0
+        mismatch_hit: Optional[Tuple[str, str, Optional[str]]] = None
         for b in beats:
-            have = {_stem(t) for t in _tokens(_beat_text(b))}
-            best = max(best, len(toks & have) / len(toks))
-        if best < 0.5:
+            btxt = _beat_text(b)
+            r, mism = _must_show_beat_matches(item, toks, btxt)
+            best_any = max(best_any, r)
+            if r >= 0.5 and mism is None:
+                best_clean = max(best_clean, r)
+            elif r >= 0.5 and mism is not None and mismatch_hit is None:
+                mismatch_hit = (mism[0], mism[1], b.get("beat_id"))
+        if best_clean < 0.5:
+            if mismatch_hit is not None:
+                m_cls, m_why, m_bid = mismatch_hit
+                out.append(_finding(
+                    m_cls, "HARD", m_bid,
+                    f"must_show '{item[:80]}' fails semantic check on {m_bid or 'beat'}: {m_why}",
+                ))
+                continue
             # D6: a fact only the narration / dialogue carries is heard, not shown: WARN (the picture may still need it),
             # never a pass; a fact neither the picture nor the voice carries stays HARD
-            heard = max((len(toks & {_stem(t) for t in _tokens(_voice_text(b))}) / len(toks) for b in beats),
-                        default=0.0)
+            heard = max(
+                (
+                    _must_show_beat_matches(item, toks, _voice_text(b))[0]
+                    for b in beats
+                    if _must_show_beat_matches(item, toks, _voice_text(b))[1] is None
+                ),
+                default=0.0,
+            )
             if heard >= 0.5:
                 out.append(_finding("MUST_SHOW_VOICE_ONLY", "WARN", None,
                                     f"must_show '{item[:80]}' is carried by narration/dialogue only (overlap "
-                                    f"{heard:.0%}), not by any picture field (best overlap {best:.0%})"))
+                                    f"{heard:.0%}), not by any picture field (best overlap {best_any:.0%})"))
             else:
                 out.append(_finding("MUST_SHOW_UNSHOWN", "HARD", None,
-                                    f"must_show '{item[:80]}' is not covered by any beat (best overlap {best:.0%})"))
+                                    f"must_show '{item[:80]}' is not covered by any beat (best overlap {best_any:.0%})"))
+
+    # Dialogue hygiene (L0046 / G06): reject raw speaker prefixes ("MARA: ...") or stage brackets ("[...]") inside spoken dialogue
+    for b in beats:
+        bid = b.get("beat_id")
+        dlg_raw = b.get("dialogue")
+        dlg_items = (
+            [x for x in dlg_raw if isinstance(x, str)]
+            if isinstance(dlg_raw, list)
+            else ([dlg_raw] if isinstance(dlg_raw, str) else [])
+        )
+        for dlg_s in dlg_items:
+            if dlg_s and (_SPEAKER_PREFIX_LEAK_RE.match(dlg_s) or "[" in dlg_s or "]" in dlg_s):
+                out.append(_finding(
+                    "DIALOGUE_SPEAKER_LABEL_OR_STAGE_DIR", "HARD", bid,
+                    f"dialogue contains raw speaker label or bracketed stage direction ({dlg_s[:90]!r}); "
+                    "strip speaker prefix to speaker field and move stage directions to action_summary/sound",
+                ))
+                break
+        dropped_ms = b.get("restage_dropped_must_show")
+        if isinstance(dropped_ms, list) and dropped_ms:
+            still_missing = []
+            for d_item in dropped_ms:
+                d_toks = {_stem(t) for t in _tokens(str(d_item))}
+                if not d_toks:
+                    continue
+                covered_now = any(
+                    _must_show_beat_matches(str(d_item), d_toks, _beat_text(ob))[0] >= 0.5
+                    and _must_show_beat_matches(str(d_item), d_toks, _beat_text(ob))[1] is None
+                    for ob in beats
+                )
+                if not covered_now:
+                    still_missing.append(str(d_item)[:80])
+            if still_missing:
+                out.append(_finding(
+                    "RESTAGE_DROPPED_EVIDENCE", "HARD", bid,
+                    f"RED restage on {bid} dropped required must_show evidence without replacement: {'; '.join(still_missing)}",
+                ))
 
     out.extend(_payoff_findings(beats, bible, manifest))   # WP-J (default OFF; empty when off)
 
@@ -637,10 +1058,46 @@ def code_checks(beats: List[Dict[str, Any]], bible: Dict[str, Any], manifest: Op
                     out.append(_finding("LOOK_TOKEN_DRIFT", "WARN" if by_design else "HARD", s.get("beat_id"), why,
                                         s.get("shot_id")))
             loc = locs.get(s.get("location")) or {}
-            if loc.get("look_verbatim") and loc["look_verbatim"] not in prompt:
+            beat_for_loc = beat_by_id.get(s.get("beat_id")) or beat_by_id.get(P._source_beat_id(s)) or {}
+            is_macro_insert = (
+                s.get("cutaway_type") == "prop_insert"
+                or kf_staging.is_insert_item(beat_for_loc)
+            )
+            if loc.get("look_verbatim") and loc["look_verbatim"] not in prompt and not is_macro_insert:
                 out.append(_finding("LOCATION_LOOK_DRIFT", "HARD", s.get("beat_id"),
                                     f"look of {s.get('location')} is missing from the compiled prompt",
                                     s.get("shot_id")))
+            # C04 / P0-03: detect when a post-beat sanitizer erased a required must_show action from the compiled action clause!
+            san_from = str(s.get("action_sanitized_from") or "").strip()
+            if san_from:
+                m_seg = _COMPILED_ACTION_SEG_RE.search(prompt)
+                compiled_action = m_seg.group(1).strip() if m_seg else str(s.get("action_summary") or "")
+                san_verbs = {_stem(v.lower()) for v in _CORE_ACTION_VERB_RE.findall(san_from)}
+                act_verbs = {_stem(v.lower()) for v in _CORE_ACTION_VERB_RE.findall(compiled_action)}
+                for ms_item in bible.get("must_show") or []:
+                    ms_txt = ms_item.get("what", "") if isinstance(ms_item, dict) else str(ms_item)
+                    clauses = [c.strip() for c in _CLAUSE_SPLIT_MS_RE.split(ms_txt) if len(c.strip().split()) >= 3]
+                    candidates_ms = [ms_txt] + [c for c in clauses if c != ms_txt]
+                    dropped_reason = ""
+                    for seg_ms in candidates_ms:
+                        ms_toks = _must_show_tokens(seg_ms)
+                        if not ms_toks:
+                            continue
+                        r_before, m_before = _must_show_beat_matches(seg_ms, ms_toks, san_from)
+                        if r_before >= 0.5 and m_before is None:
+                            r_after, m_after = _must_show_beat_matches(seg_ms, ms_toks, compiled_action)
+                            seg_verbs = {_stem(v.lower()) for v in _CORE_ACTION_VERB_RE.findall(seg_ms)}
+                            lost_verbs = sorted((seg_verbs & san_verbs) - act_verbs)
+                            if r_after < 0.5 or m_after is not None or lost_verbs:
+                                dropped_reason = (
+                                    f"compiled prompt sanitizer erased required must_show action '{ms_txt[:80]}' "
+                                    f"from {s.get('shot_id')} (beat matched {r_before:.0%}, compiled action {r_after:.0%}"
+                                    + (f", lost verbs {lost_verbs}" if lost_verbs else "")
+                                    + ")"
+                                )
+                                break
+                    if dropped_reason:
+                        out.append(_finding("PROMPT_ACTION_DROPPED", "HARD", s.get("beat_id"), dropped_reason, s.get("shot_id")))
         # a model-added beat (B5__mf_bridge1) keeps its own id on its shot; _source_beat_id strips the suffix
         own_beat = {str(s.get("beat_id")) for s in manifest.get("shots") or [] if s.get("beat_id")}
         for b in beats:
@@ -1080,16 +1537,45 @@ def _chapter_view(ch_id: str, beats: List[Dict[str, Any]], bible: Dict[str, Any]
              "Locations: " + "; ".join(f"{l['id']} = {l.get('name')}" for l in bible.get("locations") or []),
              "Props: " + "; ".join(f"{p['id']} ({p.get('name')})" for p in bible.get("props_ledger") or []),
              *_must_show_lines(ch_id, beats, bible), "", "## Beats", ""]
+    shots_by_beat_obj: Dict[str, List[Dict[str, Any]]] = {}
+    for s in manifest.get("shots") or []:
+        if isinstance(s, dict):
+            shots_by_beat_obj.setdefault(P._source_beat_id(s), []).append(s)
     for b in beats:
         if b.get("chapter_id") != ch_id:
             continue
-        spoken = b.get("dialogue") or b.get("narration") or ""
-        who = f"{b.get('speaker')} -> {b.get('addressee')}" if b.get("dialogue") else ("VO" if spoken else "silent")
+        bshots = shots_by_beat_obj.get(str(b.get("beat_id") or ""), [])
+        all_silent_mode = bool(bshots) and all(
+            str(s.get("audio_mode") or "").upper() == "SILENT_ACTION" for s in bshots
+        )
+        shot_vo = (
+            ""
+            if all_silent_mode
+            else next(
+                (str(s.get("voiceover_text") or "").strip() for s in bshots if str(s.get("voiceover_text") or "").strip()),
+                "",
+            )
+        )
+        vo_text = "" if all_silent_mode else str(b.get("voiceover_text") or shot_vo or "").strip()
+        spoken = b.get("dialogue") or vo_text or b.get("narration") or ""
+        if b.get("dialogue"):
+            who = f"{b.get('speaker')} -> {b.get('addressee')}"
+        elif vo_text:
+            who = "VO (HYBRID_VO)"
+        elif spoken:
+            who = "SILENT_ACTION (unspoken source note; audience hears NO voice)" if all_silent_mode else "VO"
+        else:
+            who = "silent"
+        ri_line = (
+            f"\n    readable_insert: {b['readable_insert'].get('text')!r}"
+            if isinstance(b.get("readable_insert"), dict) and b["readable_insert"].get("text")
+            else ""
+        )
         lines.append(
             f"- {b['beat_id']} [{b.get('scene_id', '')}] {b.get('location')} present={b.get('characters_present')} "
             f"framing={b.get('framing')} gaze={b.get('gaze', '-')}\n"
             f"    action_summary: {b.get('action_summary')}\n    opening_state: {b.get('opening_state')}\n"
-            f"    {who}: {spoken[:160]}\n    shots: {', '.join(shots_by_beat.get(b['beat_id'], [])) or '-'}"
+            f"    {who}: {spoken[:160]}{ri_line}\n    shots: {', '.join(shots_by_beat.get(b['beat_id'], [])) or '-'}"
             + (f"\n    props: {b['prop_states']}" if b.get("prop_states") else ""))
     mine = [f for f in code_found if any(b["beat_id"] == f.get("beat_id") and b.get("chapter_id") == ch_id
                                          for b in beats)]
@@ -1211,23 +1697,47 @@ def review_prepare(project_dir: Path) -> Dict[str, Any]:
              "lens_tasks": plan, "code_findings": len(found),
              "chapter_hashes": _chapter_keys(beats), "bible_hash": _bible_key(bible)}
     P._write_json(rdir / "review_state.json", state)
+    pending_answers = [t["answer"] for t in plan if not t.get("exists")]
+    if pending_answers:
+        rep_path = Path(project_dir) / REPORT_FILE
+        prior_rep: Dict[str, Any] = {}
+        if rep_path.is_file():
+            try:
+                loaded = P._read_json(rep_path)
+                if isinstance(loaded, dict):
+                    prior_rep = loaded
+            except (OSError, ValueError):
+                prior_rep = {}
+        pending_rep = {
+            **prior_rep,
+            "schema_version": P.SCHEMA_VERSION,
+            "checks_version": CHECKS_VERSION,
+            "project_dir": str(Path(project_dir)),
+            "code_only": False,
+            "prepared_only": True,
+            "lens_pending": True,
+            "lenses_verified": False,
+            "keyframes_blocked": True,
+            "exit_code": EXIT_REVIEW_WAITING,
+            "pending_tasks": pending_answers,
+        }
+        P._write_json(rep_path, pending_rep)
     return {"plan": plan, "chapters": chapters, "code_findings": found, "stale": stale, "moved": moved}
 
 
 # ------------------------------------------------------------------------------------------------ answers
 def _must_show_cover(beats: List[Dict[str, Any]], bible: Dict[str, Any]) -> List[Dict[str, Any]]:
-    """D32: where each must_show item is covered, counted film-wide (never per chapter view): every beat whose picture
-    text covers at least half of the item's words (the MUST_SHOW_UNSHOWN rule), best first, with the beat's chapter and
-    its source segment ids."""
-    have = [(b, {_stem(t) for t in _tokens(_beat_text(b))}) for b in beats]
+    """D32 + G06: where each must_show item is covered film-wide, enforcing semantic mismatch checks (no false cover on
+    reversed roles, wrong giver/recipient, negated action, state opposition, or swapped numbers)."""
+    have = [(b, _beat_text(b)) for b in beats]
     out: List[Dict[str, Any]] = []
     for item in bible.get("must_show") or []:
         what = item.get("what", "") if isinstance(item, dict) else str(item)
-        toks = {_stem(t) for t in _tokens(what)}
+        toks = _must_show_tokens(what)
         covers: List[Tuple[str, Any, List[str], float]] = []
-        for b, h in have:
-            r = len(toks & h) / len(toks) if toks else 0.0
-            if r >= 0.5:
+        for b, btxt in have:
+            r, mismatch = _must_show_beat_matches(what, toks, btxt)
+            if r >= 0.5 and mismatch is None:
                 covers.append((str(b.get("beat_id")), b.get("chapter_id"), [str(s) for s in b.get("segment_ids") or []], r))
         covers.sort(key=lambda c: -c[3])
         out.append({"what": what, "toks": toks, "covers": covers,
@@ -2122,10 +2632,28 @@ def review_gate(project_dir: Path, audio_mode: str = "native_drama", cinematic_c
         stale_now = _stale_chapters(P._read_json(state_path), beats, bible) if state_path.is_file() else []
     except (OSError, ValueError):
         stale_now = []
+    prior_report: Dict[str, Any] = {}
     try:
-        prior_pending = bool(P._read_json(project_dir / REPORT_FILE).get("lens_pending"))
+        _pr = P._read_json(project_dir / REPORT_FILE)
+        if isinstance(_pr, dict):
+            prior_report = _pr
     except (OSError, ValueError, AttributeError):
-        prior_pending = False
+        prior_report = {}
+    has_lens_state, unanswered_lens, _ = _pending_lens_tasks(project_dir)
+    cur_hashes_start = _collect_reviewed_hashes(project_dir)
+    _pr_h = prior_report.get("reviewed_hashes") if isinstance(prior_report.get("reviewed_hashes"), dict) else {}
+    prior_verified_fresh = (
+        prior_report.get("lenses_verified") is True
+        and all(
+            _pr_h.get(k) == cur_hashes_start.get(k)
+            for k in ("beats_sha256", "bible_sha256", "manifest_sha256")
+            if _pr_h.get(k) or cur_hashes_start.get(k)
+        )
+    )
+    prior_pending = bool(
+        (prior_report.get("lens_pending") and (unanswered_lens > 0 or not prior_report.get("prepared_only")))
+        or (has_lens_state and unanswered_lens > 0 and not prior_verified_fresh)
+    )
     if stale_now:
         prep = review_prepare(project_dir)   # fresh views and tasks; the stale answers are set aside
         report["stale_lens"] = {"chapters": prep["stale"], "set_aside": prep["moved"]}
@@ -2162,6 +2690,11 @@ def review_gate(project_dir: Path, audio_mode: str = "native_drama", cinematic_c
                 _drop_merge_records(project_dir, stale)
                 val = validate_review_answers(project_dir, beats, bible, audio_mode, cinematic_cutaways)
         report["lens_answers"] = {"ok": len(val["ok"]), "missing": val["missing"], "rejected": val["rejected"]}
+        if val["missing"] or val["rejected"]:
+            # G10: an incomplete or rejected lens review ALWAYS blocks keyframes regardless of review_s1_v1
+            report["keyframes_blocked"] = True
+            report["lens_pending"] = True
+            report["lenses_verified"] = False
         if s1 and (val["missing"] or val["rejected"]):   # the answers that did arrive already block
             carried = _merge_lens_rows(
                 carried, _lens_rows_unapplied(val["ok"], beats, _load_applied(project_dir), waivers))
@@ -2266,6 +2799,19 @@ def review_gate(project_dir: Path, audio_mode: str = "native_drama", cinematic_c
             man.setdefault("written", {})["beats.json"] = P._sha256(beats_path)
             P._write_json(pm, man)
         _refresh_state_hashes(project_dir, bible)
+        # M05: keep preprod/review/<ch>_view.md synchronized with patched beats/manifest on disk
+        rdir_sync = review_dir(project_dir)
+        if rdir_sync.is_dir():
+            post_cc = code_checks(beats, bible, final_manifest, _unsure_segments(project_dir))
+            seen_chs: List[str] = []
+            for _b_sync in beats:
+                _cid = str(_b_sync.get("chapter_id") or "")
+                if _cid and _cid not in seen_chs:
+                    seen_chs.append(_cid)
+            for _cid in seen_chs:
+                (rdir_sync / f"{_cid}_view.md").write_text(
+                    _chapter_view(_cid, beats, bible, final_manifest, post_cc), encoding="utf-8"
+                )
         phases["fix_round"] = round(time.perf_counter() - t, 3)
 
     t = time.perf_counter()
@@ -2308,6 +2854,25 @@ def review_gate(project_dir: Path, audio_mode: str = "native_drama", cinematic_c
         "levels_final": P._count_levels(ratings) if ratings else {},
         "keyframes_blocked": bool(opened) or (code_only and prior_pending),
     })
+    cur_hashes = _collect_reviewed_hashes(project_dir)
+    if not code_only and not opened:
+        report["lenses_verified"] = True
+        report["reviewed_hashes"] = cur_hashes
+    elif code_only and not opened and not prior_pending:
+        # Preserve an existing verified full-review stamp only if all hashes (including answers) still match disk
+        prev_rep = prior_report
+        prev_h = prev_rep.get("reviewed_hashes") if isinstance(prev_rep.get("reviewed_hashes"), dict) else {}
+        if prev_rep.get("lenses_verified") is True and prev_h == cur_hashes:
+            report["lenses_verified"] = True
+            report["reviewed_hashes"] = cur_hashes
+        elif (
+            prev_rep.get("lenses_verified") is True
+            and prev_h
+            and all(prev_h.get(k) == cur_hashes.get(k) for k in ("beats_sha256", "bible_sha256", "manifest_sha256"))
+        ):
+            # Film inputs unchanged while answers were cleaned up: keep prior reviewed_hashes intact so keyframes_block
+            # still sees missing answers and blocks, while code_only waiver checks can inspect findings.
+            report["reviewed_hashes"] = prev_h
     if code_only and prior_pending:   # a code-only run never answers the lens question the stale chapters left open
         report["lens_pending"] = True
     return save(EXIT_REVIEW_OPEN if opened else EXIT_REVIEW_WAITING if code_only and prior_pending else 0)
@@ -2699,6 +3264,10 @@ def verify_gate(project_dir: Path, rnd: int, ids: Optional[Sequence[str]] = None
     info = {"round": rnd, "beats": state["beats"], "closed": closed, "kept_open": kept_n, "new": new,
             "skipped": list(state["skipped"]), "answered": sorted(answers)}
     report["verify"] = info
+    if not report["keyframes_blocked"]:
+        report["lenses_verified"] = True
+        report["exit_code"] = 0
+        report["reviewed_hashes"] = _collect_reviewed_hashes(project_dir)
     P._write_json(project_dir / REPORT_FILE, report)
     _write_md(project_dir / "PREPROD_REVIEW.md", report)
     state["applied"] = info

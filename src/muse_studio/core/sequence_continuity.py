@@ -1105,12 +1105,83 @@ def _shot_side_map(sh: Mapping[str, Any]) -> Dict[str, str]:
     return out
 
 
+_TIME_ELLIPSIS_RE = re.compile(
+    r"\b(?:next\s+(?:morning|day|evening|night)|later\s+that|hours?\s+later|minutes?\s+later|"
+    r"days?\s+later|weeks?\s+later|months?\s+later|years?\s+(?:later|earlier|ago)|"
+    r"before\s+dawn|at\s+dawn|at\s+dusk|that\s+(?:night|evening|morning|afternoon)|"
+    r"flashback|meanwhile|intercut|cut\s+to\s+later|the\s+following\s+(?:day|morning))\b",
+    re.I,
+)
+_ARRIVAL_BRIDGE_RE = re.compile(
+    r"\b(?:arrives?|steps?\s+(?:into|inside|through|onto)|walks?\s+(?:into|inside|through|up\s+to|down\s+the)|"
+    r"enters?|pulls?\s+up|opens?\s+the\s+door|pushes?\s+(?:open|through)|outside\s+the|exterior\b|ext\.)\b",
+    re.I,
+)
+
+
+_MOTIVATED_TRANSITION_KINDS = frozenset({
+    "dissolve", "cross_dissolve", "fade", "fade_out", "fade_in", "fade_to_black",
+    "wipe", "time_cut", "time_ellipsis", "ellipsis", "montage", "flashback", "match_cut",
+})
+
+
+def _is_motivated_cross_scene_transition(prev_shot: Mapping[str, Any], curr_shot: Mapping[str, Any]) -> bool:
+    """Return True when a location change across scenes has a visible film bridge, exit, arrival, or time ellipsis."""
+    tr_prev = str(prev_shot.get("scene_transition") or "").strip().lower().replace("-", "_").replace(" ", "_")
+    tr_curr = str(curr_shot.get("scene_transition") or "").strip().lower().replace("-", "_").replace(" ", "_")
+    if (
+        prev_shot.get("is_flashback") or curr_shot.get("is_flashback")
+        or curr_shot.get("is_time_ellipsis") or curr_shot.get("time_jump")
+        or tr_prev in _MOTIVATED_TRANSITION_KINDS or tr_curr in _MOTIVATED_TRANSITION_KINDS
+        or curr_shot.get("scene_card_overlay") or curr_shot.get("super_text") or curr_shot.get("time_card")
+        or prev_shot.get("is_intercut") or curr_shot.get("is_intercut")
+    ):
+        return True
+    blk_a = prev_shot.get("blocking") if isinstance(prev_shot.get("blocking"), Mapping) else {}
+    blk_b = curr_shot.get("blocking") if isinstance(curr_shot.get("blocking"), Mapping) else {}
+    role_a = str(prev_shot.get("continuity_role") or "").lower()
+    role_b = str(curr_shot.get("continuity_role") or "").lower()
+    shot_role_b = str(curr_shot.get("shot_role") or "").lower()
+    framing_b = str(curr_shot.get("framing") or "").lower()
+    tier_b = str(blk_b.get("tier") or "").lower()
+
+    # Wide / establishing / arrival / threshold shot opening the new location
+    if (
+        "wide" in framing_b
+        or "establishing" in framing_b
+        or tier_b in ("wide", "establishing", "insert")
+        or "insert" in framing_b
+        or role_b in ("character_entrance", "scene_establishing", "establishing", "v3_arrival_tilt_feet_to_hand")
+        or shot_role_b == "establishing"
+        or bool(blk_b.get("enters"))
+    ):
+        return True
+
+    # Preceding shot explicitly exited / departed the previous location (visible fields only, never hidden subtext)
+    if role_a == "character_exit" or bool(blk_a.get("exits")):
+        return True
+    prev_txt = " ".join(str(prev_shot.get(k) or "") for k in ("action_summary", "opening_state", "narration"))
+    if _DEPARTURE_CUE_RE.search(prev_txt):
+        return True
+
+    # Current shot states explicit visible time ellipsis or arrival/exterior bridge (never hidden subtext)
+    curr_txt = " ".join(str(curr_shot.get(k) or "") for k in ("action_summary", "opening_state", "narration", "location_name"))
+    if _TIME_ELLIPSIS_RE.search(curr_txt) or _ARRIVAL_BRIDGE_RE.search(curr_txt):
+        return True
+    return False
+
+
 def detect_pair_transition_issues(prev_shot: Mapping[str, Any], curr_shot: Mapping[str, Any]) -> List[str]:
-    """Inspect a single cut `(prev_shot -> curr_shot)` within the same scene for axial swap or same-setup jump cuts."""
+    """Inspect a single cut `(prev_shot -> curr_shot)` for same-scene axial/setup jump cuts AND cross-scene teleports (G07)."""
+    in_a, in_b = _shot_in_frame(prev_shot), _shot_in_frame(curr_shot)
     if _shot_scene_key(prev_shot) != _shot_scene_key(curr_shot):
+        loc_a = str(prev_shot.get("location") or prev_shot.get("location_id") or "").strip()
+        loc_b = str(curr_shot.get("location") or curr_shot.get("location_id") or "").strip()
+        shared = sorted(set(in_a) & set(in_b))
+        if loc_a and loc_b and loc_a != loc_b and shared and not _is_motivated_cross_scene_transition(prev_shot, curr_shot):
+            return [f"SEQ_CROSS_SCENE_UNMOTIVATED_JUMP:{loc_a}->{loc_b}({','.join(shared)})"]
         return []
     issues: List[str] = []
-    in_a, in_b = _shot_in_frame(prev_shot), _shot_in_frame(curr_shot)
     if not in_a or not in_b:
         return []
 
@@ -1122,7 +1193,15 @@ def detect_pair_transition_issues(prev_shot: Mapping[str, Any], curr_shot: Mappi
     elif not slot_a and not slot_b and in_a == in_b:
         fa = str(prev_shot.get("framing") or "").strip().lower()
         fb = str(curr_shot.get("framing") or "").strip().lower()
-        if fa and fa == fb:
+        blk_a0 = prev_shot.get("blocking") if isinstance(prev_shot.get("blocking"), Mapping) else {}
+        blk_b0 = curr_shot.get("blocking") if isinstance(curr_shot.get("blocking"), Mapping) else {}
+        shd_a0 = str(prev_shot.get("ots_shoulder_cid") or blk_a0.get("ots_shoulder_cid") or "").strip()
+        shd_b0 = str(curr_shot.get("ots_shoulder_cid") or blk_b0.get("ots_shoulder_cid") or "").strip()
+        prim_a0 = str(prev_shot.get("primary_character_id") or prev_shot.get("speaker") or "").strip()
+        prim_b0 = str(curr_shot.get("primary_character_id") or curr_shot.get("speaker") or "").strip()
+        # Shot/reverse-shot OTS flips `ots_shoulder_cid` or focal subject across the 180-degree axis (~120 deg move),
+        # so it is a reverse angle, NOT a same-setup jump cut.
+        if fa and fa == fb and shd_a0 == shd_b0 and (not prim_a0 or not prim_b0 or prim_a0 == prim_b0):
             issues.append(f"SEQ_SAME_SETUP_JUMPCUT:{','.join(in_a)}@{fa}")
 
     # 2. Foreground-Swap / Opposite-Slot Swap Jump Cut:
@@ -1333,5 +1412,24 @@ def audit_sequence_continuity(
                             "detail": f"Cut {prev_sh.get('shot_id')} -> {sid}: {detail}",
                         }
                     )
+
+    # Check cross-scene boundary transitions across contiguous scene runs (G07)
+    for r_idx in range(1, len(runs)):
+        prev_run_shots = runs[r_idx - 1][1]
+        curr_run_shots = runs[r_idx][1]
+        if not prev_run_shots or not curr_run_shots:
+            continue
+        prev_edge = prev_run_shots[-1]
+        curr_edge = curr_run_shots[0]
+        for issue in detect_pair_transition_issues(prev_edge, curr_edge):
+            code, _, detail = issue.partition(":")
+            findings.append(
+                {
+                    "code": code,
+                    "severity": "HARD",
+                    "shot_id": str(curr_edge.get("shot_id") or ""),
+                    "detail": f"Cross-scene cut {prev_edge.get('shot_id')} -> {curr_edge.get('shot_id')}: {detail}",
+                }
+            )
 
     return findings

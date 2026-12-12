@@ -99,12 +99,20 @@ class SRTNormalizer:
 
     @classmethod
     def clean_srt_cues(cls, cues: List[SRTCue], strip_youtube_cta: bool = True) -> List[SRTCue]:
-        """Làm sạch cue SRT: bỏ tag `[snorts]`, lọc câu CTA YouTube và gộp trùng liên tiếp."""
+        """Làm sạch cue SRT: bỏ tag âm thanh ngắn `[snorts]`/`[music]` (<=3 từ), giữ nguyên chỉ dẫn hành động dài
+        `[Elias offers Mara...]`, lọc câu CTA YouTube và gộp trùng liên tiếp (H02)."""
         cleaned: List[SRTCue] = []
         prev_norm = ""
 
+        def _strip_or_unwrap_bracket(m: re.Match[str]) -> str:
+            inner = m.group(1).strip()
+            # Keep narrative stage-action cues (>= 4 words), drop short non-narrative SFX tags (e.g. [snorts], [music])
+            if len(inner.split()) >= 4:
+                return f" {inner} "
+            return " "
+
         for c in cues:
-            txt = re.sub(r"\[[^\]]*\]", " ", c.text or "")
+            txt = re.sub(r"\[([^\]]*)\]", _strip_or_unwrap_bracket, c.text or "")
             txt = txt.replace(">>", " ")
             txt = re.sub(r"\s+", " ", txt).strip()
             if not txt:
@@ -297,6 +305,36 @@ class SRTNormalizer:
                 unresolved += 1
 
         max_covered_end_s = max((s1 for _, s1 in spans), default=0.0)
+        # G03: compute true merged union interval coverage, interior gaps, and per-cue accountability
+        clamped = sorted(
+            (max(0.0, min(story_end_s, s0)), max(0.0, min(story_end_s, s1)))
+            for s0, s1 in spans
+            if s1 > s0
+        )
+        merged: List[List[float]] = []
+        for s0, s1 in clamped:
+            if merged and s0 <= merged[-1][1] + 0.25:
+                merged[-1][1] = max(merged[-1][1], s1)
+            else:
+                merged.append([s0, s1])
+        union_covered_s = sum(max(0.0, b - a) for a, b in merged)
+        union_coverage_pct = round(min(100.0, (union_covered_s / max(1.0, story_end_s)) * 100.0), 1)
+        uncovered_gaps: List[Dict[str, float]] = []
+        cursor = 0.0
+        for a, b in merged:
+            if a - cursor > 1.0:
+                uncovered_gaps.append({"start_s": round(cursor, 2), "end_s": round(a, 2), "gap_s": round(a - cursor, 2)})
+            cursor = max(cursor, b)
+        if story_end_s - cursor > 1.0:
+            uncovered_gaps.append({"start_s": round(cursor, 2), "end_s": round(story_end_s, 2), "gap_s": round(story_end_s - cursor, 2)})
+        largest_gap_s = max((g["gap_s"] for g in uncovered_gaps), default=0.0)
+        uncovered_cue_indices = [
+            int(c.index)
+            for c in cleaned
+            if not any(s0 < float(c.end_s) and s1 > float(c.start_s) for s0, s1 in spans)
+        ]
+        covered_cues_count = max(0, len(cleaned) - len(uncovered_cue_indices))
+
         errors: List[str] = []
         warnings: List[str] = []
 
@@ -304,6 +342,57 @@ class SRTNormalizer:
             errors.append(
                 f"UNCOVERED_SRT_TAIL: Dòng thời gian chuyển thể mới phủ tới {cls._format_mmss(max_covered_end_s)} "
                 f"trong khi truyện gốc kết thúc ở {cls._format_mmss(story_end_s)} (bỏ sót {story_end_s - max_covered_end_s:.0f}s cuối)."
+            )
+
+        max_allowed_gap_s = min(45.0, max(25.0, story_end_s * 0.18))
+        if story_end_s >= 90.0 and largest_gap_s >= max_allowed_gap_s:
+            worst = max(uncovered_gaps, key=lambda g: g["gap_s"])
+            errors.append(
+                f"UNCOVERED_SRT_GAP: Bỏ trống khoảng giữa {cls._format_mmss(worst['start_s'])}-{cls._format_mmss(worst['end_s'])} "
+                f"({worst['gap_s']:.0f}s >= ngưỡng {max_allowed_gap_s:.0f}s); độ phủ hợp khoảng thực chỉ đạt {union_coverage_pct:.1f}% "
+                f"({covered_cues_count}/{len(cleaned)} cue)."
+            )
+        if story_end_s >= 90.0 and union_coverage_pct < 55.0:
+            errors.append(
+                f"LOW_UNION_COVERAGE: Hợp khoảng bao phủ thực tế chỉ đạt {union_coverage_pct:.1f}% "
+                f"({union_covered_s:.1f}s/{story_end_s:.1f}s < 55.0%, bỏ sót {len(uncovered_cue_indices)}/{len(cleaned)} cue)."
+            )
+        # H01 / P1: detect out-of-order source progression (non-flashback regressions > 5s) and local/global duplicate spans
+        order_regressions = 0
+        prev_s0: Optional[float] = None
+        prev_span: Optional[Tuple[float, float]] = None
+        local_duplicates = 0
+        seen_exact_spans: set = set()
+        for idx_sp, (s0, s1) in enumerate(spans):
+            it_ref = items[idx_sp] if idx_sp < len(items) and isinstance(items[idx_sp], dict) else {}
+            if prev_s0 is not None and s0 < prev_s0 - 5.0 and not it_ref.get("is_flashback"):
+                order_regressions += 1
+            dur_sp = max(0.0, s1 - s0)
+            key_sp = (round(s0, 1), round(s1, 1))
+            if dur_sp >= 3.0 and not it_ref.get("is_flashback"):
+                if key_sp in seen_exact_spans:
+                    local_duplicates += 1
+                elif prev_span is not None:
+                    ov = min(s1, prev_span[1]) - max(s0, prev_span[0])
+                    min_d = min(dur_sp, max(0.0, prev_span[1] - prev_span[0]))
+                    if min_d >= 3.0 and ov / min_d >= 0.85:
+                        local_duplicates += 1
+                seen_exact_spans.add(key_sp)
+            prev_s0 = s0
+            prev_span = (s0, s1)
+        if order_regressions > 0:
+            errors.append(
+                f"SOURCE_ORDER_REGRESSION: Phát hiện {order_regressions} bước nhảy lùi thời gian nguồn không gắn cờ flashback."
+            )
+        raw_span_sum = sum(max(0.0, s1 - s0) for s0, s1 in spans)
+        if (story_end_s >= 90.0 and union_covered_s > 0.0 and raw_span_sum > max(story_end_s * 1.45, union_covered_s * 1.6)) or local_duplicates > 0:
+            errors.append(
+                f"DUPLICATE_SOURCE_SPAN: Phát hiện trùng lặp khoảng nguồn (local_duplicates={local_duplicates}, "
+                f"tổng khoảng khai báo {raw_span_sum:.1f} vs hợp khoảng {union_covered_s:.1f})."
+            )
+        if len(cleaned) >= 6 and len(uncovered_cue_indices) >= max(3, int(len(cleaned) * 0.2)):
+            errors.append(
+                f"UNCOVERED_SRT_CUES: Bỏ sót {len(uncovered_cue_indices)}/{len(cleaned)} cue nguồn chưa được ánh xạ (cues={uncovered_cue_indices[:12]})."
             )
 
         chapter_coverage: List[Dict[str, Any]] = []
@@ -328,7 +417,7 @@ class SRTNormalizer:
                     f"{cls._format_mmss(ch_start)}-{cls._format_mmss(ch_end)}) chỉ có {matched_cnt}/{req_beats} beats."
                 )
 
-        if story_end_s >= 600.0 and estimated_adapted_s < story_end_s * min_duration_ratio:
+        if story_end_s >= 120.0 and estimated_adapted_s < story_end_s * min_duration_ratio:
             req_min = (story_end_s * min_duration_ratio) / 60.0
             errors.append(
                 f"ADAPTATION_TOO_SHORT: Thời lượng chuyển thể dự kiến {estimated_adapted_s / 60.0:.2f} phút "
@@ -338,13 +427,21 @@ class SRTNormalizer:
         if unresolved > max(3, int(len(items) * 0.35)):
             warnings.append(f"Có {unresolved}/{len(items)} beat thiếu timestamp nguồn `source_start_s`/`source_reference`.")
 
-        coverage_pct = round(min(100.0, (max_covered_end_s / max(1.0, story_end_s)) * 100.0), 1)
+        coverage_pct = union_coverage_pct
         return {
             "passed": len(errors) == 0,
             "source_duration_s": round(source_duration_s, 2),
             "story_end_s": round(story_end_s, 2),
             "max_covered_end_s": round(max_covered_end_s, 2),
             "coverage_pct": coverage_pct,
+            "union_covered_s": round(union_covered_s, 2),
+            "union_coverage_pct": union_coverage_pct,
+            "largest_gap_s": round(largest_gap_s, 2),
+            "uncovered_gaps": uncovered_gaps[:20],
+            "total_cues": len(cleaned),
+            "covered_cues_count": covered_cues_count,
+            "uncovered_cues_count": len(uncovered_cue_indices),
+            "uncovered_cue_indices": uncovered_cue_indices[:50],
             "total_items": len(items),
             "estimated_adapted_s": round(estimated_adapted_s, 2),
             "estimated_adapted_min": round(estimated_adapted_s / 60.0, 2),

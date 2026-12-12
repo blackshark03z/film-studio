@@ -165,20 +165,193 @@ _DESIGN_TARGET_ROOTS = (("assets", "anchors"), ("assets", "setups"))
 _DESIGN_ITEM_KEYS = {"shot_id", "design_kind", "kf_id", "compiled_prompt", "aspect_ratio", "extra_refs", "design_target"}
 
 
+def _file_sha256_safe(path: Path) -> Optional[str]:
+    try:
+        return hashlib.sha256(path.read_bytes()).hexdigest() if path.is_file() else None
+    except OSError:
+        return None
+
+
+def _is_sha256_hex(val: Any) -> bool:
+    return isinstance(val, str) and len(val) == 64 and all(c in "0123456789abcdef" for c in val.lower())
+
+
+def _valid_lens_answer_file(path: Path, expected_lens: str = "") -> bool:
+    if not path.is_file():
+        return False
+    try:
+        doc = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    if not isinstance(doc, dict):
+        return False
+    lens_v = str(doc.get("lens") or "").strip()
+    ch_v = str(doc.get("chapter_id") or "").strip()
+    if not lens_v or not ch_v or not isinstance(doc.get("findings"), list):
+        return False
+    if expected_lens and lens_v != expected_lens:
+        return False
+    return True
+
+
+def _pending_lens_tasks(project_dir: Path) -> Tuple[bool, int, List[str]]:
+    """Mirror muse_studio.core.preprod_review._pending_lens_tasks without cross-package import."""
+    state_path = Path(project_dir) / "preprod" / "review" / "review_state.json"
+    if not state_path.is_file():
+        return False, 0, []
+    try:
+        st = json.loads(state_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return True, 1, []
+    tasks = st.get("lens_tasks") if isinstance(st, dict) else None
+    if not isinstance(tasks, list) or not tasks:
+        return True, 1, []
+    ans_dir = Path(project_dir) / "preprod" / "answers"
+    unanswered = 0
+    seen_pairs: Set[Tuple[str, str]] = set()
+    ans_names: List[str] = []
+    for t in tasks:
+        if not isinstance(t, dict):
+            unanswered += 1
+            continue
+        ch_id = str(t.get("chapter_id") or "").strip()
+        lens_name = str(t.get("lens") or "").strip()
+        if ch_id and lens_name:
+            seen_pairs.add((ch_id, lens_name))
+        raw_ans = str(t.get("answer") or "").strip()
+        ans_name = Path(raw_ans).name if raw_ans else ""
+        if ans_name:
+            ans_names.append(ans_name)
+        local_ans = (ans_dir / ans_name) if ans_name else None
+        if not (local_ans and _valid_lens_answer_file(local_ans, lens_name)):
+            unanswered += 1
+    chapters = st.get("chapters") if isinstance(st.get("chapters"), list) else []
+    for ch in chapters:
+        ch_s = str(ch or "").strip()
+        if not ch_s:
+            continue
+        for req_lens in ("continuity", "story_flow", "generability"):
+            if (ch_s, req_lens) not in seen_pairs:
+                unanswered += 1
+    return True, unanswered, sorted(set(ans_names))
+
+
 def keyframes_block(project_dir: Path) -> str:
     """Why scene keyframes may not be sent now ("" = they may): mirrors muse_studio.core.preprod_review.keyframes_block
     without importing muse_studio across the M3 package boundary."""
-    path = Path(project_dir) / _PREPROD_REPORT_FILE
+    pdir = Path(project_dir)
+    path = pdir / _PREPROD_REPORT_FILE
+    has_state, unanswered, expected_answers = _pending_lens_tasks(pdir)
     if not path.is_file():
+        if has_state:
+            return f"{_PREPROD_REPORT_FILE} missing while preprod lens review tasks are pending"
+        if (pdir / "shots_manifest.json").is_file() and (
+            (pdir / "preprod" / "manifest.json").is_file()
+            or (pdir / "story_bible.json").is_file()
+            or (pdir / "cs_handoff_meta.json").is_file()
+        ):
+            return f"{_PREPROD_REPORT_FILE} missing (film has not completed preprod review)"
         return ""
     try:
         rep = json.loads(path.read_text(encoding="utf-8"))
-        if not rep.get("keyframes_blocked"):
+        if not isinstance(rep, dict):
+            return f"{_PREPROD_REPORT_FILE} cannot be read (TypeError)"
+        kb = rep.get("keyframes_blocked")
+        if not isinstance(kb, bool):
+            return f"{_PREPROD_REPORT_FILE} is incomplete (missing or non-bool keyframes_blocked)"
+        is_real_film = (
+            (pdir / "beats.json").is_file()
+            or (pdir / "story_bible.json").is_file()
+            or (pdir / "preprod" / "manifest.json").is_file()
+            or (pdir / "cs_handoff_meta.json").is_file()
+            or has_state
+            or bool(rep.get("lenses_verified"))
+            or isinstance(rep.get("reviewed_hashes"), dict)
+        )
+        summary = rep.get("summary")
+        if summary is not None and not isinstance(summary, dict):
+            return f"{_PREPROD_REPORT_FILE} is incomplete (invalid summary)"
+        if is_real_film and not isinstance(summary, dict):
+            return f"{_PREPROD_REPORT_FILE} is incomplete (missing or invalid summary)"
+        hard_open_n = summary.get("hard_open") if isinstance(summary, dict) else None
+        if hard_open_n is not None and (not isinstance(hard_open_n, int) or isinstance(hard_open_n, bool)):
+            return f"{_PREPROD_REPORT_FILE} is incomplete (non-int summary.hard_open)"
+        if is_real_film and not isinstance(hard_open_n, int):
+            return f"{_PREPROD_REPORT_FILE} is incomplete (missing or non-int summary.hard_open)"
+        if kb:
+            if rep.get("lens_pending") and not hard_open_n:
+                return f"{_PREPROD_REPORT_FILE}: lens review pending (beats or bible changed since the lens answers were asked)"
+            return f"{_PREPROD_REPORT_FILE} has {'unresolved' if hard_open_n is None else hard_open_n} open HARD finding(s)"
+        if isinstance(hard_open_n, int) and hard_open_n > 0:
+            return f"{_PREPROD_REPORT_FILE} has {hard_open_n} open HARD finding(s)"
+        if rep.get("lens_pending"):
+            return f"{_PREPROD_REPORT_FILE}: lens review pending (beats or bible changed since the lens answers were asked)"
+        if rep.get("exit_code") in (2, 3, 6):
+            return f"{_PREPROD_REPORT_FILE} exited {rep.get('exit_code')} (review incomplete or open)"
+        if not is_real_film:
+            if rep.get("code_only") is True:
+                return f"{_PREPROD_REPORT_FILE}: lens review pending (code-only report cannot unblock keyframes)"
             return ""
-        n = (rep.get("summary") or {}).get("hard_open")
+        if rep.get("lenses_verified") is not True or rep.get("exit_code") != 0:
+            return f"{_PREPROD_REPORT_FILE}: lens review pending (missing lenses_verified=True or exit_code=0)"
+        rev_hashes = rep.get("reviewed_hashes")
+        if not isinstance(rev_hashes, dict):
+            return f"{_PREPROD_REPORT_FILE} is incomplete (missing reviewed_hashes)"
+        for fname, hkey in (
+            ("beats.json", "beats_sha256"),
+            ("story_bible.json", "bible_sha256"),
+            ("shots_manifest.json", "manifest_sha256"),
+        ):
+            want = rev_hashes.get(hkey)
+            exists_now = (pdir / fname).is_file()
+            cur = _file_sha256_safe(pdir / fname)
+            if want:
+                if not _is_sha256_hex(want):
+                    return f"{_PREPROD_REPORT_FILE} is incomplete (invalid {hkey})"
+                if not cur:
+                    return f"{_PREPROD_REPORT_FILE} is stale ({fname} missing after review)"
+                if cur != want:
+                    return f"{_PREPROD_REPORT_FILE} is stale ({fname} changed after review)"
+            elif exists_now:
+                return f"{_PREPROD_REPORT_FILE} is incomplete (missing {hkey})"
+        is_verify_pass = isinstance(rep.get("verify"), dict)
+        if not is_verify_pass:
+            if not has_state:
+                return f"{_PREPROD_REPORT_FILE}: lens review pending (preprod review_state.json missing)"
+            if unanswered > 0:
+                return f"{_PREPROD_REPORT_FILE}: lens review pending ({unanswered} unanswered or invalid lens answer(s))"
+            want_st = rev_hashes.get("review_state_sha256")
+            if want_st:
+                cur_st = _file_sha256_safe(pdir / "preprod" / "review" / "review_state.json")
+                if not _is_sha256_hex(want_st) or cur_st != want_st:
+                    return f"{_PREPROD_REPORT_FILE} is stale (review_state.json changed after review)"
+            ans_hashes = rev_hashes.get("answers_sha256")
+            if not isinstance(ans_hashes, dict) or not ans_hashes:
+                return f"{_PREPROD_REPORT_FILE} is incomplete (missing answers_sha256)"
+            ans_dir = pdir / "preprod" / "answers"
+            for aname in expected_answers:
+                if aname not in ans_hashes:
+                    return f"{_PREPROD_REPORT_FILE} is incomplete (answer {aname} missing from reviewed_hashes)"
+            for aname, want_asha in ans_hashes.items():
+                if not _is_sha256_hex(want_asha):
+                    return f"{_PREPROD_REPORT_FILE} is incomplete (invalid answer digest for {aname})"
+                cur_asha = _file_sha256_safe(ans_dir / Path(aname).name)
+                if not cur_asha:
+                    return f"{_PREPROD_REPORT_FILE} is stale (lens answer {aname} missing after review)"
+                if cur_asha != want_asha:
+                    return f"{_PREPROD_REPORT_FILE} is stale (lens answer {aname} changed after review)"
+        else:
+            if has_state and unanswered > 0:
+                return f"{_PREPROD_REPORT_FILE}: lens review pending ({unanswered} unanswered or invalid lens answer(s))"
+            ans_hashes = rev_hashes.get("answers_sha256")
+            if isinstance(ans_hashes, dict):
+                ans_dir = pdir / "preprod" / "answers"
+                for aname, want_asha in ans_hashes.items():
+                    if not _is_sha256_hex(want_asha) or _file_sha256_safe(ans_dir / Path(aname).name) != want_asha:
+                        return f"{_PREPROD_REPORT_FILE} is stale (lens answer {aname} changed after review)"
     except (OSError, ValueError, AttributeError) as exc:
         return f"{_PREPROD_REPORT_FILE} cannot be read ({type(exc).__name__})"
-    return f"{_PREPROD_REPORT_FILE} has {'unresolved' if n is None else n} open HARD finding(s)"
+    return ""
 
 
 def _safe_design_rel(raw: Any, what: str) -> str:
@@ -270,7 +443,10 @@ def _render_fingerprint(film: Path, shot: Mapping[str, Any], simulate: bool = Fa
             p = film / str(raw)
         if not p.is_file():
             return None
-        return _sha256(p) or None
+        digest = _sha256(p)
+        if not digest:
+            raise OSError(f"unreadable reference file: {p}")
+        return digest
 
     payload: Dict[str, Any] = {
         name: shot.get(name) for name in ("compiled_prompt", "duration_s", "audio_mode", "dialogue", "speaker")

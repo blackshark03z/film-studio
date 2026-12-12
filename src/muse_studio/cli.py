@@ -3377,11 +3377,43 @@ def _assemble(args) -> int:
                 "message": f"{audit_path} is a scoped (partial) qc-audit; run a full `qc-audit` before assembling.",
             }, indent=2, ensure_ascii=False))
             return 1
+        qc_reports = audit.get("per_shot_qc", {}) or {}
+        # G13 / P0-05 / P0-07: single shared validator with effective_profile (no legacy SHA bypass, strict promote-take provenance)
+        from .core import effective_profile as _ep_qc
+        _mf_prod_on = isinstance((bible or {}).get("world_rules"), dict) and bible["world_rules"].get("model_first_preprod_v1") is True
+        qc_chk = _ep_qc.validate_qc_audit_records(
+            audit,
+            strict_model_first=_mf_prod_on,
+            hash_fn=_file_sha256,
+            pin_accepts_reject_fn=_pin_accepts_reject,
+        )
+        verdict_contradictions = qc_chk["verdict_contradictions"]
+        sha_mismatches = qc_chk["sha_mismatches"]
         for sid, p in audit.get("passed_clips", {}).items():
+            rec = qc_reports.get(sid) if isinstance(qc_reports, dict) else None
+            clip_p = Path(p)
             # The audit may predate an integrity failure: re-check the current exclusion list per clip.
-            if Path(p).exists() and not _clip_integrity_bad(Path(p), (audit.get("per_shot_qc") or {}).get(sid)):
-                clip_map[sid] = Path(p)
-        qc_reports = audit.get("per_shot_qc", {})
+            if clip_p.exists() and not _clip_integrity_bad(clip_p, rec):
+                clip_map[sid] = clip_p
+        if verdict_contradictions and not prewarm:
+            print(json.dumps({
+                "success": False,
+                "error": "QC_VERDICT_CONTRADICTION",
+                "shots": verdict_contradictions,
+                "message": f"passed_clips contradicts per_shot_qc verdict for {', '.join(sorted(verdict_contradictions))}; "
+                           "re-run qc-audit or promote explicitly with `promote-take --allow-qc-reject --why ...`. "
+                           "Nothing was assembled.",
+            }, indent=2, ensure_ascii=False))
+            return 1
+        if sha_mismatches and not prewarm:
+            print(json.dumps({
+                "success": False,
+                "error": "CLIP_SHA256_MISMATCH",
+                "shots": sha_mismatches,
+                "message": f"clip bytes on disk differ from audited/promoted sha256 for {', '.join(sorted(sha_mismatches))}; "
+                           "re-run qc-audit or promote-take before assembling. Nothing was assembled.",
+            }, indent=2, ensure_ascii=False))
+            return 1
         # M1: the audit must have been proven against the CURRENT design. A clip whose recorded render fingerprint no
         # longer matches its manifest shot (dialogue / KF / prompt / duration changed after the audit) is refused here,
         # before any render. A shot with no recorded fingerprint (legacy audit) needs --allow-unproven-audit.
@@ -3429,6 +3461,14 @@ def _assemble(args) -> int:
             }, indent=2, ensure_ascii=False))
             return 1
     else:
+        _mf_prod_no_audit = isinstance((bible or {}).get("world_rules"), dict) and bible["world_rules"].get("model_first_preprod_v1") is True
+        if _mf_prod_no_audit and not prewarm:
+            print(json.dumps({
+                "success": False,
+                "error": "QC_AUDIT_REQUIRED",
+                "message": f"{audit_path} is missing; production model-first assembly refuses raw BATCHES fallback without qc-audit.",
+            }, indent=2, ensure_ascii=False))
+            return 1
         clip_map = _discover_existing_clip_map(pdir, manifest)
 
     cut_ids: Set[str] = set()
@@ -3451,12 +3491,39 @@ def _assemble(args) -> int:
         cut_ids = set(_scene_review.cut_shot_ids(manifest, statuses, bible))   # a scene recorded CUT is not in the master
         if cut_ids:
             print(f"[!] scene review: CUT scene shots left out of the master: {', '.join(sorted(cut_ids))}", file=sys.stderr)
-            manifest = {**manifest, "shots": [x for x in manifest.get("shots", []) if str(x.get("shot_id")) not in cut_ids]}
+            orig_shots = [x for x in manifest.get("shots", []) if isinstance(x, dict)]
+            orig_index = {str(x.get("shot_id")): idx for idx, x in enumerate(orig_shots)}
+            surviving_shots = [x for x in orig_shots if str(x.get("shot_id")) not in cut_ids]
+            manifest = {**manifest, "shots": surviving_shots}
             clip_map = {k: v for k, v in clip_map.items() if k not in cut_ids}
             if not manifest["shots"]:
                 print(json.dumps({"success": False, "error": "SCENE_REVIEW_ALL_CUT",
                                   "message": "every scene row is recorded CUT: nothing is left to assemble."}, indent=2))
                 return 1
+            # G15: re-verify spatial/cross-scene causality across every newly adjacent boundary created by CUT!
+            if not prewarm:
+                from .core import sequence_continuity as _seq_cut
+                seq_strict = _seq_cut.enabled(bible)
+                broken_cuts: List[Dict[str, Any]] = []
+                for idx_s in range(1, len(surviving_shots)):
+                    prev_s, curr_s = surviving_shots[idx_s - 1], surviving_shots[idx_s]
+                    p_id, c_id = str(prev_s.get("shot_id") or ""), str(curr_s.get("shot_id") or "")
+                    if orig_index.get(c_id, 0) - orig_index.get(p_id, 0) > 1:
+                        issues = _seq_cut.detect_pair_transition_issues(prev_s, curr_s)
+                        if not seq_strict:
+                            issues = [x for x in issues if x.startswith("SEQ_CROSS_SCENE_UNMOTIVATED_JUMP")]
+                        if issues:
+                            broken_cuts.append({"from": p_id, "to": c_id, "issues": issues})
+                if broken_cuts:
+                    print(json.dumps({
+                        "success": False,
+                        "error": "POST_CUT_CONTINUITY_BROKEN",
+                        "cut_shots": sorted(cut_ids),
+                        "broken_cuts": broken_cuts,
+                        "message": "CUT removed a required bridge/transition and left an unmotivated jump in the "
+                                   "surviving EDL; add a bridge/time-card or revise the scene cut. Nothing was assembled.",
+                    }, indent=2, ensure_ascii=False))
+                    return 1
 
     tq_cap_reports = qc_reports   # trim_by_quality_v1: only a measured drift cap limits a picked window
     if _take_review.enabled(bible):
@@ -3564,11 +3631,68 @@ def _assemble(args) -> int:
     if missing_shots and not prewarm:
         print(f"[!] --allow-missing: assembling {len(shot_ids) - len(missing_shots)}/{len(shot_ids)} shots; "
               f"missing: {', '.join(missing_shots)}", file=sys.stderr)
+        # H08: missing shots skipped by --allow-missing can also drop a scene bridge; re-check newly adjacent cuts!
+        from .core import sequence_continuity as _seq_miss
+        _seq_strict_m = _seq_miss.enabled(bible)
+        _all_sh_m = [x for x in manifest.get("shots", []) if isinstance(x, dict)]
+        _idx_m = {str(x.get("shot_id")): idx for idx, x in enumerate(_all_sh_m)}
+        _kept_m = [x for x in _all_sh_m if str(x.get("shot_id")) in clip_map]
+        _broken_m: List[Dict[str, Any]] = []
+        for _im in range(1, len(_kept_m)):
+            _ps, _cs = _kept_m[_im - 1], _kept_m[_im]
+            _pid, _cid = str(_ps.get("shot_id") or ""), str(_cs.get("shot_id") or "")
+            if _idx_m.get(_cid, 0) - _idx_m.get(_pid, 0) > 1:
+                _iss = _seq_miss.detect_pair_transition_issues(_ps, _cs)
+                if not _seq_strict_m:
+                    _iss = [x for x in _iss if x.startswith("SEQ_CROSS_SCENE_UNMOTIVATED_JUMP")]
+                if _iss:
+                    _broken_m.append({"from": _pid, "to": _cid, "issues": _iss})
+        if _broken_m:
+            print(json.dumps({
+                "success": False,
+                "error": "POST_CUT_CONTINUITY_BROKEN",
+                "missing_shots": missing_shots,
+                "broken_cuts": _broken_m,
+                "message": "--allow-missing dropped a required bridge/transition and created an unmotivated jump; nothing was assembled.",
+            }, indent=2, ensure_ascii=False))
+            return 1
+
+    # C03 (G15): compute current EDL BEFORE assembling and enforce against any reviewed EDL lock!
+    _pre_edl: Optional[Dict[str, Any]] = None
+    if not prewarm:
+        from .core import edl_lock as _edl_pre
+        _reviewed_edl = None
+        try:
+            _reviewed_edl = _edl_pre.load_reviewed_edl(pdir)
+        except (OSError, ValueError) as _edl_exc:
+            print(json.dumps({
+                "success": False,
+                "error": "EDL_LOCK_UNREADABLE",
+                "message": f"Reviewed EDL lock cannot be read ({type(_edl_exc).__name__}); nothing was assembled.",
+            }, indent=2, ensure_ascii=False))
+            return 1
+        if _reviewed_edl is not None:
+            _kept_shots_edl = [s for s in (manifest.get("shots") or []) if isinstance(s, dict) and str(s.get("shot_id")) in clip_map]
+            _pre_edl = _edl_pre.compute_edl(_kept_shots_edl, clip_map, qc_reports)
+            _edl_chk = _edl_pre.check_edl_staleness(_reviewed_edl, _pre_edl)
+            if _edl_chk["stale"]:
+                print(json.dumps({
+                    "success": False,
+                    "error": "EDL_LOCK_STALE",
+                    "recorded_sha256": _edl_chk["recorded_sha256"],
+                    "current_sha256": _edl_chk["current_sha256"],
+                    "changed_shots": _edl_chk["changed_shots"],
+                    "message": "Current shot order, clip hashes, or trim windows differ from the reviewed EDL lock; "
+                               "re-review the updated EDL before assembling. Nothing was assembled.",
+                }, indent=2, ensure_ascii=False))
+                return 1
 
     out_mp4 = Path(args.output) if args.output else (pdir / "MASTER_OUTPUT" / "final_master_1080p.mp4")
     _prev_prune_env = os.environ.get("STUDIO_PRUNE_ASSEMBLE_SCRATCH")
     if getattr(args, "prune_scratch", False) and not prewarm:
         os.environ["STUDIO_PRUNE_ASSEMBLE_SCRATCH"] = "1"
+    from studio_face import readable_insert as _ri_asm
+    _pass_project_dir = _ri_asm.enabled(bible)
     try:
         res = MasterAssembler.assemble_project(
             **({"prewarm_open_shots": set(args.prewarm_open_shots)} if prewarm else {}),
@@ -3576,7 +3700,7 @@ def _assemble(args) -> int:
             clip_paths_by_shot=clip_map,
             output_mp4=out_mp4,
             story_bible=bible,
-            project_dir=pdir,
+            **({"project_dir": pdir} if _pass_project_dir else {}),
             qc_reports=qc_reports,
             bgm_path=Path(args.bgm) if args.bgm else None,
             room_tone_path=Path(args.room_tone) if args.room_tone else None,
@@ -3604,6 +3728,25 @@ def _assemble(args) -> int:
         if cut_ids:
             res["scene_review_cut_shots"] = sorted(cut_ids)
     gate_fail = False
+    if isinstance(res, dict) and res.get("success", True) is not False and out_mp4.is_file():
+        from .core import edl_lock as _edl
+        _kept_edl_shots = [s for s in (manifest.get("shots") or []) if isinstance(s, dict) and str(s.get("shot_id")) in clip_map]
+        edl_doc = _pre_edl or _edl.compute_edl(_kept_edl_shots, clip_map, qc_reports)
+        _edl.write_edl_lock(out_mp4.parent, edl_doc)
+        _ml_path = out_mp4.parent / "master_lock.json"
+        if _ml_path.is_file():
+            try:
+                _ml_doc = json.loads(_ml_path.read_text(encoding="utf-8"))
+                _tl_chk = _edl.verify_master_timeline(edl_doc, _ml_doc)
+                if not _tl_chk["ok"]:
+                    gate_fail = True
+                    res["success"] = False
+                    res["error"] = "EDL_TIMELINE_MISMATCH"
+                    res["edl_timeline_check"] = _tl_chk
+            except (OSError, ValueError):
+                gate_fail = True
+                res["success"] = False
+                res["error"] = "MASTER_LOCK_UNREADABLE"
     if isinstance(res, dict) and res.get("success", True) is not False:
         gate = _master_story_fact_gate(pdir, bible, out_mp4)
         if gate is not None:
@@ -3647,7 +3790,11 @@ def _master_story_fact_gate(pdir: Path, bible: Any, out_mp4: Path) -> Optional[D
     # cue break splits, "$24" / "thousand") is listed, not failed: no patch could clear it
     from .core.preprod_review import dropped_segment
     unplaced = [f for f in high if f.get("status") == "MISSING_CARRIER" and not f.get("shot_id")]
-    dropped = [f for f in unplaced if dropped_segment(pdir, f) is not None]
+    if rep.get("source_kind") in ("fountain", "story_facts"):
+        # H10: non-SRT sources have no split-SRT-cue fragments; every missing HIGH fact blocks the master!
+        dropped = list(unplaced)
+    else:
+        dropped = [f for f in unplaced if dropped_segment(pdir, f) is not None]
     missing = [f for f in high if f.get("status") == "MISSING_CARRIER" and f.get("shot_id")] + dropped
     source_only = [f for f in unplaced if f not in dropped]
     # a fact carried only by burned-in cards must stay up long enough to read (lock super_log t0 / t1)

@@ -88,11 +88,33 @@ STAGING_KINDS = ("omit", "reaction", "state_insert", "source_action")
 TAKES_BY_LEVEL = {"GREEN": 1, "AMBER": 2, "UNKNOWN": 3, "RED": 0}
 LEVEL_RANK = {"GREEN": 0, "AMBER": 1, "UNKNOWN": 2, "RED": 3}
 
-_ABBREV = {"mr.", "mrs.", "ms.", "dr.", "st.", "jr.", "sr.", "vs.", "etc.", "mt.", "no."}
-_TAG_RE = re.compile(r"\[[^\]]{1,40}\]")
-_TOKEN_RE = re.compile(r">>|\[[^\]]{1,40}\]|\S+")
+_ABBREV = {"mr.", "mrs.", "ms.", "dr.", "st.", "jr.", "sr.", "vs.", "etc.", "mt."}
+_TAG_RE = re.compile(r"\[[^\]]{1,500}\]")
+_TOKEN_RE = re.compile(r">>|\[[^\]]{1,500}\]|\S+")
 _SENT_END_RE = re.compile(r"[.!?…]+[\"'”’)\]]*$")
-_COLON_SPEAKER_RE = re.compile(r"^\s*([A-Z][A-Za-z .'\-]{0,30}):\s+(.+)$")
+_COLON_SPEAKER_RE = re.compile(r"^\s*([A-Z][A-Za-z0-9 .'\-]{0,24}):\s*(\S.*)$")
+_NON_SPEAKER_PREFIXES = {
+    "note", "warning", "chapter", "scene", "part", "act", "time", "date",
+    "case", "lot", "receipt", "title", "credit", "draft", "http", "https",
+    "update", "alert", "insert", "super", "card",
+}
+
+
+def _match_cue_speaker_prefix(raw: str) -> Tuple[Optional[str], str]:
+    """Extract speaker label from 'MARA: No.', 'Mara: No.', or 'MARA:No.' without misclassifying prose headers."""
+    m = _COLON_SPEAKER_RE.match(raw or "")
+    if not m:
+        return None, raw
+    lbl = m.group(1).strip()
+    rest = m.group(2).strip()
+    if not lbl or not rest or lbl.lower() in _NON_SPEAKER_PREFIXES:
+        return None, raw
+    words_lbl = lbl.split()
+    if len(words_lbl) > 3:
+        return None, raw
+    if lbl.isupper() or all(w[0].isupper() and w[1:].islower() for w in words_lbl if len(w) > 1):
+        return lbl, rest
+    return None, raw
 
 
 # --------------------------------------------------------------------------------------------------- paths
@@ -137,8 +159,11 @@ def _norm_tokens(text: str) -> List[str]:
 # ------------------------------------------------------------------------------------------------ segmenter
 
 
-def _is_sentence_end(word: str) -> bool:
+def _is_sentence_end(word: str, next_word: Optional[str] = None) -> bool:
     low = word.lower()
+    if low == "no.":
+        # L0046: "No." is an abbreviation ONLY when followed by a number (e.g. "Lot No. 12"), NEVER standalone "No."
+        return not (bool(next_word) and bool(re.match(r"^\d", str(next_word).lstrip("#"))))
     if low in _ABBREV or re.fullmatch(r"(?:[A-Za-z]\.){2,}", word):
         return False
     return bool(_SENT_END_RE.search(word))
@@ -231,11 +256,12 @@ def segment_srt(srt_path: Path, mf2: bool = False) -> Tuple[List[Dict[str, Any]]
             nxt = float(entries[i + 1][0].start_s)
             if start < nxt < end:
                 end = nxt
-        tokens = _TOKEN_RE.findall(text)
+        cue_spk, cue_text = _match_cue_speaker_prefix(text)
+        tokens = _TOKEN_RE.findall(cue_text)
         spoken = [t for t in tokens if t != ">>" and not _TAG_RE.fullmatch(t)]
         step = (end - start) / max(1, len(spoken))
         k = 0
-        turn = False
+        turn = bool(cue_spk)
         first_spoken = True
         for tok in tokens:
             if tok == ">>":
@@ -243,9 +269,21 @@ def segment_srt(srt_path: Path, mf2: bool = False) -> Tuple[List[Dict[str, Any]]
                 continue
             t0 = start + k * step
             if _TAG_RE.fullmatch(tok):
-                words.append({"tag": tok.strip("[]").strip(), "t0": round(t0, 2), "t1": round(t0, 2), "cue": cue.index})
+                inner_tag = tok.strip("[]").strip()
+                is_narrative_action = len(inner_tag.split()) >= 4
+                tag_t0 = round(start if (not spoken and is_narrative_action) else t0, 2)
+                tag_t1 = round(end if (not spoken and is_narrative_action) else (min(end, t0 + max(0.5, step)) if is_narrative_action else t0), 2)
+                words.append({
+                    "tag": inner_tag,
+                    "kind": "action" if is_narrative_action else "sound",
+                    "t0": tag_t0,
+                    "t1": max(tag_t0, tag_t1),
+                    "cue": cue.index,
+                })
                 continue
             word = {"w": tok, "t0": round(t0, 2), "t1": round(t0 + step, 2), "cue": cue.index, "turn": turn}
+            if cue_spk and first_spoken:
+                word["speaker_hint"] = cue_spk
             if overlap_split and first_spoken:
                 word["turn"] = True
                 word["overlap"] = True
@@ -262,33 +300,45 @@ def segment_srt(srt_path: Path, mf2: bool = False) -> Tuple[List[Dict[str, Any]]
         nonlocal buf, pending_turn
         if not buf:
             return
+        raw_text = " ".join(w["w"] for w in buf)
+        speaker_hint = buf[0].get("speaker_hint")
+        if not speaker_hint:
+            speaker_hint, raw_text = _match_cue_speaker_prefix(raw_text)
         seg = {
             "kind": "text",
-            "text": " ".join(w["w"] for w in buf),
+            "text": raw_text,
             "start_s": buf[0]["t0"],
             "end_s": buf[-1]["t1"],
             "turn_start": pending_turn,
             "cues": sorted({w["cue"] for w in buf}),
         }
+        if speaker_hint:
+            seg["speaker_hint"] = speaker_hint
         if buf[0].get("overlap"):
             seg["overlap_split"] = True
         segments.append(seg)
         buf = []
         pending_turn = False
 
-    for w in words:
+    for w_idx, w in enumerate(words):
         if "tag" in w:
             flush()
+            tag_kind = str(w.get("kind") or "sound")
             segments.append({
-                "kind": "sound", "text": f"[{w['tag']}]", "start_s": w["t0"], "end_s": w["t1"],
-                "turn_start": False, "cues": [w["cue"]],
+                "kind": tag_kind,
+                "text": w["tag"] if tag_kind == "action" else f"[{w['tag']}]",
+                "start_s": w["t0"],
+                "end_s": w["t1"],
+                "turn_start": tag_kind == "action",
+                "cues": [w["cue"]],
             })
             continue
         if w["turn"]:
             flush()
             pending_turn = True
         buf.append(w)
-        if _is_sentence_end(w["w"]) or len(buf) >= MAX_FORCED_SEGMENT_WORDS:
+        nxt_w = words[w_idx + 1]["w"] if (w_idx + 1 < len(words) and "w" in words[w_idx + 1]) else None
+        if _is_sentence_end(w["w"], nxt_w) or len(buf) >= MAX_FORCED_SEGMENT_WORDS:
             flush()
     flush()
     return _drop_cta_and_number(segments)
@@ -2244,7 +2294,8 @@ def rate_shot(shot: Dict[str, Any], bible: Dict[str, Any]) -> Dict[str, Any]:
             m = rx.search(clean)
             if m:
                 add("RED", phase, fam, m.group(0))
-        hv = re.search(rf"\b(?:{_HAND_VERB})\b[^.;]{{0,30}}?\b(?:{_SMALL_OBJ})\b", clean, re.I)
+        clean_hv = re.sub(r"^\s*insert\s*:\s*", "", clean, flags=re.I)
+        hv = re.search(rf"\b(?:{_HAND_VERB})\b[^.;]{{0,30}}?\b(?:{_SMALL_OBJ})\b", clean_hv, re.I)
         if hv and stage_kind != "state_insert":
             add("RED", phase, "hands on small object", hv.group(0))
         for m in _HAND_ON.finditer(clean):
@@ -2396,8 +2447,20 @@ def restage_red(beats: List[Dict[str, Any]], manifest: Dict[str, Any], ratings: 
                 skipped.append(bid)
             continue
         done.add(bid)
-        fams =sorted({x["family"] for x in r["reasons"] if x["level"] == "RED"})
+        fams = sorted({x["family"] for x in r["reasons"] if x["level"] == "RED"})
         before = {k: b.get(k) for k in RESTAGE_FIELDS}
+        # G09/H04: use shared semantic matcher from preprod_review so restage never silently drops must_show evidence
+        from . import preprod_review as _rv_ms
+        before_pic = f"{b.get('action_summary') or ''} {b.get('opening_state') or ''}"
+        covered_before = []
+        for ms_it in bible.get("must_show") or []:
+            ms_w = ms_it.get("what", "") if isinstance(ms_it, dict) else str(ms_it)
+            mt = _rv_ms._must_show_tokens(ms_w)
+            if not mt:
+                continue
+            r_pre, mism_pre = _rv_ms._must_show_beat_matches(ms_w, mt, before_pic)
+            if r_pre >= 0.5 and mism_pre is None:
+                covered_before.append((ms_w, mt))
         st = b.get("staging") or {}
         if st.get("kind") == "source_action":
             pid = st.get("prop_id")
@@ -2464,7 +2527,28 @@ def restage_red(beats: List[Dict[str, Any]], manifest: Dict[str, Any], ratings: 
                 choice = "empty set + off-screen sound"
         b.setdefault("restage_from", []).append({**before, "level": "RED", "families": fams})
         b["restage_note"] = choice
-        log.append({"beat_id": bid, "shot_id": shot["shot_id"], "families": fams, "restage": choice})
+        dropped_ms: List[str] = []
+        for ms_w, mt in covered_before:
+            still_cov = any(
+                _rv_ms._must_show_beat_matches(
+                    ms_w, mt, f"{ob.get('action_summary') or ''} {ob.get('opening_state') or ''}"
+                )[0] >= 0.5
+                and _rv_ms._must_show_beat_matches(
+                    ms_w, mt, f"{ob.get('action_summary') or ''} {ob.get('opening_state') or ''}"
+                )[1] is None
+                for ob in beats
+            )
+            if not still_cov:
+                dropped_ms.append(ms_w)
+        if dropped_ms:
+            b["restage_dropped_must_show"] = dropped_ms
+        log.append({
+            "beat_id": bid,
+            "shot_id": shot["shot_id"],
+            "families": fams,
+            "restage": choice,
+            **({"dropped_must_show": dropped_ms} if dropped_ms else {}),
+        })
     return log
 
 
@@ -2824,6 +2908,11 @@ def finish(project_dir: Path, audio_mode: str = "native_drama", cinematic_cutawa
                     "treatment": str(project_dir / "treatment.md")},
     })
     stale = stale_lock.locked(project_dir, bible, beats) if dp_on else []
+    try:
+        from . import effective_profile as _eff_prof
+        _eff_prof.write_effective_profile(project_dir)
+    except OSError:
+        pass
     if stale:   # D33: compile succeeded but a frozen beat keeps staging its source no longer says
         report["stale_locked_beats"] = stale
         return save(6)

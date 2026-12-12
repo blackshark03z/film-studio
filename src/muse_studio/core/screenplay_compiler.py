@@ -106,6 +106,13 @@ class ScreenplayCompiler:
     PROP_STOPWORDS = {
         "prop", "props", "the", "and", "for", "with", "from", "into",
         "that", "this", "his", "her", "its", "item",
+        # Generic material/color/institutional adjectives that cause cross-prop contamination on macro inserts
+        "county", "municipal", "official", "brass", "steel", "metal", "plastic",
+        "paper", "wooden", "wood", "oak", "dark", "pale", "black", "green",
+        "yellow", "pink", "blue", "red", "white", "grey", "gray", "open",
+        "closed", "plain", "worn", "old", "new", "small", "large", "antique",
+        "tarnished", "scratched", "intake", "office", "clerk", "desk", "field",
+        "house", "sealed", "numbered", "flat", "wet", "damp", "copy", "duplicate",
     }
 
     MUST_SHOW_STOPWORDS = {
@@ -1287,7 +1294,13 @@ class ScreenplayCompiler:
                     ch_matched = True
                     ch_state_note = str(val)
 
-            if not (text_matched or beat_matched or ch_matched):
+            if is_insert:
+                # Macro inserts depict ONLY their own focal prop(s): never pull unrelated props via chapter-wide fallback
+                # or incidental background references when the prop's core noun is not named in the insert description.
+                ch_matched = False
+                if not (text_matched or beat_matched):
+                    continue
+            elif not (text_matched or beat_matched or ch_matched):
                 continue
             state_note = beat_state_note if beat_matched else ch_state_note
             if bible is not None and in_frame_cast is not None:
@@ -1783,8 +1796,8 @@ class ScreenplayCompiler:
                     cap_dropped.append((shot_id, blk))
                     chars_present = [c for c in chars_present if c not in blk["cast_dropped"]]
                     is_multi = cls._is_multi_person_shot(framing, chars_present)
-            # blocking_v1 (WP-O): an at-rest director prop insert keeps the hand out; 3+ people turn "Two-Shot" to "Group Shot"
-            insert_at_rest = blk is not None and cls.prop_insert_at_rest(cutaway_type, stage, action_raw)
+            # G09 / WP-O: an at-rest director prop insert ("no hands") MUST keep the hand out even when blocking_v1 is OFF!
+            insert_at_rest = cls.prop_insert_at_rest(cutaway_type, stage, action_raw)
             framing_p = cls.group_framing_label(framing, blk["in_frame"]) if blk is not None else framing
             if is_prop_insert and not stage:
                 action_safe = action_safe.replace(
@@ -1865,10 +1878,14 @@ class ScreenplayCompiler:
             _is_any_insert_shot = bool(
                 is_prop_insert or state_insert or face_free_insert or "insert" in framing.lower()
             )
-            if cinema_staging_v2_on and not _is_any_insert_shot:
+            action_sanitized_from: Optional[str] = None
+            if cinema_staging_v2_on and not _is_any_insert_shot and not bool(b.get("preserve_prop_action")):
                 from muse_studio.core import cinema_staging_v2 as _cs2_sc
 
+                _act_before_cs2 = action_safe
                 action_safe = _cs2_sc.sanitize_character_shot_prop_physics(action_safe)
+                if action_safe != _act_before_cs2:
+                    action_sanitized_from = _act_before_cs2
                 if pre_text:
                     pre_text = _cs2_sc.sanitize_character_shot_prop_physics(pre_text)
             combined_beat_text = f"{action_safe} {dialogue or ''} {narration or ''}" + (f" {pre_text}" if pre_text else "")
@@ -1911,8 +1928,22 @@ class ScreenplayCompiler:
                     elsewhere = {str(p.get("id") or "") for p in props_ledger or [] if cls._prop_elsewhere(p, loc_id)}
                     carried_here = [c for c in carried_here if c[0] not in elsewhere]
                 prop_state_carried = kf_staging.carried_state_text(carried_here)
+            _loc_type_u = str(loc_info.get("location_type") or "").strip().upper()
+            _loc_blob_amb = f"{loc_info.get('name', '')} {loc_info.get('look_verbatim', '')}".lower()
+            _is_ext_loc_any = (
+                _loc_type_u == "EXT"
+                or bool(re.search(
+                    r"\b(?:exterior|ext\.|outdoor|asphalt|streetlamp|sidewalk|service\s+walk|chain-link|fence|curb|alley|courtyard|parking\s+lot|dock|pier|porch|driveway|roadway)\b",
+                    _loc_blob_amb,
+                ))
+            )
+            _default_amb = (
+                "quiet realistic outdoor ambient tone"
+                if _is_ext_loc_any
+                else "quiet realistic interior ambient tone"
+            )
             ambient = loc_info.get("ambient_sound") or cls.DEFAULT_AMBIENT_BY_LOC.get(
-                loc_id, "quiet realistic interior ambient tone"
+                loc_id, _default_amb
             )
 
             # Camera / Lens / Lighting / Flashback metadata
@@ -2102,6 +2133,8 @@ class ScreenplayCompiler:
                 combined_for_hands += f" {pre_text.lower()}"
             # Word-start match: "hands"/"holding" count, a name like "Chandler" does not.
             needs_hand_guard = any(re.search(rf"\b{k}", combined_for_hands) for k in cls.HAND_KEYWORDS)
+            if bool(b.get("preserve_prop_action")) and not opening_hands_hidden:
+                needs_hand_guard = True
             has_carry_clutch = (editorial_v5_on or live_grammar_on or cinema_v2_on) and bool(
                 cls._CARRY_CLUTCH_RE.search(combined_for_hands)
             )
@@ -2144,7 +2177,13 @@ class ScreenplayCompiler:
                 if allow_dlg_flow and cls._is_valid_shot_duration(_dur_raw, allow_flow_durations=True):
                     shot_duration_s = float(_dur_raw)
                 target_trim_s = None
-                if b.get("target_trim_duration_s") is not None and (flow_dur_on or is_offscreen_vo or bool(b.get("flow_model_hint"))):
+                _preserve_authored_trim = bool(
+                    flow_dur_on
+                    or is_offscreen_vo
+                    or bool(b.get("flow_model_hint"))
+                    or (bible.get("world_rules") or {}).get("model_first_preprod_v1") is True
+                )
+                if b.get("target_trim_duration_s") is not None and _preserve_authored_trim:
                     try:
                         _tr_v = float(b["target_trim_duration_s"])
                         if _tr_v > 0:
@@ -2512,8 +2551,13 @@ class ScreenplayCompiler:
                         if _is_night_dlg
                         else ""
                     )
+                    _loc_blob_dlg = f"{loc_info.get('name', '')} {loc_info.get('look_verbatim', '')}".lower()
+                    _is_ext_loc_dlg = bool(re.search(
+                        r"\b(?:exterior|ext\.|outdoor|asphalt|streetlamp|sidewalk|service\s+walk|chain-link|fence|curb|alley|courtyard|parking\s+lot|dock|pier|porch|driveway|roadway)\b",
+                        _loc_blob_dlg,
+                    ))
                     _custom_set_dlg = ""
-                    if _role_dlg in ("character_entrance", "character_exit"):
+                    if _role_dlg in ("character_entrance", "character_exit") and not _is_ext_loc_dlg:
                         _custom_set_dlg = _pd_tod_dlg.adapt_prose_to_time_of_day(
                             "Setting: Windowless interior hospital elevator corridor with smooth cream walls and recessed night fixtures; strictly no wooden bedroom doorframes, no exterior rainy windows, and no beds, armchairs, or station counters in frame."
                             if _open_corr_dlg
@@ -2532,8 +2576,22 @@ class ScreenplayCompiler:
                             "outdoor street-light bokeh, or other people in frame."
                         )
                     elif kf_staging.is_insert_item(b):
+                        _ins_txt_dlg = f"{b.get('action_summary') or ''} {b.get('opening_state') or ''}".lower()
+                        _default_surf_dlg = (
+                            "Tight macro wall surface under steady interior lighting"
+                            if ("wall clock" in _ins_txt_dlg or "mounted on" in _ins_txt_dlg)
+                            else ("Tight macro outdoor concrete ledge surface under steady ambient lighting"
+                                  if (_is_ext_loc_any and any(w in _ins_txt_dlg for w in ("ledge", "concrete", "gate", "rail")))
+                                  else ("Tight macro shelf surface under steady interior lighting"
+                                        if "shelf" in _ins_txt_dlg
+                                        else ("Tight macro open metal drawer interior under steady interior lighting"
+                                              if "drawer" in _ins_txt_dlg
+                                              else ("Tight macro outdoor surface only under steady ambient lighting"
+                                                    if _is_ext_loc_any
+                                                    else "Tight macro tabletop surface only under steady interior lighting"))))
+                        )
                         _surf_dlg = _pd_tod_dlg.adapt_prose_to_time_of_day(
-                            str(loc_info.get("insert_surface_override") or "").strip() or "Tight macro tabletop surface only under steady interior lighting",
+                            str(loc_info.get("insert_surface_override") or "").strip() or _default_surf_dlg,
                             _tod_dlg,
                         )
                         _custom_set_dlg = f"Setting: {_surf_dlg.rstrip('.')} (strictly hold exact macro framing and object scale of image 1; zero camera zoom-out, zero pan, and zero wider room view)."
@@ -2599,7 +2657,11 @@ class ScreenplayCompiler:
                     ) and (flow_dur_on or bool(b.get("flow_model_hint")) or int(float(_dur_hvo)) != 10):
                         shot_duration_s = float(_dur_hvo)
                     target_trim_s = min(7.5, shot_duration_s - 0.5)
-                    if b.get("target_trim_duration_s") is not None and (flow_dur_on or bool(b.get("flow_model_hint"))):
+                    if b.get("target_trim_duration_s") is not None and (
+                        flow_dur_on
+                        or bool(b.get("flow_model_hint"))
+                        or (bible.get("world_rules") or {}).get("model_first_preprod_v1") is True
+                    ):
                         try:
                             _tr_h = float(b["target_trim_duration_s"])
                             if _tr_h > 0:
@@ -2641,6 +2703,18 @@ class ScreenplayCompiler:
                     if g3_on and not short_use and not source_action:
                         biased = cls.charge_trim(target_trim_s, shot_duration_s, g3_charge, chapter_id, b)
                         target_trim_s = max(biased, target_trim_s) if craft_s2 else biased
+                    if (
+                        b.get("target_trim_duration_s") is not None
+                        and (bible.get("world_rules") or {}).get("model_first_preprod_v1") is True
+                        and (not craft_s2 or bool(b.get("readable_insert")))
+                        and not g3_on
+                    ):
+                        try:
+                            _tr_s = float(b["target_trim_duration_s"])
+                            if _tr_s > 0:
+                                target_trim_s = min(shot_duration_s, max(1.5, _tr_s))
+                        except (TypeError, ValueError):
+                            pass
                     shot_audio_mode = "SILENT_ACTION"
                     voiceover_text = None
                     if authored_scene_card:
@@ -2809,7 +2883,7 @@ class ScreenplayCompiler:
                     opening = f"Image 1 is the exact first frame of the shot, {framing_p}, {locked_gaze}. "
                     silence_clause = (
                         "Lips remain completely closed and still throughout; zero speaking, zero mouth opening, and zero lip movement."
-                        if cinema_staging_v2_on
+                        if (cinema_staging_v2_on and not mouth_action)
                         else (
                             "No words and no speech sound; any mouth movement stays silent."
                             if mouth_action
@@ -2821,7 +2895,18 @@ class ScreenplayCompiler:
                         if opening_state
                         else "Hold exact opening posture and gaze, lips completely closed."
                     )
-                    settle_clause = "Posture settles naturally. No head nodding or shaking."
+                    _authored_head_motion = bool(
+                        re.search(
+                            r"\b(?:shakes?\s+(?:her|his|their)\s+head|nods?(?:\s+once|\s+slowly|\s+quietly)?|head[\s-]?shake)\b",
+                            action_safe or "",
+                            re.IGNORECASE,
+                        )
+                    )
+                    settle_clause = (
+                        "Posture settles naturally."
+                        if _authored_head_motion
+                        else "Posture settles naturally. No head nodding or shaking."
+                    )
                     if no_face:   # gap_g3_v1: nothing here asks the camera to find a face
                         settle_clause = "The motion settles naturally."
                         cast_clause = "Show only what image 1 shows, same wardrobe and objects as the reference."
@@ -2897,14 +2982,19 @@ class ScreenplayCompiler:
                         if _is_night_sil
                         else ""
                     )
+                    _loc_blob_sil = f"{loc_info.get('name', '')} {loc_info.get('look_verbatim', '')}".lower()
+                    _is_ext_loc_sil = bool(re.search(
+                        r"\b(?:exterior|ext\.|outdoor|asphalt|streetlamp|sidewalk|service\s+walk|chain-link|fence|curb|alley|courtyard|parking\s+lot|dock|pier|porch|driveway|roadway)\b",
+                        _loc_blob_sil,
+                    ))
                     _custom_set_sil = ""
-                    if v3_arr_tilt_sc:
+                    if v3_arr_tilt_sc and not _is_ext_loc_sil:
                         _custom_set_sil = (
                             "Setting: Exterior matte-cream interior hallway corridor outside the closed wooden room door with "
                             "polished floor tile, baseboard trim, and the oak wooden door panel under soft warm recessed night "
                             "hallway lighting; strictly hold exact exterior hallway threshold with zero interior beds, zero armchairs, and zero exterior windows."
                         )
-                    elif _role_sil in ("character_entrance", "character_exit"):
+                    elif _role_sil in ("character_entrance", "character_exit") and not _is_ext_loc_sil:
                         _custom_set_sil = _pd_tod_sil.adapt_prose_to_time_of_day(
                             "Setting: Windowless interior hospital elevator corridor with smooth cream walls and recessed night fixtures; strictly no wooden bedroom doorframes, no exterior rainy windows, and no beds, armchairs, or station counters in frame."
                             if _open_corr_sil
@@ -2923,8 +3013,22 @@ class ScreenplayCompiler:
                             "outdoor street-light bokeh, or other people in frame."
                         )
                     elif kf_staging.is_insert_item(b):
+                        _ins_txt_sil = f"{b.get('action_summary') or ''} {b.get('opening_state') or ''}".lower()
+                        _default_surf_sil = (
+                            "Tight macro wall surface under steady interior lighting"
+                            if ("wall clock" in _ins_txt_sil or "mounted on" in _ins_txt_sil)
+                            else ("Tight macro outdoor concrete ledge surface under steady ambient lighting"
+                                  if (_is_ext_loc_any and any(w in _ins_txt_sil for w in ("ledge", "concrete", "gate", "rail")))
+                                  else ("Tight macro shelf surface under steady interior lighting"
+                                        if "shelf" in _ins_txt_sil
+                                        else ("Tight macro open metal drawer interior under steady interior lighting"
+                                              if "drawer" in _ins_txt_sil
+                                              else ("Tight macro outdoor surface only under steady ambient lighting"
+                                                    if _is_ext_loc_any
+                                                    else "Tight macro tabletop surface only under steady interior lighting"))))
+                        )
                         _surf_sil = _pd_tod_sil.adapt_prose_to_time_of_day(
-                            str(loc_info.get("insert_surface_override") or "").strip() or "Tight macro tabletop surface only under steady interior lighting",
+                            str(loc_info.get("insert_surface_override") or "").strip() or _default_surf_sil,
                             _tod_sil,
                         )
                         _custom_set_sil = f"Setting: {_surf_sil.rstrip('.')} (strictly hold exact macro framing and object scale of image 1; zero camera zoom-out, zero pan, and zero wider room view)."
@@ -3333,6 +3437,8 @@ class ScreenplayCompiler:
                 shots[-1]["continuity_role"] = str(b["continuity_role"])
             if b.get("anchored_prop_context"):
                 shots[-1]["anchored_prop_context"] = str(b["anchored_prop_context"])
+            if action_sanitized_from:
+                shots[-1]["action_sanitized_from"] = action_sanitized_from
             if b.get("shot_craft"):
                 shots[-1]["shot_craft"] = str(b["shot_craft"])
             if b.get("camera_craft_v4"):
