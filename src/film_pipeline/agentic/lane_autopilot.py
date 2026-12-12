@@ -172,8 +172,77 @@ def _file_sha256_safe(path: Path) -> Optional[str]:
         return None
 
 
+_PREPROD_SCHEMA_VERSION = "preprod/1"
+_VALID_CHECKS_VERSIONS = frozenset({
+    "preprod-review/3",
+    "preprod-review/4",
+    "preprod-review/3+gap-g7/1",
+    "preprod-review/4+gap-g7/1",
+})
+_S1_CHECKS_VERSION_FLAGS = (
+    "review_s1_v1",
+    "addressee_v1",
+    "stale_lock_v1",
+    "set_facts_guard_v1",
+    "a1_fields_v1",
+    "gap_g1_v1",
+    "muse_io_v1",
+    "coverage_variety_v1",
+)
+
+
+def _expected_checks_version(bible: Any) -> str:
+    """Pure-stdlib mirror of muse_studio.core.preprod_review._checks_version(bible) (R4-H01)."""
+    rules = bible.get("world_rules") if isinstance(bible, dict) else None
+    if not isinstance(rules, dict):
+        return "preprod-review/3"
+    edge_on = rules.get("blocking_v1") is True and rules.get("presence_edge_v1") is True
+    changed = edge_on or any(rules.get(k) is True for k in _S1_CHECKS_VERSION_FLAGS)
+    ver = "preprod-review/4" if changed else "preprod-review/3"
+    return ver + "+gap-g7/1" if rules.get("gap_g7_v1") is True else ver
+_PREPROD_LENSES = ("continuity", "story_flow", "generability")
+
+
 def _is_sha256_hex(val: Any) -> bool:
     return isinstance(val, str) and len(val) == 64 and all(c in "0123456789abcdef" for c in val.lower())
+
+
+def _is_valid_verify_block(v: Any) -> Tuple[bool, Optional[int]]:
+    if not isinstance(v, dict):
+        return False, None
+    rnd = v.get("round")
+    if type(rnd) is not int or rnd < 1:
+        return False, None
+    vbeats = v.get("beats")
+    vanswered = v.get("answered")
+    if not isinstance(vbeats, list) or not vbeats:
+        return False, None
+    if not isinstance(vanswered, list) or not vanswered:
+        return False, None
+    if not all(isinstance(a, str) and a in _PREPROD_LENSES for a in vanswered):
+        return False, None
+    return True, rnd
+
+
+def _film_chapters_from_beats(project_dir: Path) -> List[str]:
+    bp = Path(project_dir) / "beats.json"
+    if not bp.is_file():
+        return []
+    try:
+        raw = json.loads(bp.read_text(encoding="utf-8"))
+        if isinstance(raw, dict):
+            raw = raw.get("beats") or []
+        if not isinstance(raw, list):
+            return []
+        chs: List[str] = []
+        for b in raw:
+            if isinstance(b, dict) and b.get("chapter_id"):
+                ch = str(b["chapter_id"]).strip()
+                if ch and ch not in chs:
+                    chs.append(ch)
+        return chs
+    except (OSError, ValueError):
+        return []
 
 
 def _valid_lens_answer_file(path: Path, expected_lens: str = "") -> bool:
@@ -225,12 +294,13 @@ def _pending_lens_tasks(project_dir: Path) -> Tuple[bool, int, List[str]]:
         local_ans = (ans_dir / ans_name) if ans_name else None
         if not (local_ans and _valid_lens_answer_file(local_ans, lens_name)):
             unanswered += 1
-    chapters = st.get("chapters") if isinstance(st.get("chapters"), list) else []
-    for ch in chapters:
-        ch_s = str(ch or "").strip()
-        if not ch_s:
-            continue
-        for req_lens in ("continuity", "story_flow", "generability"):
+    state_chapters = [str(ch or "").strip() for ch in (st.get("chapters") or []) if str(ch or "").strip()] if isinstance(st.get("chapters"), list) else []
+    film_chapters = _film_chapters_from_beats(project_dir)
+    req_chapters = sorted(set(state_chapters) | set(film_chapters))
+    if not req_chapters:
+        unanswered += 1
+    for ch_s in req_chapters:
+        for req_lens in _PREPROD_LENSES:
             if (ch_s, req_lens) not in seen_pairs:
                 unanswered += 1
     return True, unanswered, sorted(set(ans_names))
@@ -267,6 +337,7 @@ def keyframes_block(project_dir: Path) -> str:
             or has_state
             or bool(rep.get("lenses_verified"))
             or isinstance(rep.get("reviewed_hashes"), dict)
+            or ("verify" in rep and rep.get("verify") is not None)
         )
         summary = rep.get("summary")
         if summary is not None and not isinstance(summary, dict):
@@ -274,25 +345,55 @@ def keyframes_block(project_dir: Path) -> str:
         if is_real_film and not isinstance(summary, dict):
             return f"{_PREPROD_REPORT_FILE} is incomplete (missing or invalid summary)"
         hard_open_n = summary.get("hard_open") if isinstance(summary, dict) else None
-        if hard_open_n is not None and (not isinstance(hard_open_n, int) or isinstance(hard_open_n, bool)):
-            return f"{_PREPROD_REPORT_FILE} is incomplete (non-int summary.hard_open)"
-        if is_real_film and not isinstance(hard_open_n, int):
-            return f"{_PREPROD_REPORT_FILE} is incomplete (missing or non-int summary.hard_open)"
+        if hard_open_n is not None and (type(hard_open_n) is not int or hard_open_n < 0):
+            return f"{_PREPROD_REPORT_FILE} is incomplete (invalid summary.hard_open)"
+        if is_real_film and type(hard_open_n) is not int:
+            return f"{_PREPROD_REPORT_FILE} is incomplete (missing or invalid summary.hard_open)"
         if kb:
             if rep.get("lens_pending") and not hard_open_n:
                 return f"{_PREPROD_REPORT_FILE}: lens review pending (beats or bible changed since the lens answers were asked)"
             return f"{_PREPROD_REPORT_FILE} has {'unresolved' if hard_open_n is None else hard_open_n} open HARD finding(s)"
-        if isinstance(hard_open_n, int) and hard_open_n > 0:
+        if type(hard_open_n) is int and hard_open_n > 0:
             return f"{_PREPROD_REPORT_FILE} has {hard_open_n} open HARD finding(s)"
         if rep.get("lens_pending"):
             return f"{_PREPROD_REPORT_FILE}: lens review pending (beats or bible changed since the lens answers were asked)"
-        if rep.get("exit_code") in (2, 3, 6):
-            return f"{_PREPROD_REPORT_FILE} exited {rep.get('exit_code')} (review incomplete or open)"
+        ec = rep.get("exit_code")
+        if ec is not None and type(ec) is not int:
+            return f"{_PREPROD_REPORT_FILE} is incomplete (non-int exit_code)"
+        if ec in (2, 3, 6):
+            return f"{_PREPROD_REPORT_FILE} exited {ec} (review incomplete or open)"
+        if rep.get("code_only") is True and rep.get("lenses_verified") is not True:
+            return f"{_PREPROD_REPORT_FILE}: lens review pending (code-only report cannot unblock keyframes)"
         if not is_real_film:
-            if rep.get("code_only") is True:
-                return f"{_PREPROD_REPORT_FILE}: lens review pending (code-only report cannot unblock keyframes)"
             return ""
-        if rep.get("lenses_verified") is not True or rep.get("exit_code") != 0:
+        if rep.get("schema_version") != _PREPROD_SCHEMA_VERSION:
+            return f"{_PREPROD_REPORT_FILE} is incomplete (invalid schema_version {rep.get('schema_version')!r})"
+        expected_cv: Optional[str] = None
+        bible_path_kb = pdir / "story_bible.json"
+        if bible_path_kb.is_file():
+            try:
+                _b_kb = json.loads(bible_path_kb.read_text(encoding="utf-8"))
+                if isinstance(_b_kb, dict):
+                    expected_cv = _expected_checks_version(_b_kb)
+            except (OSError, ValueError):
+                expected_cv = None
+        if expected_cv is not None:
+            if rep.get("checks_version") != expected_cv:
+                return f"{_PREPROD_REPORT_FILE} has mismatched checks_version ({rep.get('checks_version')!r} != {expected_cv!r})"
+        elif rep.get("checks_version") not in _VALID_CHECKS_VERSIONS:
+            return f"{_PREPROD_REPORT_FILE} has unsupported checks_version ({rep.get('checks_version')!r})"
+        findings_list = rep.get("findings")
+        if not isinstance(findings_list, list):
+            return f"{_PREPROD_REPORT_FILE} is incomplete (missing findings list)"
+        open_hard_rows = [
+            f for f in findings_list
+            if isinstance(f, dict)
+            and str(f.get("severity") or "").strip().upper() == "HARD"
+            and str(f.get("status") or "open").strip().lower() not in ("fixed", "waived")
+        ]
+        if open_hard_rows:
+            return f"{_PREPROD_REPORT_FILE} has {len(open_hard_rows)} open HARD finding(s) in findings list"
+        if rep.get("lenses_verified") is not True or type(ec) is not int or ec != 0:
             return f"{_PREPROD_REPORT_FILE}: lens review pending (missing lenses_verified=True or exit_code=0)"
         rev_hashes = rep.get("reviewed_hashes")
         if not isinstance(rev_hashes, dict):
@@ -314,17 +415,98 @@ def keyframes_block(project_dir: Path) -> str:
                     return f"{_PREPROD_REPORT_FILE} is stale ({fname} changed after review)"
             elif exists_now:
                 return f"{_PREPROD_REPORT_FILE} is incomplete (missing {hkey})"
-        is_verify_pass = isinstance(rep.get("verify"), dict)
-        if not is_verify_pass:
+        has_verify_key = "verify" in rep and rep.get("verify") is not None
+        if has_verify_key:
+            valid_v, v_rnd = _is_valid_verify_block(rep.get("verify"))
+            if not valid_v or v_rnd is None:
+                return f"{_PREPROD_REPORT_FILE} is incomplete (invalid verify block)"
+            want_vst = rev_hashes.get("verify_state_sha256")
+            if not _is_sha256_hex(want_vst):
+                return f"{_PREPROD_REPORT_FILE} is incomplete (missing verify_state_sha256)"
+            vst_path = pdir / "preprod" / "review" / f"verify_r{v_rnd:02d}_state.json"
+            if _file_sha256_safe(vst_path) != want_vst:
+                return f"{_PREPROD_REPORT_FILE} is stale (verify state missing or changed after review)"
+            try:
+                vst_doc = json.loads(vst_path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                return f"{_PREPROD_REPORT_FILE} is incomplete (unreadable verify state)"
+            v_block = rep.get("verify")
+            if (
+                not isinstance(vst_doc, dict)
+                or vst_doc.get("round") != v_rnd
+                or not (isinstance(vst_doc.get("digest"), str) and vst_doc["digest"].strip())
+                or vst_doc.get("applied") != v_block
+                or not isinstance(vst_doc.get("tasks"), list)
+                or not vst_doc["tasks"]
+            ):
+                return f"{_PREPROD_REPORT_FILE} is incomplete (invalid verify state contents)"
+            v_task_lenses = {
+                str(t.get("lens") or "").strip()
+                for t in vst_doc["tasks"]
+                if isinstance(t, dict)
+            }
+            if not set(_PREPROD_LENSES).issubset(v_task_lenses):
+                return f"{_PREPROD_REPORT_FILE} is incomplete (verify state missing required lenses)"
+            v_skipped = {str(s) for s in (v_block.get("skipped") or [])}
+            if len(v_skipped) >= len(_PREPROD_LENSES):
+                return f"{_PREPROD_REPORT_FILE} is incomplete (all verify lenses skipped)"
+            v_ans_hashes = rev_hashes.get("verify_answers_sha256")
+            if not isinstance(v_ans_hashes, dict) or not v_ans_hashes:
+                return f"{_PREPROD_REPORT_FILE} is incomplete (missing verify_answers_sha256)"
+            ans_dir = pdir / "preprod" / "answers"
+            for t in vst_doc["tasks"]:
+                if not isinstance(t, dict):
+                    return f"{_PREPROD_REPORT_FILE} is incomplete (malformed verify task)"
+                tlens = str(t.get("lens") or "").strip()
+                if tlens in v_skipped:
+                    continue
+                tname = Path(str(t.get("answer") or "")).name
+                if not tname or tname not in v_ans_hashes:
+                    return f"{_PREPROD_REPORT_FILE} is incomplete (verify answer {tname or tlens} missing from reviewed_hashes)"
+                v_ap = ans_dir / tname
+                if not _is_sha256_hex(v_ans_hashes.get(tname)) or _file_sha256_safe(v_ap) != v_ans_hashes.get(tname):
+                    return f"{_PREPROD_REPORT_FILE} is stale (verify answer {tname} missing or changed after review)"
+                try:
+                    v_adoc = json.loads(v_ap.read_text(encoding="utf-8"))
+                except (OSError, ValueError):
+                    return f"{_PREPROD_REPORT_FILE} is stale (verify answer {tname} unreadable)"
+                if (
+                    not isinstance(v_adoc, dict)
+                    or v_adoc.get("lens") != tlens
+                    or v_adoc.get("round") != v_rnd
+                    or not isinstance(v_adoc.get("findings"), list)
+                    or not isinstance(v_adoc.get("closed"), list)
+                ):
+                    return f"{_PREPROD_REPORT_FILE} is stale (verify answer {tname} invalid)"
+            for aname, want_asha in v_ans_hashes.items():
+                if not _is_sha256_hex(want_asha) or _file_sha256_safe(ans_dir / Path(aname).name) != want_asha:
+                    return f"{_PREPROD_REPORT_FILE} is stale (verify answer {aname} missing or changed after review)"
+            if has_state:
+                if unanswered > 0:
+                    return f"{_PREPROD_REPORT_FILE}: lens review pending ({unanswered} unanswered or invalid lens answer(s))"
+                want_st = rev_hashes.get("review_state_sha256")
+                if not _is_sha256_hex(want_st) or _file_sha256_safe(pdir / "preprod" / "review" / "review_state.json") != want_st:
+                    return f"{_PREPROD_REPORT_FILE} is stale (review_state.json missing or changed after review)"
+                ans_hashes = rev_hashes.get("answers_sha256")
+                if not isinstance(ans_hashes, dict) or not ans_hashes:
+                    return f"{_PREPROD_REPORT_FILE} is incomplete (missing answers_sha256)"
+                for aname in expected_answers:
+                    if aname not in ans_hashes:
+                        return f"{_PREPROD_REPORT_FILE} is incomplete (answer {aname} missing from reviewed_hashes)"
+                for aname, want_asha in ans_hashes.items():
+                    if not _is_sha256_hex(want_asha) or _file_sha256_safe(ans_dir / Path(aname).name) != want_asha:
+                        return f"{_PREPROD_REPORT_FILE} is stale (lens answer {aname} changed after review)"
+        else:
             if not has_state:
                 return f"{_PREPROD_REPORT_FILE}: lens review pending (preprod review_state.json missing)"
             if unanswered > 0:
                 return f"{_PREPROD_REPORT_FILE}: lens review pending ({unanswered} unanswered or invalid lens answer(s))"
             want_st = rev_hashes.get("review_state_sha256")
-            if want_st:
-                cur_st = _file_sha256_safe(pdir / "preprod" / "review" / "review_state.json")
-                if not _is_sha256_hex(want_st) or cur_st != want_st:
-                    return f"{_PREPROD_REPORT_FILE} is stale (review_state.json changed after review)"
+            if not _is_sha256_hex(want_st):
+                return f"{_PREPROD_REPORT_FILE} is incomplete (missing review_state_sha256)"
+            cur_st = _file_sha256_safe(pdir / "preprod" / "review" / "review_state.json")
+            if cur_st != want_st:
+                return f"{_PREPROD_REPORT_FILE} is stale (review_state.json changed after review)"
             ans_hashes = rev_hashes.get("answers_sha256")
             if not isinstance(ans_hashes, dict) or not ans_hashes:
                 return f"{_PREPROD_REPORT_FILE} is incomplete (missing answers_sha256)"
@@ -340,15 +522,6 @@ def keyframes_block(project_dir: Path) -> str:
                     return f"{_PREPROD_REPORT_FILE} is stale (lens answer {aname} missing after review)"
                 if cur_asha != want_asha:
                     return f"{_PREPROD_REPORT_FILE} is stale (lens answer {aname} changed after review)"
-        else:
-            if has_state and unanswered > 0:
-                return f"{_PREPROD_REPORT_FILE}: lens review pending ({unanswered} unanswered or invalid lens answer(s))"
-            ans_hashes = rev_hashes.get("answers_sha256")
-            if isinstance(ans_hashes, dict):
-                ans_dir = pdir / "preprod" / "answers"
-                for aname, want_asha in ans_hashes.items():
-                    if not _is_sha256_hex(want_asha) or _file_sha256_safe(ans_dir / Path(aname).name) != want_asha:
-                        return f"{_PREPROD_REPORT_FILE} is stale (lens answer {aname} changed after review)"
     except (OSError, ValueError, AttributeError) as exc:
         return f"{_PREPROD_REPORT_FILE} cannot be read ({type(exc).__name__})"
     return ""

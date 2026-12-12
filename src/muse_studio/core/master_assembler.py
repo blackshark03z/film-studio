@@ -2161,9 +2161,14 @@ class MasterAssembler:
             qc_entry = (qc_reports or {}).get(sid, {})
             qc_m = qc_entry.get("metrics", {})
             tw = qc_m.get("trim_window", {})
-
-            trim_in = float(tw.get("trim_in_s", 0.0))
-            trim_out = float(tw.get("trim_out_s", min(raw_dur, s.get("target_trim_duration_s") or raw_dur)))
+            from . import edl_lock as _edl_ma
+            _res_in, _res_out, _res_bad = _edl_ma.resolve_shot_trim(s, qc_entry, master_dur=raw_dur)
+            if not _res_bad and _res_in is not None and _res_out is not None:
+                trim_in = float(_res_in)
+                trim_out = min(raw_dur, float(_res_out))
+            else:
+                trim_in = float(tw.get("trim_in_s", 0.0)) if isinstance(tw, dict) else 0.0
+                trim_out = float(tw.get("trim_out_s", min(raw_dur, s.get("target_trim_duration_s") or raw_dur))) if isinstance(tw, dict) else min(raw_dur, s.get("target_trim_duration_s") or raw_dur)
             v3_caps: Optional[Tuple[float, float]] = None
             if isinstance(s.get("resolved_camera_craft"), dict):
                 from . import cinema_grammar_v3 as _cg3_ma
@@ -3117,10 +3122,26 @@ class MasterAssembler:
                 "ov_in_s": ov,
                 "ov_out_s": ov_out,
             })
+            raw_clip_sha: Optional[str] = None
+            try:
+                _h_rc = hashlib.sha256()
+                with open(job["raw_clip"], "rb") as _fh_rc:
+                    for _chk in iter(lambda: _fh_rc.read(1 << 20), b""):
+                        _h_rc.update(_chk)
+                raw_clip_sha = _h_rc.hexdigest()
+            except OSError:
+                raw_clip_sha = None
+            _tl_trim_in = round(float(trim_in), 3)
+            _tl_trim_out = round(float(trim_in) + float(job.get("raw_in_dur") or actual_seg_dur), 3)
             shot_timeline.append({
                 "shot_id": sid,
                 "start_s": round(seg_start, 3),
+                "end_s": round(seg_start + actual_seg_dur, 3),
                 "duration_s": round(actual_seg_dur, 3),
+                "trim_in_s": _tl_trim_in,
+                "trim_out_s": _tl_trim_out,
+                "speed_factor": round(float(job.get("shot_sf") or 1.0), 3),
+                "clip_sha256": raw_clip_sha or "",
                 "ov_in_s": round(ov, 3),
                 "ov_out_s": round(ov_out, 3),
                 "norm_clip": str(norm_out),

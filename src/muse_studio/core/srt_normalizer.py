@@ -328,11 +328,17 @@ class SRTNormalizer:
         if story_end_s - cursor > 1.0:
             uncovered_gaps.append({"start_s": round(cursor, 2), "end_s": round(story_end_s, 2), "gap_s": round(story_end_s - cursor, 2)})
         largest_gap_s = max((g["gap_s"] for g in uncovered_gaps), default=0.0)
-        uncovered_cue_indices = [
-            int(c.index)
-            for c in cleaned
-            if not any(s0 < float(c.end_s) and s1 > float(c.start_s) for s0, s1 in spans)
-        ]
+        uncovered_cue_indices = []
+        for c in cleaned:
+            c_start, c_end = float(c.start_s), float(c.end_s)
+            c_dur = max(0.0, c_end - c_start)
+            min_ov = min(0.25, 0.25 * c_dur) if c_dur > 0.0 else 0.0
+            covered = any(
+                (min(s1, c_end) - max(s0, c_start)) >= max(1e-6, min_ov)
+                for s0, s1 in spans
+            )
+            if not covered:
+                uncovered_cue_indices.append(int(c.index))
         covered_cues_count = max(0, len(cleaned) - len(uncovered_cue_indices))
 
         errors: List[str] = []
@@ -390,7 +396,7 @@ class SRTNormalizer:
                 f"DUPLICATE_SOURCE_SPAN: Phát hiện trùng lặp khoảng nguồn (local_duplicates={local_duplicates}, "
                 f"tổng khoảng khai báo {raw_span_sum:.1f} vs hợp khoảng {union_covered_s:.1f})."
             )
-        if len(cleaned) >= 6 and len(uncovered_cue_indices) >= max(3, int(len(cleaned) * 0.2)):
+        if len(cleaned) >= 2 and len(uncovered_cue_indices) > 0:
             errors.append(
                 f"UNCOVERED_SRT_CUES: Bỏ sót {len(uncovered_cue_indices)}/{len(cleaned)} cue nguồn chưa được ánh xạ (cues={uncovered_cue_indices[:12]})."
             )

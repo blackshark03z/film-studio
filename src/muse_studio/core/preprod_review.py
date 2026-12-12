@@ -103,8 +103,54 @@ def _file_sha256_safe(path: Path) -> Optional[str]:
         return None
 
 
+_VALID_CHECKS_VERSIONS = frozenset({
+    "preprod-review/3",
+    "preprod-review/4",
+    "preprod-review/3+gap-g7/1",
+    "preprod-review/4+gap-g7/1",
+})
+
+
 def _is_sha256_hex(val: Any) -> bool:
     return isinstance(val, str) and len(val) == 64 and all(c in "0123456789abcdef" for c in val.lower())
+
+
+def _is_valid_verify_block(v: Any) -> Tuple[bool, Optional[int]]:
+    if not isinstance(v, dict):
+        return False, None
+    rnd = v.get("round")
+    if type(rnd) is not int or rnd < 1:
+        return False, None
+    vbeats = v.get("beats")
+    vanswered = v.get("answered")
+    if not isinstance(vbeats, list) or not vbeats:
+        return False, None
+    if not isinstance(vanswered, list) or not vanswered:
+        return False, None
+    if not all(isinstance(a, str) and a in LENSES for a in vanswered):
+        return False, None
+    return True, rnd
+
+
+def _film_chapters_from_beats(project_dir: Path) -> List[str]:
+    bp = Path(project_dir) / "beats.json"
+    if not bp.is_file():
+        return []
+    try:
+        raw = json.loads(bp.read_text(encoding="utf-8"))
+        if isinstance(raw, dict):
+            raw = raw.get("beats") or []
+        if not isinstance(raw, list):
+            return []
+        chs: List[str] = []
+        for b in raw:
+            if isinstance(b, dict) and b.get("chapter_id"):
+                ch = str(b["chapter_id"]).strip()
+                if ch and ch not in chs:
+                    chs.append(ch)
+        return chs
+    except (OSError, ValueError):
+        return []
 
 
 def _valid_lens_answer_file(path: Path, expected_lens: str = "") -> bool:
@@ -125,8 +171,8 @@ def _valid_lens_answer_file(path: Path, expected_lens: str = "") -> bool:
     return True
 
 
-def _collect_reviewed_hashes(project_dir: Path) -> Dict[str, Any]:
-    """Snapshot SHA-256 digests of beats, story_bible, shots_manifest, review_state, and all lens answer files (G10)."""
+def _collect_reviewed_hashes(project_dir: Path, verify_rnd: Optional[int] = None) -> Dict[str, Any]:
+    """Snapshot SHA-256 digests of beats, story_bible, shots_manifest, review_state, lens answers, and verify artifacts."""
     pdir = Path(project_dir)
     out: Dict[str, Any] = {
         "beats_sha256": _file_sha256_safe(pdir / "beats.json"),
@@ -152,11 +198,31 @@ def _collect_reviewed_hashes(project_dir: Path) -> Dict[str, Any]:
             pass
     if ans_hashes:
         out["answers_sha256"] = dict(sorted(ans_hashes.items()))
+    if verify_rnd is not None:
+        vst_path = pdir / "preprod" / "review" / f"verify_r{verify_rnd:02d}_state.json"
+        vst_sha = _file_sha256_safe(vst_path)
+        if vst_sha:
+            out["verify_state_sha256"] = vst_sha
+        v_ans_hashes: Dict[str, str] = {}
+        if vst_path.is_file():
+            try:
+                vst = json.loads(vst_path.read_text(encoding="utf-8"))
+                skipped_v = set((vst.get("skipped") or []) if isinstance(vst, dict) else [])
+                for t in (vst.get("tasks") or []) if isinstance(vst, dict) else []:
+                    if isinstance(t, dict) and t.get("lens") not in skipped_v and t.get("answer"):
+                        aname = Path(str(t["answer"])).name
+                        asha = _file_sha256_safe(ans_dir / aname)
+                        if asha:
+                            v_ans_hashes[aname] = asha
+            except (OSError, ValueError):
+                pass
+        if v_ans_hashes:
+            out["verify_answers_sha256"] = dict(sorted(v_ans_hashes.items()))
     return out
 
 
 def _pending_lens_tasks(project_dir: Path) -> Tuple[bool, int, List[str]]:
-    """Return (has_review_state, unanswered_or_invalid_count, expected_answer_names) from review_state.json."""
+    """Return (has_review_state, unanswered_or_invalid_count, expected_answer_names) deriving required chapters from beats.json."""
     state_path = Path(project_dir) / "preprod" / "review" / "review_state.json"
     if not state_path.is_file():
         return False, 0, []
@@ -186,11 +252,12 @@ def _pending_lens_tasks(project_dir: Path) -> Tuple[bool, int, List[str]]:
         local_ans = (ans_dir / ans_name) if ans_name else None
         if not (local_ans and _valid_lens_answer_file(local_ans, lens_name)):
             unanswered += 1
-    chapters = st.get("chapters") if isinstance(st.get("chapters"), list) else []
-    for ch in chapters:
-        ch_s = str(ch or "").strip()
-        if not ch_s:
-            continue
+    state_chapters = [str(ch or "").strip() for ch in (st.get("chapters") or []) if str(ch or "").strip()] if isinstance(st.get("chapters"), list) else []
+    film_chapters = _film_chapters_from_beats(project_dir)
+    req_chapters = sorted(set(state_chapters) | set(film_chapters))
+    if not req_chapters:
+        unanswered += 1
+    for ch_s in req_chapters:
         for req_lens in LENSES:
             if (ch_s, req_lens) not in seen_pairs:
                 unanswered += 1
@@ -199,9 +266,9 @@ def _pending_lens_tasks(project_dir: Path) -> Tuple[bool, int, List[str]]:
 
 def keyframes_block(project_dir: Path) -> str:
     """Why scene keyframes may not be sent now ("" = they may): fail-closed on unreadable/malformed report,
-    missing/non-bool keyframes_blocked, missing/non-int summary.hard_open, open HARD findings, pending/invalid
-    lens answers, deleted review_state.json, code-only reports without verified full lenses, or missing/tampered
-    reviewed_hashes across beats.json, story_bible.json, shots_manifest.json, review_state.json, and lens answers."""
+    missing/non-bool keyframes_blocked, missing/non-int/negative summary.hard_open, non-int exit_code, open HARD rows
+    in findings list, obsolete checks_version, missing schema_version, forged verify block, missing/tampered
+    review_state.json or lens answers, or stale reviewed_hashes across beats/bible/manifest/state/answers."""
     pdir = Path(project_dir)
     path = pdir / REPORT_FILE
     has_state, unanswered, expected_answers = _pending_lens_tasks(pdir)
@@ -230,6 +297,7 @@ def keyframes_block(project_dir: Path) -> str:
             or has_state
             or bool(rep.get("lenses_verified"))
             or isinstance(rep.get("reviewed_hashes"), dict)
+            or ("verify" in rep and rep.get("verify") is not None)
         )
         summary = rep.get("summary")
         if summary is not None and not isinstance(summary, dict):
@@ -237,25 +305,55 @@ def keyframes_block(project_dir: Path) -> str:
         if is_real_film and not isinstance(summary, dict):
             return f"{REPORT_FILE} is incomplete (missing or invalid summary)"
         hard_open_n = summary.get("hard_open") if isinstance(summary, dict) else None
-        if hard_open_n is not None and (not isinstance(hard_open_n, int) or isinstance(hard_open_n, bool)):
-            return f"{REPORT_FILE} is incomplete (non-int summary.hard_open)"
-        if is_real_film and not isinstance(hard_open_n, int):
-            return f"{REPORT_FILE} is incomplete (missing or non-int summary.hard_open)"
+        if hard_open_n is not None and (type(hard_open_n) is not int or hard_open_n < 0):
+            return f"{REPORT_FILE} is incomplete (invalid summary.hard_open)"
+        if is_real_film and type(hard_open_n) is not int:
+            return f"{REPORT_FILE} is incomplete (missing or invalid summary.hard_open)"
         if kb:
             if rep.get("lens_pending") and not hard_open_n:
                 return f"{REPORT_FILE}: lens review pending (beats or bible changed since the lens answers were asked)"
             return f"{REPORT_FILE} has {'unresolved' if hard_open_n is None else hard_open_n} open HARD finding(s)"
-        if isinstance(hard_open_n, int) and hard_open_n > 0:
+        if type(hard_open_n) is int and hard_open_n > 0:
             return f"{REPORT_FILE} has {hard_open_n} open HARD finding(s)"
         if rep.get("lens_pending"):
             return f"{REPORT_FILE}: lens review pending (beats or bible changed since the lens answers were asked)"
-        if rep.get("exit_code") in (EXIT_REVIEW_WAITING, EXIT_REVIEW_REJECTED, EXIT_REVIEW_OPEN):
-            return f"{REPORT_FILE} exited {rep.get('exit_code')} (review incomplete or open)"
+        ec = rep.get("exit_code")
+        if ec is not None and type(ec) is not int:
+            return f"{REPORT_FILE} is incomplete (non-int exit_code)"
+        if ec in (EXIT_REVIEW_WAITING, EXIT_REVIEW_REJECTED, EXIT_REVIEW_OPEN):
+            return f"{REPORT_FILE} exited {ec} (review incomplete or open)"
+        if rep.get("code_only") is True and rep.get("lenses_verified") is not True:
+            return f"{REPORT_FILE}: lens review pending (code-only report cannot unblock keyframes)"
         if not is_real_film:
-            if rep.get("code_only") is True:
-                return f"{REPORT_FILE}: lens review pending (code-only report cannot unblock keyframes)"
             return ""
-        if rep.get("lenses_verified") is not True or rep.get("exit_code") != 0:
+        if rep.get("schema_version") != P.SCHEMA_VERSION:
+            return f"{REPORT_FILE} is incomplete (invalid schema_version {rep.get('schema_version')!r})"
+        expected_cv: Optional[str] = None
+        bible_path_kb = pdir / "story_bible.json"
+        if bible_path_kb.is_file():
+            try:
+                _b_kb = json.loads(bible_path_kb.read_text(encoding="utf-8"))
+                if isinstance(_b_kb, dict):
+                    expected_cv = _checks_version(_b_kb)
+            except (OSError, ValueError):
+                expected_cv = None
+        if expected_cv is not None:
+            if rep.get("checks_version") != expected_cv:
+                return f"{REPORT_FILE} has mismatched checks_version ({rep.get('checks_version')!r} != {expected_cv!r})"
+        elif rep.get("checks_version") not in _VALID_CHECKS_VERSIONS:
+            return f"{REPORT_FILE} has unsupported checks_version ({rep.get('checks_version')!r})"
+        findings_list = rep.get("findings")
+        if not isinstance(findings_list, list):
+            return f"{REPORT_FILE} is incomplete (missing findings list)"
+        open_hard_rows = [
+            f for f in findings_list
+            if isinstance(f, dict)
+            and str(f.get("severity") or "").strip().upper() == "HARD"
+            and str(f.get("status") or "open").strip().lower() not in ("fixed", "waived")
+        ]
+        if open_hard_rows:
+            return f"{REPORT_FILE} has {len(open_hard_rows)} open HARD finding(s) in findings list"
+        if rep.get("lenses_verified") is not True or type(ec) is not int or ec != 0:
             return f"{REPORT_FILE}: lens review pending (missing lenses_verified=True or exit_code=0)"
         rev_hashes = rep.get("reviewed_hashes")
         if not isinstance(rev_hashes, dict):
@@ -277,17 +375,98 @@ def keyframes_block(project_dir: Path) -> str:
                     return f"{REPORT_FILE} is stale ({fname} changed after review)"
             elif exists_now:
                 return f"{REPORT_FILE} is incomplete (missing {hkey})"
-        is_verify_pass = isinstance(rep.get("verify"), dict)
-        if not is_verify_pass:
+        has_verify_key = "verify" in rep and rep.get("verify") is not None
+        if has_verify_key:
+            valid_v, v_rnd = _is_valid_verify_block(rep.get("verify"))
+            if not valid_v or v_rnd is None:
+                return f"{REPORT_FILE} is incomplete (invalid verify block)"
+            want_vst = rev_hashes.get("verify_state_sha256")
+            if not _is_sha256_hex(want_vst):
+                return f"{REPORT_FILE} is incomplete (missing verify_state_sha256)"
+            vst_path = pdir / "preprod" / "review" / f"verify_r{v_rnd:02d}_state.json"
+            if _file_sha256_safe(vst_path) != want_vst:
+                return f"{REPORT_FILE} is stale (verify state missing or changed after review)"
+            try:
+                vst_doc = json.loads(vst_path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                return f"{REPORT_FILE} is incomplete (unreadable verify state)"
+            v_block = rep.get("verify")
+            if (
+                not isinstance(vst_doc, dict)
+                or vst_doc.get("round") != v_rnd
+                or not (isinstance(vst_doc.get("digest"), str) and vst_doc["digest"].strip())
+                or vst_doc.get("applied") != v_block
+                or not isinstance(vst_doc.get("tasks"), list)
+                or not vst_doc["tasks"]
+            ):
+                return f"{REPORT_FILE} is incomplete (invalid verify state contents)"
+            v_task_lenses = {
+                str(t.get("lens") or "").strip()
+                for t in vst_doc["tasks"]
+                if isinstance(t, dict)
+            }
+            if not set(LENSES).issubset(v_task_lenses):
+                return f"{REPORT_FILE} is incomplete (verify state missing required lenses)"
+            v_skipped = {str(s) for s in (v_block.get("skipped") or [])}
+            if len(v_skipped) >= len(LENSES):
+                return f"{REPORT_FILE} is incomplete (all verify lenses skipped)"
+            v_ans_hashes = rev_hashes.get("verify_answers_sha256")
+            if not isinstance(v_ans_hashes, dict) or not v_ans_hashes:
+                return f"{REPORT_FILE} is incomplete (missing verify_answers_sha256)"
+            ans_dir = pdir / "preprod" / "answers"
+            for t in vst_doc["tasks"]:
+                if not isinstance(t, dict):
+                    return f"{REPORT_FILE} is incomplete (malformed verify task)"
+                tlens = str(t.get("lens") or "").strip()
+                if tlens in v_skipped:
+                    continue
+                tname = Path(str(t.get("answer") or "")).name
+                if not tname or tname not in v_ans_hashes:
+                    return f"{REPORT_FILE} is incomplete (verify answer {tname or tlens} missing from reviewed_hashes)"
+                v_ap = ans_dir / tname
+                if not _is_sha256_hex(v_ans_hashes.get(tname)) or _file_sha256_safe(v_ap) != v_ans_hashes.get(tname):
+                    return f"{REPORT_FILE} is stale (verify answer {tname} missing or changed after review)"
+                try:
+                    v_adoc = json.loads(v_ap.read_text(encoding="utf-8"))
+                except (OSError, ValueError):
+                    return f"{REPORT_FILE} is stale (verify answer {tname} unreadable)"
+                if (
+                    not isinstance(v_adoc, dict)
+                    or v_adoc.get("lens") != tlens
+                    or v_adoc.get("round") != v_rnd
+                    or not isinstance(v_adoc.get("findings"), list)
+                    or not isinstance(v_adoc.get("closed"), list)
+                ):
+                    return f"{REPORT_FILE} is stale (verify answer {tname} invalid)"
+            for aname, want_asha in v_ans_hashes.items():
+                if not _is_sha256_hex(want_asha) or _file_sha256_safe(ans_dir / Path(aname).name) != want_asha:
+                    return f"{REPORT_FILE} is stale (verify answer {aname} missing or changed after review)"
+            if has_state:
+                if unanswered > 0:
+                    return f"{REPORT_FILE}: lens review pending ({unanswered} unanswered or invalid lens answer(s))"
+                want_st = rev_hashes.get("review_state_sha256")
+                if not _is_sha256_hex(want_st) or _file_sha256_safe(pdir / "preprod" / "review" / "review_state.json") != want_st:
+                    return f"{REPORT_FILE} is stale (review_state.json missing or changed after review)"
+                ans_hashes = rev_hashes.get("answers_sha256")
+                if not isinstance(ans_hashes, dict) or not ans_hashes:
+                    return f"{REPORT_FILE} is incomplete (missing answers_sha256)"
+                for aname in expected_answers:
+                    if aname not in ans_hashes:
+                        return f"{REPORT_FILE} is incomplete (answer {aname} missing from reviewed_hashes)"
+                for aname, want_asha in ans_hashes.items():
+                    if not _is_sha256_hex(want_asha) or _file_sha256_safe(ans_dir / Path(aname).name) != want_asha:
+                        return f"{REPORT_FILE} is stale (lens answer {aname} changed after review)"
+        else:
             if not has_state:
                 return f"{REPORT_FILE}: lens review pending (preprod review_state.json missing)"
             if unanswered > 0:
                 return f"{REPORT_FILE}: lens review pending ({unanswered} unanswered or invalid lens answer(s))"
             want_st = rev_hashes.get("review_state_sha256")
-            if want_st:
-                cur_st = _file_sha256_safe(pdir / "preprod" / "review" / "review_state.json")
-                if not _is_sha256_hex(want_st) or cur_st != want_st:
-                    return f"{REPORT_FILE} is stale (review_state.json changed after review)"
+            if not _is_sha256_hex(want_st):
+                return f"{REPORT_FILE} is incomplete (missing review_state_sha256)"
+            cur_st = _file_sha256_safe(pdir / "preprod" / "review" / "review_state.json")
+            if cur_st != want_st:
+                return f"{REPORT_FILE} is stale (review_state.json changed after review)"
             ans_hashes = rev_hashes.get("answers_sha256")
             if not isinstance(ans_hashes, dict) or not ans_hashes:
                 return f"{REPORT_FILE} is incomplete (missing answers_sha256)"
@@ -303,15 +482,6 @@ def keyframes_block(project_dir: Path) -> str:
                     return f"{REPORT_FILE} is stale (lens answer {aname} missing after review)"
                 if cur_asha != want_asha:
                     return f"{REPORT_FILE} is stale (lens answer {aname} changed after review)"
-        else:
-            if has_state and unanswered > 0:
-                return f"{REPORT_FILE}: lens review pending ({unanswered} unanswered or invalid lens answer(s))"
-            ans_hashes = rev_hashes.get("answers_sha256")
-            if isinstance(ans_hashes, dict):
-                ans_dir = pdir / "preprod" / "answers"
-                for aname, want_asha in ans_hashes.items():
-                    if not _is_sha256_hex(want_asha) or _file_sha256_safe(ans_dir / Path(aname).name) != want_asha:
-                        return f"{REPORT_FILE} is stale (lens answer {aname} changed after review)"
     except (OSError, ValueError, AttributeError) as exc:
         return f"{REPORT_FILE} cannot be read ({type(exc).__name__})"
     return ""
@@ -710,14 +880,29 @@ _BENIGN_WITHOUT_RE = re.compile(
 )
 _ACTION_WITHOUT_RE = re.compile(r"\bwithout\s+\w+ing\b", re.IGNORECASE)
 _TRANSFER_VERB = (
-    r"(?:gives?|hands?|passes?|offers?|shows?|returns?|sends?|slips?|delivers?|pays?|leaves?|entrusts?|hands?\s+over)"
+    r"(?:gives?|giving|hands?|handing|passes?|passing|offers?|offering|shows?|returns?|returning|"
+    r"sends?|sending|slips?|slipping|delivers?|delivering|pays?|paying|leaves?|leaving|"
+    r"entrusts?|entrusting|slides?|sliding|nudges?|nudging|hands?\s+over)"
+)
+_POSSESSIVE_SPATIAL_DEST_NOUNS = frozenset({
+    "side", "hand", "hands", "palm", "palms", "fingers", "lap", "desk", "ledge",
+    "counter", "table", "pocket", "coat", "chair", "seat", "door", "gate", "feet",
+    "arm", "arms", "reach", "half", "end", "edge", "corner", "spot", "space",
+    "plate", "tray", "bag", "folder", "box", "drawer", "shelf", "threshold", "mat",
+})
+_POSS_SPATIAL_ALT = "|".join(sorted(_POSSESSIVE_SPATIAL_DEST_NOUNS))
+_RECIPIENT_NP_RE = (
+    r"(?:to|toward|towards|onto|into)\s+(?:(?:the|his|her|their|a|an)\s+)?"
+    r"([A-Za-z][a-z]{1,20})(?:['’]s\s+(?:(?:left|right|open|empty|outstretched|near|far)\s+)?"
+    r"([A-Za-z][a-z]{1,20}(?:['’]s\s+[A-Za-z][a-z]{1,20})?))?\b"
 )
 _TRANSFER_TO_RE = re.compile(
     rf"\b([A-Z][a-z]{{1,20}})\b[^.;\n]{{0,35}}?\b{_TRANSFER_VERB}\b"
-    rf"[^.;\n]{{0,65}}?\bto\s+([A-Z][a-z]{{1,20}})\b",
+    rf"[^.;\n]{{0,65}}?\b{_RECIPIENT_NP_RE}",
 )
 _TRANSFER_DITRANSITIVE_RE = re.compile(
-    rf"\b([A-Z][a-z]{{1,20}})\b[^.;\n]{{0,20}}?\b{_TRANSFER_VERB}\s+([A-Z][a-z]{{1,20}})\s+"
+    rf"\b([A-Z][a-z]{{1,20}})\b[^.;\n]{{0,20}}?\b{_TRANSFER_VERB}\s+"
+    rf"([A-Z][a-z]{{1,20}})(?:['’]s\s+([A-Za-z][a-z]{{1,20}}(?:['’]s\s+[A-Za-z][a-z]{{1,20}})?))?\s+"
     rf"(?:the|a|an|his|her|their|its|\d)\b",
 )
 _SPEAKER_PREFIX_LEAK_RE = re.compile(
@@ -729,6 +914,51 @@ _SHORT_FACT_NOUNS = {
 }
 _NUM_CODE_RE = re.compile(r"\b\d+(?:[:,./-]\d+)*\b")
 _LABELED_NUM_RE = re.compile(r"\b([a-z]{3,})\s*(?:#|no\.?|number)?\s*(\d+(?:[:,./-]\d+)*)\b", re.IGNORECASE)
+_NUM_UNIT_RE = re.compile(
+    r"\b(\d+(?:[.,]\d+)?)\s*(dollars?|usd|euros?|eur|pounds?|gbp|yen|cents?|"
+    r"minutes?|mins?|hours?|hrs?|days?|weeks?|months?|years?|miles?|feet|meters?|km|kg|lbs?|percent)\b",
+    re.IGNORECASE,
+)
+_UNIT_CANON = {
+    "dollar": "usd", "dollars": "usd", "usd": "usd", "$": "usd",
+    "euro": "eur", "euros": "eur", "eur": "eur", "€": "eur",
+    "pound": "gbp", "pounds": "gbp", "gbp": "gbp", "£": "gbp",
+    "yen": "jpy", "cent": "cent", "cents": "cent",
+    "minute": "min", "minutes": "min", "min": "min", "mins": "min",
+    "hour": "hr", "hours": "hr", "hr": "hr", "hrs": "hr",
+    "day": "day", "days": "day", "week": "week", "weeks": "week",
+    "month": "month", "months": "month", "year": "year", "years": "year",
+    "mile": "mile", "miles": "mile", "feet": "ft", "meter": "m", "meters": "m",
+    "km": "km", "kg": "kg", "lb": "lb", "lbs": "lb", "percent": "pct", "%": "pct",
+}
+_TRANSFER_OBJ_TO_RE = re.compile(
+    rf"\b([A-Z][a-z]{{1,20}})\b[^.;\n]{{0,35}}?\b({_TRANSFER_VERB})\s+([^.;\n]{{2,75}}?)\s+"
+    rf"{_RECIPIENT_NP_RE}"
+)
+_TRANSFER_OBJ_ONLY_RE = re.compile(
+    rf"\b([A-Z][a-z]{{1,20}})\b[^.;\n]{{0,35}}?\b({_TRANSFER_VERB})\s+(?:the|a|an|his|her|their|its)\s+"
+    rf"([a-z][a-z\s'\-]{{1,45}}?)(?=[.,;!?]|$|\s+(?:over|back|down|away|out|in|on|at|by|across|past|through|while|without)\b)",
+)
+_PROMPT_NEG_BOILERPLATE_RE = re.compile(
+    r"(?:the\s+camera\s+does\s+not\s+move[^.,;]*|"
+    r"no\s+(?:hands|face|new\s+lettering|on-screen\s+text|background\s+music|speech|extra\s+fingers|fused\s+digits|lead\s+character|head\s+nodding)[^.,;]*|"
+    r"nobody\s+looks\s+into\s+the\s+lens|"
+    r"zero\s+(?:scene\s+cuts|camera\s+angle\s+changes|speaking|mouth\s+opening|lip\s+movement|unattended\s+object\s+movement))",
+    re.IGNORECASE,
+)
+_CLAUSE_BOUND_SPLIT_RE = re.compile(r"[.!?;]+|\b(?:while|whereas|but)\b", re.IGNORECASE)
+_TRANSFER_OBJ_DITRANS_RE = re.compile(
+    rf"\b([A-Z][a-z]{{1,20}})\b[^.;\n]{{0,20}}?\b({_TRANSFER_VERB})\s+"
+    rf"([A-Z][a-z]{{1,20}})(?:['’]s\s+([A-Za-z][a-z]{{1,20}}(?:['’]s\s+[A-Za-z][a-z]{{1,20}})?))?\s+"
+    rf"(?:the|a|an|his|her|their|its)\s+([a-z][a-z\s'\-]{{1,40}}?)(?=[.,;!?]|$|\s+(?:at|on|in|by|after|before|without|while)\b)"
+)
+_ANY_TRANSFER_VERB_RE = re.compile(rf"\b{_TRANSFER_VERB}\b", re.IGNORECASE)
+_OBJ_MODIFIER_WORDS = frozenset({
+    "the", "a", "an", "his", "her", "their", "its", "my", "our", "your", "this", "that",
+    "brass", "gold", "silver", "iron", "steel", "metal", "wood", "wooden", "plastic", "paper",
+    "old", "new", "small", "large", "big", "tiny", "heavy", "light", "red", "blue", "green",
+    "black", "white", "yellow", "pink", "dark", "pale", "tarnished", "worn", "sealed", "open", "closed",
+})
 _STATE_OPPOSITION_PAIRS = (
     (re.compile(r"\bopens?\b|\bopening\b|\bopened\b", re.I), re.compile(r"\bclosed\b|\bshut\b|\bunopened\b", re.I), "open vs closed"),
     (re.compile(r"\blocks?\b|\blocking\b|\blocked\b", re.I), re.compile(r"\bunlocked\b|\bunlatched\b", re.I), "locked vs unlocked"),
@@ -742,10 +972,85 @@ _CORE_ACTION_VERB_RE = re.compile(
     re.IGNORECASE,
 )
 _COMPILED_ACTION_SEG_RE = re.compile(
-    r"\[0\.5-[^\]]+\]\s*(.*?)(?=\s*\[\d|\s*Lips remain|\s*Hands stay|\s*Sound design:|$)",
-    re.DOTALL,
+    r"\[\s*(?:0*\.[1-9]\d*|[1-9]\d*(?:\.\d+)?)\s*-\s*\d+(?:\.\d+)?[sS]\s*\]\s*"
+    r"(.*?)(?=\s*\[\d|\s*Lips remain|\s*Hands stay|\s*Visible acting hands|\s*Sound design:|$)",
+    re.DOTALL | re.IGNORECASE,
+)
+_PROMPT_BOILERPLATE_RE = re.compile(
+    r"(?:Setting:|Set layout lock:|Subject:|\[0[^\]]*\]|Sound design:)[^.\n]*(?:\.[^.\n]*)?",
+    re.IGNORECASE,
+)
+_NOMINAL_HANDS_PRE_RE = re.compile(
+    r"\b(?:his|her|their|both|two|bare|empty|open|closed|pocketed|visible|acting|my|your|our|no|the|with|in|on|by|from|of)\s+hands\b",
+    re.IGNORECASE,
+)
+_NOMINAL_HANDS_POST_RE = re.compile(
+    r"\bhands\s+(?:in|inside|on|at|by|behind|out|stay|remain|rest|resting|kept|tucked|folded|clenched|visible)\b",
+    re.IGNORECASE,
 )
 _CLAUSE_SPLIT_MS_RE = re.compile(r"\s*(?:[,;]|\b(?:while|and|then|as)\b)\s*", re.IGNORECASE)
+
+
+_LEADING_PARTICLE_RE = re.compile(r"^\s*(?:over|out|back|away|down|up|forth)\s+", re.IGNORECASE)
+_POST_OBJ_PREP_RE = re.compile(
+    r"\s+(?:past|across|through|over|along|down|up|into|from|under|above|around|"
+    r"between|beside|behind|beyond|near|against|at|on|in|by|out|back|away|with|without)\b",
+    re.IGNORECASE,
+)
+
+
+def _obj_head_from_phrase(phrase: str) -> Optional[str]:
+    clean = _LEADING_PARTICLE_RE.sub("", (phrase or "").strip())
+    head_np = _POST_OBJ_PREP_RE.split(clean, maxsplit=1)[0]
+    words = [w.lower() for w in re.findall(r"[a-zA-Z]{2,}", head_np) if w.lower() not in _OBJ_MODIFIER_WORDS]
+    if not words:
+        words = [w.lower() for w in re.findall(r"[a-zA-Z]{2,}", clean) if w.lower() not in _OBJ_MODIFIER_WORDS]
+    return words[-1] if words else None
+
+
+def _resolve_transfer_recipient(owner: str, possessed: Optional[str]) -> str:
+    """Distinguish spatial destinations ('Mara's side', 'Mara's palm') from third-party human recipients ('Mara's brother') (R6-C04)."""
+    if not possessed:
+        return owner
+    p_clean = possessed.strip()
+    if p_clean.lower() in _POSSESSIVE_SPATIAL_DEST_NOUNS:
+        return owner
+    return f"{owner}'s {p_clean}"
+
+
+def _extract_transfer_clause(text: str) -> Optional[Tuple[str, str, Optional[str], str]]:
+    """Extract (actor, verb, object_head, recipient) bound inside a single transfer clause (R4-H04 / R6-C04)."""
+    m = _TRANSFER_OBJ_TO_RE.search(text or "")
+    if m:
+        return m.group(1), m.group(2), _obj_head_from_phrase(m.group(3)), _resolve_transfer_recipient(m.group(4), m.group(5))
+    m2 = _TRANSFER_OBJ_DITRANS_RE.search(text or "")
+    if m2:
+        return m2.group(1), m2.group(2), _obj_head_from_phrase(m2.group(5)), _resolve_transfer_recipient(m2.group(3), m2.group(4))
+    return None
+
+
+def _extract_transfer_object_head(text: str) -> Optional[str]:
+    cl = _extract_transfer_clause(text)
+    return cl[2] if cl else None
+
+
+def _has_transfer_verb(text: str) -> bool:
+    """Return True only when text has a genuine transfer verb, ignoring nominal 'his hands' / 'hands in pockets' (R4-H04)."""
+    scrubbed = _NOMINAL_HANDS_PRE_RE.sub(" ", text or "")
+    scrubbed = _NOMINAL_HANDS_POST_RE.sub(" ", scrubbed)
+    return bool(_ANY_TRANSFER_VERB_RE.search(scrubbed))
+
+
+def _extract_num_units(text: str) -> Dict[str, Set[str]]:
+    out: Dict[str, Set[str]] = {}
+    s = text or ""
+    for num, unit in _NUM_UNIT_RE.findall(s):
+        canon = _UNIT_CANON.get(unit.lower(), unit.lower())
+        out.setdefault(num.replace(",", ""), set()).add(canon)
+    for sym, num in re.findall(r"([$€£])\s*(\d+(?:[.,]\d+)?)", s):
+        canon = _UNIT_CANON.get(sym, sym)
+        out.setdefault(num.replace(",", ""), set()).add(canon)
+    return out
 
 
 def _must_show_tokens(text: str) -> Set[str]:
@@ -763,18 +1068,17 @@ def _must_show_tokens(text: str) -> Set[str]:
 def _extract_transfer_pair(text: str) -> Optional[Tuple[str, str]]:
     m = _TRANSFER_TO_RE.search(text or "")
     if m:
-        return m.group(1), m.group(2)
+        return m.group(1), _resolve_transfer_recipient(m.group(2), m.group(3))
     m2 = _TRANSFER_DITRANSITIVE_RE.search(text or "")
     if m2:
-        return m2.group(1), m2.group(2)
+        return m2.group(1), _resolve_transfer_recipient(m2.group(2), m2.group(3))
     return None
 
 
 def _must_show_semantic_mismatch(required: str, candidate: str) -> Optional[Tuple[str, str]]:
-    """Detect negation, reversed/wrong transfer roles, state opposition, or swapped/changed numbers in must_show (G06)."""
+    """Detect negation, reversed/wrong transfer roles, wrong object/verb, unit/number swaps, or state opposition (G06)."""
     req_s = str(required or "")
     cand_s = str(candidate or "")
-    # 1. Exact numeric/code preservation AND labeled field-number binding ("Case 4187 Lot 12" != "Case 12 Lot 4187")
     req_nums = _NUM_CODE_RE.findall(req_s)
     if req_nums:
         cand_nums = set(_NUM_CODE_RE.findall(cand_s))
@@ -794,37 +1098,109 @@ def _must_show_semantic_mismatch(required: str, candidate: str) -> Optional[Tupl
                     "MUST_SHOW_NUMBER_MISMATCH",
                     f"field '{lbl}' bound to {sorted(got_nums)} instead of required {sorted(want_nums)}",
                 )
-    # 2. Polarity / negation (ignoring benign manner clauses like "without speaking" / "without accusing")
+        req_units = _extract_num_units(req_s)
+        if req_units:
+            cand_units = _extract_num_units(cand_s)
+            for num, want_u in req_units.items():
+                got_u = cand_units.get(num)
+                if not got_u or not want_u.issubset(got_u):
+                    return (
+                        "MUST_SHOW_UNIT_MISMATCH",
+                        f"unit mismatch for {num} (required {sorted(want_u)}, got {sorted(got_u or [])})",
+                    )
     cand_scrubbed = _BENIGN_WITHOUT_RE.sub(" ", cand_s)
     req_scrubbed = _BENIGN_WITHOUT_RE.sub(" ", req_s)
     req_neg = bool(_NEGATION_RE.search(req_scrubbed) or _ACTION_WITHOUT_RE.search(req_scrubbed))
     m_neg = _NEGATION_RE.search(cand_scrubbed) or _ACTION_WITHOUT_RE.search(cand_scrubbed)
     if not req_neg and m_neg:
         return ("MUST_SHOW_NEGATED", f"negated by {m_neg.group(0)!r}")
-    # 3. Giver -> Recipient role preservation (reversed roles, wrong giver, or wrong recipient)
     pair_r = _extract_transfer_pair(req_s)
     if pair_r:
         actor_r, recip_r = pair_r[0].lower(), pair_r[1].lower()
         if actor_r != recip_r:
-            pair_c = _extract_transfer_pair(cand_s)
-            if pair_c:
-                actor_c, recip_c = pair_c[0].lower(), pair_c[1].lower()
-                if actor_c == recip_r and recip_c == actor_r:
+            obj_r = _extract_transfer_object_head(req_s)
+            clauses_c = [c.strip() for c in _CLAUSE_BOUND_SPLIT_RE.split(cand_s) if c.strip()] or [cand_s]
+            # First detect explicit reversed/wrong roles or wrong object on any matching transfer clause
+            any_valid_transfer_clause = False
+            saw_transfer_verb = False
+            best_err: Optional[Tuple[str, str]] = None
+            for cl_txt in clauses_c:
+                if not _has_transfer_verb(cl_txt):
+                    continue
+                saw_transfer_verb = True
+                cl_c = _extract_transfer_clause(cl_txt)
+                pair_c = (cl_c[0], cl_c[3]) if cl_c else _extract_transfer_pair(cl_txt)
+                if pair_c:
+                    actor_c, recip_c = pair_c[0].lower(), pair_c[1].lower()
+                    if actor_c == recip_r and recip_c == actor_r:
+                        return (
+                            "MUST_SHOW_ROLE_REVERSAL",
+                            f"roles reversed (required {pair_r[0]}->{pair_r[1]}, beat has {pair_c[0]}->{pair_c[1]})",
+                        )
+                    if actor_c != actor_r:
+                        best_err = best_err or (
+                            "MUST_SHOW_GIVER_MISMATCH",
+                            f"giver mismatch (required {pair_r[0]}->{pair_r[1]}, beat has {pair_c[0]}->{pair_c[1]})",
+                        )
+                        continue
+                    if recip_c != recip_r:
+                        best_err = best_err or (
+                            "MUST_SHOW_RECIPIENT_MISMATCH",
+                            f"recipient mismatch (required {pair_r[0]}->{pair_r[1]}, beat has {pair_c[0]}->{pair_c[1]})",
+                        )
+                        continue
+                    if obj_r:
+                        obj_c = cl_c[2] if cl_c else None
+                        if obj_c and obj_c.rstrip("s") != obj_r.rstrip("s"):
+                            best_err = (
+                                "MUST_SHOW_OBJECT_MISMATCH",
+                                f"transferred object in clause is '{obj_c}' instead of required '{obj_r}'",
+                            )
+                            continue
+                        if not re.search(rf"\b{re.escape(obj_r)}(?:e?s)?\b", cl_txt, re.IGNORECASE):
+                            best_err = (
+                                "MUST_SHOW_OBJECT_MISMATCH",
+                                f"required transferred object '{obj_r}' missing from transfer clause",
+                            )
+                            continue
+                    any_valid_transfer_clause = True
+                    break
+                else:
+                    # Transfer verb in clause without explicit recipient (e.g. "Elias hands the brass ring over.")
+                    m_obj_only = _TRANSFER_OBJ_ONLY_RE.search(cl_txt)
+                    if m_obj_only:
+                        act_o = m_obj_only.group(1).lower()
+                        obj_o = _obj_head_from_phrase(m_obj_only.group(3))
+                        if act_o == actor_r and obj_r and obj_o and obj_o.rstrip("s") != obj_r.rstrip("s"):
+                            best_err = (
+                                "MUST_SHOW_OBJECT_MISMATCH",
+                                f"transferred object in clause is '{obj_o}' instead of required '{obj_r}'",
+                            )
+                            continue
+                    # Allow clause without 'to' ONLY if actor_r, recip_r (not possessive human third-party), AND obj_r all appear bound in the same transfer clause
+                    has_actor_cl = bool(re.search(rf"\b{re.escape(actor_r)}\b", cl_txt, re.IGNORECASE))
+                    has_recip_cl = bool(re.search(
+                        rf"\b{re.escape(recip_r)}\b(?!['’]s\s+(?!{_POSS_SPATIAL_ALT}\b)[A-Za-z])",
+                        cl_txt, re.IGNORECASE,
+                    ))
+                    has_obj_cl = (not obj_r) or bool(re.search(rf"\b{re.escape(obj_r)}(?:e?s)?\b", cl_txt, re.IGNORECASE))
+                    if has_actor_cl and has_recip_cl and has_obj_cl:
+                        any_valid_transfer_clause = True
+                        break
+            if not any_valid_transfer_clause:
+                if best_err is not None:
+                    return best_err
+                if not saw_transfer_verb:
                     return (
-                        "MUST_SHOW_ROLE_REVERSAL",
-                        f"roles reversed (required {pair_r[0]}->{pair_r[1]}, beat has {pair_c[0]}->{pair_c[1]})",
+                        "MUST_SHOW_ACTION_MISSING",
+                        f"required transfer action ({pair_r[0]}->{pair_r[1]}) replaced with non-transfer posture",
                     )
-                if actor_c != actor_r:
-                    return (
-                        "MUST_SHOW_GIVER_MISMATCH",
-                        f"giver mismatch (required {pair_r[0]}->{pair_r[1]}, beat has {pair_c[0]}->{pair_c[1]})",
-                    )
-                if recip_c != recip_r:
-                    return (
-                        "MUST_SHOW_RECIPIENT_MISMATCH",
-                        f"recipient mismatch (required {pair_r[0]}->{pair_r[1]}, beat has {pair_c[0]}->{pair_c[1]})",
-                    )
-    # 4. Action-state opposition ("Mara opens the ledger" != "Mara stands beside the closed ledger")
+                if obj_r and not re.search(rf"\b{re.escape(obj_r)}(?:e?s)?\b", cand_s, re.IGNORECASE):
+                    return ("MUST_SHOW_OBJECT_MISMATCH", f"required transferred object '{obj_r}' missing from beat")
+                return (
+                    "MUST_SHOW_RECIPIENT_MISMATCH",
+                    f"no clause binds required transfer ({pair_r[0]}->{pair_r[1]} of '{obj_r or 'object'}')",
+                )
     for pos_re, opp_re, label in _STATE_OPPOSITION_PAIRS:
         if pos_re.search(req_s) and not opp_re.search(req_s):
             if not pos_re.search(cand_s) and opp_re.search(cand_s):
@@ -961,14 +1337,18 @@ def code_checks(beats: List[Dict[str, Any]], bible: Dict[str, Any], manifest: Op
         best_clean = 0.0
         best_any = 0.0
         mismatch_hit: Optional[Tuple[str, str, Optional[str]]] = None
+        mismatch_rank: Tuple[int, float] = (-1, -1.0)
         for b in beats:
             btxt = _beat_text(b)
             r, mism = _must_show_beat_matches(item, toks, btxt)
             best_any = max(best_any, r)
             if r >= 0.5 and mism is None:
                 best_clean = max(best_clean, r)
-            elif r >= 0.5 and mism is not None and mismatch_hit is None:
-                mismatch_hit = (mism[0], mism[1], b.get("beat_id"))
+            elif r >= 0.5 and mism is not None:
+                cand_rank = (0 if mism[0] == "MUST_SHOW_ACTION_MISSING" else 1, r)
+                if cand_rank > mismatch_rank:
+                    mismatch_rank = cand_rank
+                    mismatch_hit = (mism[0], mism[1], b.get("beat_id"))
         if best_clean < 0.5:
             if mismatch_hit is not None:
                 m_cls, m_why, m_bid = mismatch_hit
@@ -1067,12 +1447,25 @@ def code_checks(beats: List[Dict[str, Any]], bible: Dict[str, Any], manifest: Op
                 out.append(_finding("LOCATION_LOOK_DRIFT", "HARD", s.get("beat_id"),
                                     f"look of {s.get('location')} is missing from the compiled prompt",
                                     s.get("shot_id")))
-            # C04 / P0-03: detect when a post-beat sanitizer erased a required must_show action from the compiled action clause!
+            # C04 / P0-03 / P0-F / R4-C01 / R5-C01: detect when sanitizer OR unmarked compiled-prompt edit erased a required must_show action
+            # (skipping non-sanitized macro inserts / empty establishing shots which have no character timeline block, and scrubbing camera boilerplate negations).
             san_from = str(s.get("action_sanitized_from") or "").strip()
-            if san_from:
-                m_seg = _COMPILED_ACTION_SEG_RE.search(prompt)
-                compiled_action = m_seg.group(1).strip() if m_seg else str(s.get("action_summary") or "")
-                san_verbs = {_stem(v.lower()) for v in _CORE_ACTION_VERB_RE.findall(san_from)}
+            m_seg = _COMPILED_ACTION_SEG_RE.search(prompt)
+            is_empty_est = (
+                "the empty setting itself" in prompt.lower()
+                or (not s.get("characters_present") and "establishing view of" in prompt.lower())
+                or (is_macro_insert and not san_from and not m_seg)
+            )
+            beat_act_ref = str(beat_for_loc.get("action_summary") or "").strip()
+            ref_action = san_from or (beat_act_ref if (prompt.strip() and not is_empty_est) else "")
+            if ref_action and (san_from or (prompt.strip() and not is_empty_est)):
+                if m_seg:
+                    compiled_action = _PROMPT_NEG_BOILERPLATE_RE.sub(" ", m_seg.group(1)).strip()
+                elif prompt.strip():
+                    compiled_action = _PROMPT_NEG_BOILERPLATE_RE.sub(" ", _PROMPT_BOILERPLATE_RE.sub(" ", prompt)).strip()
+                else:
+                    compiled_action = str(s.get("action_summary") or "")
+                san_verbs = {_stem(v.lower()) for v in _CORE_ACTION_VERB_RE.findall(ref_action)}
                 act_verbs = {_stem(v.lower()) for v in _CORE_ACTION_VERB_RE.findall(compiled_action)}
                 for ms_item in bible.get("must_show") or []:
                     ms_txt = ms_item.get("what", "") if isinstance(ms_item, dict) else str(ms_item)
@@ -1083,15 +1476,16 @@ def code_checks(beats: List[Dict[str, Any]], bible: Dict[str, Any], manifest: Op
                         ms_toks = _must_show_tokens(seg_ms)
                         if not ms_toks:
                             continue
-                        r_before, m_before = _must_show_beat_matches(seg_ms, ms_toks, san_from)
+                        r_before, m_before = _must_show_beat_matches(seg_ms, ms_toks, ref_action)
                         if r_before >= 0.5 and m_before is None:
                             r_after, m_after = _must_show_beat_matches(seg_ms, ms_toks, compiled_action)
                             seg_verbs = {_stem(v.lower()) for v in _CORE_ACTION_VERB_RE.findall(seg_ms)}
                             lost_verbs = sorted((seg_verbs & san_verbs) - act_verbs)
                             if r_after < 0.5 or m_after is not None or lost_verbs:
                                 dropped_reason = (
-                                    f"compiled prompt sanitizer erased required must_show action '{ms_txt[:80]}' "
+                                    f"compiled prompt erased or altered required must_show action '{ms_txt[:80]}' "
                                     f"from {s.get('shot_id')} (beat matched {r_before:.0%}, compiled action {r_after:.0%}"
+                                    + (f", mismatch {m_after[0]}" if m_after else "")
                                     + (f", lost verbs {lost_verbs}" if lost_verbs else "")
                                     + ")"
                                 )
@@ -1610,15 +2004,35 @@ def _bible_key(bible: Dict[str, Any]) -> str:
                     "props_ledger": bible.get("props_ledger") or [], "must_show": bible.get("must_show") or []})
 
 
-def _stale_chapters(state: Any, beats: List[Dict[str, Any]], bible: Dict[str, Any]) -> List[str]:
-    """Chapters whose beats (or the bible) differ from what the cached view and answers were computed from.
-    A state written before D30 carries no hashes: nothing proves it stale, so it is left alone (re-run
-    `preprod review --prepare` and move its answers aside once to adopt hashes)."""
-    old = state.get("chapter_hashes") if isinstance(state, dict) else None
-    if not isinstance(old, dict):
+def _stale_chapters(
+    state: Any,
+    beats: List[Dict[str, Any]],
+    bible: Dict[str, Any],
+    manifest_sha: Optional[str] = None,
+) -> List[str]:
+    """Chapters whose beats, bible, OR compiled shots_manifest differ from what the cached view and answers were computed from.
+    R4-C01: check manifest_sha256 & bible_hash independently of chapter_hashes, and fail closed on missing hashes when model_first_preprod_v1 is ON."""
+    if state is None:
         return []
     now = _chapter_keys(beats)
-    moved = state.get("bible_hash") != _bible_key(bible)
+    if not isinstance(state, dict):
+        return list(now)
+    old = state.get("chapter_hashes")
+    old_msha = state.get("manifest_sha256")
+    manifest_moved = bool(manifest_sha and old_msha and old_msha != manifest_sha)
+    bible_moved = ("bible_hash" in state) and (state.get("bible_hash") != _bible_key(bible))
+    mf_on = ((bible.get("world_rules") or {}).get(MODEL_FIRST_FLAG) is True)
+    missing_hashes_strict = mf_on and (
+        not isinstance(old, dict)
+        or not old
+        or not state.get("bible_hash")
+        or (bool(manifest_sha) and not old_msha)
+    )
+    if manifest_moved or bible_moved or missing_hashes_strict:
+        return list(now)
+    if not isinstance(old, dict):
+        return []
+    moved = state.get("bible_hash") != _bible_key(bible) or (bool(manifest_sha) and old_msha != manifest_sha)
     return [ch for ch in now if moved or old.get(ch) != now[ch]] + [ch for ch in old if ch not in now]
 
 
@@ -1644,6 +2058,9 @@ def _refresh_state_hashes(project_dir: Path, bible: Dict[str, Any]) -> None:
         if isinstance(state, dict) and isinstance(state.get("chapter_hashes"), dict):
             state["chapter_hashes"] = _chapter_keys(P._read_json(project_dir / "beats.json"))
             state["bible_hash"] = _bible_key(bible)
+            msha = _file_sha256_safe(project_dir / "shots_manifest.json")
+            if msha:
+                state["manifest_sha256"] = msha
             P._write_json(path, state)
     except (OSError, ValueError):
         pass
@@ -1665,7 +2082,8 @@ def review_prepare(project_dir: Path) -> Dict[str, Any]:
         old_state = P._read_json(rdir / "review_state.json") if (rdir / "review_state.json").is_file() else None
     except (OSError, ValueError):
         old_state = None
-    stale = _stale_chapters(old_state, beats, bible)
+    cur_msha = _file_sha256_safe(project_dir / "shots_manifest.json")
+    stale = _stale_chapters(old_state, beats, bible, manifest_sha=cur_msha)
     moved = _set_aside_answers(project_dir, stale, _digest(old_state.get("chapter_hashes"))[:8]) if stale else []
     chapters: List[str] = []
     for b in beats:
@@ -1695,7 +2113,8 @@ def review_prepare(project_dir: Path) -> Dict[str, Any]:
                          "exists": ans.is_file()})
     state = {"schema_version": P.SCHEMA_VERSION, "prepared_epoch": time.time(), "chapters": chapters,
              "lens_tasks": plan, "code_findings": len(found),
-             "chapter_hashes": _chapter_keys(beats), "bible_hash": _bible_key(bible)}
+             "chapter_hashes": _chapter_keys(beats), "bible_hash": _bible_key(bible),
+             "manifest_sha256": cur_msha}
     P._write_json(rdir / "review_state.json", state)
     pending_answers = [t["answer"] for t in plan if not t.get("exists")]
     if pending_answers:
@@ -1924,7 +2343,12 @@ def validate_review_answers(project_dir: Path, beats: List[Dict[str, Any]], bibl
     missing: List[str] = []
     rejected: Dict[str, List[str]] = {}
     ok: List[Dict[str, Any]] = []
-    for t in state["lens_tasks"]:
+    expected_chapters = sorted({str(b.get("chapter_id")) for b in beats if isinstance(b, dict) and b.get("chapter_id")})
+    seen_task_pairs: Set[Tuple[str, str]] = set()
+    for t in state.get("lens_tasks") or []:
+        if not isinstance(t, dict):
+            continue
+        seen_task_pairs.add((str(t.get("chapter_id") or ""), str(t.get("lens") or "")))
         path = Path(t["answer"])
         if not path.is_file():
             missing.append(path.name)
@@ -1979,6 +2403,11 @@ def validate_review_answers(project_dir: Path, beats: List[Dict[str, Any]], bibl
             work.update(snap)   # a rejected answer's patches are not applied: the next answer is judged without them
         else:
             ok.append(data)
+    # R3-C02: required chapter x lens coverage derived directly from beats.json (never trust tampered chapters=[] in state!)
+    for req_ch in expected_chapters:
+        for req_lens in LENSES:
+            if (req_ch, req_lens) not in seen_task_pairs:
+                missing.append(f"review_{req_lens}_{req_ch}.json")
     out = {"ok": ok, "missing": missing, "rejected": rejected}
     if merged is not None:
         out["work"] = work   # R5: the film the gate accepted, the reference of the same-field merge gate
@@ -2628,10 +3057,11 @@ def review_gate(project_dir: Path, audio_mode: str = "native_drama", cinematic_c
     report["checks_version"] = _checks_version(bible)
     carried = _open_lens_findings(project_dir, waivers)
     state_path = review_dir(project_dir) / "review_state.json"
-    try:   # D30: the views and answers on disk belong to the beats they were computed from
-        stale_now = _stale_chapters(P._read_json(state_path), beats, bible) if state_path.is_file() else []
+    try:   # D30 + R3-C02 + R4-C01: views/answers belong to beats, bible, AND compiled shots_manifest; corrupt state invalidates all chapters
+        _cur_msha_gate = _file_sha256_safe(project_dir / "shots_manifest.json")
+        stale_now = _stale_chapters(P._read_json(state_path), beats, bible, manifest_sha=_cur_msha_gate) if state_path.is_file() else []
     except (OSError, ValueError):
-        stale_now = []
+        stale_now = list(_chapter_keys(beats)) if state_path.is_file() else []
     prior_report: Dict[str, Any] = {}
     try:
         _pr = P._read_json(project_dir / REPORT_FILE)
@@ -3264,12 +3694,14 @@ def verify_gate(project_dir: Path, rnd: int, ids: Optional[Sequence[str]] = None
     info = {"round": rnd, "beats": state["beats"], "closed": closed, "kept_open": kept_n, "new": new,
             "skipped": list(state["skipped"]), "answered": sorted(answers)}
     report["verify"] = info
+    state["applied"] = info
+    P._write_json(paths["state"], state)
+    report["schema_version"] = P.SCHEMA_VERSION
+    report["checks_version"] = _checks_version(bible)
     if not report["keyframes_blocked"]:
         report["lenses_verified"] = True
         report["exit_code"] = 0
-        report["reviewed_hashes"] = _collect_reviewed_hashes(project_dir)
+        report["reviewed_hashes"] = _collect_reviewed_hashes(project_dir, verify_rnd=rnd)
     P._write_json(project_dir / REPORT_FILE, report)
     _write_md(project_dir / "PREPROD_REVIEW.md", report)
-    state["applied"] = info
-    P._write_json(paths["state"], state)
     return 0, {"verify": info, "rejected": rejected}

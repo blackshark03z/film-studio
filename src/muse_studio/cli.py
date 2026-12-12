@@ -2572,11 +2572,14 @@ def _qc_audit(args, stats: Optional[Dict[str, Any]] = None,
             passed_clips[sid] = str(dest)
             # A later reader re-checks the copy against this. Only a copy made NOW from a verified source gets a new
             # SHA; an existing canonical that won keeps the SHA recorded for it (its match was checked above).
-            per_shot[sid]["copy_sha256"] = (
+            _dest_copy_sha = (
                 prev_rec.get("copy_sha256")
                 if (not copied_now and same_resolved and prev_rec.get("copy_sha256"))
                 else _file_sha256(dest)
             )
+            per_shot[sid]["copy_sha256"] = _dest_copy_sha
+            if not per_shot[sid].get("sha256") and _dest_copy_sha:
+                per_shot[sid]["sha256"] = _dest_copy_sha
             if chosen_info["fingerprint_status"] == "current":
                 render_fingerprints[sid] = chosen_info["fingerprint"]
         else:
@@ -2925,6 +2928,21 @@ def _promote_take(args) -> int:
     applied = _apply_pin_to_result({"verdict": chosen.get("verdict"), "defects": list(chosen.get("defects") or []),
                                     "metrics": dict(chosen.get("metrics") or {"quality_score": chosen.get("quality_score", 0.0)})},
                                    pin)
+    if pin:
+        pin.setdefault("approved_by", getattr(args, "reviewer", None) or "operator:promote-take")
+        _tw_applied = (applied.get("metrics") or {}).get("trim_window") or {}
+        if pin.get("trim_in_s") is None and _tw_applied.get("trim_out_s") is not None:
+            pin["trim_in_s"] = float(_tw_applied.get("trim_in_s", 0.0))
+            pin["trim_out_s"] = float(_tw_applied["trim_out_s"])
+        elif pin.get("trim_in_s") is None:
+            _rt_ch = chosen.get("recommended_trim")
+            if isinstance(_rt_ch, (list, tuple)) and len(_rt_ch) == 2:
+                try:
+                    pin["trim_in_s"] = float(_rt_ch[0])
+                    pin["trim_out_s"] = float(_rt_ch[1])
+                except (TypeError, ValueError):
+                    pass
+    _dest_prom_sha = _file_sha256(dest)
     new_rec = {
         **({"qc_verdict": applied["qc_verdict"], "qc_defects": applied["qc_defects"]} if "qc_verdict" in applied else {}),
         **({"pin": pin, "pin_why": why} if pin else {}),
@@ -2938,9 +2956,10 @@ def _promote_take(args) -> int:
         "candidate_path": chosen.get("candidate_path") or str(src),
         "batch_id": chosen.get("batch_id"),
         "fingerprint": chosen.get("fingerprint"),
-        "sha256": chosen.get("sha256"),
-        "copy_sha256": _file_sha256(dest),
+        "sha256": chosen.get("sha256") or _dest_prom_sha,
+        "copy_sha256": _dest_prom_sha,
         "selected_by": "promote-take",
+        "promoted_by": pin.get("approved_by", "operator:promote-take") if pin else "operator:promote-take",
         "promoted_at": datetime.now().isoformat(timespec="seconds"),
         "previous_take": rec.get("take"),
         "previous_clip_path": rec.get("clip_path"),
@@ -3381,11 +3400,13 @@ def _assemble(args) -> int:
         # G13 / P0-05 / P0-07: single shared validator with effective_profile (no legacy SHA bypass, strict promote-take provenance)
         from .core import effective_profile as _ep_qc
         _mf_prod_on = isinstance((bible or {}).get("world_rules"), dict) and bible["world_rules"].get("model_first_preprod_v1") is True
+        _man_shots_qc = {str(s.get("shot_id")): s for s in manifest.get("shots", []) if isinstance(s, dict) and s.get("shot_id")}
         qc_chk = _ep_qc.validate_qc_audit_records(
             audit,
             strict_model_first=_mf_prod_on,
             hash_fn=_file_sha256,
             pin_accepts_reject_fn=_pin_accepts_reject,
+            manifest_shots=_man_shots_qc,
         )
         verdict_contradictions = qc_chk["verdict_contradictions"]
         sha_mismatches = qc_chk["sha_mismatches"]
@@ -3423,9 +3444,10 @@ def _assemble(args) -> int:
         # A take the audit itself saw without any render sidecar (per-shot record has a "fingerprint" key that is empty:
         # hand-placed) cannot be proven against any design; it assembles as before, with a note. Only a recorded
         # mismatch, or an audit that says nothing about the shot's provenance, is refused.
+        # R3-H03: in model-first production mode, empty-fingerprint hand-placed takes require explicit --allow-unproven-audit!
         hand_placed = sorted(sid for sid, why in stale.items() if why == NO_FINGERPRINT
                              and "fingerprint" in (qc_reports.get(sid) or {}) and not qc_reports[sid]["fingerprint"])
-        if hand_placed:
+        if hand_placed and not _mf_prod_on:
             print(f"[!] audit recorded no render provenance for {', '.join(hand_placed)} (hand-placed take); "
                   "assembling unverified against the current design", file=sys.stderr)
             stale = {sid: why for sid, why in stale.items() if sid not in hand_placed}
@@ -3727,26 +3749,62 @@ def _assemble(args) -> int:
         res["missing_shots"] = missing_shots
         if cut_ids:
             res["scene_review_cut_shots"] = sorted(cut_ids)
-    gate_fail = False
-    if isinstance(res, dict) and res.get("success", True) is not False and out_mp4.is_file():
+    gate_fail = (not isinstance(res, dict)) or (res.get("success") is False)
+    _mf_assemble_on = isinstance((bible or {}).get("world_rules"), dict) and bible["world_rules"].get("model_first_preprod_v1") is True
+    if not gate_fail and isinstance(res, dict) and not out_mp4.is_file():
+        if _mf_assemble_on or ("master_lock" in res) or ("output_mp4" in res):
+            gate_fail = True
+            res["success"] = False
+            res["error"] = "MASTER_OUTPUT_MISSING"
+    if not gate_fail and isinstance(res, dict) and out_mp4.is_file():
+        try:
+            _out_mp4_size = out_mp4.stat().st_size
+        except OSError:
+            _out_mp4_size = 0
+        if _out_mp4_size <= 0:
+            gate_fail = True
+            res["success"] = False
+            res["error"] = "MASTER_OUTPUT_EMPTY"
+    if not gate_fail and isinstance(res, dict) and out_mp4.is_file():
         from .core import edl_lock as _edl
         _kept_edl_shots = [s for s in (manifest.get("shots") or []) if isinstance(s, dict) and str(s.get("shot_id")) in clip_map]
         edl_doc = _pre_edl or _edl.compute_edl(_kept_edl_shots, clip_map, qc_reports)
-        _edl.write_edl_lock(out_mp4.parent, edl_doc)
         _ml_path = out_mp4.parent / "master_lock.json"
-        if _ml_path.is_file():
+        _tl_ok = False
+        if not _ml_path.is_file():
+            gate_fail = True
+            res["success"] = False
+            res["error"] = "MASTER_LOCK_MISSING"
+        else:
             try:
                 _ml_doc = json.loads(_ml_path.read_text(encoding="utf-8"))
-                _tl_chk = _edl.verify_master_timeline(edl_doc, _ml_doc)
-                if not _tl_chk["ok"]:
+                if not isinstance(_ml_doc, dict):
+                    raise ValueError("master_lock.json must be a JSON object")
+                _ml_sha = str(_ml_doc.get("sha256") or "").strip().lower()
+                _mp4_sha = _file_sha256(out_mp4)
+                if (
+                    str(_ml_doc.get("master_mp4") or "") != out_mp4.name
+                    or not _mp4_sha
+                    or _ml_sha != _mp4_sha.lower()
+                ):
                     gate_fail = True
                     res["success"] = False
-                    res["error"] = "EDL_TIMELINE_MISMATCH"
-                    res["edl_timeline_check"] = _tl_chk
+                    res["error"] = "MASTER_LOCK_SHA_MISMATCH"
+                else:
+                    _tl_chk = _edl.verify_master_timeline(edl_doc, _ml_doc)
+                    if not _tl_chk["ok"]:
+                        gate_fail = True
+                        res["success"] = False
+                        res["error"] = "EDL_TIMELINE_MISMATCH"
+                        res["edl_timeline_check"] = _tl_chk
+                    else:
+                        _tl_ok = True
             except (OSError, ValueError):
                 gate_fail = True
                 res["success"] = False
                 res["error"] = "MASTER_LOCK_UNREADABLE"
+        if _tl_ok:
+            _edl.write_edl_lock(out_mp4.parent, edl_doc)
     if isinstance(res, dict) and res.get("success", True) is not False:
         gate = _master_story_fact_gate(pdir, bible, out_mp4)
         if gate is not None:
@@ -3790,8 +3848,10 @@ def _master_story_fact_gate(pdir: Path, bible: Any, out_mp4: Path) -> Optional[D
     # cue break splits, "$24" / "thousand") is listed, not failed: no patch could clear it
     from .core.preprod_review import dropped_segment
     unplaced = [f for f in high if f.get("status") == "MISSING_CARRIER" and not f.get("shot_id")]
-    if rep.get("source_kind") in ("fountain", "story_facts"):
-        # H10: non-SRT sources have no split-SRT-cue fragments; every missing HIGH fact blocks the master!
+    has_condense_full = (pdir / "preprod" / "segments_full.json").is_file()
+    asr_impacted = bool(rep.get("trimmed_out_shots") or rep.get("asr_unverified_shots"))
+    if rep.get("source_kind") in ("fountain", "story_facts") or not has_condense_full or asr_impacted:
+        # H10 / R3-C05: only exempt a cue-break fragment when condense ran (segments_full.json exists) AND ASR did not drop/fail it!
         dropped = list(unplaced)
     else:
         dropped = [f for f in unplaced if dropped_segment(pdir, f) is not None]
@@ -3839,7 +3899,14 @@ def _master_story_fact_gate(pdir: Path, bible: Any, out_mp4: Path) -> Optional[D
             unreadable.append({"kind": f.get("kind"), "text": f.get("text"), "shot_id": best.get("shot_id"),
                                "shown_s": round(_shown(best), 2), "needs_s": round(need, 2)})
     errors = {k: rep[k] for k in ("srt_error", "lock_error", "audit_error") if rep.get(k)}
-    ok = not errors and not missing and not unreadable
+    if rep.get("asr_unverified_shots"):
+        errors["asr_error"] = f"UnverifiedASR: missing or invalid ASR evidence on {rep['asr_unverified_shots']}"
+    ok = (
+        not errors
+        and not missing
+        and not unreadable
+        and str(rep.get("verification_status") or "").upper() not in ("FAIL", "PARTIAL")
+    )
     return {"ok": ok, "missing_high": len(missing), **errors,
             "missing": [{k: f.get(k) for k in ("kind", "text", "shot_id") if f.get(k) is not None}
                         for f in missing][:20],

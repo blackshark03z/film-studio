@@ -2138,10 +2138,19 @@ class ScreenplayCompiler:
             has_carry_clutch = (editorial_v5_on or live_grammar_on or cinema_v2_on) and bool(
                 cls._CARRY_CLUTCH_RE.search(combined_for_hands)
             )
+            _pocket_hands_in_opening = bool(
+                opening_state and re.search(r"\bhands?\s+(?:inside|in)\s+(?:her|his|their)\s+(?:coat\s+)?pockets?\b", opening_state, re.I)
+            )
+            _effective_hand_guard = (
+                "Visible acting hands show natural anatomy with five distinct fingers each, no extra fingers, no fused digits, "
+                "while any pocketed hands remain hidden as in the opening state."
+                if (is_multi and _pocket_hands_in_opening)
+                else cls.HAND_GUARD
+            )
             if needs_hand_guard and has_carry_clutch:
-                hand_clause = f"{cls.HAND_GUARD} {cls.CARRY_PROP_GUARD}"
+                hand_clause = f"{_effective_hand_guard} {cls.CARRY_PROP_GUARD}"
             elif needs_hand_guard:
-                hand_clause = cls.HAND_GUARD
+                hand_clause = _effective_hand_guard
             elif has_carry_clutch:
                 hand_clause = cls.CARRY_PROP_GUARD
             else:

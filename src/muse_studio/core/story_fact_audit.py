@@ -20,6 +20,7 @@ Read-only and advisory: it reports, it never blocks or edits a manifest.
 from __future__ import annotations
 
 import json
+import math
 import re
 from pathlib import Path
 from typing import Any, Iterable
@@ -569,6 +570,8 @@ def _resolve_lock_cards(project: Path, master_path: Path | None = None,
             st = mp.stat()
         except OSError as exc:
             return {}, f"{type(exc).__name__}: cannot stat {mp}: {exc}"[:200]
+        if st.st_size <= 0:
+            return {}, f"ValueError: {mp.name} is empty (0 bytes)"
         sb = lock_doc.get("size_bytes")
         if "size_bytes" not in lock_doc or not isinstance(sb, int) or isinstance(sb, bool) or sb != st.st_size:
             return {}, f"ValueError: {mp.name} size_bytes invalid or differs from {target_lock}"
@@ -612,15 +615,15 @@ def _resolve_lock_cards(project: Path, master_path: Path | None = None,
     return cards, None
 
 
-def _lock_shot_ids(master_path: Path) -> set[str] | None:
-    """Shot ids in the verified master's ``shot_timeline`` (None for an older lock without one: no filter)."""
+def _lock_shot_ids(master_path: Path) -> set[str]:
+    """Shot ids in the verified master's ``shot_timeline`` (empty set when missing/empty -> credits zero planned shots, M06)."""
     try:
         doc = json.loads((Path(master_path).parent / "master_lock.json").read_text(encoding="utf-8"))
     except (OSError, ValueError):
-        return None
+        return set()
     tl = doc.get("shot_timeline") if isinstance(doc, dict) else None
     if not isinstance(tl, list) or not tl:
-        return None
+        return set()
     return {str(t["shot_id"]) for t in tl if isinstance(t, dict) and t.get("shot_id")}
 
 
@@ -658,44 +661,89 @@ def audit_project(project: Path, srt_path: Path | None = None, master_path: Path
     trimmed_spoken_texts: dict[str, str] = {}
     trimmed_out_shots: list[str] = []
     asr_unverified_shots: list[str] = []
+    # Map master_lock shot_timeline durations AND locked source trim windows (R3-C04 / R7-C03)
+    master_tl_durs: dict[str, float] = {}
+    master_tl_trims: dict[str, tuple[float, float]] = {}
+    master_tl_bad_trims: set[str] = set()
+    if master_path is not None and not lock_error:
+        try:
+            _ml_doc = json.loads((Path(master_path).parent / "master_lock.json").read_text(encoding="utf-8"))
+            for _row in (_ml_doc.get("shot_timeline") or []) if isinstance(_ml_doc, dict) else []:
+                if isinstance(_row, dict) and _row.get("shot_id"):
+                    _rsid = str(_row["shot_id"])
+                    _d = _row.get("duration_s")
+                    if isinstance(_d, (int, float)) and not isinstance(_d, bool) and math.isfinite(float(_d)) and float(_d) > 0:
+                        master_tl_durs[_rsid] = float(_d)
+                    elif (
+                        isinstance(_row.get("start_s"), (int, float))
+                        and isinstance(_row.get("end_s"), (int, float))
+                        and not isinstance(_row.get("start_s"), bool)
+                        and not isinstance(_row.get("end_s"), bool)
+                        and math.isfinite(float(_row["start_s"]))
+                        and math.isfinite(float(_row["end_s"]))
+                        and float(_row["end_s"]) > float(_row["start_s"])
+                    ):
+                        master_tl_durs[_rsid] = float(_row["end_s"]) - float(_row["start_s"])
+                    if "trim_in_s" in _row or "trim_out_s" in _row:
+                        _rt0, _rt1 = _row.get("trim_in_s"), _row.get("trim_out_s")
+                        if (
+                            isinstance(_rt0, (int, float)) and not isinstance(_rt0, bool)
+                            and isinstance(_rt1, (int, float)) and not isinstance(_rt1, bool)
+                            and math.isfinite(float(_rt0)) and math.isfinite(float(_rt1))
+                            and float(_rt0) >= 0.0 and float(_rt1) > float(_rt0)
+                        ):
+                            master_tl_trims[_rsid] = (float(_rt0), float(_rt1))
+                        else:
+                            master_tl_bad_trims.add(_rsid)
+        except (OSError, ValueError):
+            pass
+    shots_by_id: dict[str, dict[str, Any]] = {
+        str(_sh.get("shot_id")): _sh for _sh in shots if isinstance(_sh, dict) and _sh.get("shot_id")
+    }
+    from . import edl_lock as _edl_sfa
     qc_p = project / "qc_audit_report.json"
     if qc_p.is_file():
         try:
             qc_doc = json.loads(qc_p.read_text(encoding="utf-8"))
-            for sid, rec in ((qc_doc.get("per_shot_qc") if isinstance(qc_doc, dict) else None) or {}).items():
+        except (OSError, ValueError):
+            qc_doc = None
+        if isinstance(qc_doc, dict) and isinstance(qc_doc.get("per_shot_qc"), dict):
+            for sid, rec in qc_doc["per_shot_qc"].items():
                 if not isinstance(rec, dict):
                     continue
+                sid_s = str(sid)
                 metrics = rec.get("metrics") if isinstance(rec.get("metrics"), dict) else {}
-                tw = metrics.get("trim_window") if isinstance(metrics.get("trim_window"), dict) else None
-                t0_w: float | None = None
-                t1_w: float | None = None
-                if isinstance(tw, dict) and "trim_out_s" in tw:
-                    t0, t1 = float(tw.get("trim_in_s", 0.0)), float(tw["trim_out_s"])
-                    if t1 > t0:
-                        trimmed_durs[str(sid)] = t1 - t0
-                        t0_w, t1_w = t0, t1
-                elif isinstance(rec.get("recommended_trim"), (list, tuple)) and len(rec["recommended_trim"]) == 2:
-                    t0, t1 = float(rec["recommended_trim"][0]), float(rec["recommended_trim"][1])
-                    if t1 > t0:
-                        trimmed_durs[str(sid)] = t1 - t0
-                        t0_w, t1_w = t0, t1
-                # G17 / P0-06: whenever a QC record carries dialogue_qc / asr_words, NEVER silently fall back to
-                # unverified script text on empty/None ASR or missing trim_window, and require meaningful word overlap
-                # (>= min(word_dur, max(0.12s, 50% of word_dur))) inside [t0_w, t1_w].
+                # R4-C04 / R7-C03: bind master-level ASR strictly to locked master_lock.json source trim window when present;
+                # otherwise fall back to shared edl_lock.resolve_shot_trim().
+                t0_w, t1_w, trim_malformed = _edl_sfa.resolve_shot_trim(
+                    shots_by_id.get(sid_s), rec, master_dur=master_tl_durs.get(sid_s)
+                )
+                if sid_s in master_tl_bad_trims:
+                    trim_malformed = True
+                    t0_w, t1_w = None, None
+                elif sid_s in master_tl_trims and not trim_malformed:
+                    t0_w, t1_w = master_tl_trims[sid_s]
+                if t0_w is not None and t1_w is not None and t1_w > t0_w:
+                    trimmed_durs[sid_s] = t1_w - t0_w
+                # G17 / P0-06 / R3-C04: fail-closed per shot on malformed trim, dialogue_qc missing/non-dict words, or empty ASR!
                 dlg_qc = metrics.get("dialogue_qc") if isinstance(metrics.get("dialogue_qc"), dict) else None
                 has_asr_field = (
-                    (dlg_qc is not None and "words" in dlg_qc)
+                    ("dialogue_qc" in metrics)
                     or ("asr_words" in metrics)
                     or ("asr_words" in rec)
                 )
+                if trim_malformed and has_asr_field:
+                    trimmed_spoken_texts[sid_s] = ""
+                    asr_unverified_shots.append(sid_s)
+                    continue
                 if has_asr_field:
                     raw_words = (
                         dlg_qc.get("words") if (dlg_qc is not None and "words" in dlg_qc)
                         else (metrics.get("asr_words") if "asr_words" in metrics else rec.get("asr_words"))
                     )
                     if not isinstance(raw_words, list) or len(raw_words) == 0:
-                        trimmed_spoken_texts[str(sid)] = ""
-                        asr_unverified_shots.append(str(sid))
+                        trimmed_spoken_texts[sid_s] = ""
+                        asr_unverified_shots.append(sid_s)
                     else:
                         kept_words: list[str] = []
                         total_timed = 0
@@ -704,7 +752,13 @@ def audit_project(project: Path, srt_path: Path | None = None, master_path: Path
                                 continue
                             wtxt = str(w.get("word") or w.get("text") or "").strip()
                             ws, we = w.get("start"), w.get("end")
-                            if not wtxt or not isinstance(ws, (int, float)) or not isinstance(we, (int, float)):
+                            if (
+                                not wtxt
+                                or isinstance(ws, bool)
+                                or isinstance(we, bool)
+                                or not isinstance(ws, (int, float))
+                                or not isinstance(we, (int, float))
+                            ):
                                 continue
                             total_timed += 1
                             if t0_w is not None and t1_w is not None:
@@ -715,19 +769,18 @@ def audit_project(project: Path, srt_path: Path | None = None, master_path: Path
                                 if ov > 0.0 and ov + 1e-6 >= min_ov:
                                     kept_words.append(wtxt)
                             else:
-                                kept_words.append(wtxt)
-                        if total_timed > 0:
-                            trimmed_spoken_texts[str(sid)] = " ".join(kept_words)
+                                # No trim window AND no target/master duration bound: cannot prove timing -> unverified
+                                asr_unverified_shots.append(sid_s)
+                                kept_words = []
+                                break
+                        if total_timed > 0 and sid_s not in asr_unverified_shots:
+                            trimmed_spoken_texts[sid_s] = " ".join(kept_words)
                             if len(kept_words) < total_timed:
-                                trimmed_out_shots.append(str(sid))
+                                trimmed_out_shots.append(sid_s)
                         else:
-                            trimmed_spoken_texts[str(sid)] = ""
-                            asr_unverified_shots.append(str(sid))
-        except (OSError, ValueError, TypeError):
-            trimmed_durs = {}
-            trimmed_spoken_texts = {}
-            trimmed_out_shots = []
-            asr_unverified_shots = []
+                            trimmed_spoken_texts[sid_s] = ""
+                            if sid_s not in asr_unverified_shots:
+                                asr_unverified_shots.append(sid_s)
     cues, srt_error = None, None
     source_kind = "srt" if srt_path else "none"
     source_script: Path | None = None
@@ -746,6 +799,22 @@ def audit_project(project: Path, srt_path: Path | None = None, master_path: Path
         elif source_kind == "fountain" and not cues and not srt_error:
             srt_error = f"EmptySourceScript: {source_script} has no dialogue or action lines to audit"
     rendered_ids = _lock_shot_ids(Path(master_path)) if (master_path is not None and not lock_error) else None
+    timeline_error = (
+        "MissingMasterTimeline: master_lock.json has missing or empty shot_timeline"
+        if (master_path is not None and not lock_error and not rendered_ids)
+        else None
+    )
+    # R4-C05: on a master-level audit, rendered SPOKEN_MODES dialogue shots MUST have real timed ASR words
+    # (never credit planned manifest dialogue when ASR evidence is completely absent from QC!).
+    if not plan_only and master_path is not None and not lock_error and rendered_ids:
+        for _sh in shots:
+            _sid = str(_sh.get("shot_id") or "")
+            _mode = str(_sh.get("audio_mode") or "").upper()
+            if _sid in rendered_ids and _mode in SPOKEN_MODES and str(_sh.get("dialogue") or "").strip():
+                if _sid not in trimmed_spoken_texts:
+                    trimmed_spoken_texts[_sid] = ""
+                    if _sid not in asr_unverified_shots:
+                        asr_unverified_shots.append(_sid)
     res = audit(shots, chars, cues, rendered_card_texts=rendered_cards, trimmed_durations=trimmed_durs or None,
                 rendered_shot_ids=rendered_ids, planned_inserts=insert_on,
                 rendered_insert_texts=kept_inserts if insert_on else None,
@@ -764,7 +833,9 @@ def audit_project(project: Path, srt_path: Path | None = None, master_path: Path
         res["srt_error"] = srt_error
     if lock_error:
         res["lock_error"] = lock_error
-    if res["missing_high"] > 0 or lock_error:
+    if timeline_error:
+        res["timeline_error"] = timeline_error
+    if res["missing_high"] > 0 or lock_error or timeline_error:
         res["verification_status"] = "FAIL"
     elif srt_error or asr_unverified_shots:
         res["verification_status"] = "PARTIAL"
