@@ -36,6 +36,7 @@ REQUIRED_COLD_CHECKS: Tuple[str, ...] = (
     "weather_roof_physics",
     "set_architecture_match",
     "anatomy_limb_count",
+    "cervical_head_torso_alignment",
     "spatial_entrance_causality",
     "visible_zone_honesty",
     "wet_dry_costume_continuity",
@@ -213,23 +214,40 @@ def _extract_master_shot_endpoints(
 
 
 def _save_anatomy_inspection_card(bgr: np.ndarray, out_path: Path, label: str) -> None:
-    """Save >= 960px shadow-lifted full frame + 2x lower-body/torso crop side-by-side."""
+    """Save 1280x776 4-quadrant shadow-lifted Forensic Card: Full Frame + 2x Cervical/Neck + 2x Torso/Fastener + 2x Lower-Body."""
     rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
     lifted = gamma_shadow_lift_rgb(rgb, gamma=1.45)
     h, w = lifted.shape[:2]
-    # Left panel: full shadow-lifted frame (640x360)
-    left_im = Image.fromarray(lifted).resize((640, 360), Image.Resampling.LANCZOS)
-    # Right panel: 2x lower-body & lap-to-floor anatomy crop (y=42%..100%, centered 640x360)
-    y0 = int(h * 0.42)
-    crop = lifted[y0:h, :]
-    right_im = Image.fromarray(crop).resize((640, 360), Image.Resampling.LANCZOS)
-    label_h = 28
-    card = Image.new("RGB", (1280, 360 + label_h), (18, 18, 22))
+    # Q1 (Top-Left): full shadow-lifted frame (640x360)
+    q1_full = Image.fromarray(lifted).resize((640, 360), Image.Resampling.LANCZOS)
+    # Q2 (Top-Right): 2x Cervical / Head-Neck-Shoulder alignment crop (y=0%..58%)
+    q2_cerv = Image.fromarray(lifted[0 : max(1, int(h * 0.58)), :]).resize((640, 360), Image.Resampling.LANCZOS)
+    # Q3 (Bottom-Left): 2x Mid-Torso / Garment Fastener / Hands crop (y=22%..80%)
+    q3_torso = Image.fromarray(lifted[int(h * 0.22) : max(int(h * 0.22) + 1, int(h * 0.80)), :]).resize((640, 360), Image.Resampling.LANCZOS)
+    # Q4 (Bottom-Right): 2x Lower-Body & Lap-to-Floor limb crop (y=42%..100%)
+    q4_lower = Image.fromarray(lifted[int(h * 0.42) : h, :]).resize((640, 360), Image.Resampling.LANCZOS)
+
+    top_bar = 28
+    mid_bar = 28
+    card = Image.new("RGB", (1280, top_bar + 360 + mid_bar + 360), (18, 18, 22))
     draw = ImageDraw.Draw(card)
-    draw.rectangle([0, 0, 1279, label_h - 1], fill=(32, 36, 48))
-    draw.text((8, 6), f"{label}  |  LEFT: Shadow-Lifted Full Frame (gamma=1.45)  |  RIGHT: 2x Lower-Body / Limb Zoom", fill=(245, 245, 245))
-    card.paste(left_im, (0, label_h))
-    card.paste(right_im, (640, label_h))
+    draw.rectangle([0, 0, 1279, top_bar - 1], fill=(32, 36, 48))
+    draw.text(
+        (8, 6),
+        f"{label} | Q1(TL): Full Frame (gamma=1.45) | Q2(TR): 2x CERVICAL NECK-SHOULDER ZOOM (FAIL if frontal chest + twisted head!)",
+        fill=(245, 245, 245),
+    )
+    card.paste(q1_full, (0, top_bar))
+    card.paste(q2_cerv, (640, top_bar))
+    y_mid = top_bar + 360
+    draw.rectangle([0, y_mid, 1279, y_mid + mid_bar - 1], fill=(28, 34, 44))
+    draw.text(
+        (8, y_mid + 6),
+        "Q3(BL): 2x TORSO / FASTENER / HANDS ZOOM (open-vs-buttoned parity, 5 fingers, no migrated buttons) | Q4(BR): 2x LOWER-BODY / LIMB ZOOM (2 legs, 2 shoes)",
+        fill=(235, 240, 250),
+    )
+    card.paste(q3_torso, (0, y_mid + mid_bar))
+    card.paste(q4_lower, (640, y_mid + mid_bar))
     out_path.parent.mkdir(parents=True, exist_ok=True)
     card.save(out_path, "JPEG", quality=90)
 
@@ -511,8 +529,11 @@ def build_continuity_forensics_pack(
         **({"master_timecode_drift_s": master_drift_s} if master_drift_s is not None else {}),
         "required_cold_checks": list(REQUIRED_COLD_CHECKS),
         "cold_audience_instructions": (
-            "Inspect ONLY the anatomy cards and neutral A|B cut-pair images below WITHOUT reading treatment.json "
-            "or authored_shots.json. Grade every required check PASS or FAIL with concrete pixel evidence."
+            "Inspect ONLY the 4-quadrant anatomy cards (Q1 full, Q2 2x cervical neck-shoulder zoom, Q3 2x torso/fastener/hands zoom, "
+            "Q4 2x lower-limb zoom) and neutral A|B cut-pair images below WITHOUT reading treatment.json or authored_shots.json. "
+            "Grade every required check PASS or FAIL with concrete pixel evidence. Specifically FAIL 'cervical_head_torso_alignment' "
+            "if any actor's shoulders/lapels sit frontal (~0-10 deg) while their head twists sideways (>=40 deg 'owl-neck'), and FAIL "
+            "'wet_dry_costume_continuity' if any jacket/coat flips between buttoned-closed and unbuttoned-open without an on-camera action."
         ),
         "anatomy_cards_count": len(anatomy_cards),
         "cut_pairs_count": len(cut_pairs),

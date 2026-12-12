@@ -1735,7 +1735,7 @@ class KeyframeComposer:
                 kf_cinema_notes.append(f"Foreground depth: {shot['foreground_element']}.")
             if str(shot.get("look_room_grammar") or "").strip() == "short_sided_tension":
                 kf_cinema_notes.append(
-                    "Short-sided tension composition: position subject near the looked-at frame edge with wide negative shadow space behind."
+                    "Short-sided tension composition: position subject near the looked-at frame edge with wide negative shadow space behind, angling torso and shoulders 3/4 toward the looked-at edge in natural alignment with head gaze (never square frontal shoulders with a twisted neck)."
                 )
             loc_obj = (loc_map.get(loc_id) or {}) if loc_id else {}
             from muse_studio.core.cinematic_camera_v2 import is_exterior_setting

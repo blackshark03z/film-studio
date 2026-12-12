@@ -472,3 +472,77 @@ def test_techlead_edge_cases_dissolve_scene_boundary_macro_prop_removal_and_35mm
     assert ("S_MAC", "VISIBLE_ZONE_MISSING_CHARACTER") not in edge_codes
     assert ("S_PROP_RM", "PROP_NEGATION_CONTRADICTION") not in edge_codes
 
+
+def test_cervical_torsion_wardrobe_fastener_flip_waist_tokens_and_axial_solo_jumpcut(tmp_path: Path) -> None:
+    """Regression suite for harbor_ledger_1m_pilot Owner post-mortem (L-20261212-08..10):
+    1. ANATOMY_HEAD_TORSO_TORSION_RISK: blocks lateral head-only turns / short-sided singles lacking 3/4 torso-shoulder yaw.
+    2. WARDROBE_FASTENER_STATE_CONTRADICTION: blocks buttoned_closed <-> unbuttoned_open flips across continuous cuts.
+    3. FRAMING_OFFFRAME_LOWER_BODY_TOKEN: blocks waist-level button/belt/handle tokens in >=65mm chest-up crops.
+    4. STATE_AXIAL_JUMPCUT_SAME_SUBJECT: blocks <1.75x consecutive solo cuts even across scene_id split when conditioning on KF_<prev>.
+    5. 4-quadrant 1280x776 Forensic Card + 'cervical_head_torso_alignment' mandatory Cold-Audience check.
+    """
+    bible = _base_bible()
+    sps = _base_scene_packages()
+
+    # Shot A (65mm chest-up short-sided — exact SHOT_007 "chest-up ... SCREEN-LEFT gaze" phrasing trap!):
+    # Elena in BUTTONED CLOSED trench coat, head turned screen-left with NO torso yaw ("chest-up" must NOT count as torso yaw!)
+    s_torsion_closed = _make_shot(
+        "SHOT_A", "SC01", "LOC_PLATFORM", "VIEW_PLAT_MASTER", lens=65, framing="Short-Sided Medium Close-Up",
+        camera_contract={"framing": "Short-Sided Medium Close-Up", "lens_mm": 65, "motion_primitive": "locked_static", "look_room": "short_sided_tension"},
+        state_pre={"characters": {"CHAR_ELENA": {"present": True, "visible_in_frame": True, "zone": "WEST_BENCH_CANOPY", "posture": "standing", "screen_side": "left"}}},
+        state_post={"characters": {"CHAR_ELENA": {"present": True, "visible_in_frame": True, "zone": "WEST_BENCH_CANOPY", "posture": "standing", "screen_side": "left"}}},
+        prompt_authored={
+            "keyframe_prompt": "16:9 tight 65mm chest-up short-sided MCU matching Elena's exact SCREEN-LEFT gaze under dry steel canopy: Elena in olive trench coat buttoned closed with two dark buttons on left placket, face, nose, chin, and eyes turned firmly 3/4 screen-left.",
+            "video_prompt": "Locked static 65mm MCU under dry steel canopy.",
+        },
+    )
+    # Shot B (55mm across arbitrary SC01b split, referencing KF_SHOT_A.png at 65->55mm = 1.18x < 1.75x, and flipping coat to WORN OPEN!)
+    sps_ext = copy.deepcopy(sps)
+    sps_ext.append({**copy.deepcopy(sps[0]), "scene_id": "SC01B"})
+    s_flip_axial = _make_shot(
+        "SHOT_B", "SC01B", "LOC_PLATFORM", "VIEW_PLAT_MASTER", lens=55, framing="Medium Shot",
+        state_pre={"characters": {"CHAR_ELENA": {"present": True, "visible_in_frame": True, "zone": "WEST_BENCH_CANOPY", "posture": "standing", "screen_side": "left"}}},
+        state_post={"characters": {"CHAR_ELENA": {"present": True, "visible_in_frame": True, "zone": "WEST_BENCH_CANOPY", "posture": "standing", "screen_side": "left"}}},
+        prompt_authored={
+            "keyframe_refs": ["assets/setups/KF_SHOT_A.png"],
+            "keyframe_prompt": "16:9 55mm Medium Shot under dry steel canopy: Elena with torso and shoulders angled 3/4 screen-left, olive trench coat worn unbuttoned and open, looking screen-left.",
+            "video_prompt": "Locked static 55mm shot under dry steel canopy.",
+        },
+    )
+    res_bad = mfc.validate_authored_contracts([s_torsion_closed, s_flip_axial], bible, scene_packages=sps_ext)
+    bad_codes = {(f["shot_id"], f["code"]) for f in res_bad["findings"] if f["severity"] == "HARD"}
+    assert ("SHOT_A", "ANATOMY_HEAD_TORSO_TORSION_RISK") in bad_codes
+    assert ("SHOT_A", "FRAMING_OFFFRAME_LOWER_BODY_TOKEN") in bad_codes  # "buttons on left placket" in 65mm chest-up!
+    assert ("SHOT_B", "WARDROBE_FASTENER_STATE_CONTRADICTION") in bad_codes
+    assert ("SHOT_B", "STATE_AXIAL_JUMPCUT_SAME_SUBJECT") in bad_codes
+
+    # Clean version: 3/4 angled torso & shoulders, no waist-button token in 90mm CU, uniform buttoned coat, >=1.8x lens step (90mm -> 50mm)
+    s_clean_1 = _make_shot(
+        "SHOT_C1", "SC01", "LOC_PLATFORM", "VIEW_PLAT_MASTER", lens=90, framing="Tight Close-Up",
+        state_pre={"characters": {"CHAR_ELENA": {"present": True, "visible_in_frame": True, "zone": "WEST_BENCH_CANOPY", "posture": "standing", "screen_side": "right"}}},
+        state_post={"characters": {"CHAR_ELENA": {"present": True, "visible_in_frame": True, "zone": "WEST_BENCH_CANOPY", "posture": "standing", "screen_side": "right"}}},
+        prompt_authored={
+            "keyframe_prompt": "16:9 90mm Tight Close-Up under dry steel canopy: Elena with torso and shoulders angled 3/4 screen-left (near right shoulder foreground, far left shoulder foreshortened), olive trench coat buttoned closed in a neat V-collar, looking calmly screen-left.",
+            "video_prompt": "Locked static 90mm close-up under dry steel canopy.",
+        },
+    )
+    s_clean_2 = _make_shot(
+        "SHOT_C2", "SC01B", "LOC_PLATFORM", "VIEW_PLAT_MASTER", lens=50, framing="Medium Shot",
+        state_pre={"characters": {"CHAR_ELENA": {"present": True, "visible_in_frame": True, "zone": "WEST_BENCH_CANOPY", "posture": "standing", "screen_side": "right"}}},
+        state_post={"characters": {"CHAR_ELENA": {"present": True, "visible_in_frame": True, "zone": "WEST_BENCH_CANOPY", "posture": "standing", "screen_side": "right"}}},
+        prompt_authored={
+            "keyframe_prompt": "16:9 50mm Medium Shot under dry steel canopy: Elena with upper body and shoulders turned 3/4 screen-left toward the bench, olive trench coat buttoned closed cleanly, looking screen-left.",
+            "video_prompt": "Locked static 50mm medium shot under dry steel canopy.",
+        },
+    )
+    res_clean = mfc.validate_authored_contracts([s_clean_1, s_clean_2], bible, scene_packages=sps_ext)
+    assert res_clean["ok"], f"Clean 3/4 torso-aligned shots should pass, got: {res_clean['findings']}"
+
+    # Verify 4-quadrant 1280x776 Forensic Card dimensions and mandatory 'cervical_head_torso_alignment' Cold-Audience check
+    assert "cervical_head_torso_alignment" in cf.REQUIRED_COLD_CHECKS
+    card_p = tmp_path / "card_4q.jpg"
+    cf._save_anatomy_inspection_card(np.full((720, 1280, 3), 60, dtype=np.uint8), card_p, "SHOT_C1")
+    card_im = cv2.imread(str(card_p))
+    assert card_im is not None and card_im.shape[1] == 1280 and card_im.shape[0] == 776
+
+

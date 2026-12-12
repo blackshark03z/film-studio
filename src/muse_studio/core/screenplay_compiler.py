@@ -2019,7 +2019,7 @@ class ScreenplayCompiler:
                 cinematography_extras.append(f"Camera angle: {camera_angle}.")
             if look_room_grammar == "short_sided_tension":
                 cinematography_extras.append(
-                    "Composition: short-sided framing placing subject near the looked-at frame edge with 60%+ negative shadow space behind."
+                    "Composition: short-sided framing placing subject near the looked-at frame edge with 60%+ negative shadow space behind, torso and shoulders angled 3/4 toward the looked-at edge aligned with head gaze."
                 )
             if foreground_elem:
                 cinematography_extras.append(f"Foreground depth layer: {foreground_elem.rstrip('.')}.")

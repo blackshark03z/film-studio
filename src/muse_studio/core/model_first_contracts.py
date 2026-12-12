@@ -111,7 +111,7 @@ _TIGHT_FACE_FRAMING_RE = re.compile(
     re.IGNORECASE,
 )
 _NEGATED_WARDROBE_CLAUSE_RE = re.compile(
-    r"\b(?:no|zero|without|never\s+show|do\s+not\s+show|cropped\s+off[- ]frame|off[- ]frame)\b[^.;\n]{0,45}",
+    r"\b(?:no|zero|without|never|do\s+not\s+show|cropped\s+off[- ]frame|off[- ]frame|below\s+(?:the\s+)?bottom|above\s+(?:the\s+)?top)\b[^.;\n\)]{0,55}",
     re.IGNORECASE,
 )
 _FOOTWEAR_TOKEN_RE = re.compile(
@@ -121,6 +121,45 @@ _FOOTWEAR_TOKEN_RE = re.compile(
 )
 _LOWER_LEG_TOKEN_RE = re.compile(
     r"\b(?:trousers?|pants?|jeans?|skirt|knees?|thighs?|calves)\b",
+    re.IGNORECASE,
+)
+_WAIST_HARDWARE_TOKEN_RE = re.compile(
+    r"\b(?:waist[- ]level\s+buttons?|buttons?\s+on\s+(?:her|his|the\s+)?(?:left|right)\s+placket|"
+    r"buttoned\s+(?:closed\s+)?(?:cleanly\s+)?at\s+the\s+waist|leather\s+belt|belt\s+buckle|"
+    r"hip[- ]height\s+(?:[\w-]+\s+){0,3}(?:lever|handle)|waist[- ]height\s+(?:[\w-]+\s+){0,3}(?:lever|handle))\b",
+    re.IGNORECASE,
+)
+_LATERAL_HEAD_GAZE_RE = re.compile(
+    r"\b(?:(?:head|face|nose|chin|eyes|gaze)\b[^.;\n]{0,65}\b(?:screen[- ](?:left|right)|3/4\s+(?:screen[- ])?(?:left|right)|"
+    r"points?\s+(?:left|right)|toward\s+(?:the\s+)?(?:near\s+)?(?:left|right)\s+(?:border|edge)|off[- ]frame\s+(?:left|right))|"
+    r"looking\s+(?:[\w-]+\s+){0,3}screen[- ](?:left|right)|short[- ]sided)\b",
+    re.IGNORECASE,
+)
+_TORSO_YAW_ALIGN_RE = re.compile(
+    r"\b(?:"
+    r"(?:torso|shoulders?|sternum|chest(?!\s*[- ]up\b)|upper[- ]body(?!\s*(?:framing|crop|-up)\b))"
+    r"(?:\s*(?:,|and|&)\s*(?:torso|shoulders?|sternum|chest(?!\s*[- ]up\b)|upper[- ]body|hips?|chin|nose|head|eyes))*"
+    r"\s+(?:are\s+|is\s+|sit(?:s|ting)?\s+|stay(?:s|ing)?\s+|kept\s+|held\s+)?"
+    r"(?:firmly\s+|cleanly\s+|naturally\s+|openly\s+|sharply\s+)?"
+    r"(?:angled|turned|oriented|rotated|facing\s+(?:3/4|three[- ]quarter)|in\s+(?:a\s+)?(?:3/4|three[- ]quarter))"
+    r"|"
+    r"(?:3/4|three[- ]quarter)[- ](?:angled|turned|profile|oriented)\s+(?:[\w-]+\s+){0,2}(?:torso|shoulders?|upper[- ]body|stance)"
+    r"|"
+    r"far\s+(?:left\s+|right\s+)?shoulder\s+foreshortened"
+    r")\b",
+    re.IGNORECASE,
+)
+_FRONTAL_TORSO_CONTRADICTION_RE = re.compile(
+    r"\b(?:frontal\s+(?:torso|shoulders?|chest)|(?:shoulders?|torso|chest)\s+(?:square|parallel|facing\s+straight)\s+"
+    r"(?:to|toward)\s+(?:the\s+)?(?:camera|lens)|dead[- ]frontal)\b",
+    re.IGNORECASE,
+)
+_FASTENER_OPEN_RE = re.compile(
+    r"\b(?:unbuttoned(?:\s+and\s+open)?|worn\s+open|unzipped|open\s+(?:[\w-]+\s+){0,2}(?:blazer|jacket|coat|cardigan|trench))\b",
+    re.IGNORECASE,
+)
+_FASTENER_CLOSED_RE = re.compile(
+    r"\b(?:buttoned(?:\s+closed|\s+shut|\s+cleanly)?|fastened\s+closed|zipped\s+(?:closed|up|shut)|closed\s+single[- ]breasted)\b",
     re.IGNORECASE,
 )
 _PROP_ERASURE_RE = re.compile(
@@ -702,12 +741,18 @@ def validate_authored_contracts(
     sp_by_id = {str(s.get("scene_id") or ""): s for s in sps if s.get("scene_id")}
     pw_by_scene = {sc_k: _infer_physical_world(sp_v) for sc_k, sp_v in sp_by_id.items()}
     known_chars = {str(c.get("id") or "") for c in (bible.get("characters") or []) if isinstance(c, Mapping) and c.get("id")}
+    char_name_by_id = {
+        str(c.get("id") or ""): str(c.get("name") or "").strip()
+        for c in (bible.get("characters") or [])
+        if isinstance(c, Mapping) and c.get("id")
+    }
     known_locs = {str(l.get("id") or "") for l in (bible.get("locations") or []) if isinstance(l, Mapping) and l.get("id")}
 
     prev_by_scene: Dict[str, Mapping[str, Any]] = {}
     prev_global: Optional[Mapping[str, Any]] = None
     ever_seen_chars: set = set()
     scene_active_world_props: Dict[str, set] = {}
+    char_fastener_state: Dict[str, Tuple[str, str]] = {}
     for idx, sh in enumerate(shots):
         sid = str(sh.get("shot_id") or f"SHOT_{idx + 1:03d}")
         sc_id = str(sh.get("scene_id") or "SC01")
@@ -865,13 +910,19 @@ def validate_authored_contracts(
                         ),
                     })
 
-        # Framing-scoped wardrobe guard: prevent off-frame boots/shoes/trousers in tight/medium crops (causes 3-leg / wide-pullback mutations!)
+        # Framing-scoped wardrobe guard: prevent off-frame boots/shoes/trousers/waist-fasteners in tight/medium crops
+        # (prevents 3-leg mutations, wide-angle pull-backs, and waist-button/door-handle migration onto upper chest/sleeves!)
         is_tight_face = bool(_TIGHT_FACE_FRAMING_RE.search(framing_cur))
+        kf_pos = _NEGATED_WARDROBE_CLAUSE_RE.sub(" ", kf_p) if kf_p else ""
         if kf_p and (lens_cur >= 50.0 or is_tight_face) and not _WIDE_OR_FOOT_FRAMING_RE.search(framing_cur):
-            kf_pos = _NEGATED_WARDROBE_CLAUSE_RE.sub(" ", kf_p)
             m_foot = _FOOTWEAR_TOKEN_RE.search(kf_pos)
             m_leg = _LOWER_LEG_TOKEN_RE.search(kf_pos) if (lens_cur >= 65.0 or is_tight_face) else None
-            bad_tok = m_foot.group(0) if m_foot else (m_leg.group(0) if m_leg else "")
+            m_waist = _WAIST_HARDWARE_TOKEN_RE.search(kf_pos) if (lens_cur >= 65.0 or is_tight_face) else None
+            bad_tok = (
+                m_foot.group(0)
+                if m_foot
+                else (m_leg.group(0) if m_leg else (m_waist.group(0) if m_waist else ""))
+            )
             if bad_tok and not bool(overrides.get("allow_offframe_wardrobe_tokens")):
                 findings.append({
                     "finding_id": _stable_finding_id(sid, "FRAMING_OFFFRAME_LOWER_BODY_TOKEN", bad_tok.lower()),
@@ -879,8 +930,9 @@ def validate_authored_contracts(
                     "severity": "HARD",
                     "shot_id": sid,
                     "detail": (
-                        f"Shot {sid!r} ({lens_cur:.0f}mm {framing_cur!r}) includes off-frame lower-body token {bad_tok!r} "
-                        "in keyframe_prompt. Strip shoes/boots/trousers from medium/close-up prompts to prevent wide-angle pull-backs and extra-limb anatomy mutations."
+                        f"Shot {sid!r} ({lens_cur:.0f}mm {framing_cur!r}) includes off-frame lower-body/waist token {bad_tok!r} "
+                        "in keyframe_prompt. Strip shoes/boots/trousers and waist-level buttons/belts/handles from medium/close-up "
+                        "prompts to prevent wide-angle pull-backs, extra limbs, and hardware migrating onto chest/sleeves."
                     ),
                 })
 
@@ -889,6 +941,45 @@ def validate_authored_contracts(
         st_post = sh.get("state_post") if isinstance(sh.get("state_post"), Mapping) else {}
         chars_pre = st_pre.get("characters") if isinstance(st_pre.get("characters"), Mapping) else {}
         chars_post = st_post.get("characters") if isinstance(st_post.get("characters"), Mapping) else {}
+        curr_vis_cids = [
+            str(cid)
+            for cid, crow in chars_pre.items()
+            if isinstance(crow, Mapping) and bool(crow.get("present", True)) and bool(crow.get("visible_in_frame"))
+        ]
+        forbid_faces_cur = bool(cc_cur.get("forbid_faces"))
+        is_insert_detail_early = bool(re.search(r"\b(?:insert|macro|detail|low\s+detail|footwear)\b", framing_cur, re.IGNORECASE))
+
+        # Cervical Head-Torso Yaw Alignment Gate: prevent frontal-shoulders + wrenched-sideways-head "owl-neck" ("co veo")
+        if (
+            kf_p
+            and len(curr_vis_cids) == 1
+            and not forbid_faces_cur
+            and not is_insert_detail_early
+            and (lens_cur >= 45.0 or is_tight_face)
+            and not bool(overrides.get("allow_head_over_shoulder_turn"))
+        ):
+            look_room_cur = str(cc_cur.get("look_room") or "").strip().lower()
+            has_lat_head = bool(_LATERAL_HEAD_GAZE_RE.search(kf_p)) or look_room_cur == "short_sided_tension"
+            has_frontal_contra = bool(_FRONTAL_TORSO_CONTRADICTION_RE.search(kf_p))
+            has_torso_yaw = bool(_TORSO_YAW_ALIGN_RE.search(kf_p))
+            if has_lat_head and (has_frontal_contra or not has_torso_yaw):
+                why_torsion = (
+                    "contradicts lateral head gaze with square/frontal shoulders"
+                    if has_frontal_contra
+                    else "turns head/face/eyes laterally without explicitly angling torso and shoulders 3/4 in the same direction"
+                )
+                findings.append({
+                    "finding_id": _stable_finding_id(sid, "ANATOMY_HEAD_TORSO_TORSION_RISK", curr_vis_cids[0]),
+                    "code": "ANATOMY_HEAD_TORSO_TORSION_RISK",
+                    "severity": "HARD",
+                    "shot_id": sid,
+                    "detail": (
+                        f"Shot {sid!r} ({lens_cur:.0f}mm {framing_cur!r}, {curr_vis_cids[0]!r}) {why_torsion}. "
+                        "Image generators default to 0-deg passport-frontal shoulders + 55-deg wrenched 'owl-neck'. "
+                        "Explicitly angle torso and shoulders 3/4 toward the gaze direction (near shoulder foreground, "
+                        "far shoulder foreshortened, |head_yaw - torso_yaw| <= 20 deg) or set overrides.allow_head_over_shoulder_turn=true."
+                    ),
+                })
         world_props_pre = st_pre.get("world_props") if isinstance(st_pre.get("world_props"), Mapping) else {}
         active_sc_props = scene_active_world_props.setdefault(sc_id, set())
         explicitly_removed_props: set = set()
@@ -1041,12 +1132,85 @@ def validate_authored_contracts(
         # Cross-scene location transition & cast continuity gate (NEVER reset blindly at scene boundaries!)
         st_tr_cur = sh.get("scene_transition") if isinstance(sh.get("scene_transition"), Mapping) else {}
         tr_kind_cur = str(st_tr_cur.get("kind") or "").strip().lower()
+        wardrobe_changed_g = set(trans_global.get("wardrobe_change") or [])
+        if tr_kind_cur == "time_ellipsis_dissolve":
+            char_fastener_state.clear()
+
+        # Garment Fastener Continuity Gate: block unmotivated buttoned_closed <-> unbuttoned_open flips across continuous cuts
+        if kf_pos and curr_vis_cids and not is_insert_detail_early:
+            spans_by_cid: Dict[str, str] = {}
+            if len(curr_vis_cids) == 1:
+                spans_by_cid[curr_vis_cids[0]] = kf_pos
+            else:
+                anchors_found: List[Tuple[int, str]] = []
+                for vc in curr_vis_cids:
+                    cname = char_name_by_id.get(vc) or ""
+                    first_tok = cname.split()[0] if cname else ""
+                    pat = "|".join(re.escape(x) for x in [cname, first_tok] if x)
+                    if pat:
+                        m_nm = re.search(rf"\b(?:{pat})\b", kf_pos, re.IGNORECASE)
+                        if m_nm:
+                            anchors_found.append((m_nm.start(), vc))
+                anchors_found.sort(key=lambda t: t[0])
+                for a_i, (pos_start, vc) in enumerate(anchors_found):
+                    pos_end = anchors_found[a_i + 1][0] if (a_i + 1 < len(anchors_found)) else len(kf_pos)
+                    spans_by_cid[vc] = kf_pos[pos_start:pos_end]
+            for vc, vc_span in spans_by_cid.items():
+                has_open = bool(_FASTENER_OPEN_RE.search(vc_span))
+                has_closed = bool(_FASTENER_CLOSED_RE.search(vc_span))
+                if has_open != has_closed:
+                    cur_fstate = "open" if has_open else "closed"
+                    prev_f = char_fastener_state.get(vc)
+                    if prev_f is not None and prev_f[0] != cur_fstate and vc not in wardrobe_changed_g:
+                        findings.append({
+                            "finding_id": _stable_finding_id(sid, "WARDROBE_FASTENER_STATE_CONTRADICTION", f"{vc}_{cur_fstate}"),
+                            "code": "WARDROBE_FASTENER_STATE_CONTRADICTION",
+                            "severity": "HARD",
+                            "shot_id": sid,
+                            "detail": (
+                                f"Character {vc!r} outer garment flips from {prev_f[0]!r} ({prev_f[1]!r}) to {cur_fstate!r} ({sid!r}) "
+                                "without transitions.wardrobe_change or time_ellipsis_dissolve. Keep blazer/coat fastener state uniform across cuts."
+                            ),
+                        })
+                    char_fastener_state[vc] = (cur_fstate, sid)
+
         if prev_global is not None:
             pg_loc = str(prev_global.get("location") or "")
             pg_sid = str(prev_global.get("shot_id") or "")
             pg_sc = str(prev_global.get("scene_id") or "")
+            pg_view = str(prev_global.get("view_id") or "")
             pg_post_chars = (prev_global.get("state_post") or {}).get("characters") if isinstance(prev_global.get("state_post"), Mapping) else {}
             pg_post_chars = pg_post_chars if isinstance(pg_post_chars, Mapping) else {}
+
+            # Continuous same-location solo axial jump-cut guard (never bypassed by arbitrary scene_id split or paper view rename!)
+            if pg_loc and loc_id and pg_loc == loc_id and tr_kind_cur != "time_ellipsis_dissolve" and not is_insert_detail_early:
+                pg_cc_g = prev_global.get("camera_contract") if isinstance(prev_global.get("camera_contract"), Mapping) else {}
+                pg_fr_g = str(pg_cc_g.get("framing") or prev_global.get("framing") or "")
+                pg_is_ins = bool(re.search(r"\b(?:insert|macro|detail|low\s+detail|footwear)\b", pg_fr_g, re.IGNORECASE))
+                pg_vis_set = {
+                    str(c) for c, r in pg_post_chars.items()
+                    if isinstance(r, Mapping) and bool(r.get("present", True)) and bool(r.get("visible_in_frame"))
+                }
+                cur_vis_set = set(curr_vis_cids)
+                if not pg_is_ins and len(cur_vis_set) == 1 and cur_vis_set == pg_vis_set:
+                    kf_refs_cur = [str(r) for r in (pa.get("keyframe_refs") or []) if str(r).strip()]
+                    refs_prev_kf = any(Path(r).name == f"KF_{pg_sid}.png" for r in kf_refs_cur)
+                    if (pg_view and pg_view == view_id) or refs_prev_kf:
+                        l_pg = float(pg_cc_g.get("lens_mm") or prev_global.get("lens_mm") or 50.0)
+                        focal_ratio_g = max(l_pg, lens_cur) / max(1.0, min(l_pg, lens_cur))
+                        if focal_ratio_g < 1.75 and not bool(overrides.get("intentional_jump_cut")):
+                            findings.append({
+                                "finding_id": _stable_finding_id(sid, "STATE_AXIAL_JUMPCUT_SAME_SUBJECT", next(iter(cur_vis_set))),
+                                "code": "STATE_AXIAL_JUMPCUT_SAME_SUBJECT",
+                                "severity": "HARD",
+                                "shot_id": sid,
+                                "detail": (
+                                    f"Consecutive solo cut {pg_sid!r}->{sid!r} on {sorted(cur_vis_set)} stays on the same camera axis "
+                                    f"({pg_view!r}->{view_id!r}, refs_prev_kf={refs_prev_kf}) at {l_pg:.0f}mm->{lens_cur:.0f}mm "
+                                    f"(ratio {focal_ratio_g:.2f}x < 1.75x). Step focal length >=1.75x (e.g. 90mm<->50mm), "
+                                    "cut to an opposite/two-shot angle, or set overrides.intentional_jump_cut=true."
+                                ),
+                            })
 
             if pg_loc and loc_id and pg_loc != loc_id:
                 if tr_kind_cur not in VALID_SCENE_TRANSITION_KINDS:
