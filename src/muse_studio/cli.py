@@ -1318,6 +1318,47 @@ def cmd_dailies_recut(args) -> int:
     return 0
 
 
+def cmd_continuity_audit(args) -> int:
+    try:
+        from muse_studio.core import continuity_forensics as cf
+    except ImportError:
+        from core import continuity_forensics as cf  # type: ignore[no-redef]
+    pdir = Path(args.project_dir)
+    stage = str(getattr(args, "stage", "keyframes") or "keyframes")
+    if args.action == "build":
+        try:
+            pkt = cf.build_continuity_forensics_pack(pdir, stage=stage)
+        except (OSError, ValueError) as exc:
+            print(f"[-] continuity-audit build failed: {exc}", file=sys.stderr)
+            return 1
+        print(json.dumps({
+            "ok": True,
+            "stage": pkt["stage"],
+            "pack_sha256": pkt["pack_sha256"],
+            "anatomy_cards_count": pkt["anatomy_cards_count"],
+            "cut_pairs_count": pkt["cut_pairs_count"],
+            "automated_alerts_count": pkt["automated_alerts_count"],
+            "automated_alerts": pkt["automated_alerts"],
+            "packet_path": str(pdir / cf.FORENSIC_DIR_NAME / stage / f"cold_audience_packet_{stage}.json"),
+        }, indent=2, ensure_ascii=False))
+        return 0
+    if args.action == "record":
+        if not getattr(args, "verdict", None):
+            print("[-] continuity-audit record requires --verdict <path_to_verdict.json>", file=sys.stderr)
+            return 2
+        try:
+            v_doc = json.loads(Path(args.verdict).read_text(encoding="utf-8"))
+            rec = cf.record_cold_audience_verdict(pdir, stage=stage, verdict_doc=v_doc)
+        except (OSError, ValueError) as exc:
+            print(str(exc), file=sys.stderr)
+            return 1
+        print(json.dumps(rec, indent=2, ensure_ascii=False))
+        return 0 if rec.get("overall_verdict") == "PASS" else 1
+    res = cf.check_cold_audience_gate(pdir, stage=stage)
+    print(json.dumps(res, indent=2, ensure_ascii=False))
+    return 0 if res.get("ok") else 1
+
+
 _TAKE_SUFFIX_RE = re.compile(r"_T(\d+)(?:_FO\d+)*$")
 
 
@@ -4279,6 +4320,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_dr.add_argument("--scene", default=None, help="packet: optional scene_id filter")
     p_dr.add_argument("--selects", default=None, help="apply: JSON file of independent reviewer selects & recut windows")
     p_dr.set_defaults(func=cmd_dailies_recut)
+
+    p_ca = sub.add_parser("continuity-audit", help="Build shadow-lifted anatomy crops, neutral A|B cut-pairs, and Cold-Audience continuity gate")
+    p_ca.add_argument("project_dir")
+    p_ca.add_argument("action", choices=["build", "record", "check"])
+    p_ca.add_argument("--stage", choices=["keyframes", "master"], default="keyframes")
+    p_ca.add_argument("--verdict", default=None, help="record: JSON file of independent Cold-Audience continuity verdict")
+    p_ca.set_defaults(func=cmd_continuity_audit)
 
     return parser
 

@@ -39,6 +39,7 @@ NEUTRAL_MODULES: Tuple[str, ...] = (
     "src/muse_studio/core/director_treatment.py",
     "src/muse_studio/core/director_wiring.py",
     "src/muse_studio/core/model_first_contracts.py",
+    "src/muse_studio/core/continuity_forensics.py",
     "src/muse_studio/core/staging.py",
     "src/muse_studio/core/blocking.py",
     "src/muse_studio/core/location_graph.py",

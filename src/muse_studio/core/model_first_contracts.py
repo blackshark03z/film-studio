@@ -45,6 +45,110 @@ VALID_MOTION_PRIMITIVES = frozenset({
     "custom_unverified",
 })
 
+VALID_ENCLOSURES = frozenset({"indoor_sealed", "covered_canopy", "open_sky"})
+VALID_WEATHER_STATES = frozenset({"dry", "rain_outside_only", "rain_direct", "snow_outside_only", "snow_direct"})
+VALID_SCENE_TRANSITION_KINDS = frozenset({"door_crossing_match", "spatial_bridge_shot", "time_ellipsis_dissolve"})
+VALID_ENTRANCE_MODES = frozenset({"on_camera_arrival", "threshold_approach", "pre_established_offscreen"})
+
+_INDOOR_HINT_RE = re.compile(
+    r"\b(?:indoor|interior|waiting\s+(?:pavilion|room)|office|hospital\s+room|ward|corridor|hallway|apartment|lobby|parlor)\b",
+    re.IGNORECASE,
+)
+_CANOPY_HINT_RE = re.compile(
+    r"\b(?:canopy|overhang|porch|awning|covered\s+platform|roofed\s+platform|shelter(?:ed)?)\b",
+    re.IGNORECASE,
+)
+_RAIN_HINT_RE = re.compile(r"\b(?:rain|rainy|drizzle|downpour|storm)\b", re.IGNORECASE)
+_SHELTER_PIERCING_RAIN_RE = re.compile(
+    r"\b(?:rain[- ]swept|rain\s+falls?\s+(?:steadily\s+)?(?:on|onto|across|under|through)|"
+    r"falling\s+rain\s+(?:on|onto|under)|raindrops?\s+(?:glistening\s+)?on\s+(?:her|his|their|the)\s+(?:shoulders|coat|hair|bench)|"
+    r"wet\s+(?:slatted\s+)?(?:dark[- ]?oak\s+)?bench|drenched\s+platform)\b",
+    re.IGNORECASE,
+)
+_DRY_SHELTER_BOUNDARY_RE = re.compile(
+    r"\b(?:dry\s+under\s+(?:the\s+)?(?:canopy|roof)|no\s+rain\s+under\s+(?:the\s+)?(?:canopy|roof)|"
+    r"rain\s+strictly\s+outside\s+(?:the\s+)?(?:canopy|roof|drip[- ]?line)|"
+    r"(?:beyond|outside)\s+the\s+(?:canopy|roof|drip[- ]?line))\b",
+    re.IGNORECASE,
+)
+_INDOOR_RAIN_LEAK_RE = re.compile(
+    r"\b(?:rain\s+falls?|falling\s+rain|rain[- ]splashed|wet\s+(?:walnut\s+|oak\s+)?bench|wet\s+floor|"
+    r"raindrops?\s+on\s+(?:her|his|their|the)\s+(?:shoulders|coat|hair|bench|ledger)|"
+    r"rain[- ]glass\s+bokeh|rain\s+bokeh)\b",
+    re.IGNORECASE,
+)
+_INDOOR_GLASS_BOUNDARY_RE = re.compile(
+    r"\b(?:outside\s+the\s+(?:glass|window)|beyond\s+the\s+(?:glass|window)|behind\s+(?:the\s+)?(?:exterior\s+)?(?:glass|window)|"
+    r"on\s+exterior\s+(?:glass|window)|dry\s+(?:interior|indoor|walnut|oak|bench))\b",
+    re.IGNORECASE,
+)
+_LAYOUT_DISCARD_RE = re.compile(
+    r"\b(?:do\s+not\s+reproduce\s+the\s+(?:full\s+)?wide|ignore\s+(?:the\s+)?plate\s+layout|"
+    r"open\s+sky|park\s+bench|forest\s+behind|trees?\s+behind|foliage\s+behind|"
+    r"shallow[- ]dof\s+night\s+rain\s+bokeh\s+behind)\b",
+    re.IGNORECASE,
+)
+_PALETTE_ONLY_CLAUSE_RE = re.compile(
+    r"use\s+attached\s+(?:[\w-]+\s+)?plate\s+only\s+for[^.;\)]+[.;\)]?",
+    re.IGNORECASE,
+)
+_CANOPY_ARCH_RE = re.compile(
+    r"\b(?:canopy\s+(?:roof|beam|beams|column|columns|stanchion|stanchions|overhang|ceiling|girder|arch)|"
+    r"(?:steel|iron|overhead|dark)\s+canopy|riveted\s+(?:dark[- ]green\s+)?(?:steel|iron)|"
+    r"overhead\s+(?:roof|beam|girder|sodium\s+canopy\s+lamp)|corrugated\s+(?:steel\s+)?roof)\b",
+    re.IGNORECASE,
+)
+_INDOOR_ARCH_RE = re.compile(
+    r"\b(?:wall|walls|ceiling|mullioned\s+(?:night\s+)?glass|wainscot|doorway|vestibule|window|pendant|corridor|room\s+interior)\b",
+    re.IGNORECASE,
+)
+_WIDE_OR_FOOT_FRAMING_RE = re.compile(
+    r"\b(?:wide|full[- ]body|low[- ]angle|low\s+detail|foot|footwear|boot|shoe|floor|insert|macro|establishing)\b",
+    re.IGNORECASE,
+)
+_TIGHT_FACE_FRAMING_RE = re.compile(
+    r"\b(?:close[- ]?up|mcu|chest[- ]?up|head[- ]and[- ]shoulders|portrait)\b",
+    re.IGNORECASE,
+)
+_NEGATED_WARDROBE_CLAUSE_RE = re.compile(
+    r"\b(?:no|zero|without|never\s+show|do\s+not\s+show|cropped\s+off[- ]frame|off[- ]frame)\b[^.;\n]{0,45}",
+    re.IGNORECASE,
+)
+_FOOTWEAR_TOKEN_RE = re.compile(
+    r"\b(?:work\s+boots?|ankle\s+boots?|leather\s+boots?|boots?|oxford\s+(?:dress\s+)?shoes?|"
+    r"dress\s+shoes?|heeled\s+boots?|heels?|sneakers?|loafers?|shoes?|socks?|ankles?)\b",
+    re.IGNORECASE,
+)
+_LOWER_LEG_TOKEN_RE = re.compile(
+    r"\b(?:trousers?|pants?|jeans?|skirt|knees?|thighs?|calves)\b",
+    re.IGNORECASE,
+)
+_PROP_ERASURE_RE = re.compile(
+    r"\b(?:zero\s+objects?\s+on|nothing\s+on\s+the\s+(?:bench|table|desk|counter)|"
+    r"bare\s+[\w\s]{0,24}(?:bench|table|desk|counter)\s+surface|"
+    r"completely\s+empty\s+(?:bench|table|desk|counter))\b",
+    re.IGNORECASE,
+)
+_LOCOMOTION_BRIDGE_RE = re.compile(
+    r"\b(?:walks?\s+(?:toward|out|in|through|into|onto|back|away|up)|"
+    r"steps?\s+(?:through|into|out|onto|inside|outside|forward)|"
+    r"pushes?\s+(?:open\s+)?(?:the\s+)?(?:[\w-]+\s+){0,3}(?:door|gate)|"
+    r"pulls?\s+open|opens?\s+(?:the\s+)?(?:[\w-]+\s+){0,3}(?:door|gate)|"
+    r"crosses?\s+(?:the\s+)?threshold|enters?\s+(?:through|from|the)|"
+    r"exits?\s+(?:through|into|the)|heads?\s+(?:toward|out|inside)|"
+    r"turns?\s+(?:toward|away\s+toward)\s+(?:the\s+)?(?:stairs?|door|exit|gate)|"
+    r"approaches?|footsteps|latch\s+(?:click|handle))\b",
+    re.IGNORECASE,
+)
+_FROZEN_DOOR_SPAWN_RE = re.compile(
+    r"\b(?:stands?\s+(?:completely\s+)?motionless|standing\s+(?:quietly|still|motionless)|already\s+standing)\b",
+    re.IGNORECASE,
+)
+_OFFFRAME_ZONE_NEGATION_RE = re.compile(
+    r"\b(?:off[- ]frame|never\s+show|cropped\s+out|strictly\s+outside|not\s+visible)\b",
+    re.IGNORECASE,
+)
+
 # Context-aware empirical micro-manipulation risks on current I2V generators (distinct from safe macro actions like
 # pushing open a room door or resting a closed folder on a table).
 _MICRO_HANDOFF_RE = re.compile(
@@ -137,17 +241,132 @@ def load_authored_shots(
     raise ValueError("authored_shots must be a JSON object with 'shots' or a list of shot objects.")
 
 
+def _infer_physical_world(sp: Mapping[str, Any]) -> Dict[str, Any]:
+    """Resolve explicit or inferred physical enclosure/weather boundary metadata for a ScenePackage."""
+    pw = sp.get("physical_world") if isinstance(sp.get("physical_world"), Mapping) else {}
+    loc_id = str(sp.get("location_id") or "")
+    light = sp.get("lighting_motivation") if isinstance(sp.get("lighting_motivation"), Mapping) else {}
+    weather_txt = str(light.get("weather") or "")
+    views = sp.get("approved_views") if isinstance(sp.get("approved_views"), Mapping) else {}
+    plate_txts = " ".join(
+        str(v.get("plate_prompt") or "") for v in views.values() if isinstance(v, Mapping)
+    )
+    geo = sp.get("geography") if isinstance(sp.get("geography"), Mapping) else {}
+    geo_txt = " ".join(str(x) for k in ("zones", "doors", "barriers") for x in (geo.get(k) or []))
+    blob = " ".join([loc_id, weather_txt, plate_txts, geo_txt])
+
+    enclosure = str(pw.get("enclosure") or "").strip().lower()
+    if not enclosure:
+        if _INDOOR_HINT_RE.search(blob):
+            enclosure = "indoor_sealed"
+        elif _CANOPY_HINT_RE.search(blob):
+            enclosure = "covered_canopy"
+        else:
+            enclosure = "open_sky"
+
+    weather_state = str(pw.get("weather_state") or "").strip().lower()
+    if not weather_state:
+        if _RAIN_HINT_RE.search(weather_txt) or _RAIN_HINT_RE.search(plate_txts):
+            weather_state = "rain_outside_only" if enclosure in ("indoor_sealed", "covered_canopy") else "rain_direct"
+        else:
+            weather_state = "dry"
+
+    anchors_raw = pw.get("required_architecture_anchors")
+    anchors = [str(a).strip().lower() for a in anchors_raw if str(a).strip()] if isinstance(anchors_raw, list) else []
+    return {
+        "explicit": bool(pw),
+        "enclosure": enclosure,
+        "weather_state": weather_state,
+        "required_architecture_anchors": anchors,
+        "connected_locations": pw.get("connected_locations") if isinstance(pw.get("connected_locations"), Mapping) else {},
+    }
+
+
+def _check_weather_enclosure_prompt(
+    prompt: str,
+    pw: Mapping[str, Any],
+    *,
+    shot_id: str,
+    field_name: str,
+) -> List[Dict[str, Any]]:
+    out: List[Dict[str, Any]] = []
+    if not prompt:
+        return out
+    enc = str(pw.get("enclosure") or "open_sky")
+    wx = str(pw.get("weather_state") or "dry")
+    if enc == "covered_canopy" and wx == "rain_outside_only":
+        m_bad = _SHELTER_PIERCING_RAIN_RE.search(prompt)
+        if m_bad:
+            tok = m_bad.group(0)
+            out.append({
+                "finding_id": _stable_finding_id(shot_id, "WORLD_WEATHER_ENCLOSURE_CONTRADICTION", f"{field_name}_{tok.lower()}"),
+                "code": "WORLD_WEATHER_ENCLOSURE_CONTRADICTION",
+                "severity": "HARD",
+                "shot_id": shot_id,
+                "detail": (
+                    f"{shot_id!r} {field_name} describes shelter-piercing rain ({tok!r}) under covered_canopy "
+                    "(rain_outside_only). Keep roof interior/bench/actors strictly dry and place rain strictly outside the canopy drip-line."
+                ),
+            })
+        elif _RAIN_HINT_RE.search(prompt) and not _DRY_SHELTER_BOUNDARY_RE.search(prompt):
+            # Only require explicit drip-line boundary when prompt describes rain falling actively in the scene
+            if re.search(r"\b(?:rain\s+falls?|falling\s+rain|steady\s+rain|pouring\s+rain)\b", prompt, re.IGNORECASE):
+                out.append({
+                    "finding_id": _stable_finding_id(shot_id, "WORLD_WEATHER_ENCLOSURE_CONTRADICTION", f"{field_name}_undelimited_rain"),
+                    "code": "WORLD_WEATHER_ENCLOSURE_CONTRADICTION",
+                    "severity": "HARD",
+                    "shot_id": shot_id,
+                    "detail": (
+                        f"{shot_id!r} {field_name} describes active falling rain in a covered_canopy set without an "
+                        "explicit dry-shelter boundary ('outside the canopy drip-line' / 'dry under roof')."
+                    ),
+                })
+    elif enc == "indoor_sealed":
+        m_in = _INDOOR_RAIN_LEAK_RE.search(prompt)
+        if m_in and not _INDOOR_GLASS_BOUNDARY_RE.search(prompt):
+            tok = m_in.group(0)
+            out.append({
+                "finding_id": _stable_finding_id(shot_id, "WORLD_WEATHER_ENCLOSURE_CONTRADICTION", f"{field_name}_{tok.lower()}"),
+                "code": "WORLD_WEATHER_ENCLOSURE_CONTRADICTION",
+                "severity": "HARD",
+                "shot_id": shot_id,
+                "detail": (
+                    f"{shot_id!r} {field_name} puts rain/wetness ({tok!r}) inside an indoor_sealed set without "
+                    "isolating precipitation strictly outside exterior windows/glass and keeping interior surfaces dry."
+                ),
+            })
+    return out
+
+
 def audit_scene_packages(
     scene_packages: Sequence[Mapping[str, Any]],
     *,
     project_dir: Optional[Path | str] = None,
     require_observed_lock: bool = False,
 ) -> List[Dict[str, Any]]:
-    """Validate ScenePackage completeness and Planned vs Observed plate SHA-256 reconciliation."""
+    """Validate ScenePackage completeness, physical world bounds, and Planned vs Observed plate SHA-256 reconciliation."""
     findings: List[Dict[str, Any]] = []
     pdir = Path(project_dir) if project_dir is not None else None
     for idx, sp in enumerate(scene_packages):
         sc_id = str(sp.get("scene_id") or f"SCENE_{idx + 1:02d}").strip()
+        pw = _infer_physical_world(sp)
+        if pw["explicit"]:
+            if pw["enclosure"] not in VALID_ENCLOSURES:
+                findings.append({
+                    "finding_id": _stable_finding_id(sc_id, "INVALID_PHYSICAL_WORLD_CONTRACT", "enclosure"),
+                    "code": "INVALID_PHYSICAL_WORLD_CONTRACT",
+                    "severity": "HARD",
+                    "shot_id": sc_id,
+                    "detail": f"ScenePackage {sc_id!r} physical_world.enclosure={pw['enclosure']!r} not in {sorted(VALID_ENCLOSURES)}.",
+                })
+            if pw["weather_state"] not in VALID_WEATHER_STATES:
+                findings.append({
+                    "finding_id": _stable_finding_id(sc_id, "INVALID_PHYSICAL_WORLD_CONTRACT", "weather_state"),
+                    "code": "INVALID_PHYSICAL_WORLD_CONTRACT",
+                    "severity": "HARD",
+                    "shot_id": sc_id,
+                    "detail": f"ScenePackage {sc_id!r} physical_world.weather_state={pw['weather_state']!r} not in {sorted(VALID_WEATHER_STATES)}.",
+                })
         for req_key in ("location_id", "dramatic_objective", "resistance_conflict", "audience_focus"):
             if not str(sp.get(req_key) or "").strip():
                 findings.append({
@@ -183,6 +402,11 @@ def audit_scene_packages(
             if not isinstance(vinfo, Mapping):
                 continue
             plate_ref = str(vinfo.get("plate_ref") or "").strip()
+            plate_prompt = str(vinfo.get("plate_prompt") or "").strip()
+            if plate_prompt:
+                findings.extend(
+                    _check_weather_enclosure_prompt(plate_prompt, pw, shot_id=f"{sc_id}:{vid}", field_name="plate_prompt")
+                )
             axis_side = str(vinfo.get("axis_side") or "").strip().lower()
             if bool(vinfo.get("horizontal_flip")):
                 findings.append({
@@ -476,10 +700,14 @@ def validate_authored_contracts(
         findings.extend(audit_scene_packages(sps, project_dir=project_dir, require_observed_lock=require_observed_lock))
 
     sp_by_id = {str(s.get("scene_id") or ""): s for s in sps if s.get("scene_id")}
+    pw_by_scene = {sc_k: _infer_physical_world(sp_v) for sc_k, sp_v in sp_by_id.items()}
     known_chars = {str(c.get("id") or "") for c in (bible.get("characters") or []) if isinstance(c, Mapping) and c.get("id")}
     known_locs = {str(l.get("id") or "") for l in (bible.get("locations") or []) if isinstance(l, Mapping) and l.get("id")}
 
     prev_by_scene: Dict[str, Mapping[str, Any]] = {}
+    prev_global: Optional[Mapping[str, Any]] = None
+    ever_seen_chars: set = set()
+    scene_active_world_props: Dict[str, set] = {}
     for idx, sh in enumerate(shots):
         sid = str(sh.get("shot_id") or f"SHOT_{idx + 1:03d}")
         sc_id = str(sh.get("scene_id") or "SC01")
@@ -600,11 +828,158 @@ def validate_authored_contracts(
         # Empirical physical action risk checks
         findings.extend(_action_risk_diagnostics(sh))
 
+        # Physical world weather-vs-enclosure, architectural anchor preservation, framing-scoped wardrobe, prop negation
+        pw = pw_by_scene.get(sc_id)
+        cc_cur = sh.get("camera_contract") if isinstance(sh.get("camera_contract"), Mapping) else {}
+        lens_cur = float(cc_cur.get("lens_mm") or sh.get("lens_mm") or 50.0)
+        framing_cur = str(cc_cur.get("framing") or sh.get("framing") or "")
+        if pw is not None:
+            findings.extend(_check_weather_enclosure_prompt(kf_p, pw, shot_id=sid, field_name="keyframe_prompt"))
+            findings.extend(_check_weather_enclosure_prompt(vid_p, pw, shot_id=sid, field_name="video_prompt"))
+
+            enc = str(pw.get("enclosure") or "open_sky")
+            if (
+                enc in ("covered_canopy", "indoor_sealed")
+                and lens_cur <= 55.0
+                and not re.search(r"\b(?:insert|macro|detail|low\s+detail)\b", framing_cur, re.IGNORECASE)
+                and _LAYOUT_DISCARD_RE.search(kf_p)
+            ):
+                kf_no_palette = _PALETTE_ONLY_CLAUSE_RE.sub(" ", kf_p)
+                custom_anchors = pw.get("required_architecture_anchors") or []
+                has_custom = any(a in kf_no_palette.lower() for a in custom_anchors)
+                has_default = bool(
+                    _CANOPY_ARCH_RE.search(kf_no_palette)
+                    if enc == "covered_canopy"
+                    else _INDOOR_ARCH_RE.search(kf_no_palette)
+                )
+                if not (has_custom or has_default):
+                    findings.append({
+                        "finding_id": _stable_finding_id(sid, "WORLD_SET_ENCLOSURE_DROPPED", enc),
+                        "code": "WORLD_SET_ENCLOSURE_DROPPED",
+                        "severity": "HARD",
+                        "shot_id": sid,
+                        "detail": (
+                            f"Shot {sid!r} ({lens_cur:.0f}mm) discards wide plate layout inside {enc!r} set without "
+                            "naming any visible structural enclosure cue (e.g. overhead steel canopy roof/columns or interior walls/glass). "
+                            "Image generators will place the subject outdoors in an unrelated environment."
+                        ),
+                    })
+
+        # Framing-scoped wardrobe guard: prevent off-frame boots/shoes/trousers in tight/medium crops (causes 3-leg / wide-pullback mutations!)
+        is_tight_face = bool(_TIGHT_FACE_FRAMING_RE.search(framing_cur))
+        if kf_p and (lens_cur >= 50.0 or is_tight_face) and not _WIDE_OR_FOOT_FRAMING_RE.search(framing_cur):
+            kf_pos = _NEGATED_WARDROBE_CLAUSE_RE.sub(" ", kf_p)
+            m_foot = _FOOTWEAR_TOKEN_RE.search(kf_pos)
+            m_leg = _LOWER_LEG_TOKEN_RE.search(kf_pos) if (lens_cur >= 65.0 or is_tight_face) else None
+            bad_tok = m_foot.group(0) if m_foot else (m_leg.group(0) if m_leg else "")
+            if bad_tok and not bool(overrides.get("allow_offframe_wardrobe_tokens")):
+                findings.append({
+                    "finding_id": _stable_finding_id(sid, "FRAMING_OFFFRAME_LOWER_BODY_TOKEN", bad_tok.lower()),
+                    "code": "FRAMING_OFFFRAME_LOWER_BODY_TOKEN",
+                    "severity": "HARD",
+                    "shot_id": sid,
+                    "detail": (
+                        f"Shot {sid!r} ({lens_cur:.0f}mm {framing_cur!r}) includes off-frame lower-body token {bad_tok!r} "
+                        "in keyframe_prompt. Strip shoes/boots/trousers from medium/close-up prompts to prevent wide-angle pull-backs and extra-limb anatomy mutations."
+                    ),
+                })
+
         # State declarations & cross-shot replay
         st_pre = sh.get("state_pre") if isinstance(sh.get("state_pre"), Mapping) else {}
         st_post = sh.get("state_post") if isinstance(sh.get("state_post"), Mapping) else {}
         chars_pre = st_pre.get("characters") if isinstance(st_pre.get("characters"), Mapping) else {}
         chars_post = st_post.get("characters") if isinstance(st_post.get("characters"), Mapping) else {}
+        world_props_pre = st_pre.get("world_props") if isinstance(st_pre.get("world_props"), Mapping) else {}
+        active_sc_props = scene_active_world_props.setdefault(sc_id, set())
+        explicitly_removed_props: set = set()
+        for wp_name, wp_row in world_props_pre.items():
+            if isinstance(wp_row, Mapping) and ("present" in wp_row) and not bool(wp_row.get("present")):
+                active_sc_props.discard(str(wp_name))
+                explicitly_removed_props.add(str(wp_name))
+            else:
+                active_sc_props.add(str(wp_name))
+        # Also track props mentioned on benches/tables in scene's audience_focus unless explicitly removed via world_props
+        if not world_props_pre and sp is not None and re.search(r"\b(?:ledger|folder|bag|case|book|box|cup)\b", str(sp.get("audience_focus") or ""), re.IGNORECASE):
+            if re.search(r"\b(?:on\s+(?:the\s+)?(?:[\w-]+\s+){0,2}(?:bench|table|desk|counter))\b", str(sp.get("audience_focus") or ""), re.IGNORECASE):
+                active_sc_props.add("SCENE_FOCUS_PROP")
+        if explicitly_removed_props:
+            active_sc_props.discard("SCENE_FOCUS_PROP")
+        visible_held_props = {
+            str(pr)
+            for c_row in chars_pre.values()
+            if isinstance(c_row, Mapping) and c_row.get("visible_in_frame")
+            for pr in (c_row.get("props_held") or [])
+        }
+        if (active_sc_props or visible_held_props) and _PROP_ERASURE_RE.search(kf_p):
+            m_pe = _PROP_ERASURE_RE.search(kf_p)
+            findings.append({
+                "finding_id": _stable_finding_id(sid, "PROP_NEGATION_CONTRADICTION"),
+                "code": "PROP_NEGATION_CONTRADICTION",
+                "severity": "HARD",
+                "shot_id": sid,
+                "detail": (
+                    f"Shot {sid!r} keyframe_prompt uses blanket surface-erasure phrasing ({m_pe.group(0)!r}) while "
+                    f"active scene/held props ({sorted(active_sc_props | visible_held_props)}) exist in {sc_id!r}."
+                ),
+            })
+
+        # Visible-zone occupancy consistency: never show an empty zone/bench/door when a present character occupies it
+        view_obj_cur = (
+            (sp.get("approved_views") or {}).get(view_id)
+            if isinstance(sp, Mapping) and isinstance(sp.get("approved_views"), Mapping)
+            else None
+        )
+        is_insert_or_detail = bool(re.search(r"\b(?:insert|macro|detail|low\s+detail|footwear)\b", framing_cur, re.IGNORECASE))
+        explicit_vis_zones = set(
+            str(z) for z in (cc_cur.get("visible_zones") or ([] if is_insert_or_detail else (view_obj_cur.get("visible_zones") if isinstance(view_obj_cur, Mapping) else [])) or [])
+        )
+        is_wide_master_view = (
+            not is_insert_or_detail
+            and (
+                lens_cur <= 40.0
+                or (isinstance(view_obj_cur, Mapping) and str(view_obj_cur.get("axis_side") or "").lower() == "master" and lens_cur <= 45.0)
+            )
+        )
+        plate_prompt_cur = str(view_obj_cur.get("plate_prompt") or "") if isinstance(view_obj_cur, Mapping) else ""
+        kf_clean_vis = _OFFFRAME_ZONE_NEGATION_RE.sub(" ", kf_p)
+        for cid, c_row in chars_pre.items():
+            if not isinstance(c_row, Mapping):
+                continue
+            if bool(c_row.get("present")) and not bool(c_row.get("visible_in_frame")):
+                czone = str(c_row.get("zone") or "").strip()
+                if not czone:
+                    continue
+                zone_in_view = czone in explicit_vis_zones
+                if not zone_in_view and is_wide_master_view:
+                    # Infer landmark noun from zone name (e.g., WEST_BENCH_CANOPY -> bench, VESTIBULE_DOOR_RIGHT -> door/vestibule)
+                    z_tokens = [
+                        t.lower() for t in re.split(r"[^A-Za-z0-9]+", czone)
+                        if t.lower() in ("bench", "door", "vestibule", "counter", "desk", "table", "bed", "chair", "sofa", "gate", "stairs", "stair")
+                    ]
+                    if z_tokens:
+                        in_kf_or_plate = any(
+                            re.search(rf"\b{re.escape(zt)}\b", kf_clean_vis, re.IGNORECASE)
+                            or re.search(rf"\b{re.escape(zt)}\b", plate_prompt_cur, re.IGNORECASE)
+                            for zt in z_tokens
+                        )
+                        explicitly_cropped = any(
+                            re.search(rf"\b{re.escape(zt)}\b[^.\n]{{0,40}}(?:off[- ]frame|cropped|never\s+show)", kf_p, re.IGNORECASE)
+                            for zt in z_tokens
+                        )
+                        if in_kf_or_plate and not explicitly_cropped:
+                            zone_in_view = True
+                if zone_in_view and not bool(overrides.get("allow_occluded_in_visible_zone")):
+                    findings.append({
+                        "finding_id": _stable_finding_id(sid, "VISIBLE_ZONE_MISSING_CHARACTER", str(cid)),
+                        "code": "VISIBLE_ZONE_MISSING_CHARACTER",
+                        "severity": "HARD",
+                        "shot_id": sid,
+                        "detail": (
+                            f"Shot {sid!r} frames zone {czone!r} in view ({view_id!r}, {lens_cur:.0f}mm) while {cid!r} "
+                            "is marked present=true, visible_in_frame=false (empty-bench/vanishing-cast paradox). "
+                            "Include the character in frame, move them out before the shot, or tighten framing so their zone is strictly off-frame."
+                        ),
+                    })
         for cid in set(chars_pre) | set(chars_post):
             if known_chars and cid not in known_chars:
                 findings.append({
@@ -625,14 +1000,166 @@ def validate_authored_contracts(
                         "detail": f"Shot {sid!r} {st_label} sets {cid!r} present=false with visible_in_frame=true.",
                     })
 
+        trans_global = sh.get("transitions") if isinstance(sh.get("transitions"), Mapping) else {}
+        entered_global = set(trans_global.get("entering") or [])
+        exited_global = set(trans_global.get("exiting") or [])
+
+        # Unconditional Entrance Causality Gate (fires even on first shot of a new scene_id — never bypassed by scene reset!)
+        if entered_global:
+            ent_mode_g = str(trans_global.get("entrance_mode") or "").strip().lower()
+            ent_probe_g = " ".join([str(perf.get("physical_action") or ""), vid_p])
+            has_arrival_g = bool(_LOCOMOTION_BRIDGE_RE.search(ent_probe_g))
+            frozen_spawn_g = bool(_FROZEN_DOOR_SPAWN_RE.search(ent_probe_g)) and not has_arrival_g
+            for cid in sorted(entered_global):
+                is_first_ever = cid not in ever_seen_chars
+                if is_first_ever:
+                    if ent_mode_g not in ("on_camera_arrival", "threshold_approach") or not has_arrival_g or frozen_spawn_g:
+                        findings.append({
+                            "finding_id": _stable_finding_id(sid, "NARRATIVE_UNMOTIVATED_ENTRANCE", str(cid)),
+                            "code": "NARRATIVE_UNMOTIVATED_ENTRANCE",
+                            "severity": "HARD",
+                            "shot_id": sid,
+                            "detail": (
+                                f"Brand-new character {cid!r} enters in {sid!r} without an active arrival beat "
+                                "(requires transitions.entrance_mode in ['on_camera_arrival','threshold_approach'] AND "
+                                "actual door-opening / stepping-in / footsteps approach motion, never frozen doorway teleport)."
+                            ),
+                        })
+                else:
+                    if ent_mode_g not in VALID_ENTRANCE_MODES and not has_arrival_g:
+                        findings.append({
+                            "finding_id": _stable_finding_id(sid, "NARRATIVE_UNMOTIVATED_ENTRANCE", str(cid)),
+                            "code": "NARRATIVE_UNMOTIVATED_ENTRANCE",
+                            "severity": "HARD",
+                            "shot_id": sid,
+                            "detail": (
+                                f"Character {cid!r} uses transitions.entering in {sid!r} without transitions.entrance_mode "
+                                f"({sorted(VALID_ENTRANCE_MODES)}) or visible arrival/threshold motion."
+                            ),
+                        })
+
+        # Cross-scene location transition & cast continuity gate (NEVER reset blindly at scene boundaries!)
+        st_tr_cur = sh.get("scene_transition") if isinstance(sh.get("scene_transition"), Mapping) else {}
+        tr_kind_cur = str(st_tr_cur.get("kind") or "").strip().lower()
+        if prev_global is not None:
+            pg_loc = str(prev_global.get("location") or "")
+            pg_sid = str(prev_global.get("shot_id") or "")
+            pg_sc = str(prev_global.get("scene_id") or "")
+            pg_post_chars = (prev_global.get("state_post") or {}).get("characters") if isinstance(prev_global.get("state_post"), Mapping) else {}
+            pg_post_chars = pg_post_chars if isinstance(pg_post_chars, Mapping) else {}
+
+            if pg_loc and loc_id and pg_loc != loc_id:
+                if tr_kind_cur not in VALID_SCENE_TRANSITION_KINDS:
+                    findings.append({
+                        "finding_id": _stable_finding_id(sid, "NARRATIVE_LOCATION_TELEPORT", f"{pg_loc}_to_{loc_id}"),
+                        "code": "NARRATIVE_LOCATION_TELEPORT",
+                        "severity": "HARD",
+                        "shot_id": sid,
+                        "detail": (
+                            f"Cut {pg_sid!r} ({pg_loc!r}) -> {sid!r} ({loc_id!r}) jumps across locations without a valid "
+                            f"scene_transition.kind in {sorted(VALID_SCENE_TRANSITION_KINDS)}."
+                        ),
+                    })
+                elif tr_kind_cur in ("door_crossing_match", "spatial_bridge_shot"):
+                    pg_perf = prev_global.get("performance_card") if isinstance(prev_global.get("performance_card"), Mapping) else {}
+                    pg_pa = prev_global.get("prompt_authored") if isinstance(prev_global.get("prompt_authored"), Mapping) else {}
+                    bridge_probe = " ".join([
+                        str(pg_perf.get("physical_action") or ""),
+                        str(pg_pa.get("video_prompt") or ""),
+                        str(perf.get("physical_action") or ""),
+                        vid_p,
+                    ])
+                    if not _LOCOMOTION_BRIDGE_RE.search(bridge_probe):
+                        findings.append({
+                            "finding_id": _stable_finding_id(sid, "NARRATIVE_LOCATION_TELEPORT", "static_door_cut"),
+                            "code": "NARRATIVE_LOCATION_TELEPORT",
+                            "severity": "HARD",
+                            "shot_id": sid,
+                            "detail": (
+                                f"Cut {pg_sid!r} -> {sid!r} declares scene_transition.kind={tr_kind_cur!r} across locations "
+                                f"({pg_loc!r} -> {loc_id!r}) but NEITHER outgoing nor incoming shot depicts physical "
+                                "locomotion, door opening, or threshold crossing."
+                            ),
+                        })
+                elif tr_kind_cur == "time_ellipsis_dissolve":
+                    ed_cur = sh.get("editorial_sound") if isinstance(sh.get("editorial_sound"), Mapping) else {}
+                    tr_in = str(ed_cur.get("transition_in") or "").strip().lower()
+                    if tr_in not in ("dissolve", "fade_in") or not str(st_tr_cur.get("time_gap_note") or "").strip():
+                        findings.append({
+                            "finding_id": _stable_finding_id(sid, "NARRATIVE_LOCATION_TELEPORT", "missing_dissolve_ellipsis"),
+                            "code": "NARRATIVE_LOCATION_TELEPORT",
+                            "severity": "HARD",
+                            "shot_id": sid,
+                            "detail": (
+                                f"Shot {sid!r} declares time_ellipsis_dissolve across {pg_loc!r}->{loc_id!r} but must set "
+                                "editorial_sound.transition_in ('dissolve'|'fade_in') and a non-empty scene_transition.time_gap_note."
+                            ),
+                        })
+
+                # Cast continuity across continuous cross-location cuts (exempt explicit time_ellipsis_dissolve!)
+                if tr_kind_cur != "time_ellipsis_dissolve":
+                    accomp = set(st_tr_cur.get("accompanying_cast") or []) if isinstance(st_tr_cur, Mapping) else set()
+                    accomp_why = str(st_tr_cur.get("accompanying_reason") or "").strip() if isinstance(st_tr_cur, Mapping) else ""
+                    for cid, c_row in chars_pre.items():
+                        if not isinstance(c_row, Mapping) or not bool(c_row.get("visible_in_frame")):
+                            continue
+                        pg_row = pg_post_chars.get(cid) if isinstance(pg_post_chars.get(cid), Mapping) else {}
+                        was_vis = bool(pg_row.get("visible_in_frame"))
+                        if not was_vis and cid not in entered_global and not (cid in accomp and accomp_why):
+                            findings.append({
+                                "finding_id": _stable_finding_id(sid, "NARRATIVE_CAST_TELEPORT_ACROSS_SCENES", str(cid)),
+                                "code": "NARRATIVE_CAST_TELEPORT_ACROSS_SCENES",
+                                "severity": "HARD",
+                                "shot_id": sid,
+                                "detail": (
+                                    f"Character {cid!r} was off-frame/absent at the end of {pg_sid!r} ({pg_loc!r}) and "
+                                    f"teleported into frame in {sid!r} ({loc_id!r}) without an entrance beat or "
+                                    "scene_transition.accompanying_cast + accompanying_reason."
+                                ),
+                            })
+            elif pg_sc != sc_id and tr_kind_cur != "time_ellipsis_dissolve":
+                # Same location across scene_id split without time ellipsis: still guard silent presence teleports & exits!
+                for cid in sorted(set(pg_post_chars) | set(chars_pre)):
+                    p_pres = bool((pg_post_chars.get(cid) or {}).get("present", False)) if isinstance(pg_post_chars.get(cid), Mapping) else False
+                    c_pres = bool((chars_pre.get(cid) or {}).get("present", False)) if isinstance(chars_pre.get(cid), Mapping) else False
+                    if p_pres != c_pres and cid not in entered_global and cid not in exited_global:
+                        findings.append({
+                            "finding_id": _stable_finding_id(sid, "STATE_PRESENCE_TELEPORT", cid),
+                            "code": "STATE_PRESENCE_TELEPORT",
+                            "severity": "HARD",
+                            "shot_id": sid,
+                            "detail": (
+                                f"Character {cid!r} world presence changed ({p_pres} -> {c_pres}) across same-location "
+                                f"scene cut {pg_sid!r}->{sid!r} without transitions.entering/exiting or time_ellipsis_dissolve."
+                            ),
+                        })
+
+            # Unconditional Exit Causality Gate across same-location or continuous cuts (never bypassed by scene_id split!)
+            if exited_global and str(sh.get("shot_role") or "").strip().lower() != "closing_atmospheric" and tr_kind_cur != "time_ellipsis_dissolve":
+                prev_perf_g = prev_global.get("performance_card") if isinstance(prev_global.get("performance_card"), Mapping) else {}
+                prev_pa_g = prev_global.get("prompt_authored") if isinstance(prev_global.get("prompt_authored"), Mapping) else {}
+                exit_probe_g = " ".join([str(prev_perf_g.get("physical_action") or ""), str(prev_pa_g.get("video_prompt") or "")])
+                exit_mode_g = str(trans_global.get("exit_mode") or "").strip().lower()
+                if not _LOCOMOTION_BRIDGE_RE.search(exit_probe_g) and exit_mode_g != "off_frame_tight_crop":
+                    findings.append({
+                        "finding_id": _stable_finding_id(sid, "NARRATIVE_UNMOTIVATED_EXIT", "_".join(sorted(exited_global))),
+                        "code": "NARRATIVE_UNMOTIVATED_EXIT",
+                        "severity": "HARD",
+                        "shot_id": sid,
+                        "detail": (
+                            f"Characters {sorted(exited_global)} exit between {pg_sid!r} and {sid!r} without on-camera departure "
+                            "motion in the outgoing shot or transitions.exit_mode='off_frame_tight_crop'."
+                        ),
+                    })
+
         prev = prev_by_scene.get(sc_id)
         if prev is not None:
             prev_sid = str(prev.get("shot_id") or "")
             prev_post = (prev.get("state_post") or {}).get("characters") if isinstance(prev.get("state_post"), Mapping) else {}
             prev_post = prev_post if isinstance(prev_post, Mapping) else {}
-            trans = sh.get("transitions") if isinstance(sh.get("transitions"), Mapping) else {}
-            entered = set(trans.get("entering") or [])
-            exited = set(trans.get("exiting") or [])
+            trans = trans_global
+            entered = entered_global
+            exited = exited_global
             posture_changed = set(trans.get("posture_change_PreCut") or [])
             zone_crossed = set(trans.get("zone_change_PreCut") or [])
             prop_transfers = set(trans.get("prop_handoff_or_setdown") or [])
@@ -764,6 +1291,13 @@ def validate_authored_contracts(
                         })
 
         prev_by_scene[sc_id] = sh
+        prev_global = sh
+        for cid, c_row in chars_pre.items():
+            if isinstance(c_row, Mapping) and (c_row.get("present") or c_row.get("visible_in_frame")):
+                ever_seen_chars.add(str(cid))
+        for cid, c_row in chars_post.items():
+            if isinstance(c_row, Mapping) and (c_row.get("present") or c_row.get("visible_in_frame")):
+                ever_seen_chars.add(str(cid))
 
     # Group repeated scene-level findings so an agent repairs root geography/view once instead of 120 individual shots
     by_code_scene: Dict[Tuple[str, str], List[str]] = {}
