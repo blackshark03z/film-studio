@@ -16,6 +16,8 @@ from typing import Any, Callable
 
 from PIL import Image, ImageDraw, ImageOps
 
+from . import vision_runner
+
 Runner = Callable[[str, list[Path]], str]
 CRITERIA = ("INTENT", "PERFORMANCE", "ADDRESS", "CONTINUITY", "COMPOSITION", "SLOP")
 _FENCE = re.compile(r"```json\s*\n(.*?)\n```", re.DOTALL)
@@ -252,15 +254,26 @@ def parse_reply(raw: str, *, has_previous: bool = False) -> dict[str, Any]:
 def judge_take(take: Path, spec: dict[str, Any], previous: Path | None = None,
                *, runner: Runner | None = None) -> dict[str, Any]:
     """Review one take with an injectable runner; no retries or production state writes."""
+    provenance = {}
     try:
         if not isinstance(spec, dict):
             raise ValueError("Shot spec must be a JSON object")
         with tempfile.TemporaryDirectory(prefix="take-judge-") as scratch:
             strip = make_strip(Path(take), Path(scratch) / "strip.png", previous)
-            raw = (runner or codex_runner)(build_prompt(spec, has_previous=previous is not None), [strip])
+            prompt = build_prompt(spec, has_previous=previous is not None)
+            if runner is None and vision_runner.configured():
+                reply = vision_runner.review(prompt, [strip], timeout=240)
+                if reply is None:
+                    raise ValueError("Configured visual reviewer returned no usable response")
+                raw, provenance = reply
+            else:
+                raw = (runner or codex_runner)(prompt, [strip])
+                provenance = {"backend": "callable" if runner else "codex", "model_source": "unreported"}
             result = parse_reply(raw, has_previous=previous is not None)
     except (OSError, ValueError, KeyError, subprocess.SubprocessError) as exc:
         result = _not_run(f"REVIEW_FAILED: {type(exc).__name__}: {exc}")
+    if result["overall"] != "NOT_RUN" and provenance:
+        result["reviewer"] = provenance
     result["shot_id"] = spec.get("shot_id") if isinstance(spec, dict) else None
     result["take"] = str(take)
     result["previous"] = str(previous) if previous is not None else None

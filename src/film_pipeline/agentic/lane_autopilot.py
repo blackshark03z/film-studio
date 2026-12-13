@@ -33,6 +33,7 @@ from film_pipeline.agentic.causal_repair import CausalRepairRouter
 from film_pipeline.agentic.lane_jobs import MAX_SLOTS as SLOTS_MAX, NON_BLOCKING_CHILD_STATES, sha256_file
 from film_pipeline.agentic import spec_takes as SP
 from film_pipeline.agentic import takes_policy as TP
+from film_pipeline.agentic import vision_runner
 from film_pipeline.agentic import wave_scheduler as WS
 from studio_face import take_drift
 
@@ -3125,7 +3126,7 @@ class Ctx:
             self.stills[ident]["judge_candidate"] = {"path": str(row["path"]), "kf": dict(row), "v": JUDGE_CAND_V}
 
     def _judge_call(self, kind: str, item: str, out: Path, extra: List[str]) -> Tuple[str, Dict[str, Any]]:
-        """(code, proposal) of one read-only judge child (one Codex call, never batched). The proposal is on disk
+        """(code, proposal) of one judge child (one visual reviewer call, never batched). The proposal is on disk
         before anything is applied; an existing one (resume) is reused, never judged again."""
         prop = _read_json(out, None) if out.is_file() else None
         if not isinstance(prop, dict):
@@ -3151,14 +3152,15 @@ class Ctx:
                 and b.get("take_sha256") == sha and bool(b.get("sheet_sha256")) and not prop.get("forced_reject")
                 and all(str(checks.get(c) or "") == "ok" for c in JUDGE_CHECKS.get(kind, ("?",)))
                 and bool(str(prop.get("evidence") or "").strip())
-                and bool(j.get("model")) and bool(j.get("prompt_sha256"))
+                and bool(j.get("model")) and bool(j.get("prompt_sha256")) and vision_runner.valid_record(j)
                 and bool(prop.get("sheet")) and sheet.is_file() and _sha256(sheet) == b.get("sheet_sha256"))
 
     @staticmethod
     def _judge_stamp(prop: Mapping[str, Any], out: Path) -> Dict[str, Any]:
         b = prop.get("bound") if isinstance(prop.get("bound"), Mapping) else {}
         j = prop.get("judge") if isinstance(prop.get("judge"), Mapping) else {}
-        return {"proposal": str(out), "model": j.get("model"), "prompt_sha256": j.get("prompt_sha256"),
+        provenance = {k: j[k] for k in ("backend", "model_source", "request_id", "reviewer_schema") if k in j}
+        return {"proposal": str(out), "model": j.get("model"), "prompt_sha256": j.get("prompt_sha256"), **provenance,
                 "sheet_sha256": b.get("sheet_sha256"), "take_sha256": b.get("take_sha256"), "trim": b.get("trim"),
                 "evidence": str(prop.get("evidence") or "")[:300], "signed": JUDGE_SIGNED}
 

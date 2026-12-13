@@ -8,10 +8,10 @@ a waist-up at another place, a prop that changes look between two shots). This m
   the scene's time of day (the first value the scene AUTHORS, carried forward; the location's lock only when the scene
   authors none), what each person in frame wears, who holds which prop at this beat (props ledger / ``prop_states``)
   and the ledger props that are not in the story yet.
-* Detection, model-first (``judge_scene``): before any video of a scene is sent, one read-only Codex call per window of
+* Detection, model-first (``judge_scene``): before any video of a scene is sent, one independent reviewer call per window of
   the scene's keyframe row (one contact sheet, a context tile = the still before the window) judges every keyframe
   against its card (opening, action, time of day, wardrobe, props, place, framing) and against the tile before it.
-  Code builds the sheet and the field list; the model gives PASS / RESTAGE (with the reason) per keyframe. A Codex
+  Code builds the sheet and the field list; the model gives PASS / RESTAGE (with the reason) per keyframe. A reviewer
   error, a timeout or an answer that is not the strict JSON is NO verdict (never a PASS). A check the image cannot show
   (``unclear``) with no failure is UNCLEAR: not a PASS, not a redraw.
 * ``STILL_CONTINUITY.json`` records each verdict bound to its window (ordered shot ids + the SHA-256 of every tile's
@@ -20,6 +20,8 @@ a waist-up at another place, a prop that changes look between two shots). This m
   RESTAGE reason back through the still redo route.
 """
 from __future__ import annotations
+
+from film_pipeline.agentic import vision_runner
 
 import hashlib
 import json
@@ -719,6 +721,8 @@ def check(project: Path, manifest: Mapping[str, Any], bible: Any,
                 elif str(v.get("verdict")) not in VERDICTS:
                     shots[sid] = {"status": "UNJUDGED", "why": f"unknown verdict {v.get('verdict')!r}",
                                   "scene": r["scene"]}
+                elif not vision_runner.valid_record(v):
+                    shots[sid] = {"status": "UNJUDGED", "why": "incomplete reviewer receipt", "scene": r["scene"]}
                 else:
                     shots[sid] = {"status": str(v["verdict"]), "why": _txt(v.get("reason"))[:300], "scene": r["scene"]}
                 shots[sid]["sha"] = bind["still_sha256"].get(sid, "")
@@ -762,7 +766,7 @@ def keep(project: Path, ids: Sequence[str], reason: str, cause: str,
 def judge_scene(project: Path, scene: str, *, only: Optional[Sequence[str]] = None,
                 runner: Optional[Callable[..., Optional[str]]] = None, timeout: int = TIMEOUT_S,
                 force: bool = False) -> Dict[str, Any]:
-    """Judge the windows of ``scene`` that hold a shot without a current verdict (``force``: every window). One Codex
+    """Judge the windows of ``scene`` that hold a shot without a current verdict (``force``: every window). One reviewer
     call per window; each settled tile is recorded bound to its window. Returns {"ok", "code", "scene", "shots": {id:
     {"status", "reason"}}, "calls"}: code JUDGED (every tile got a verdict), PARTIAL / NO_VERDICT (some / all tiles got
     none: their status is NO_VERDICT and any old record of them is dropped), NOTHING_TO_JUDGE, UNKNOWN_SCENE, FLAG_OFF."""
@@ -773,9 +777,15 @@ def judge_scene(project: Path, scene: str, *, only: Optional[Sequence[str]] = No
     row = next((r for r in rows(project, manifest, bible, only) if r["scene"] == scene), None)
     if row is None:
         return {"ok": False, "code": "UNKNOWN_SCENE", "scene": scene}
-    if runner is None:
-        runner = codex_judge
     from .inrun_judge import codex_model
+
+    external = runner is None and vision_runner.configured()
+    default_provenance = {}
+    if runner is not None:
+        default_provenance = {"backend": "callable", "model": "injected-runner", "model_source": "unreported"}
+    elif not external:
+        runner = codex_judge
+        default_provenance = {"backend": "codex", "model": codex_model(), "model_source": "configured_default"}
     by_id = {str(s["shot_id"]): s for s in _ordered(manifest)}
     locks, beats = time_locks(manifest, bible), row_beats(manifest, bible)
     cur = check(project, manifest, bible, only)["shots"]
@@ -792,7 +802,8 @@ def judge_scene(project: Path, scene: str, *, only: Optional[Sequence[str]] = No
         prompt = _window_prompt(win, by_id, bible, locks, beats)
         out = project / SHEET_DIR / f"{_safe(scene)}_w{w_i + 1}.jpg"
         raw: Optional[str] = None
-        why_none = "CODEX_NO_OUTPUT"
+        provenance = default_provenance
+        why_none = "REVIEWER_NO_OUTPUT" if external else "CODEX_NO_OUTPUT"
         t0 = time.monotonic()
         try:
             sheet(win, row["stills"], out)
@@ -802,7 +813,12 @@ def judge_scene(project: Path, scene: str, *, only: Optional[Sequence[str]] = No
                 f"SHEET_ERROR: {type(exc).__name__}"
         if sheet_sha:
             try:
-                raw = runner(prompt, image=out, timeout=timeout)
+                if external:
+                    reply = vision_runner.review(prompt, [out], timeout=timeout)
+                    if reply is not None:
+                        raw, provenance = reply
+                else:
+                    raw = runner(prompt, image=out, timeout=timeout)
             except Exception:   # noqa: BLE001 - a runner error is no verdict
                 raw = None
             calls += 1
@@ -813,7 +829,7 @@ def judge_scene(project: Path, scene: str, *, only: Optional[Sequence[str]] = No
         if got and (_sha(out) != sheet_sha
                     or any(_sha(row["stills"][t]) != bind["still_sha256"][t] for t in bind["tiles"])):
             got, why_none = {}, "STILL_CHANGED_DURING_JUDGE"
-        stamp = {"at": _now(), "model": codex_model(), "prompt_version": PROMPT_VERSION,
+        stamp = {"at": _now(), **provenance, "prompt_version": PROMPT_VERSION,
                  "prompt_sha256": _digest(prompt),
                  "sheet": str(Path(SHEET_DIR) / out.name), "sheet_sha256": sheet_sha,
                  "latency_s": round(time.monotonic() - t0, 1)}
@@ -866,7 +882,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     c = sub.add_parser("check", help="continuity status of every shot that has a still (read-only)")
     c.add_argument("project_dir")
     c.add_argument("--shots", default="", help="comma-separated shot ids (default: all)")
-    j = sub.add_parser("judge", help="judge the stale windows of one scene row (one Codex call per window)")
+    j = sub.add_parser("judge", help="judge the stale windows of one scene row (one reviewer call per window)")
     j.add_argument("project_dir")
     j.add_argument("--scene", required=True)
     j.add_argument("--shots", default="", help="comma-separated shot ids to restrict the row to (replay)")

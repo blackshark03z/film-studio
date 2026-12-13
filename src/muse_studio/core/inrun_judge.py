@@ -1,6 +1,6 @@
 """WP SO2 in-run judge (``world_rules.inrun_judge_v1``; JSON ``true`` only, needs ``inrun_handoff_v1``; default OFF).
 
-One read-only Codex call per item (never batched: batched LLM judges pass more and depend on position), on evidence
+One independent visual review per item (never batched: batched LLM judges pass more and depend on position), on evidence
 chosen by the failure type:
 
 * ``still``    -- the FLAGGED still next to its cast anchors;
@@ -11,14 +11,13 @@ chosen by the failure type:
 
 The judge only returns a PROPOSAL bound to what it saw (item id, take SHA-256, trim window, sheet SHA-256; a row also
 the ordered shot ids, SHAs and trims). The lock-holding autopilot applies it after re-checking that binding; the Muse
-writers (``promote-take --judge-proposal``, ``scene-review record --judge-proposal``) check it again. A Codex error, a
+writers (``promote-take --judge-proposal``, ``scene-review record --judge-proposal``) check it again. A reviewer process error, a
 timeout or output that is not the strict JSON gives NO verdict: the item stays FLAGGED / INCONCLUSIVE. A PASS needs
 every check ``ok``; anything ``fail`` or ``unclear`` is a REJECT, with ONE exception (WP slice2 fixes, so2.2): for a
 ``still`` or ``identity`` item whose only non-ok check is ``identity`` = ``unclear`` (the face is too small, turned or
 blurred to compare; wardrobe / look, stability and content are ok) the verdict is INCONCLUSIVE: recorded, never applied,
 the item stays FLAGGED for the agent / Owner. A visible face that differs is ``fail`` = REJECT. A still is judged as the
-FIRST FRAME of its shot (opening state), not against the action peak of the card. Codex only (never Gemini / agy),
-read-only sandbox.
+FIRST FRAME of its shot (opening state), not against the action peak of the card. The default compatibility adapter is read-only Codex. An explicitly configured local reviewer may supply the verdict.
 """
 from __future__ import annotations
 
@@ -31,6 +30,8 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
+
+from film_pipeline.agentic import vision_runner
 
 _JUDGE_SHA_LOCK = threading.Lock()
 _MAX_JUDGE_SHA_CACHE = 512
@@ -461,9 +462,14 @@ def _now() -> str:
 
 def judge(kind: str, item: str, sheet: Path, facts: Mapping[str, Any], bound: Mapping[str, Any], *,
           runner: Optional[Callable[..., Optional[str]]] = None, timeout: int = TIMEOUT_S) -> Dict[str, Any]:
-    """One Codex call on one item. Always returns a proposal; ``verdict`` is None when the call failed, timed out or its
+    """One visual review on one item. Always returns a proposal; ``verdict`` is None when the call failed, timed out or its
     output was not the strict JSON (the item then stays FLAGGED / INCONCLUSIVE). Never raises on a runner failure."""
-    if runner is None:
+    external = runner is None and vision_runner.configured()
+    provenance = {}
+    if runner is not None:
+        provenance = {"backend": "callable", "model": "injected-runner", "model_source": "unreported"}
+    elif not external:
+        provenance = {"backend": "codex", "model": codex_model(), "model_source": "configured_default"}
         from .take_chaining import codex_text   # read-only sandbox, Codex only; a non-zero exit is no verdict
 
         def runner(p: str, image: Optional[Path] = None, timeout: int = TIMEOUT_S) -> Optional[str]:
@@ -479,10 +485,16 @@ def judge(kind: str, item: str, sheet: Path, facts: Mapping[str, Any], bound: Ma
     raw: Optional[str] = None
     if not refused:
         try:
-            raw = runner(prompt, image=img, timeout=timeout)
+            if external:
+                reply = vision_runner.review(prompt, [img], timeout=timeout)
+                if reply is not None:
+                    raw, provenance = reply
+            else:
+                raw = runner(prompt, image=img, timeout=timeout)
         except Exception:   # noqa: BLE001 - a runner error is "no verdict"
             raw = None
     latency = round(time.monotonic() - t0, 1)
+    no_output = "REVIEWER_NO_OUTPUT" if external else "CODEX_NO_OUTPUT"
     got = parse(raw, kind) if not refused else None
     changed = not refused and (sha256_file(img) if img.is_file() else "") != sheet_sha
     if changed:
@@ -494,11 +506,11 @@ def judge(kind: str, item: str, sheet: Path, facts: Mapping[str, Any], bound: Ma
         "checks": got["checks"] if got else {},
         "evidence": got["evidence"] if got else "",
         **({"forced_reject": True} if got and got.get("forced_reject") else {}),
-        "reason": "" if got else (refused or ("SHEET_CHANGED" if changed else "CODEX_NO_OUTPUT" if not raw
+        "reason": "" if got else (refused or ("SHEET_CHANGED" if changed else no_output if not raw
                                               else "UNPARSEABLE")),
         "latency_s": latency,
         "bound": {**dict(bound), "sheet_sha256": sheet_sha},
-        "judge": {"model": codex_model(), "prompt_version": PROMPT_VERSION, "prompt_sha256": prompt_sha(prompt)},
+        "judge": {**provenance, "prompt_version": PROMPT_VERSION, "prompt_sha256": prompt_sha(prompt)},
         "sheet": str(sheet),
     }
 
@@ -520,7 +532,7 @@ def bound_ok(proposal: Any, *, kind: str, item: str, take_sha256: str = "", trim
     if not isinstance(b, Mapping) or proposal.get("kind") != kind or str(proposal.get("item")) != str(item):
         return False, "JUDGE_WRONG_ITEM"
     j = proposal.get("judge") if isinstance(proposal.get("judge"), Mapping) else {}
-    if not j.get("prompt_sha256") or not j.get("model") or not b.get("sheet_sha256"):
+    if not j.get("prompt_sha256") or not j.get("model") or not b.get("sheet_sha256") or not vision_runner.valid_record(j):
         return False, "JUDGE_UNSIGNED"
     # a proposal read from disk is re-checked against the strict rule: every check of its kind "ok", no forced REJECT
     checks = proposal.get("checks") if isinstance(proposal.get("checks"), Mapping) else {}
@@ -574,6 +586,7 @@ def stamp(proposal: Mapping[str, Any]) -> Dict[str, Any]:
            "sheet_sha256": b.get("sheet_sha256"), "take_sha256": b.get("take_sha256"), "trim": b.get("trim"),
            "evidence": str(proposal.get("evidence") or "")[:300], "signed": SIGNED,
            "proposal_sha256": proposal_sha(proposal)}
+    out.update({k: j[k] for k in ("backend", "model_source", "request_id", "reviewer_schema") if k in j})
     if proposal.get("kind") == "row":
         out.update(shots=b.get("shots"), shas=b.get("shas"), trims=b.get("trims"))
     return out
