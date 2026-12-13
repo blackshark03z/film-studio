@@ -17,7 +17,6 @@ from unittest.mock import patch
 
 import pytest
 
-from film_pipeline.agentic import lane_autopilot as AP
 from muse_studio import cli
 from muse_studio.core import (
     cs_handoff_importer as CS,
@@ -319,7 +318,8 @@ def test_g02_provenance_ledger_manual_and_auto_modes(tmp_path: Path):
 # ==============================================================================
 
 
-def test_g04_per_scene_runtime_breakdown_and_drift_gate(tmp_path: Path):
+def test_g04_per_scene_runtime_breakdown_and_drift_gate(lane_autopilot, tmp_path: Path):
+    AP = lane_autopilot
     proj = tmp_path / "proj_rt"
     proj.mkdir()
     (proj / "preprod").mkdir()
@@ -1291,7 +1291,8 @@ def test_edl_lock_opening_title_slate_bounds(tmp_path: Path):
 # ==============================================================================
 
 
-def test_astra_r1_h01_h02_g04_parity_and_directional_counterexamples(tmp_path: Path):
+def test_astra_r1_h01_h02_g04_parity_and_directional_counterexamples(lane_autopilot, tmp_path: Path):
+    AP = lane_autopilot
     def _build_verified_proj(name: str, target_s: float, shots: list[dict]) -> tuple[Path, str]:
         p = tmp_path / name
         p.mkdir()
@@ -1388,8 +1389,9 @@ def test_astra_r1_h01_h02_g04_parity_and_directional_counterexamples(tmp_path: P
     assert rp6["profile"]["gates"]["runtime_budget"]["status"] == "FAIL"
 
 
-def test_astra_r1_h03_h04_m01_m02_m03_counterexamples(tmp_path: Path):
+def test_astra_r1_h03_h04_m01_m02_m03_counterexamples(lane_autopilot, tmp_path: Path):
     # H03: P0 checks_version ("preprod-review/4+gap-g7/1") on a P1 model_first / scene_drama film MUST BLOCK on BOTH gates!
+    AP = lane_autopilot
     p_obs = tmp_path / "obs_p0"
     (p_obs / "preprod" / "review").mkdir(parents=True)
     (p_obs / "preprod" / "answers").mkdir(parents=True)
@@ -1562,7 +1564,8 @@ def test_astra_r1_h03_h04_m01_m02_m03_counterexamples(tmp_path: Path):
 # ==============================================================================
 
 
-def test_astra_r2_h01_to_h04_and_m01_to_m03_counterexamples(tmp_path: Path, capsys):
+def test_astra_r2_h01_to_h04_and_m01_to_m03_counterexamples(lane_autopilot, tmp_path: Path, capsys):
+    AP = lane_autopilot
     def _mk_verified(name: str, bible: dict, shots: list[dict], *, beats: list[dict] | None = None, checks_ver: str | None = None) -> tuple[Path, str]:
         p = tmp_path / name
         (p / "preprod" / "review").mkdir(parents=True)
@@ -1895,7 +1898,8 @@ def test_astra_r2_h05_to_h07_delivery_story_fact_and_edl_counterexamples(tmp_pat
 # ==============================================================================
 
 
-def test_astra_r3_probe_counterexamples(tmp_path: Path, capsys):
+def test_astra_r3_probe_counterexamples(lane_autopilot, tmp_path: Path, capsys):
+    AP = lane_autopilot
     def _mk_ver(name: str, bible: dict, shots: list, *, beats: list | None = None, checks_ver: str | None = None, bible_bom: bool = False) -> Path:
         p = tmp_path / name
         (p / "preprod" / "review").mkdir(parents=True)
@@ -2144,7 +2148,8 @@ def test_astra_r3_probe_counterexamples(tmp_path: Path, capsys):
 # ==============================================================================
 
 
-def test_astra_r3_h01_to_h07_and_m01_to_m04_counterexamples(tmp_path: Path, capsys):
+def test_astra_r3_h01_to_h07_and_m01_to_m04_counterexamples(lane_autopilot, tmp_path: Path, capsys):
+    AP = lane_autopilot
     def _mk_ver(
         name: str,
         bible: dict,
@@ -2562,7 +2567,8 @@ def test_astra_r3_h01_to_h07_and_m01_to_m04_counterexamples(tmp_path: Path, caps
 # ==============================================================================
 
 
-def test_astra_r4_h01_to_h08_and_m01_to_m03_counterexamples(tmp_path: Path, capsys):
+def test_astra_r4_h01_to_h08_and_m01_to_m03_counterexamples(lane_autopilot, tmp_path: Path, capsys):
+    AP = lane_autopilot
     def _mk_ver(name: str, bible: dict, shots: list, *, beats: list | None = None) -> Path:
         p = tmp_path / name
         (p / "preprod" / "review").mkdir(parents=True)
@@ -2820,7 +2826,8 @@ def test_astra_r4_h01_to_h08_and_m01_to_m03_counterexamples(tmp_path: Path, caps
 # ==============================================================================
 
 
-def test_astra_r5_h01_to_h05_and_m01_to_m05_counterexamples(tmp_path: Path, capsys):
+def test_astra_r5_h01_to_h05_and_m01_to_m05_counterexamples(lane_autopilot, tmp_path: Path, capsys):
+    AP = lane_autopilot
     def _mk_ver(name: str, bible: dict, shots: list, *, beats: list | None = None) -> Path:
         p = tmp_path / name
         (p / "preprod" / "review").mkdir(parents=True)
@@ -3130,7 +3137,8 @@ def test_astra_r5_h01_to_h05_and_m01_to_m05_counterexamples(tmp_path: Path, caps
 # ==============================================================================
 
 
-def test_astra_r6_h01_to_h05_and_m01_to_m05_counterexamples(tmp_path: Path, capsys):
+def test_astra_r6_h01_to_h05_and_m01_to_m05_counterexamples(lane_autopilot, tmp_path: Path, capsys):
+    AP = lane_autopilot
     def _mk_full_rev(name: str, bible: dict, beats: list) -> Path:
         p = tmp_path / name
         (p / "preprod" / "review").mkdir(parents=True)
@@ -3434,7 +3442,8 @@ def test_astra_r6_h01_to_h05_and_m01_to_m05_counterexamples(tmp_path: Path, caps
 # ==============================================================================
 
 
-def test_astra_r7_h01_to_h05_and_m01_to_m06_counterexamples(tmp_path: Path, capsys):
+def test_astra_r7_h01_to_h05_and_m01_to_m06_counterexamples(lane_autopilot, tmp_path: Path, capsys):
+    AP = lane_autopilot
     def _mk_full_rev_r7(name: str, bible: dict, beats: list) -> Path:
         p = tmp_path / name
         (p / "preprod" / "review").mkdir(parents=True)
@@ -3754,7 +3763,8 @@ def test_astra_r7_h01_to_h05_and_m01_to_m06_counterexamples(tmp_path: Path, caps
         assert any("SEQ_CROSS_SCENE_UNMOTIVATED_JUMP" in x for x in SEQ.detect_pair_transition_issues(prev_r7m4, c_bad7, strict_p1=True)), bad_act7
 
 
-def test_astra_r8_h01_to_h05_and_m01_to_m04_counterexamples(tmp_path: Path, capsys):
+def test_astra_r8_h01_to_h05_and_m01_to_m04_counterexamples(lane_autopilot, tmp_path: Path, capsys):
+    AP = lane_autopilot
     def _mk_full_rev_r8(name: str, bible: dict, beats: list) -> Path:
         p = tmp_path / name
         (p / "preprod" / "review").mkdir(parents=True)
@@ -4071,7 +4081,8 @@ def test_astra_r8_h01_to_h05_and_m01_to_m04_counterexamples(tmp_path: Path, caps
         (proj / DeliveryPackager.DELIVERY_ATTESTATION_NAME).write_text(json.dumps(a_ok), encoding="utf-8")
 
 
-def test_astra_r9_h01_to_h05_and_m01_to_m04_counterexamples(tmp_path: Path, capsys):
+def test_astra_r9_h01_to_h05_and_m01_to_m04_counterexamples(lane_autopilot, tmp_path: Path, capsys):
+    AP = lane_autopilot
     def _mk_full_rev_r9(name: str, bible: dict, beats: list) -> Path:
         p = tmp_path / name
         (p / "preprod" / "review").mkdir(parents=True)

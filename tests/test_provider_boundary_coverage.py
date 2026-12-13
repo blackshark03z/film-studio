@@ -30,14 +30,10 @@ _EXTRA: Dict[str, Dict[str, Tuple[str, ...]]] = {
 }
 
 KNOWN_GAPS: Dict[Tuple[str, str], str] = {
-    ("studio_face.backend", "afp"): "2026-11-27 face backend only tested via Muse; AFP drama/autoqc keeps its own copy (D5/M6)",
     ("studio_face.kf_drift", "afp"): "2026-11-27 keyframe drift gate tested only in the Muse suite",
     ("studio_face.wardrobe", "afp"): "2026-11-27 wardrobe tested only in the Muse suite",
-    ("studio_face.speaker_lip", "muse"): "2026-11-27 speaker lip check tested only in the AFP suite",
     ("studio_face.design_exempt", "muse"): "2026-11-27 design exempt tested only in the AFP suite",
-    ("studio_face.kf_insert", "muse"): "2026-11-27 insert-still clause tested only in the AFP suite (S1 group 3)",
     ("studio_face.view_gate", "afp"): "2026-11-27 view gate tested only in the Muse suite (S1 group 12)",
-    ("studio_face.temporal_objects", "afp"): "2026-11-28 temporal object check (G9) wired and tested only in the Muse suite",
     ("studio_face.readable_insert", "afp"): "2026-11-30 readable insert route (WP R1) wired and tested only in the Muse suite",
 }
 

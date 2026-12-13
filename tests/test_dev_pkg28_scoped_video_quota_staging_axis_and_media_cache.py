@@ -244,8 +244,9 @@ def test_animatic_hud_and_media_probe_sha_caches(tmp_path: Path) -> None:
         "ots_shoulder_cid": "CHAR_MARCUS",
         "dialogue_lip_mode": "ots_listener_reaction",
     }
-    hud_img = AnimaticBuilder._render_frame_with_hud(shot, tmp_path, 4.0, {})
-    hud_img_2 = AnimaticBuilder._render_frame_with_hud(shot, tmp_path, 4.0, {})
+    hud_img, real = AnimaticBuilder._render_frame_with_hud(shot, tmp_path, 4.0, {})
+    hud_img_2, real_2 = AnimaticBuilder._render_frame_with_hud(shot, tmp_path, 4.0, {})
+    assert not real and not real_2
     assert hud_img.size == hud_img_2.size == (1280, 720)
     assert AnimaticBuilder._load_font.cache_info().hits >= 4
 

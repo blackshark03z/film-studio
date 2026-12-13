@@ -152,9 +152,9 @@ def test_l111_honorific_possessive_uk_spelling_and_cent_homophone():
     assert g150["passed"] is True, g150
 
 
-def test_l103_autopilot_cmd_with_spec_env_propagates_spec_env():
+def test_l103_autopilot_cmd_with_spec_env_propagates_spec_env(lane_autopilot):
+    AP = lane_autopilot
     import sys
-    from film_pipeline.agentic import lane_autopilot as AP
 
     fn = AP._cmd_with_spec_env({"env": {"AFP_SPEC_ENV_CHECK": "propagated-ok"}})
     rc, out = fn([sys.executable, "-c", "import os; print(os.environ.get('AFP_SPEC_ENV_CHECK', ''))"])

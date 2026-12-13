@@ -23,7 +23,6 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
-from film_pipeline.agentic import lane_autopilot as AP
 from muse_studio import cli as CLI
 from muse_studio.core import edl_lock as EDL
 from muse_studio.core import effective_profile as EP
@@ -50,8 +49,9 @@ def _asm_args(proj: Path, **extra: Any) -> Any:
     return SimpleNamespace(**base)
 
 
-def test_c01_c02_g10_all_astra_bypass_counterexamples_fail_closed_with_parity(tmp_path: Path) -> None:
+def test_c01_c02_g10_all_astra_bypass_counterexamples_fail_closed_with_parity(lane_autopilot, tmp_path: Path) -> None:
     # 1. CS handoff dir with shots_manifest + story_bible (no preprod/manifest.json, no PREPROD_REVIEW.json) -> BLOCK!
+    AP = lane_autopilot
     cs_dir = tmp_path / "cs_handoff"
     cs_dir.mkdir()
     (cs_dir / "shots_manifest.json").write_text('{"shots": []}', encoding="utf-8")
@@ -539,8 +539,9 @@ def test_astra_r2_p0_closure_all_new_counterexamples(tmp_path: Path, monkeypatch
     assert any(i.startswith("SEQ_CROSS_SCENE_UNMOTIVATED_JUMP") for i in iss_cut), iss_cut
 
 
-def test_astra_r3_p0a_g10_verify_schema_manifest_rerun_and_chapters_empty(tmp_path: Path) -> None:
+def test_astra_r3_p0a_g10_verify_schema_manifest_rerun_and_chapters_empty(lane_autopilot, tmp_path: Path) -> None:
     """Direct regression proof for R3-C01, R3-C02, and L01 across preprod_review, lane_autopilot, and effective_profile."""
+    AP = lane_autopilot
     p = tmp_path / "r3_g10"
     (p / "preprod" / "review").mkdir(parents=True)
     (p / "preprod" / "answers").mkdir(parents=True)
@@ -906,9 +907,10 @@ def test_astra_r3_p0b_p0c_p0d_p0e_p0f_and_p1_all_counterexamples(tmp_path: Path,
     assert "pocketed hands remain hidden" in p40.lower()
 
 
-def test_astra_r4_p0_1_to_5_and_p1_all_counterexamples(tmp_path: Path, monkeypatch, capsys) -> None:
+def test_astra_r4_p0_1_to_5_and_p1_all_counterexamples(lane_autopilot, tmp_path: Path, monkeypatch, capsys) -> None:
     """Direct regression proof for EVERY Astra Round 4 finding: R4-C01..C05, R4-H01..H04, and P1 H01 3-cue/0.01s."""
     # --- P0-1 (R4-C01 + R4-H01) & P0-5 (R4-H04): G10 state/version/header tamper + clause-bound transfer checks ---
+    AP = lane_autopilot
     p1 = tmp_path / "r4_g10"
     (p1 / "preprod" / "review").mkdir(parents=True)
     (p1 / "preprod" / "answers").mkdir(parents=True)

@@ -502,7 +502,14 @@ def test_gate_version_carries_the_suffix_and_a_ref_set_hash_only_when_on(tmp_pat
     on = fi.build_context(shot, chars, tmp_path, lead="CHAR_A", identity_v1=True, still_candidates=cands,
                           signed_stills={_sha256(still)})
     assert on["gate"].startswith(off["gate"] + fi.IDV1_SUFFIX + "+refs:") and on["identity_stills"]["CHAR_A"]
+    import os
+    old_signature = _sha256(still)
+    stamp = still.stat()
     still.write_bytes(b"two")                              # a changed (re-signed) still re-audits
+    os.utime(still, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+    stale = fi.build_context(shot, chars, tmp_path, lead="CHAR_A", identity_v1=True,
+                             still_candidates=cands, signed_stills={old_signature})
+    assert not stale["identity_stills"]["CHAR_A"]
     on2 = fi.build_context(shot, chars, tmp_path, lead="CHAR_A", identity_v1=True, still_candidates=cands,
                            signed_stills={_sha256(still)})
     assert on2["identity_stills"]["CHAR_A"] and on2["gate"] != on["gate"]

@@ -94,6 +94,43 @@ class World:
         self.spec_path = tmp / "spec.json"
 
     # -- the fake round runner --
+    def seed_reviewed_input(self):
+        """Synthetic, hash-bound preconditions for scheduling after a completed review."""
+        import hashlib
+
+        def digest(path):
+            return hashlib.sha256(path.read_bytes()).hexdigest()
+
+        root = self.muse
+        assert not (root / "PREPROD_REVIEW.json").exists()
+        assert AP.keyframes_block(root), "the fixture must first be held without a review"
+        beats = root / "beats.json"
+        if not beats.exists():
+            beats.write_text('{"beats": []}', encoding="utf-8")
+        state = root / "preprod" / "review" / "review_state.json"
+        state.parent.mkdir(parents=True)
+        answers = root / "preprod" / "answers"
+        answers.mkdir()
+        tasks, hashes = [], {}
+        for lens in AP._PREPROD_LENSES:
+            answer = answers / f"{lens}.json"
+            answer.write_text(json.dumps({"chapter_id": "CH01", "lens": lens, "findings": []}), encoding="utf-8")
+            tasks.append({"chapter_id": "CH01", "lens": lens, "answer": answer.name})
+            hashes[answer.name] = digest(answer)
+        state.write_text(json.dumps({"chapters": ["CH01"], "lens_tasks": tasks}), encoding="utf-8")
+        bible = root / "story_bible.json"
+        review = {
+            "schema_version": "preprod/1", "checks_version": AP._expected_checks_version(json.loads(bible.read_text(encoding="utf-8"))),
+            "lenses_verified": True, "keyframes_blocked": False, "exit_code": 0, "findings": [],
+            "summary": {"hard_open": 0}, "reviewed_hashes": {
+                "beats_sha256": digest(beats), "bible_sha256": digest(bible),
+                "manifest_sha256": digest(root / "shots_manifest.json"),
+                "review_state_sha256": digest(state), "answers_sha256": hashes,
+            },
+        }
+        (root / "PREPROD_REVIEW.json").write_text(json.dumps(review), encoding="utf-8")
+        assert AP.keyframes_block(root) == ""
+
     def exec_wave(self, wd: Dict[str, Any], prefix: str = "j-") -> Dict[str, Any]:
         wid, ids = wd["wave_id"], wd["ids"]
         self.sent.append({"wave": wd})

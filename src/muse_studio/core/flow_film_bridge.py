@@ -24,16 +24,15 @@ import tempfile
 import time
 from typing import Any, Callable, Mapping, Sequence
 
-from film_pipeline.production.halt import is_halted, read_halt
-from film_pipeline.providers.capability import get_capability
-from film_pipeline.providers.flow_rate_guard import (
+from film_studio.flow_gateway import (
+    is_halted,
+    read_halt,
+    get_capability,
     DEFAULT_ENDPOINT_COOLDOWN_S,
     DEFAULT_MAX_INFLIGHT,
     commit_staggered_submit_spacing,
     record_uploaded_frame_token,
     wait_staggered_submit_spacing_async,
-)
-from film_pipeline.providers.flow_staggered_queue import (
     HARD_HALT_MARKERS,
     FlowQueueItem,
     FlowStaggeredQueue,
@@ -42,6 +41,7 @@ from film_pipeline.providers.flow_staggered_queue import (
     _is_confirmed_provider_failure,
     _omni_credits,
     route_ultra_job,
+    image_client,
 )
 
 try:
@@ -226,6 +226,7 @@ def _build_char_visual_map(story_bible: Mapping[str, Any] | None) -> tuple[dict[
         if len(vis_label) > 95 and wear_raw:
             # Proportionally trim wardrobe tokens instead of discarding wardrobe completely!
             short_wear = " ".join(wear_raw.split()[:5]).rstrip(",;")
+            short_wear = re.sub(r"\s+(?:and|over|with|a|an|the)$", "", short_wear, flags=re.I)
             vis_label = f"the {age_part}{noun}{hair_part} in {short_wear}".strip()
         if vis_label.lower() in used_labels:
             role_hint = " ".join(str(ch.get("role") or "").strip().lower().split()[:2])
@@ -241,7 +242,7 @@ def _build_char_visual_map(story_bible: Mapping[str, Any] | None) -> tuple[dict[
         if full_name:
             c_toks.append(full_name)
             for part in full_name.split():
-                if len(part) >= 3 and part.lower().rstrip(".") not in {"will", "may", "can", "art", "pat", "dr", "mr", "ms", "mrs", "nurse"}:
+                if len(part) >= 3 and part.lower().rstrip(".") not in {"the", "and", "will", "may", "can", "art", "pat", "dr", "mr", "ms", "mrs", "nurse"}:
                     c_toks.append(part)
         aliases_val = ch.get("aliases")
         if isinstance(aliases_val, (list, tuple)):
@@ -296,6 +297,22 @@ def _sanitize_outside_quotes(text: str, subs: Sequence[tuple[re.Pattern[str], st
     return "".join(parts)
 
 
+def _directed_axis(shot: Mapping, labels: Mapping, gaze: str) -> str:
+    """A frame mark is a position. An eyeline points from it toward a target."""
+    block = shot.get("blocking") or {}
+    positions = block.get("screen_positions") or {}
+    visible = block.get("in_frame", shot.get("characters_present") or [])
+    clauses = []
+    for cid in visible:
+        side = str(positions.get(cid) or "").removeprefix("screen-")
+        if side in ("left", "right", "center"):
+            clauses.append(f"{labels.get(cid, 'the subject')} occupies screen-{side}")
+    primary = shot.get("primary_character_id")
+    if primary in visible and gaze:
+        clauses.append(f"{labels.get(primary, 'the subject')}'s gaze: {gaze.rstrip('.')}")
+    return "Opening marks: " + "; ".join(clauses) + "." if clauses else ""
+
+
 def build_flow_cinema_prompt(
     shot: Mapping[str, Any],
     *,
@@ -317,7 +334,10 @@ def build_flow_cinema_prompt(
     native_3d = bool(motion_doc.get("native_3d")) if isinstance(motion_doc, Mapping) else False
     motion_kind = str(motion_doc.get("kind") or "static") if isinstance(motion_doc, Mapping) else "static"
 
-    if native_3d:
+    plan = shot.get("camera_direction") or src_b.get("camera_direction")
+    if plan:
+        cam_lead = _sanitize_outside_quotes(f"16:9, {dur} seconds. {plan['opening']} {plan['cue']}", subs)
+    elif native_3d:
         cam_lead = f"Smooth continuous 3D cinema camera movement ({motion_kind.replace('_', ' ')}), {dur} seconds, 16:9: {framing}, {angle}."
     else:
         cam_lead = f"Locked-off static 35mm cinema tripod shot, {dur} seconds, 16:9: {framing}, {angle}."
@@ -362,6 +382,11 @@ def build_flow_cinema_prompt(
     )
     default_amb = "open outdoor air and natural environmental ambience" if is_ext_flow_vid else "quiet natural room tone and winter air"
     amb_sound = str(loc_obj_flow.get("ambient_sound") or default_amb).strip()
+    if plan:
+        cue = (shot.get("editorial_sound") or {}).get("offscreen_sound_cue")
+        if cue:
+            amb_sound = amb_sound.rstrip(". ") + ". " + str(cue)
+        amb_sound = _sanitize_outside_quotes(amb_sound, subs)
 
     blk = shot.get("blocking") if isinstance(shot.get("blocking"), Mapping) else {}
     in_frame = list(blk.get("in_frame") or []) if "in_frame" in blk else list(shot.get("characters_present") or [])
@@ -444,7 +469,10 @@ def build_flow_cinema_prompt(
 
     audio_mode = str(shot.get("audio_mode") or src_b.get("audio_mode") or "").strip().upper()
     vo_text = str(shot.get("voiceover_text") or src_b.get("voiceover_text") or "").strip()
-    dlg_text = str(shot.get("dialogue") or src_b.get("dialogue") or "").strip()
+    dlg_text = str(
+        shot.get("dialogue") or shot.get("dialogue_text")
+        or src_b.get("dialogue") or src_b.get("dialogue_text") or ""
+    ).strip()
     spk_id = str(
         shot.get("voice_character_id")
         or shot.get("speaker_id")
@@ -564,7 +592,9 @@ def build_flow_cinema_prompt(
 
     gaze_vid = _sanitize_outside_quotes(str(shot.get("gaze") or src_b.get("gaze") or "").strip(), subs)
     eyeline_vid_clause = ""
-    if in_frame and gaze_vid and ("screen-left" in gaze_vid.lower() or "screen-right" in gaze_vid.lower()):
+    if plan:
+        eyeline_vid_clause = _directed_axis(shot, id_to_vis, gaze_vid)
+    elif in_frame and gaze_vid and ("screen-left" in gaze_vid.lower() or "screen-right" in gaze_vid.lower()):
         foc_cid = str(shot.get("on_camera_listener") or shot.get("primary_character_id") or in_frame[0]).strip()
         eyeline_vid_clause = f"180-degree eyeline lock: {id_to_vis.get(foc_cid, 'the subject')} is {gaze_vid.rstrip('.')}."
 
@@ -646,6 +676,11 @@ def build_flow_cinema_prompt(
             pieces.append(
                 "Any parked vehicle in frame stays stationary as one single vehicle in its opening position with zero duplicate vehicles."
             )
+    if plan:
+        pieces.append("One continuous take without digital zoom. "
+                      f"Ambient sound: {amb_sound.rstrip('.')}. No background music. "
+                      "Natural film grain, zero on-screen text or watermarks.")
+        return " ".join(p for p in pieces if p).strip()
     pieces.append(
         "Single continuous shot scale from start to finish with zero mid-shot jump cut or macro zoom-in. "
         f"Ambient sound: {amb_sound}, no background music. Photorealistic 35mm cinema film, natural film grain, zero on-screen text or watermarks."
@@ -653,14 +688,25 @@ def build_flow_cinema_prompt(
     return " ".join(p for p in pieces if p).strip()
 
 
+def _spoken_span(shot: Mapping[str, Any], beat: Mapping[str, Any] | None) -> str:
+    for source in (shot, beat):
+        if isinstance(source, Mapping):
+            for key in ("dialogue", "dialogue_text", "voiceover_text"):
+                text = str(source.get(key) or "").strip()
+                if text:
+                    return text
+    return ""
+
+
 def estimate_required_speech_duration_s(
     shot: Mapping[str, Any],
     *,
+    beat: Mapping[str, Any] | None = None,
     words_per_sec: float = 2.4,
     handle_s: float = 0.85,
 ) -> float:
     """Compute timed performance duration `pre_action_s + speech_words / words_per_sec + handle_s` (`L076`)."""
-    dlg = str(shot.get("dialogue") or shot.get("voiceover_text") or "").strip()
+    dlg = _spoken_span(shot, beat)
     if not dlg:
         return 0.0
     words = [w for w in re.split(r"\s+", dlg) if w]
@@ -689,6 +735,17 @@ def validate_flow_effective_request(
     sid = str(shot.get("shot_id") or "UNKNOWN")
     m_low = str(model or "").strip().lower()
     is_veo = "veo-3.1-lite" in m_low or "veo_3_1" in m_low or "veo 3.1" in m_low
+    if ((story_bible or {}).get("world_rules") or {}).get("camera_direction_v1") is True:
+        from .camera_direction import direction
+        try:
+            plan = direction(shot)
+            _, substitutions = _build_char_visual_map(story_bible)
+            expected = _sanitize_outside_quotes(f"{plan['opening']} {plan['cue']}", substitutions)
+            if shot.get("camera_direction") != plan or expected not in effective_prompt:
+                raise ValueError("effective Flow request lost the authored composition or camera cue")
+        except (ValueError, TypeError) as exc:
+            findings.append({"code": "FLOW_CAMERA_DIRECTION_DRIFT", "severity": "HARD",
+                             "shot_id": sid, "detail": str(exc)})
 
     if is_veo and (duration_s < 4 or duration_s > 8):
         findings.append(
@@ -709,7 +766,7 @@ def validate_flow_effective_request(
             }
         )
 
-    req_s = estimate_required_speech_duration_s(shot)
+    req_s = estimate_required_speech_duration_s(shot, beat=beat)
     if req_s > float(duration_s) + 0.15:
         findings.append(
             {
@@ -720,7 +777,7 @@ def validate_flow_effective_request(
             }
         )
 
-    dlg = str(shot.get("dialogue") or shot.get("voiceover_text") or "").strip()
+    dlg = _spoken_span(shot, beat)
     if dlg and f'"{dlg}"' not in effective_prompt:
         findings.append(
             {
@@ -814,9 +871,18 @@ def resolve_shot_prompt(
     """Extract deterministic Flow video prompt from a manifest shot entry (celebrity-filter-safe when `story_bible` has cast)."""
     if isinstance(story_bible, Mapping) and story_bible.get("characters"):
         built = build_flow_cinema_prompt(shot, beat=beat, story_bible=story_bible, duration_s=duration_s)
-        if built:
-            return built
-    return str(shot.get("compiled_prompt") or shot.get("video_prompt") or shot.get("prompt") or "").strip()
+    else:
+        built = str(shot.get("compiled_prompt") or shot.get("video_prompt") or shot.get("prompt") or "").strip()
+    if not built:
+        return ""
+    # Keep exact authored speech in the effective request even when the source prompt
+    # is a terse compiled summary or the restart needs a fresh post-reconciliation try.
+    spoken = _spoken_span(shot, beat)
+    # Only expand an unquoted legacy summary. A conflicting quotation or a
+    # dropped line from the cast-aware compiler must still fail preflight.
+    if spoken and not (story_bible or {}).get("characters") and not any(q in built for q in ('"', '“', '”')):
+        built = f'{built.rstrip()} Exact spoken words: "{spoken}".'
+    return built
 
 
 def _resolve_candidate_path(raw: Any, project_dir: Path) -> Path | None:
@@ -832,11 +898,23 @@ def _resolve_candidate_path(raw: Any, project_dir: Path) -> Path | None:
     return p if p.is_file() else None
 
 
+def _frame_stem(shot: Mapping) -> str:
+    sid = str(shot.get("shot_id") or shot.get("id") or "").strip()
+    if shot.get("camera_direction"):
+        identity = str(shot.get("keyframe_key") or shot["camera_direction"]["opening"])
+        return sid + "__" + hashlib.sha256(identity.encode()).hexdigest()[:12]
+    return sid
+
+
 def resolve_shot_keyframe(shot: Mapping[str, Any], project_dir: Path) -> Path | None:
     """Resolve the start keyframe for `shot`, preferring `keyframe_path`, then `KEYFRAMES/<shot_id>.png`."""
-    sid = str(shot.get("shot_id") or shot.get("id") or "").strip()
-    for field in ("keyframe_path",):
-        hit = _resolve_candidate_path(shot.get(field), project_dir)
+    sid = _frame_stem(shot)
+    if shot.get("camera_direction"):
+        from .camera_direction import frame_matches
+        if not frame_matches(shot):
+            raise ValueError("Stale first frame binding. Recompile camera direction before intake.")
+    if not shot.get("camera_direction"):
+        hit = _resolve_candidate_path(shot.get("keyframe_path"), project_dir)
         if hit is not None:
             return hit
     if sid:
@@ -1068,10 +1146,13 @@ def build_flow_keyframe_prompt(
     pieces = [
         f"Wide 16:9 horizontal photorealistic 35mm cinema film still (ARRI Alexa Mini LF, natural film grain): {framing}, {angle}."
     ]
+    if shot.get("camera_direction"):
+        pieces[0] = "16:9 horizontal film still. " + _sanitize_outside_quotes(shot["camera_direction"]["opening"], subs)
     if ref_clauses:
         pieces.append("Reference continuity: " + "; ".join(ref_clauses) + ".")
     if extra_ensemble_clauses:
-        pieces.append("Additional co-present cast in frame: " + "; ".join(extra_ensemble_clauses) + ".")
+        prefix = "Visible cast: " if shot.get("camera_direction") else "Additional co-present cast in frame: "
+        pieces.append(prefix + "; ".join(extra_ensemble_clauses) + ".")
     if loc_desc:
         pieces.append(f"Setting: {loc_desc}.")
     if fg:
@@ -1116,12 +1197,14 @@ def build_flow_keyframe_prompt(
             if ent_kf:
                 pieces.append("Threshold entrance T0 staging: " + "; ".join(ent_kf) + ".")
     gaze_kf = _sanitize_outside_quotes(str(shot.get("gaze") or "").strip(), subs)
-    if in_frame and gaze_kf and ("screen-left" in gaze_kf.lower() or "screen-right" in gaze_kf.lower()):
+    if shot.get("camera_direction"):
+        pieces.append(_directed_axis(shot, id_to_vis, gaze_kf))
+    elif in_frame and gaze_kf and ("screen-left" in gaze_kf.lower() or "screen-right" in gaze_kf.lower()):
         foc_kf = str(shot.get("on_camera_listener") or shot.get("primary_character_id") or in_frame[0]).strip()
         pieces.append(f"180-degree eyeline lock: {id_to_vis.get(foc_kf, 'the subject')} is {gaze_kf.rstrip('.')}.")
     if ots_clause_kf:
         pieces.append(ots_clause_kf)
-    if opening_clean_kf and in_frame:
+    if opening_clean_kf and in_frame and opening_clean_kf != action_clean:
         pieces.append(f"Opening posture & state: {opening_clean_kf.rstrip('.')}.")
     if action_clean:
         pieces.append(action_clean if action_clean.endswith(".") else f"{action_clean}.")
@@ -1201,24 +1284,14 @@ async def mint_missing_keyframes_via_flow_async(
     for shot in raw_shots:
         if not isinstance(shot, Mapping):
             continue
-        ck = str(shot.get("camera_setup_cache_key") or "").strip()
+        ck = "" if shot.get("camera_direction") else str(shot.get("camera_setup_cache_key") or "").strip()
         existing = resolve_shot_keyframe(shot, project_dir)
         if ck and existing is not None and existing.is_file():
             staged_by_cache_key.setdefault(ck, existing)
 
-    if send_fn is None:
-        from film_pipeline.providers._flow_ui import flow_send as _fs
-
-        async def _default_send(ns: Any) -> dict[str, Any]:
-            return await _fs.run(ns)
-
-        effective_send_fn = _default_send
-        parse_fn = _fs.parse_args
-    else:
-        from film_pipeline.providers._flow_ui import flow_send as _fs
-
-        effective_send_fn = send_fn
-        parse_fn = _fs.parse_args
+    client = image_client()
+    parse_fn = client.parse_args
+    effective_send_fn = client.run if send_fn is None else send_fn
 
     minted_plates: list[str] = []
     minted_anchors: list[str] = []
@@ -1338,8 +1411,8 @@ async def mint_missing_keyframes_via_flow_async(
             already_present.append(sid)
             continue
 
-        ck = str(shot.get("camera_setup_cache_key") or "").strip()
-        target_png = kf_dir / f"{sid}.png"
+        ck = "" if shot.get("camera_direction") else str(shot.get("camera_setup_cache_key") or "").strip()
+        target_png = kf_dir / f"{_frame_stem(shot)}.png"
         if ck and ck in staged_by_cache_key and staged_by_cache_key[ck].is_file():
             _atomic_copy_file(staged_by_cache_key[ck], target_png)
             reused.append(sid)

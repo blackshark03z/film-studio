@@ -26,6 +26,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 from .native_audio import model_first_dialogue_coverage
+from . import camera_direction as camera
 
 FLAG = "model_first_contracts_v1"
 SCENE_PACKAGES_FILE = "scene_packages.json"
@@ -1466,6 +1467,24 @@ def validate_authored_contracts(
                 ever_seen_chars.add(str(cid))
 
     # Group repeated scene-level findings so an agent repairs root geography/view once instead of 120 individual shots
+    if (bible.get("world_rules") or {}).get(camera.FLAG) is True:
+        for shot in shots:
+            sid = str(shot.get("shot_id") or "")
+            try:
+                camera.check_prompts(shot, max_prompt_chars)
+                trajectory = resolve_compositional_trajectory_contract(shot)
+                if trajectory and trajectory.get("unverified"):
+                    raise ValueError(trajectory["reason"])
+            except (TypeError, ValueError) as exc:
+                findings.append({"finding_id": _stable_finding_id(sid, "CAMERA_DIRECTION_INVALID"),
+                                 "code": "CAMERA_DIRECTION_INVALID", "severity": "HARD",
+                                 "shot_id": sid, "detail": str(exc)})
+        for scene, row in camera.coverage(shots).items():
+            if row["review"]:
+                sid = str(row["shots"][0])
+                findings.append({"finding_id": _stable_finding_id(sid, "CAMERA_COVERAGE_REVIEW"),
+                                 "code": "CAMERA_COVERAGE_REVIEW", "severity": "WARN", "shot_id": sid,
+                                 "detail": f"{scene}: review {', '.join(row['review'])} before approving frames"})
     by_code_scene: Dict[Tuple[str, str], List[str]] = {}
     shot_scene_map = {str(s.get("shot_id") or ""): str(s.get("scene_id") or "SC01") for s in shots}
     for f in findings:
@@ -1628,10 +1647,13 @@ def compile_authored_contracts(
 
         eff_kf_prompt = raw_kf_prompt
         eff_vid_prompt = raw_vid_prompt
+        plan = camera.direction(sh) if (bible.get("world_rules") or {}).get(camera.FLAG) is True else None
+        if plan:
+            eff_kf_prompt, eff_vid_prompt = camera.render(plan, raw_kf_prompt, raw_vid_prompt)
         boiler_added = False
         if not requires_signage and "watermark" not in raw_vid_prompt.lower():
-            if len(raw_vid_prompt) + 1 + len(anti_artifact_tail) <= max_prompt_chars:
-                eff_vid_prompt = f"{raw_vid_prompt} {anti_artifact_tail}"
+            if len(eff_vid_prompt) + 1 + len(anti_artifact_tail) <= max_prompt_chars:
+                eff_vid_prompt = f"{eff_vid_prompt} {anti_artifact_tail}"
                 boiler_added = True
 
         # Reference image resolution (preserves exact authored slot order!)
@@ -1648,7 +1670,13 @@ def compile_authored_contracts(
             if plate_rel:
                 req_kf_refs.append(plate_rel)
 
+        # A change of opening composition needs a new still even when an older
+        # KF file exists. A timing-only edit should not invalidate that still.
         ff_rel = str(sh.get("first_frame_rel") or f"assets/setups/KF_{sid}.png")
+        if plan:
+            suffix = camera.frame_suffix(loc_id, view_id, eff_kf_prompt, req_kf_refs)
+            target = Path(ff_rel)
+            ff_rel = target.with_stem(target.stem + suffix).as_posix()
         ff_abs = str((pdir / ff_rel).resolve())
 
         req_vid_extra: List[str] = []
@@ -1669,6 +1697,8 @@ def compile_authored_contracts(
 
         kf_hash = _sha256_bytes(f"{sid}|{loc_id}|{view_id}|{ff_rel}|{eff_kf_prompt}|{'|'.join(req_kf_refs)}".encode("utf-8"))[:10]
         kf_key = str(sh.get("keyframe_key") or f"{loc_id}__mfc_{view_id.lower()}_{sid.lower()}__{kf_hash}")
+        if plan and sh.get("keyframe_key"):
+            kf_key += suffix
 
         spk_id = str(sh.get("speaker_id") or "").strip()
         spk_name = str((char_by_id.get(spk_id) or {}).get("name") or sh.get("speaker") or "").strip() or None
@@ -1753,6 +1783,10 @@ def compile_authored_contracts(
             "subtext": str(perf.get("subtext_hold") or perf.get("objective") or "") or None,
             "performance_card": dict(perf),
             "camera_contract": dict(cc),
+            **({"camera_direction": plan, "kf_context": raw_kf_prompt,
+                "opening_state": str(perf.get("opening_pose") or perf.get("physical_action") or sh.get("action_summary") or ""),
+                "intentional_camera_motion": {
+                "kind": motion_prim, "native_3d": not is_static and motion_prim != "rack_focus"}} if plan else {}),
             "editorial_sound": dict(ed),
             "state_pre": dict(st_pre),
             "state_post": dict(sh.get("state_post") or {}),
@@ -1807,6 +1841,8 @@ def compile_authored_contracts(
             "characters_present": in_frame,
             "framing": m_shot["framing"],
             "camera_angle": m_shot["camera_angle"],
+            **({"camera_direction": plan, "intentional_camera_motion": m_shot["intentional_camera_motion"]}
+               if plan else {}),
             "opening_state": str(perf.get("opening_pose") or m_shot["action_summary"]),
             "action_summary": m_shot["action_summary"],
             "dialogue": dlg_text,
@@ -1842,6 +1878,7 @@ def compile_authored_contracts(
                 "effective_video_prompt_sha256": _sha256_bytes(eff_vid_prompt.encode("utf-8")),
                 "effective_keyframe_prompt_sha256": _sha256_bytes(eff_kf_prompt.encode("utf-8")),
                 "trajectory_contract": resolve_compositional_trajectory_contract(m_shot),
+                **({"camera_direction": plan} if plan else {}),
             },
         })
 
@@ -1859,6 +1896,8 @@ def compile_authored_contracts(
     }
     report_doc = {
         "schema": "contract_adaptation_report_v1",
+        **({"camera_coverage": camera.coverage(authored_shots)}
+           if (bible.get("world_rules") or {}).get(camera.FLAG) is True else {}),
         "compiled_at": datetime.now(timezone.utc).isoformat(),
         "total_shots": len(manifest_shots),
         "total_semantic_mutations": 0,
@@ -1936,6 +1975,8 @@ def plan_model_first_scene_keyframes(
         if not kfk or not sid:
             continue
         ff_raw = str(sh.get("first_frame_path") or "").strip()
+        if sh.get("camera_direction") and not camera.frame_matches(sh):
+            raise ValueError(f"{sid}: camera opening changed, recompile before planning stills")
         if ff_raw:
             ff_p = Path(ff_raw)
             target = ff_p.resolve() if ff_p.is_absolute() else (project_dir / ff_p).resolve()
@@ -2003,6 +2044,19 @@ def audit_manifest_contracts(
                         pa = a_sh.get("prompt_authored") if isinstance(a_sh.get("prompt_authored"), Mapping) else {}
                         raw_vp = str(pa.get("video_prompt") or "").strip()
                         man_vp = str(m_sh.get("compiled_prompt") or "").strip()
+                        if (bible.get("world_rules") or {}).get(camera.FLAG) is True:
+                            plan = camera.direction(a_sh)
+                            raw_kf = str(pa.get("keyframe_prompt") or "").strip()
+                            expected_kf, raw_vp = camera.render(plan, raw_kf, raw_vp)
+                            if (plan != m_sh.get("camera_direction") or not camera.frame_matches(m_sh)
+                                    or a_sh.get("camera_contract") != m_sh.get("camera_contract")
+                                    or expected_kf != m_sh.get("authored_keyframe_prompt")
+                                    or raw_kf != m_sh.get("kf_context")):
+                                findings.append({
+                                    "finding_id": _stable_finding_id(sid, "CAMERA_DIRECTION_DRIFT"),
+                                    "code": "CAMERA_DIRECTION_DRIFT", "severity": "HARD",
+                                    "shot_id": sid, "detail": "Recompile camera direction and recheck the opening frame.",
+                                })
                         if raw_vp and not man_vp.startswith(raw_vp):
                             findings.append({
                                 "finding_id": _stable_finding_id(sid, "MANIFEST_PROMPT_DRIFT_FROM_CONTRACT"),

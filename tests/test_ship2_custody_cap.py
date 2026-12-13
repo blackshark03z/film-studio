@@ -38,6 +38,8 @@ def _ledger(monkeypatch, attempts):
 
 def _flag_on(w, **more):
     S.rules(w, {"lane_stability_v1": True, **more})
+    if any(s.startswith("KF_") for s in w.stills):
+        w.seed_reviewed_input()
 
 
 def _sent(w, i):

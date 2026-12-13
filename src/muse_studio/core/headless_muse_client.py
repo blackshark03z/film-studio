@@ -273,7 +273,7 @@ def download_start_timeout_ms(env: Optional[Dict[str, str]] = None, *, is_video_
 # WP SO4 (upload poll). `AFP_PACING_UPLOAD_POLL_V1`: unset/0 = the blind sleep above, exactly as before; `shadow` = poll
 # and record when the composer looked done, but still sleep the whole cap (zero risk, gathers the evidence); `1` = end the
 # wait early once the composer showed the attachment and nothing was uploading for UPLOAD_POLL_STABLE polls in a row.
-# The cap is always `upload_settle_seconds`, so the worst case is today's wait. Read here (no film_pipeline import).
+# The cap is always `upload_settle_seconds`, so the worst case is today's wait. Read here (local configuration only).
 UPLOAD_POLL_FLAG = "AFP_PACING_UPLOAD_POLL_V1"
 UPLOAD_POLL_S = 1.0
 UPLOAD_POLL_STABLE = 2

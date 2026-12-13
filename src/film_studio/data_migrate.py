@@ -345,6 +345,9 @@ def _sddl_map(root: Path) -> dict[str, tuple[str, str]]:
     if not exe:
         raise Failed(f"{ACL_VERIFY_CODE}: powershell is not available")
     env = dict(os.environ)
+    # Windows PowerShell 5 cannot import the PowerShell 7 security module
+    # inherited from some hosts. Resolve its own built-in Get-Acl instead.
+    env.pop("PSMODULEPATH", None)
     env["M3_ACL_ROOT"] = str(root)
     encoded = base64.b64encode(_SDDL_SCRIPT.encode("utf-16-le")).decode("ascii")
     try:

@@ -24,6 +24,7 @@ and fails closed rather than truncating or dropping creative content.
 from __future__ import annotations
 
 import asyncio
+import math
 import re
 import sqlite3
 from dataclasses import dataclass
@@ -78,6 +79,30 @@ def _scan_creative(value) -> None:
             _scan_creative(child)
 
 
+def camera_direction_clause(camera: dict) -> str:
+    """Render authored camera direction without bypassing prompt bounds."""
+    if not isinstance(camera, dict):
+        raise OwnerAmbiguityGate('FLOW_R2V_CREATIVE_BLOCKS_INVALID')
+    movement = camera.get('movement') or {}
+    if not isinstance(movement, dict):
+        raise OwnerAmbiguityGate('FLOW_R2V_CREATIVE_BLOCKS_INVALID')
+    move = _clean_creative(movement.get('type', 'locked'))
+    if movement.get('purpose'):
+        move += f" ({_clean_creative(movement['purpose'])})"
+    clause = (f"{_clean_creative(camera.get('framing'))} from "
+              f"{_clean_creative(camera.get('height'))}, "
+              f"{_clean_creative(camera.get('lens_intent'))} lens")
+    focal = camera.get('focal_hint_mm')
+    if focal is not None:
+        if isinstance(focal, bool) or not isinstance(focal, (int, float)) or not math.isfinite(focal) or focal <= 0:
+            raise OwnerAmbiguityGate('FLOW_R2V_CREATIVE_BLOCKS_INVALID')
+        clause += f", {focal:g}mm focal length"
+    clause += f", {move} camera"
+    if movement.get('timing'):
+        clause += f" ({_clean_creative(movement['timing'])})"
+    return clause
+
+
 def compact_r2v_prompt(plan: PromptPlan, provider_job_id: str, *, model: str) -> FlowR2VPrompt:
     """Deterministic mechanical reduction of a canonical PromptPlan to the
     qualified Flow R2V wire envelope: fixed-order compact prose plus exactly
@@ -111,12 +136,7 @@ def compact_r2v_prompt(plan: PromptPlan, provider_job_id: str, *, model: str) ->
         raise OwnerAmbiguityGate('FLOW_R2V_DURATION_UNSUPPORTED')
 
     parts = [f"{shot_block['shot_type']} shot: {_clean_creative(shot_block['dramatic_purpose'])}"]
-    movement = camera.get('movement') or {}
-    move = movement.get('type', 'locked')
-    if movement.get('purpose'):
-        move += f" ({_clean_creative(movement['purpose'])})"
-    parts.append(f"{camera.get('framing')} from {camera.get('height')}, "
-                 f"{camera.get('lens_intent')} lens, {move} camera")
+    parts.append(camera_direction_clause(camera))
     for character in characters:
         if not isinstance(character, dict):
             raise OwnerAmbiguityGate('FLOW_R2V_CREATIVE_BLOCKS_INVALID')

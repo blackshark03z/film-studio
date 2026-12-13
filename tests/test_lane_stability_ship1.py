@@ -181,6 +181,8 @@ REGION_403 = "Video generation isn't available in your country or region (403 vi
 def _flag_on(w):
     (w.muse / "story_bible.json").write_text(json.dumps({"world_rules": {"lane_stability_v1": True}}),
                                              encoding="utf-8")
+    if any(s.startswith("KF_") for s in w.stills):
+        w.seed_reviewed_input()
 
 
 def _region_block(w, ok_after=None):

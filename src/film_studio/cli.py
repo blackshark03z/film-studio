@@ -61,6 +61,8 @@ def _runtime_main(prog: str, argv: list[str]) -> int:
     b.add_argument("--repo", default=None, help="repository holding the tag (default: this checkout)")
     b.add_argument("--browsers-from", default=None, help="copy this Playwright browsers dir instead of downloading Chromium")
     b.add_argument("--no-prune", action="store_true", help="skip the keep-last-2 retention pass after a successful build")
+    b.add_argument("--standalone-clone", action="store_true",
+                   help="Create an independent shallow copy of the local runtime tag without a shared worktree")
     pr = sub.add_parser("prune", help="remove old runtime tags (tree, .venv, .browsers); manifests stay (L59)")
     pr.add_argument("--root", default=None, help=f"runtime root (env {runtime.RUNTIME_ROOT_ENV}, default {runtime.DEFAULT_RUNTIME_ROOT})")
     pr.add_argument("--keep", type=int, default=runtime.DEFAULT_KEEP_TAGS, help="newest tags to keep (default %(default)s)")
@@ -80,6 +82,7 @@ def _runtime_main(prog: str, argv: list[str]) -> int:
     if args.verb == "build":
         try:
             result = runtime.build(args.tag, root=args.root, repo=args.repo, browsers_from=args.browsers_from,
+                                   **({"standalone_clone": True} if args.standalone_clone else {}),
                                    prune_keep=None if args.no_prune else runtime.DEFAULT_KEEP_TAGS)
         except runtime.RuntimeFault as exc:
             print(json.dumps({"ok": False, "errors": [{"code": exc.code, "detail": exc.detail}]}))

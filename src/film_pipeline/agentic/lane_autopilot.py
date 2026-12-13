@@ -83,6 +83,14 @@ DEFECT_MAP = {"FACE_IDENTITY_DRIFT": "IDENTITY_DRIFT", "CAMERA_DRIFT": "CAMERA_I
               # defect (hold the camera / light), same router, same attempt cap as the other camera defects
               "TAKE_SIZE_DRIFT": "CAMERA_INSTABILITY", "TAKE_LIGHT_DRIFT": "CAMERA_INSTABILITY",
               "TAKE_FRAMING_DRIFT": "CAMERA_INSTABILITY",
+              **{c: "CAMERA_INSTABILITY" for c in ("CAMERA_HORIZON_ROLL", "CAMERA_TRAJECTORY_MISMATCH",
+                                                    "CAMERA_TRAJECTORY_REVERSAL", "CAMERA_UNINTENDED_ZOOM",
+                                                    "DOLLY_FACE_LOST")},
+              # Preserve an inconclusive measurement as a stop, never a resendable glitch.
+              "CAMERA_TRAJECTORY_UNVERIFIED": "CAMERA_TRAJECTORY_UNVERIFIED",
+              "MOVING_BG_ANOMALY": "PROP_CONTINUITY_BREAK",
+              "MOVING_CAM_UNATTENDED_OBJECT_MOTION": "PROP_CONTINUITY_BREAK",
+              "SPECIALTY_SPEECH_OVERFLOW": "DIALOGUE_TRUNCATED",
               # AP1 S510: a nod/shake or pull-back the prompt did not ask for is unplanned motion (prompt family);
               # the rest of film_qc_engine's codes are render glitches a fresh send may clear
               "UNLICENSED_HEAD_MOTION": "CAMERA_INSTABILITY", "FLICKER_OR_JUMPCUT": "PROVIDER_ARTEFACT",

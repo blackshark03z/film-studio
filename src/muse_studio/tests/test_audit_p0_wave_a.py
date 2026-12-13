@@ -14,7 +14,6 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-from film_pipeline.agentic import lane_autopilot as la
 from muse_studio.core import preprod as pp
 from muse_studio.core import preprod_review as rv
 from muse_studio.core.animatic_builder import AnimaticBuilder
@@ -28,8 +27,9 @@ def _write_json(path: Path, data) -> None:
 
 
 # --------------------------------------------------------------------------- G10: Keyframes Gate
-def test_g10_keyframes_block_fail_closed_across_pending_code_only_unreviewed_and_stale(tmp_path: Path) -> None:
+def test_g10_keyframes_block_fail_closed_across_pending_code_only_unreviewed_and_stale(lane_autopilot, tmp_path: Path) -> None:
     # 1. Truly empty non-preprod dir remains backward-compatible ("")
+    la = lane_autopilot
     empty_dir = tmp_path / "empty"
     empty_dir.mkdir()
     assert rv.keyframes_block(empty_dir) == ""

@@ -7,7 +7,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-from .core import Blocking, ProviderCapabilities, ShotSpec, sha256
+from .core import Blocking, Camera, ProviderCapabilities, ShotSpec, sha256
 from .e2e import ACCOUNT_ALIAS, _identity, _project, _cues, _direction_issues, references_for_shot  # noqa: F401
 from .live_runtime import Asset, file_sha256
 from .providers import flow_rpc_contract as contract
@@ -37,6 +37,13 @@ def shot_spec(shot: dict, reference_id: str, *, plan_version: int = 1) -> ShotSp
     direction = shot.get("blocking", {}) if plan_version >= 2 else {}
     if not isinstance(direction, dict):
         raise ValueError("blocking must be an object")
+    camera = {"framing": shot.get('framing', 'MS'), "height": "eye_level",
+              "lens_intent": "normal", "movement": {"type": "locked"}}
+    if plan_version >= 2 and "camera" in shot:
+        authored_camera = Camera.model_validate(shot["camera"])
+        if "framing" in shot and shot["framing"] != authored_camera.framing:
+            raise ValueError("camera framing conflicts with legacy framing field")
+        camera = authored_camera.model_dump(exclude_unset=True)
     blocking = Blocking.model_validate({"start": "reference pose", "end": "hold",
         "action_beats": [], **direction}).model_dump(exclude_unset=True)
     beats = [shot["video_prompt"], *blocking["action_beats"]]
@@ -49,8 +56,7 @@ def shot_spec(shot: dict, reference_id: str, *, plan_version: int = 1) -> ShotSp
         "shot_id": shot["shot_id"], "scene_id": "E2E",
         "dramatic_purpose": shot["visual_intent"], "duration_target_s": GENERATION_S,
         "shot_type": "action", "characters": [],
-        "camera": {"framing": shot.get('framing', 'MS'), "height": "eye_level", "lens_intent": "normal",
-                   "movement": {"type": "locked"}},
+        "camera": camera,
         "environment": {},
         "blocking": blocking,
         "continuity": (shot["continuity"] if plan_version >= 2 else {

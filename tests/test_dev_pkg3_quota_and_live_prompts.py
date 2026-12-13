@@ -279,7 +279,9 @@ def test_live_action_lighting_short_sided_and_lock_static_wired_to_all_three_pro
     flow_vid = build_flow_cinema_prompt(shot, beat=beats[0], story_bible=bible, duration_s=6).lower()
     assert "short-sided framing" in flow_vid
     assert "lighting:" in flow_vid
-    assert "enters frame from screen-left" in flow_vid
+    # Marcus is visible at T0. A new entrance here would duplicate him (pkg50).
+    assert "steps forward from near screen-left" in flow_vid
+    assert "enters frame from screen-left" not in flow_vid
 
     flow_kf = build_flow_keyframe_prompt(shot, story_bible=bible, has_plate=True, kept_char_ids=["CHAR_MARCUS"]).lower()
     assert "short-sided tension composition" in flow_kf

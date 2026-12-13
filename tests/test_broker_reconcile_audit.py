@@ -24,10 +24,11 @@ def _lease_state(w):
         return conn.execute("SELECT state FROM leases WHERE lease_key = ?", (w.lease_key,)).fetchone()[0]
 
 
-def test_the_only_audited_reconcile_action_is_reconcile_result():
+def test_audited_reconcile_actions_are_exhaustive():
     assert RECONCILE_ACTIONS == ("RECONCILE_RESULT", "RECONCILE_LATE_RESULT", "RECONCILE_LATE_FAILED",
                                 "RECONCILE_REQUEST_HELD", "RECONCILE_REQUEST_HELD_FAILED",
-                                "RECONCILE_INELIGIBLE_SPENT", "RECONCILE_NO_RESULT", "RECONCILE_STALE")
+                                "RECONCILE_INELIGIBLE_SPENT", "RECONCILE_NO_RESULT", "RECONCILE_STALE",
+                                "RECONCILE_NOT_DELIVERED", "RECONCILE_DECLARED_LOST")
 
 
 def test_a_preparing_child_is_closed_as_spent_with_one_audit_row_in_the_same_transaction(tmp_path):

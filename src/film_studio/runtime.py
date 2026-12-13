@@ -460,7 +460,7 @@ _LAUNCH_SCRIPT = (
 
 def build(tag: str, root: "Path | str | None" = None, repo: "Path | str | None" = None,
           browsers_from: "Path | str | None" = None, prune_keep: "int | None" = DEFAULT_KEEP_TAGS,
-          jobs_db: "Path | str | None" = None) -> dict:
+          jobs_db: "Path | str | None" = None, *, standalone_clone: bool = False) -> dict:
     """Build the runtime for an existing annotated tag under `root`; returns a short summary of the manifest. Never
     reuses an existing tree, venv or browsers dir (a tag is never re-made: use a new tag name). The output of a failed
     build stays in place for inspection; the tag is retired by hand. After a successful build `prune` keeps the newest
@@ -484,8 +484,16 @@ def build(tag: str, root: "Path | str | None" = None, repo: "Path | str | None" 
             raise RuntimeFault("RUNTIME_BUILD_EXISTS", f"{paths[key]} exists; a runtime is never re-made, use a new tag")
     root.mkdir(parents=True, exist_ok=True)
 
-    _git(top, "worktree", "add", "--detach", str(paths["tree"]), tag)
     tree = paths["tree"]
+    if standalone_clone:
+        # An isolated runtime must survive removal of the DEV checkout. Fetch
+        # only the local annotated tag, with no shared object store or remote.
+        _git(top, "clone", "--no-local", "--depth=1", "--single-branch", "--branch", tag, str(top), str(tree))
+        _git(tree, "remote", "remove", "origin")
+        if _git(tree, "rev-parse", f"refs/tags/{tag}") != tag_object:
+            raise RuntimeFault("RUNTIME_TAG_MOVED", "the isolated clone did not retain the pinned tag")
+    else:
+        _git(top, "worktree", "add", "--detach", str(tree), tag)
     if _git(tree, "rev-parse", "HEAD") != commit or _git(tree, "status", "--porcelain", "--untracked-files=all"):
         raise RuntimeFault("RUNTIME_BUILD_DIRTY", "fresh worktree is not clean at the tag commit")
     forbidden = tree_forbidden_problems(tree)

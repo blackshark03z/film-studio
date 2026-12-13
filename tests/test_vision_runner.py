@@ -7,7 +7,14 @@ import pytest
 from PIL import Image
 
 from film_pipeline.agentic import lane_autopilot, take_judge, vision_runner
+from studio_face import vision_runner as shared_vision
 from muse_studio.core import inrun_judge, still_continuity, take_chaining
+
+
+def test_public_reviewer_is_the_shared_protocol():
+    assert vision_runner.review is shared_vision.review
+    assert vision_runner.valid_record is shared_vision.valid_record
+    assert vision_runner.SCHEMA == shared_vision.SCHEMA
 
 
 def forbid_legacy(*args, **kwargs):

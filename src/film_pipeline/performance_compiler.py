@@ -24,7 +24,7 @@ from .core import ActionIntent, PromptPlan, sha256
 from .performance import BodyProportionAuthority, PerformanceSpec
 from .flow_r2v_runtime import (
     MAX_PROMPT_CHARS, MAX_PROMPT_WORDS, _clean_creative, _scan_creative,
-    film_marker, FlowR2VPrompt)
+    camera_direction_clause, film_marker, FlowR2VPrompt)
 
 VERSION = "flow-r2v-performance-compact-v1"
 CAUSAL_VERSION = "flow-r2v-causal-compact-v1"
@@ -70,12 +70,7 @@ def compile_performance_r2v_prompt(
 
     parts = [f"{shot_block['shot_type']} shot: "
              f"{_clean_creative(shot_block['dramatic_purpose'])}"]
-    movement = camera.get("movement") or {}
-    move = movement.get("type", "locked")
-    if movement.get("purpose"):
-        move += f" ({_clean_creative(movement['purpose'])})"
-    parts.append(f"{camera.get('framing')} from {camera.get('height')}, "
-                 f"{camera.get('lens_intent')} lens, {move} camera")
+    parts.append(camera_direction_clause(camera))
     for character in characters:
         if not isinstance(character, dict):
             raise OwnerAmbiguityGate("FLOW_R2V_CREATIVE_BLOCKS_INVALID")
@@ -177,12 +172,7 @@ def compile_causal_r2v_prompt(
 
     parts = [f"{shot_block['shot_type']} shot: "
              f"{_clean_creative(shot_block['dramatic_purpose'])}"]
-    movement = camera.get("movement") or {}
-    move = movement.get("type", "locked")
-    if movement.get("purpose"):
-        move += f" ({_clean_creative(movement['purpose'])})"
-    parts.append(f"{camera.get('framing')} from {camera.get('height')}, "
-                 f"{camera.get('lens_intent')} lens, {move} camera")
+    parts.append(camera_direction_clause(camera))
     for character in characters:
         if not isinstance(character, dict):
             raise OwnerAmbiguityGate("FLOW_R2V_CREATIVE_BLOCKS_INVALID")

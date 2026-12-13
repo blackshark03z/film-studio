@@ -257,8 +257,8 @@ def test_prewarm_needs_assemble_fast(tmp_path: Path):
 
 # ---------- autopilot hook ----------
 
-def _fake_autopilot(on: bool, video, calls):
-    from film_pipeline.agentic import lane_autopilot as la
+def _fake_autopilot(lane_autopilot, on: bool, video, calls):
+    la = lane_autopilot
     me = SimpleNamespace(video=video, py="py", muse=Path("D:/film/muse"), _jsonl=lambda *a, **k: True, st={"stop": ""})
     me._assemble_prewarm_on = lambda: on
 
@@ -270,13 +270,13 @@ def _fake_autopilot(on: bool, video, calls):
     return me
 
 
-def test_autopilot_kick_is_flagged_single_flight_and_debounced():
+def test_autopilot_kick_is_flagged_single_flight_and_debounced(lane_autopilot):
     calls = []
     video = {"S1": {"status": "PASS"}, "S2": {"status": "PENDING"}, "S3": {"status": "FLAGGED"}}
-    me = _fake_autopilot(False, video, calls)
+    me = _fake_autopilot(lane_autopilot, False, video, calls)
     me.kick()
     assert calls == [] and not hasattr(me, "_prewarm_thread")             # flag OFF: nothing runs
-    me = _fake_autopilot(True, video, calls)
+    me = _fake_autopilot(lane_autopilot, True, video, calls)
     me.kick()
     me._prewarm_thread.join(timeout=5)
     assert len(calls) == 1 and calls[0][-4:] == ["assemble-prewarm", str(me.muse), "--open-shots", "S2"]
@@ -288,21 +288,22 @@ def test_autopilot_kick_is_flagged_single_flight_and_debounced():
     assert len(calls) == 2 and calls[1][-1] == ""                         # nothing open any more
 
 
-def test_autopilot_kick_never_raises():
+def test_autopilot_kick_never_raises(lane_autopilot):
     video = {"S1": {"status": "PASS"}}
 
     def boom(argv):
         raise RuntimeError("x")
-    me = _fake_autopilot(True, video, [])
+    me = _fake_autopilot(lane_autopilot, True, video, [])
     me.muse_cmd = boom
     me.kick()
     me._prewarm_thread.join(timeout=5)                                    # the failure is swallowed
 
 
 @needs_ffmpeg
-def test_hook_argv_through_the_real_cli_fills_the_cache_the_plain_final_reads(tmp_path: Path):
+def test_hook_argv_through_the_real_cli_fills_the_cache_the_plain_final_reads(lane_autopilot, tmp_path: Path):
     """The exact argv the autopilot builds (no --output / --allow-unproven-audit): exit 0, and the build dir it fills is
     the one a plain `assemble <project>` uses, so the final pass hits every settled clip."""
+    la = lane_autopilot
     manifest, clips = _project(tmp_path)
     proj = tmp_path / "proj"
     proj.mkdir()
@@ -318,9 +319,8 @@ def test_hook_argv_through_the_real_cli_fills_the_cache_the_plain_final_reads(tm
     def cli(*args):
         return subprocess.run([sys.executable, "-m", "muse_studio.cli", *args], env=env, capture_output=True,
                               text=True, encoding="utf-8")
-    from film_pipeline.agentic import lane_autopilot as la
     seen = []
-    me = _fake_autopilot(True, {k: {"status": "PASS"} for k in clips}, seen)
+    me = _fake_autopilot(lane_autopilot, True, {k: {"status": "PASS"} for k in clips}, seen)
     me.muse = proj
     la.Ctx._kick_assemble_prewarm(me)
     me._prewarm_thread.join(timeout=5)
@@ -455,10 +455,10 @@ def test_direct_prewarm_cli_with_the_flag_off_touches_nothing(tmp_path: Path):
     assert sorted(x.name for x in proj.iterdir()) == ["qc_audit_report.json", "shots_manifest.json", "story_bible.json"]
 
 
-def test_autopilot_kick_waits_for_work_and_re_kicks_when_a_scene_opens_up():
+def test_autopilot_kick_waits_for_work_and_re_kicks_when_a_scene_opens_up(lane_autopilot):
     calls = []
     video = {"S1": {"status": "PENDING"}}
-    me = _fake_autopilot(True, video, calls)
+    me = _fake_autopilot(lane_autopilot, True, video, calls)
     me.kick()                                                                 # no PASS take yet: nothing to prewarm
     assert calls == [] and not hasattr(me, "_prewarm_thread")
     video.update({"S1": {"status": "PASS"}, "S2": {"status": "PENDING"}})
@@ -475,16 +475,16 @@ def test_autopilot_kick_waits_for_work_and_re_kicks_when_a_scene_opens_up():
     assert len(calls) == 2                                                    # a stopped lane starts nothing
 
 
-def test_autopilot_kick_survives_a_thread_that_cannot_start(monkeypatch):
+def test_autopilot_kick_survives_a_thread_that_cannot_start(lane_autopilot, monkeypatch):
+    la = lane_autopilot
     class Boom:
         def __init__(self, *a, **k):
             pass
 
         def start(self):
             raise RuntimeError("cannot start new thread")
-    from film_pipeline.agentic import lane_autopilot as la
     monkeypatch.setattr(la.threading, "Thread", Boom)
-    me = _fake_autopilot(True, {"S1": {"status": "PASS"}}, [])
+    me = _fake_autopilot(lane_autopilot, True, {"S1": {"status": "PASS"}}, [])
     me.kick()                                                                 # must not raise
     assert me._prewarm_thread is None and me._prewarm_sig is None
 

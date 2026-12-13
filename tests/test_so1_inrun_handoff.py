@@ -589,6 +589,7 @@ def test_real_slice_promote_order_binds_each_shot_once(tmp_path, monkeypatch, mo
     w = HWorld(tmp_path, monkeypatch, stills=tuple(stills), video=tuple(video), streaming=True,
                pull=(mode == "pull"), flags=ON, max_sends=200, max_attempts_per_shot=4)
     w.still_script = {k: list(v) for k, v in script.items()}
+    w.seed_reviewed_input()
     out, code = w.go()
     assert (code, out["code"]) == (0, "DONE"), json.dumps({k: (x.get("status"), x.get("reason") or x.get("last_defect")) for g in ("stills", "video") for k, x in w.state()[g].items() if x.get("status") != "PASS"})
     assert set(out["items"]["video"].values()) == {"PASS"}

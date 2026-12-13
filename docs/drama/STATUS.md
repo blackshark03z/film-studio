@@ -4,6 +4,9 @@ Read [Owner policy](../production/OWNER_POLICY.md), [the ship stop line](../prod
 
 ## Current decision
 
+- Current DEV task ends before video. The Owner flagged static cinematography on the existing two-minute master. Preserve that master and all historical receipts. The offline replacement plan uses three lateral moves, two pushes and one fixed-camera focus change over the same 120 seconds. No replacement take has been shot.
+- Three independently written five-minute studies were compiled for Muse and Flow, with one blind reader per film. All three Flow variants scored zero for staging or eyeline clarity before repairs. After correction, all 150 text contracts compile and the 55 dialogue lines survive both adapters. Missing approved first frames still block all 150 shots. No image from the nine-panel concept board is a production approval. Use the local DEV resume pointer for the blind packets and run receipts.
+
 - Branch `audit_agent_text_context`, P1 on origin at `edd828e1`, visual reviewer adapter at `3ad25072`. Match the active DEV checkout and exact HEAD against the local task receipt and remote branch. Never assume this document identifies the current live runtime.
 - Work only in the assigned DEV checkout. Stable ref `1fc46946`, Stable runtime, originals and Flow production are excluded. No promotion. Owner authorized public push of this round's source and docs to this branch only. Keep media, project receipts, machine state and accounts local.
 - Active film **The Last Train**. Use the existing local `native120/PROGRESS.md`, `checkpoint_hashes.json` and `muse/the_last_train_dev` in the DEV Muse workspace. On this workstation the ignored pointer in `.pytest_cache/filmstudio-dev-resume.json` locates that record. Preserve the legacy film **The Last Reading** as regression evidence only. Its 267.521 s partial timing check had 31/47 real boards, 16 placeholders, all 28 leases closed and no video sends.
@@ -20,8 +23,8 @@ Read [Owner policy](../production/OWNER_POLICY.md), [the ship stop line](../prod
 
 - Shared role settings in `.codex/` are DEV defaults. Other hosts resume from the same contracts, checkpoint and receipts. Cross-host execution is unverified. Workflow entry points and the local visual review protocol are in the shared workflow.
 - The offline [Flow benchmark](../production/FLOW_OFFLINE_BENCH.md) covers 640 simulated requests and no duplicate submits. Live throughput and production tuning remain outside this round.
-- Keep STALE_LIVE_CLOSE_ENABLED, shot_design_merge_v1, wave_min_fill=1, qc_parallel_v1 and spec_takes_v1 OFF. The broader run stopped during AFP with failures and no completion receipt. Preserve that log separately. The six protected tests are unchanged.
-- The focused integration run passed 396 tests with two skips and two expected failures. M3 remains open with two failing boundary tests. The six cross-package imports in the Flow bridge and five older tests also occur at P1. The visual adapter now lives in the neutral package. Never extend the allow-list to hide these failures.
+- Keep STALE_LIVE_CLOSE_ENABLED, shot_design_merge_v1, wave_min_fill=1, qc_parallel_v1 and spec_takes_v1 OFF. Keep the initial full-suite log and later focused receipts separate. All six protected tests remain unchanged.
+- The two earlier M3 import failures were reproduced and the seven boundary checks passed after moving Flow provider dependencies to the studio integration layer and providing the real cross-package test dependency from the repository harness. No import exemptions were added.
 - Resume with the local test and git receipts. Before any future authorized live batch, build a dedicated tagged DEV runtime from the verified commit and check its manifest. The previous pilot runtime predates the scheduler and native post changes. No promotion or publishing.
 
 - The first 29-module replay for this change found four legacy CLI call mismatches. The assembler now receives new options only when the caller supplies them. All 88 tests in the two affected modules passed together. For the actual pilot, all 17 arguments still match the rendered version.

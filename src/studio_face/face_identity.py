@@ -1169,20 +1169,13 @@ def still_candidates_for_project(muse_film: Path) -> dict[str, list[list[Any]]]:
     return {cid: [list(c) for c in v] for cid, v in got.items()}
 
 
-@lru_cache(maxsize=4096)
-def _sha256(path: str, mtime_ns: int, size: int) -> str:
-    try:
-        return hashlib.sha256(Path(path).read_bytes()).hexdigest()
-    except OSError:
-        return ""
-
-
 def _file_sha256(path: Path) -> str:
+    # A signed still may be replaced with equal-sized bytes in one clock tick.
+    # Read the actual bytes before admitting a candidate to an identity gate.
     try:
-        st = Path(path).stat()
+        return hashlib.sha256(path.read_bytes()).hexdigest()
     except OSError:
         return ""
-    return _sha256(str(Path(path).resolve()), st.st_mtime_ns, st.st_size)
 
 
 @lru_cache(maxsize=16)
