@@ -246,26 +246,28 @@ def download_timeout_ms(env: Optional[Dict[str, str]] = None) -> int:
     env = os.environ if env is None else env
     try:
         v = int(float(str(env.get(DOWNLOAD_TIMEOUT_MS_ENV, "")).strip() or DOWNLOAD_TIMEOUT_MS))
-    except ValueError:
+    except (ValueError, OverflowError):
         return DOWNLOAD_TIMEOUT_MS
     return max(10000, v)
 
 
 def download_start_timeout_ms(env: Optional[Dict[str, str]] = None, *, is_video_zip: bool = False) -> int:
-    """Cap in milliseconds for the Download click to emit Playwright's `download` start event before falling back to
-    `fs.raw` RPC (default 180000 ms, floor 5000 ms, capped at `download_timeout_ms`)."""
+    """Wait for the browser download event, which can lag the result card by several minutes.
+
+    Video ZIPs get the full configured download budget by default. An explicit start
+    setting retains the 180 s video floor and all waits respect the operator's cap.
+    """
     env = os.environ if env is None else env
     cap = download_timeout_ms(env)
     raw = str(env.get(DOWNLOAD_START_TIMEOUT_MS_ENV, "")).strip()
+    default = cap if is_video_zip else min(cap, DOWNLOAD_START_TIMEOUT_MS)
     if not raw:
-        return min(cap, DOWNLOAD_START_TIMEOUT_MS)
+        return default
     try:
         v = int(float(raw))
-    except ValueError:
-        return min(cap, DOWNLOAD_START_TIMEOUT_MS)
-    if is_video_zip and v < 180000:
-        v = 180000
-    return min(cap, max(5000, v))
+    except (ValueError, OverflowError):
+        return default
+    return min(cap, max(DOWNLOAD_START_TIMEOUT_MS if is_video_zip else 5000, v))
 
 
 # WP SO4 (upload poll). `AFP_PACING_UPLOAD_POLL_V1`: unset/0 = the blind sleep above, exactly as before; `shadow` = poll
@@ -1796,8 +1798,10 @@ class HeadlessMuseClient:
         """I2 (a), see `_rpc_fallback_attempt`. Every "no" answer is checked against the page once more: a challenge
         that made an RPC call fail (or appeared while the identity was being proven) is a block, never a plain
         failure. A machine-wide halt raised meanwhile is honoured the same way (the caller's halt gate)."""
-        if await self._rpc_fallback_attempt(page, expected_result_zip, expected_zip_name, account_id, halt_gate):
-            return True
+        with stage_timings.substep("download_rpc") as span:
+            if await self._rpc_fallback_attempt(page, expected_result_zip, expected_zip_name, account_id, halt_gate):
+                return True
+            span.set("MISS")
         await halt_gate()
         await self._check_page_errors(page, account_id)
         return False
@@ -1963,7 +1967,7 @@ class HeadlessMuseClient:
 
         await _halt_gate()
         # Optional RPC-first override (default OFF per I2 / S2-D6 contract: native browser Download button runs first
-        # with 180s start timeout, and verified `fs.raw` RPC runs automatically on missing button or download timeout).
+        # and verified `fs.raw` RPC runs automatically on missing button or download timeout).
         if os.environ.get("MUSE_RPC_DOWNLOAD_FIRST", "0").strip() == "1":
             if await self._rpc_fallback_download(page, expected_result_zip, expected_zip_name, account_id, _halt_gate):
                 return expected_result_zip
@@ -1995,9 +1999,11 @@ class HeadlessMuseClient:
         download = None
         is_vid_zip = expected_zip_name.lower().endswith("_result.zip") and not expected_zip_name.lower().endswith("_kf_result.zip")
         try:
-            async with page.expect_download(timeout=download_start_timeout_ms(is_video_zip=is_vid_zip)) as download_info:
-                await dl_btn.first.click(force=True)
-            download = await download_info.value
+            start_ms = download_start_timeout_ms(is_video_zip=is_vid_zip)
+            with stage_timings.substep("download_start", reason=f"timeout_ms={start_ms}"):
+                async with page.expect_download(timeout=start_ms) as download_info:
+                    await dl_btn.first.click(force=True)
+                download = await download_info.value
             if exact_name:
                 import re
                 served = str(getattr(download, "suggested_filename", "") or "")

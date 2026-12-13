@@ -2,8 +2,8 @@
 1. `HeadlessMuseClient`:
    - Post-Enter streaming (`anchor_found=True`) does NOT abort on `post_anchor` assistant prose ("limit reached")
      unless `allow_post_anchor_quota=True` (when assistant turn finished idle without attaching `result.zip`).
-   - `_download_from_card` shields an already-attached `{batch_id}_result.zip` from `QuotaExceededException` in chat
-     prose while preserving `BlockedException` (anti-bot challenge) detection!
+   - Read-only recovery can collect an existing ZIP despite old quota text. Live quota checks and
+     challenge detection remain active.
 2. `preprod_axis.beat_axis_findings`:
    - Dirty OTS listener-reaction beats (`ots_shoulder_cid == speaker`, `primary_character_id == listener`) check `gaze`
      against the facing midground listener (`primary_character_id`), not the foreground-shoulder speaker, and validate
@@ -17,7 +17,9 @@ from __future__ import annotations
 import asyncio
 import zipfile
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -95,9 +97,11 @@ def test_download_from_card_ignores_chat_quota_text_but_still_blocks_on_challeng
             return None
 
     class _QuotaChatPage:
+        challenge = False
+
         async def evaluate(self, script: str, arg: Any = None) -> Any:
-            if "turnstile" in script.lower() or "recaptcha" in script.lower():
-                return None
+            if script == H.CHALLENGE_PROBE_JS:
+                return {"widget": self.challenge, "text": ""}
             return None
 
         def locator(self, _sel: str) -> Any:
@@ -118,9 +122,37 @@ def test_download_from_card_ignores_chat_quota_text_but_still_blocks_on_challeng
     monkeypatch.setenv("MUSE_RPC_DOWNLOAD_FIRST", "1")
     monkeypatch.setattr(client, "_rpc_fallback_download", _fake_rpc_dl)
 
-    got = asyncio.run(
-        client._download_from_card(_QuotaChatPage(), _Card(), out_zip, out_zip.name, account_id="acc_c051e10e", honour_halt=True)
+    # Exercise the real scope owner. Only the account store and browser are fakes.
+    page = _QuotaChatPage()
+    client.account_manager = SimpleNamespace(
+        get_account=lambda _: {"status": "READY"}, get_profile_dir=lambda _: tmp_path,
+        parse_proxy=lambda _: None,
     )
+    browser = SimpleNamespace(pages=[page], close=AsyncMock())
+    monkeypatch.setattr(client, "_evict_warm_session", AsyncMock())
+    monkeypatch.setattr(client, "_launch_profile_context", AsyncMock(return_value=browser))
+    monkeypatch.setattr(H, "async_playwright", lambda: SimpleNamespace(
+        start=AsyncMock(return_value=SimpleNamespace(stop=AsyncMock()))))
+    monkeypatch.setattr(H, "trip_block", lambda reason, *_: H.BlockedException(reason))
+
+    async def check_scopes():
+        async def collect(active_page):
+            return await client._download_from_card(
+                active_page, _Card(), out_zip, out_zip.name, account_id="test-only", honour_halt=True)
+
+        with pytest.raises(H.QuotaExceededException):
+            await collect(page)
+        assert not out_zip.exists()
+        async with client._readonly_session("test-only") as active_page:
+            got = await collect(active_page)
+            page.challenge = True
+            with pytest.raises(H.BlockedException):
+                await collect(active_page)
+        assert H._READONLY_IGNORE_QUOTA.get() is False
+        return got
+
+    got = asyncio.run(check_scopes())
+    browser.close.assert_awaited_once()
     assert got == out_zip and zipfile.is_zipfile(out_zip)
     assert H._READONLY_IGNORE_QUOTA.get() is False  # properly reset after return!
 

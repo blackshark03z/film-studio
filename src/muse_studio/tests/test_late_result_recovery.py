@@ -252,6 +252,58 @@ class _ChallengeAfterClickPage:
         return _Nothing()
 
 
+@pytest.mark.parametrize("name,expected_ms", [("b1_result.zip", 600000), ("b1_kf_result.zip", 180000)])
+def test_result_start_budget_reaches_browser(tmp_path, monkeypatch, name, expected_ms):
+    """A slow video attachment can be ready long before the browser raises its download event."""
+    from muse_studio.core import headless_muse_client as H
+
+    for var in (H.DOWNLOAD_START_TIMEOUT_MS_ENV, H.DOWNLOAD_TIMEOUT_MS_ENV, "MUSE_RPC_DOWNLOAD_FIRST"):
+        monkeypatch.delenv(var, raising=False)
+    monkeypatch.setattr(H.asyncio, "sleep", AsyncMock())
+    client = object.__new__(H.HeadlessMuseClient)
+    click = AsyncMock()
+    monkeypatch.setattr(client, "_find_download_button", AsyncMock(return_value=SimpleNamespace(first=SimpleNamespace(click=click))))
+    monkeypatch.setattr(client, "_check_page_errors", AsyncMock())
+    rpc = AsyncMock(return_value=False)
+    monkeypatch.setattr(client, "_rpc_fallback_download", rpc)
+
+    async def save_as(path):
+        with zipfile.ZipFile(path, "w") as archive:
+            archive.writestr("result", "ok")
+
+    class Page(_ChallengeAfterClickPage):
+        @asynccontextmanager
+        async def expect_download(self, *, timeout):
+            assert timeout == expected_ms
+            async def value():
+                return SimpleNamespace(suggested_filename=name, save_as=save_as)
+            yield SimpleNamespace(value=value())
+
+    page = Page()
+    card = _Card(page)
+    card.inner_text = AsyncMock(return_value=name)
+    dst = tmp_path / name
+    H.stage_timings.bind_substeps(tmp_path)
+    try:
+        assert asyncio.run(client._download_from_card(page, card, dst, name, exact_name=True)) == dst
+    finally:
+        H.stage_timings.bind_substeps(None)
+    assert zipfile.is_zipfile(dst)
+    click.assert_awaited_once()
+    rpc.assert_not_awaited()
+    rows = [json.loads(line) for line in (tmp_path / "timings.jsonl").read_text().splitlines()]
+    assert [(row["stage"], row["status"]) for row in rows] == [("producer.download_start", "OK")]
+
+
+def test_video_start_budget_respects_cap_and_explicit_setting():
+    from muse_studio.core import headless_muse_client as H
+
+    assert H.download_start_timeout_ms({H.DOWNLOAD_TIMEOUT_MS_ENV: "260000"}, is_video_zip=True) == 260000
+    assert H.download_start_timeout_ms({H.DOWNLOAD_START_TIMEOUT_MS_ENV: "270000"}, is_video_zip=True) == 270000
+    for raw in ("not-a-number", "inf", "nan"):
+        assert H.download_start_timeout_ms({H.DOWNLOAD_START_TIMEOUT_MS_ENV: raw}, is_video_zip=True) == 600000
+
+
 class _Card:
     def __init__(self, page):
         self.page = page
