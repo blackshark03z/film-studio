@@ -1859,6 +1859,7 @@ class MasterAssembler:
         project_dir: Optional[Path] = None,
         prewarm_open_shots: Optional[Collection[str]] = None,
         _lock_held: bool = False,
+        enable_character_tags: bool = True,
     ) -> Dict[str, Any]:
         """
         Hậu kỳ & xuất bản Master 1920x1080 @ 24fps hoàn chỉnh:
@@ -1953,7 +1954,9 @@ class MasterAssembler:
         cam_stab_on = wr_cfg.get("camera_stabilize_v1") is True   # default OFF
         cinema_v2_on = wr_cfg.get("cinematic_camera_v2") is True   # default OFF
         editorial_v5_on = wr_cfg.get("editorial_continuity_v5") is True   # default OFF
-        suppress_char_tags = editorial_v5_on and (wr_cfg.get("allow_character_tags_v5") is not True)
+        suppress_char_tags = not enable_character_tags or (
+            editorial_v5_on and wr_cfg.get("allow_character_tags_v5") is not True
+        )
         text_only_tag_on = wr_cfg.get("name_tag_text_only_v1") is True   # default OFF
         fast_on = wr_cfg.get("assemble_fast_v1") is True   # assemble_fast_v1 (speed WP S1): default OFF
         nvenc_on = False
@@ -3535,9 +3538,10 @@ class MasterAssembler:
         # L116: Once dialogue_bus / me_bus / mix_bus exist, reclaim superseded pre-mix scratch WAVs strictly
         # inside audio_dir before loudness mux & stem export so long features do not hit ENOSPC.
         if prune_scratch_on and not capcut_draft:
+            # Keep the ambience and Foley beds for later edits until explicit post-delivery pruning.
             for pat in (
                 "dlg_*.wav", "pre_*.wav", "post_*.wav", "vo_lane_*.wav",
-                "dialogue_stem.wav", "scene_ambience.wav", "foley_sfx.wav",
+                "dialogue_stem.wav",
                 "dynamic_score.wav", "dynamic_score_punchline_shaped.wav", "dynamic_score_spotted.wav",
             ):
                 for fp in list(audio_dir.glob(pat)):
@@ -3956,7 +3960,7 @@ class MasterAssembler:
         if aud_d.is_dir():
             for pat in (
                 "dlg_*.wav", "pre_*.wav", "post_*.wav", "vo_lane_*.wav",
-                "dialogue_stem.wav", "scene_ambience.wav", "foley_sfx.wav",
+                "dialogue_stem.wav",
                 "dynamic_score.wav", "dynamic_score_punchline_shaped.wav", "dynamic_score_spotted.wav",
             ):
                 for fp in list(aud_d.glob(pat)):

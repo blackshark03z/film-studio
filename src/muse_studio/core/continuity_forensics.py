@@ -27,8 +27,10 @@ import numpy as np
 from PIL import Image, ImageDraw
 
 try:
+    from . import edl_lock
     from . import model_first_contracts as mfc
 except ImportError:  # dual-import fallback
+    from core import edl_lock  # type: ignore[no-redef]
     from core import model_first_contracts as mfc  # type: ignore[no-redef]
 
 FORENSIC_DIR_NAME = "FORENSIC_PACK"
@@ -169,9 +171,25 @@ def _extract_master_shot_endpoints(
     master = project_dir / "MASTER_OUTPUT" / "final_master_1080p.mp4"
     if not master.is_file():
         return {}, None
+    # A trim pin can move individual cuts even when the total runtime is identical.
+    lock_path = master.with_name("master_lock.json")
+    windows: Dict[str, Tuple[float, float]] = {}
+    if lock_path.is_file():
+        lock = json.loads(lock_path.read_text(encoding="utf-8-sig"))
+        if not edl_lock.validate_master_timeline_schema(lock, master_output_dir=master.parent)["ok"]:
+            raise ValueError("Invalid locked master timeline for continuity review")
+        if lock.get("sha256") != _sha256_file(master):
+            raise ValueError("Master media does not match the locked timeline")
+        for row in lock["shot_timeline"]:
+            sid = row["shot_id"]
+            if sid in windows:
+                raise ValueError("Duplicate shot in locked master timeline")
+            windows[sid] = (float(row["start_s"]), float(row["end_s"]))
+        if list(windows) != [sh["shot_id"] for sh in shots]:
+            raise ValueError("Locked master shot order differs from continuity review")
     recut_p = project_dir / "scene_recut_report.json"
     dur_by_sid: Dict[str, float] = {}
-    if recut_p.is_file():
+    if not windows and recut_p.is_file():
         try:
             rd = json.loads(recut_p.read_text(encoding="utf-8"))
             for row in rd.get("applied") or []:
@@ -189,15 +207,15 @@ def _extract_master_shot_endpoints(
         max(0.5, dur_by_sid.get(str(sh.get("shot_id") or "")) or float(sh.get("target_trim_duration_s") or sh.get("duration_s") or 4.0))
         for sh in shots
     ]
-    planned_sum = sum(raw_durs)
+    planned_sum = max(t1 for _, t1 in windows.values()) if windows else sum(raw_durs)
     drift_s = round(master_dur - planned_sum, 3) if master_dur > 0.0 else 0.0
     scale = (master_dur / planned_sum) if (master_dur > 0.0 and planned_sum > 0.0 and abs(drift_s) > 0.25) else 1.0
     out: Dict[str, Tuple[np.ndarray, np.ndarray, float, float]] = {}
     t_cur = 0.0
     for sh, raw_d in zip(shots, raw_durs):
         sid = str(sh.get("shot_id") or "")
-        dur = raw_d * scale
-        t0, t1 = t_cur, t_cur + dur
+        t0, t1 = windows.get(sid, (t_cur, t_cur + raw_d * scale))
+        dur = t1 - t0
         t_head = t0 + min(0.35, max(0.08, dur * 0.15))
         t_tail = max(t_head, t1 - min(0.35, max(0.08, dur * 0.15)))
         fi0 = min(max(0, total_f - 1), int(round(t_head * fps)))
@@ -510,6 +528,9 @@ def build_continuity_forensics_pack(
         mp4 = pdir / "MASTER_OUTPUT" / "final_master_1080p.mp4"
         if mp4.is_file():
             file_hashes["master_mp4"] = _sha256_file(mp4)
+            lock_path = mp4.with_name("master_lock.json")
+            if lock_path.is_file():
+                file_hashes["MASTER_OUTPUT/master_lock.json"] = _sha256_file(lock_path)
         else:
             automated_alerts.append({
                 "code": "AUTO_MISSING_FORENSIC_MEDIA",

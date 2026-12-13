@@ -73,6 +73,18 @@ def _ev(lo, hi, result="ok"):
             "result": result}
 
 
+@pytest.mark.parametrize("command", ["assemble", "assemble-prewarm"])
+@pytest.mark.parametrize("options,enabled", [([], True), (["--no-character-tags"], False)])
+def test_character_tag_option_reaches_assembler(tmp_path, monkeypatch, command, options, enabled):
+    proj, _, _ = _world(tmp_path, {"assemble_prewarm_v1": True, "assemble_fast_v1": True})
+    calls = _stub_assembler(monkeypatch)
+    args = CLI.build_parser().parse_args([command, str(proj), *options])
+    assert args.func(args) == 0
+    assert calls[0]["enable_character_tags"] is enabled
+    assert calls[0]["with_titles"] is False
+    assert calls[0]["shots_manifest"] == MANIFEST
+
+
 def test_flag_off_never_runs_the_temporal_check(tmp_path, monkeypatch):
     proj, _, _ = _world(tmp_path, {})
     calls = _stub_assembler(monkeypatch)

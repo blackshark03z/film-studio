@@ -25,6 +25,51 @@ from muse_studio.core import continuity_forensics as cf
 from muse_studio.core import model_first_contracts as mfc
 
 
+def test_master_endpoint_sampling_follows_locked_trims_and_binds_media(tmp_path, monkeypatch):
+    folder = tmp_path / "MASTER_OUTPUT"
+    folder.mkdir()
+    video = folder / "final_master_1080p.mp4"
+    video.write_bytes(b"mock video")
+    shots = [{"shot_id": sid, "target_trim_duration_s": 3} for sid in ("A", "B")]
+    positions = []
+
+    class Capture:
+        def isOpened(self):
+            return True
+
+        def get(self, prop):
+            return 24 if prop == cv2.CAP_PROP_FPS else 144
+
+        def set(self, prop, value):
+            positions.append(value)
+
+        def read(self):
+            return True, np.zeros((2, 2, 3), dtype=np.uint8)
+
+        def release(self):
+            pass
+
+    monkeypatch.setattr(cv2, "VideoCapture", lambda path: Capture())
+    fallback, _ = cf._extract_master_shot_endpoints(tmp_path, shots)
+    assert fallback["B"][2:] == (3.0, 6.0)
+    positions.clear()
+    rows = [
+        dict(shot_id=sid, start_s=a, end_s=b, duration_s=b - a, trim_in_s=1,
+             trim_out_s=1 + b - a, speed_factor=1, clip_sha256=sid.lower() * 64)
+        for sid, a, b in [("A", 0, 2), ("B", 2, 6)]
+    ]
+    lock = dict(sha256=cf._sha256_file(video), duration_s=6, shot_timeline=rows)
+    (folder / "master_lock.json").write_text(json.dumps(lock), encoding="utf-8")
+    endpoints, drift = cf._extract_master_shot_endpoints(tmp_path, shots)
+    assert drift == 0 and endpoints["B"][2:] == (2.0, 6.0)
+    assert positions == [7, 41, 56, 136]
+    with pytest.raises(ValueError, match="order"):
+        cf._extract_master_shot_endpoints(tmp_path, shots[::-1])
+    video.write_bytes(b"new master")
+    with pytest.raises(ValueError, match="does not match"):
+        cf._extract_master_shot_endpoints(tmp_path, shots)
+
+
 def _base_bible() -> dict:
     return {
         "story_id": "forensics_regression_test",

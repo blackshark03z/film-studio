@@ -3934,6 +3934,7 @@ def _assemble(args) -> int:
             capcut_draft=args.capcut_draft,
             color_mood=getattr(args, "color_mood", "cinematic_neutral"),
             enable_film_grain=not bool(getattr(args, "no_grain", False)),
+            enable_character_tags=not bool(getattr(args, "no_character_tags", False)),
             enable_voice_timbre_lock=not bool(getattr(args, "no_timbre_lock", False)),
             enable_j_l_cuts=not bool(getattr(args, "no_jl_cuts", False)),
             with_titles=bool(getattr(args, "with_titles", False)),
@@ -4855,6 +4856,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_asm.add_argument("--promo-kit", action="store_true", help="Xuất kèm gói Trailer + Shorts 9:16 + Poster")
     p_asm.add_argument("--no-stems", action="store_true", help="Bỏ qua xuất rời M&E Stem và Dialogue Stem")
     p_asm.add_argument("--no-grain", action="store_true", help="Tắt lớp hạt phim 35mm")
+    p_asm.add_argument("--no-character-tags", action="store_true",
+                       help="Omit first-appearance name and role overlays. Keep story cards and subtitles.")
     p_asm.add_argument("--no-timbre-lock", action="store_true", help="Tắt khóa màu giọng nhân vật FIR")
     p_asm.add_argument("--no-jl-cuts", action="store_true", help="Tắt gối thoại J/L-Cut")
     p_asm.add_argument("--allow-unproven-audit", action="store_true",
@@ -4875,7 +4878,7 @@ def build_parser() -> argparse.ArgumentParser:
     for _opt in ("--output", "--bgm", "--room-tone"):   # the final pass's own values: they decide the cache keys
         p_aw.add_argument(_opt, default=None)
     p_aw.add_argument("--color-mood", default="cinematic_neutral")
-    for _opt in ("--no-grain", "--no-timbre-lock", "--no-jl-cuts", "--allow-unproven-audit"):
+    for _opt in ("--no-grain", "--no-character-tags", "--no-timbre-lock", "--no-jl-cuts", "--allow-unproven-audit"):
         p_aw.add_argument(_opt, action="store_true")
     p_aw.set_defaults(func=cmd_assemble_prewarm, capcut_draft=False, with_titles=False, promo_kit=False, no_stems=False,
                       allow_missing=True)
