@@ -21,7 +21,7 @@ a waist-up at another place, a prop that changes look between two shots). This m
 """
 from __future__ import annotations
 
-from film_pipeline.agentic import vision_runner
+from studio_face import vision_runner
 
 import hashlib
 import json

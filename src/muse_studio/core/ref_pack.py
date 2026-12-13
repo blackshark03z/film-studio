@@ -20,8 +20,8 @@ from typing import Any, Callable, Dict, Iterator, List, NamedTuple, Optional, Se
 from . import location_graph as _lgraph
 from . import still_scope
 from studio_face.characters import (  # neutral module shared with the face gates: one definition of flag + gate files
-    GATE_LEGACY_KEYS, GATE_VIEW_KEYS, REF_PACK_FLAG, REF_PACK_GATE_SUFFIX, identity_cast, ref_pack_enabled,
-    ref_pack_gate_files, view_stem,
+    GATE_LEGACY_KEYS, GATE_VIEW_KEYS, REF_PACK_FLAG, REF_PACK_GATE_SUFFIX, anchor_reference_path, identity_cast,
+    ref_pack_enabled, ref_pack_gate_files, view_stem,
 )
 
 FLAG = REF_PACK_FLAG
@@ -72,11 +72,7 @@ def enabled(bible: Optional[Dict[str, Any]]) -> bool:
 
 # --------------------------------------------------------------------------------------------- small shared helpers
 def anchor_file(char: Dict[str, Any], anchors_dir: Path) -> Optional[Path]:
-    raw = char.get("anchor_image")
-    if not raw:
-        return None
-    p = Path(raw)
-    return p if p.is_absolute() else Path(anchors_dir) / p.name
+    return anchor_reference_path(char.get("anchor_image"), anchors_dir)
 
 
 def _norm(text: Any) -> str:
@@ -226,10 +222,9 @@ def character_tiers(bible: Dict[str, Any], manifest: Optional[Dict[str, Any]]) -
 def _find_char_file(char: Dict[str, Any], anchors_dir: Path, key: str, ok: Ok) -> Optional[Path]:
     """A view file: the bible's configured name first, else the naming convention."""
     cfg = char.get("turnaround_images")
-    if isinstance(cfg, dict) and cfg.get(key):
-        p = Path(cfg[key])
-        p = p if p.is_absolute() else Path(anchors_dir) / p.name
-        if ok(p):
+    if isinstance(cfg, dict):
+        p = anchor_reference_path(cfg.get(key), anchors_dir)
+        if p is not None and ok(p):
             return p
     anchor = anchor_file(char, anchors_dir)
     if anchor is not None:

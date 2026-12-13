@@ -1,0 +1,5 @@
+name = "worker"
+description = "Implement a bounded FilmStudio DEV task."
+model = "gpt-6.2-sol"
+model_reasoning_effort = "high"
+developer_instructions = "Own only assigned paths. Preserve WIP and boundary guards. Report tests and remaining risks. Do not edit coordinator status, push, or send live jobs."

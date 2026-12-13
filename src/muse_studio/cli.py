@@ -58,6 +58,7 @@ _LAZY_CORE: Dict[str, Tuple[str, str]] = {
     "_take_review": ("take_review", ""),
     "_take_verdict": ("take_verdict", ""),
     "_trim_quality": ("trim_quality", ""),
+    "_native_audio": ("native_audio", ""),
     "stage_timings": ("stage_timings", ""),
     "GenerationFailedException": ("headless_muse_client", "GenerationFailedException"),
     "HeadlessMuseClient": ("headless_muse_client", "HeadlessMuseClient"),
@@ -1152,6 +1153,11 @@ def cmd_preflight(args) -> int:
             **{k: g8_presence.get(k) for k in ("checked", "hard", "unknown", "skipped")},
             "unknown_rows": {sid: r.get("unknown") for sid, r in (g8_presence.get("rows") or {}).items() if r.get("unknown")}}
 
+    from muse_studio.core.native_readiness import host_project, input_digest
+
+    if host_project(pdir, bible or {}):
+
+        report_payload["inputs_sha256"] = input_digest(pdir, manifest)
     report_p = pdir / "preflight_report.json"
     report_p.write_text(json.dumps(report_payload, indent=2, ensure_ascii=False), encoding="utf-8")
 
@@ -1897,8 +1903,10 @@ def _qc_eval_shot(resolved_shot: Dict[str, Any], pdir: Path, bible: Any, bible_c
         qc_shot = {**qc_shot, "take_drift_gate": drift_key}
     if _gap_g7_on(bible):   # gap_g7_v1: contraction-aware negation + silent-shot trim candidate (default OFF)
         qc_shot = {**qc_shot, "world_rules": {**(qc_shot.get("world_rules") or {}), "gap_g7_v1": True}, "gap_g7": FilmQCEngine.GAP_G7_VERSION}
-    if isinstance(_b_wr, dict) and _b_wr.get("asr_currency_norm_v1") is True and str(resolved_shot.get("dialogue") or "").strip():
-        qc_shot = {**qc_shot, "world_rules": {**(qc_shot.get("world_rules") or {}), "asr_currency_norm_v1": True}}
+    if isinstance(_b_wr, dict) and _b_wr.get("asr_currency_norm_v1") is True:
+        _, speech = _lazy("_native_audio").clip_speech(resolved_shot)
+        if speech:
+            qc_shot = {**qc_shot, "world_rules": {**(qc_shot.get("world_rules") or {}), "asr_currency_norm_v1": True}}
     if v3_bible_on and isinstance(resolved_shot.get("resolved_camera_craft"), dict):
         qc_shot = {**qc_shot, "world_rules": {**(qc_shot.get("world_rules") or {}), "cinema_camera_craft_v3": True}}
     if mfc_bible_on and isinstance(resolved_shot.get("camera_contract"), dict):
@@ -4184,8 +4192,7 @@ def cmd_job_dir(args) -> int:
 
 
 def cmd_lane_design(args) -> int:
-    """Muse project -> AFP lane slots (P1 onboarding): plan design stills, build a prepare spec, promote a take.
-    One JSON object on stdout; exit 0 ok, 1 refused. Sends nothing."""
+    """Plan, package and promote design stills and video lane inputs. Sends nothing."""
     try:
         from .core.lane_plan import main_json
     except ImportError:
@@ -4233,6 +4240,8 @@ def cmd_lane_design(args) -> int:
                    lease_key=args.lease_key, epoch=args.epoch, muse_tag=args.muse_tag, quality=args.quality,
                    shot_version=args.shot_version, take_index=args.take_index,
                    corrections=corrections, parallel=bool(args.parallel_take),
+                   **({"host_request": Path(args.host_request)} if args.host_request else {}),
+                   **({"muse_image_approval": Path(args.muse_image_approval)} if args.muse_image_approval else {}),
                    strict_face=(True if getattr(args, "strict_face", False) else
                                 False if getattr(args, "no_strict_face", False) else None)))
         if pin is not None and out.get("ok"):
@@ -4243,6 +4252,8 @@ def cmd_lane_design(args) -> int:
         if out.get("ok") and args.out:
             Path(args.out).write_text(json.dumps(out["spec"], indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
             out = {**out, "spec_path": str(Path(args.out).resolve())}
+    elif args.action in ("host-export", "host-import"):
+        out = _cmd_lane_host_images(project, args)
     else:
         out = (main_json("promote", project, shot_id=args.shot_id, take=Path(args.take),
                          replace=bool(getattr(args, "replace", False)),
@@ -4251,6 +4262,47 @@ def cmd_lane_design(args) -> int:
     sys.stdout.write(json.dumps(out, indent=2, sort_keys=True, ensure_ascii=True) + "\n")
     sys.stdout.flush()
     return 0 if out.get("ok") else 1
+
+
+def _cmd_lane_host_images(project: Path, args) -> Dict[str, Any]:
+    try:
+        from .core import host_images
+        from .core.lane_plan import LanePlanError
+    except ImportError:
+        from core import host_images
+        from core.lane_plan import LanePlanError
+
+    try:
+        if args.action == "host-export":
+            corrections = None
+            if args.corrections:
+                corrections = json.loads(Path(args.corrections).read_text(encoding="utf-8"))
+                if not isinstance(corrections, dict):
+                    raise LanePlanError("USAGE", "--corrections must hold a JSON object {id: text}")
+            return host_images.export_request(
+                project, [sid.strip() for sid in (args.ids or "").split(",")], host=args.host,
+                tool=args.image_tool, unavailable=args.host_image_unavailable, corrections=corrections,
+                out=Path(args.out) if args.out else None,
+            )
+        required = {
+            "--request": args.host_request, "--shot-id": args.shot_id, "--take": args.take,
+            "--expect-sha256": args.expect_sha256, "--reviewer": args.reviewer,
+            "--review-note": args.review_note, "--effective-prompt-file": args.effective_prompt_file,
+        }
+        missing = [name for name, value in required.items() if not value]
+        if missing:
+            raise LanePlanError("USAGE", f"host-import needs {', '.join(missing)}")
+        if args.replace:
+            raise LanePlanError("USAGE", "host-import requires a planned target without another accepted image")
+        return host_images.import_reviewed(
+            project, Path(args.host_request), args.shot_id, Path(args.take), expect_sha256=args.expect_sha256,
+            reviewer=args.reviewer, note=args.review_note, effective_prompt_file=Path(args.effective_prompt_file),
+            approval_file=Path(args.muse_image_approval) if args.muse_image_approval else None,
+        )
+    except LanePlanError as exc:
+        return {"ok": False, "code": exc.code, "reason": exc.reason}
+    except (OSError, ValueError) as exc:
+        return {"ok": False, "code": "HOST_IMAGE_IO_ERROR", "reason": f"{type(exc).__name__}: {exc}"[:300]}
 
 
 def cmd_halt_resume(args) -> int:
@@ -4911,13 +4963,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_jd.add_argument("batch_request", help="Path of the frozen batch_request.json")
     p_jd.set_defaults(func=cmd_job_dir)
 
-    p_ld = sub.add_parser("lane-design", help="Muse project -> AFP lane slots: plan design stills / spec / promote")
+    p_ld = sub.add_parser("lane-design", help="Plan and promote design stills, exchange host images, build lane specs")
     p_ld.add_argument("project", help="Muse film project dir")
-    p_ld.add_argument("action", choices=["plan", "spec", "promote"])
+    p_ld.add_argument("action", choices=["plan", "spec", "promote", "host-export", "host-import"])
     p_ld.add_argument("--group", action="append", choices=["anchors", "plates", "turnarounds", "scenes"],
                       help="plan: planner group (repeatable; default all four)")
     p_ld.add_argument("--kind", choices=["stills", "video"])
-    p_ld.add_argument("--ids", help="spec: comma-separated design still ids (stills) or manifest shot ids (video)")
+    p_ld.add_argument("--ids", help="spec and host-export: comma-separated planned still or manifest shot ids")
     p_ld.add_argument("--film-root", help="spec: the AFP film package (afp-film lane onboard)")
     p_ld.add_argument("--wave-id")
     p_ld.add_argument("--account-id")
@@ -4934,7 +4986,16 @@ def build_parser() -> argparse.ArgumentParser:
     p_ld.add_argument("--corrections", help="spec: JSON object {id: sentence} appended to that id's prompt (a retry's correction)")
     p_ld.add_argument("--handoff-pin", help="spec: JSON {id: pin} the autopilot wrote at dispatch (inrun_handoff_v1); "
                       "a shot whose live design is not the pinned one is refused")
-    p_ld.add_argument("--out", help="spec: write the prepare spec JSON here")
+    p_ld.add_argument("--out", help="write the lane spec or an extra copy of the host request JSON here")
+    p_ld.add_argument("--host", choices=["codex", "antigravity", "other"], help="host-export: active agent host")
+    p_ld.add_argument("--image-tool", help="host-export: supported image tool name (Codex defaults to gpt-image)")
+    p_ld.add_argument("--host-image-unavailable", help="host-export: record the reason to ask for a Muse fallback")
+    p_ld.add_argument("--host-request", "--request", dest="host_request",
+                      help="the exported host image request JSON for import or a Muse image fallback")
+    p_ld.add_argument("--muse-image-approval", help="Owner confirmation JSON scoped to a Muse stills fallback")
+    p_ld.add_argument("--reviewer", help="host-import: agent or person who reviewed these exact image bytes")
+    p_ld.add_argument("--review-note", help="host-import: the reviewer's PASS rationale")
+    p_ld.add_argument("--effective-prompt-file", help="host-import: UTF-8 file with the exact prompt used by the tool")
     p_ld.add_argument("--allow-staging", action="store_true",
                       help="plan: plan scene keyframes despite HARD kf_staging findings (recorded in the result)")
     p_ld.add_argument("--allow-wave-conflict", action="store_true",

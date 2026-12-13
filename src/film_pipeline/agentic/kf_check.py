@@ -33,7 +33,7 @@ from typing import Any, Callable
 
 from studio_face.characters import (  # noqa: F401 - re-exported
     ANIMAL_WORDS, REF_MIN_SCORE, TITLE_WORDS, human_counts, is_cast, lead_character, name_tokens as _name_tokens,
-    ref_pack_enabled, ref_pack_gate_files, shot_lead,
+    legacy_reference_paths, ref_pack_enabled, ref_pack_gate_files, shot_lead,
 )
 from studio_face import kf_drift, kf_insert, kf_text
 from studio_face.design_exempt import UNVERIFIED_BY_DESIGN, ots_foreground_character, unverified_by_design
@@ -334,15 +334,12 @@ def reference_embeddings(muse_film: Path, chars: list[dict[str, Any]], *,
 
     from film_pipeline.drama.autoqc import detect_faces, face_embedding
     out: dict[str, list[list[float]]] = {}
+    anchors_dir = muse_film / "assets" / "anchors"
+    reference_paths = ref_pack_gate_files if ref_pack_v2 else legacy_reference_paths
     for c in chars:
         if not is_cast(c):
             continue
-        if ref_pack_v2:
-            paths = [Path(p) for p in ref_pack_gate_files(c, muse_film / "assets" / "anchors")]   # already under the anchors dir
-        else:
-            turns = c.get("turnaround_images")
-            names = [c.get("anchor_image")] + (list(turns.values()) if isinstance(turns, dict) else [])
-            paths = [muse_film / "assets" / "anchors" / n for n in names if isinstance(n, str) and n]
+        paths = reference_paths(c, anchors_dir)
         for path in paths:
             img = cv2.imread(str(path))
             found = detect_faces(img, min_score=REF_MIN_SCORE) if img is not None else []

@@ -8,9 +8,9 @@ the audience hears or reads inside the picture counts.
 * Facts are extracted from each shot's source text (``narration``) and from every source SRT cue; an SRT fact that a
   shot's narration already states (same kind and value / stem / name) is not repeated, the others get ``shot_id`` None: money, durations / deadlines, other numbers, stake words (auction, debt,
   bet ...) and proper names of people or places who are not on screen in that shot.
-* Carriers are, per shot: spoken ``dialogue`` (spoken audio modes), ``voiceover_text`` when the shot is ``HYBRID_VO``
-  (the only mode the master mixes a voice-over for) and ``scene_card_overlay`` (the only on-picture text the master
-  burns in; ``insert_text`` / ``super_text`` / ``title_card`` / ``on_screen_text`` are neither rendered nor counted).
+* Carriers are the speech expected in the generated clip (native dialogue or voice-over), hybrid voice-over mixed
+  during assembly, and on-picture text that the master actually renders. Master-level native speech requires timed
+  ASR words inside the kept window.
 * A fact is CARRIED when any carrier of the film states it (same value and unit for numbers, same stem for stake
   words, same name word for names) and the report names the carrier shot; otherwise MISSING_CARRIER. A shot can waive
   a fact on purpose with ``story_fact_waivers: {"<fact text>": "<reason>"}`` (WAIVED, reason kept).
@@ -27,10 +27,11 @@ from typing import Any, Iterable
 
 from studio_face import readable_insert as _ri
 
-STORY_FACT_AUDIT_VERSION = "2026-11-27.1"
+from .native_audio import clip_speech, is_native_offscreen_vo
+
+STORY_FACT_AUDIT_VERSION = "2026-12-13.1"
 
 SPOKEN_MODES = {"NATIVE_DIALOGUE", "DIALOGUE", "LIPSYNC", "HYBRID_VO"}
-VO_MODES = {"HYBRID_VO"}
 TEXT_FIELDS = ("scene_card_overlay",)  # only overlay actually burned into the master by MasterAssembler
 SCENE_CARD_MIN_CLIP_S = 0.6            # MasterAssembler scales scene_card_overlay down to 0.6s clips
 CARD_READ_CPS = 25.0                   # a fact card must stay up for len(text) / 25 s (fast reading) ...
@@ -211,6 +212,13 @@ def extract_facts(text: str, *, on_screen_words: Iterable[str] = ()) -> list[dic
 
 
 # ------------------------------------------------------------------------------------------------ carriers
+def _native_speech_carrier(shot: dict[str, Any]) -> tuple[str, str]:
+    mode = str(shot.get("audio_mode") or "").strip().upper()
+    if is_native_offscreen_vo(shot) or mode in SPOKEN_MODES:
+        return clip_speech(shot)
+    return "", ""
+
+
 def shot_carriers(
     shot: dict[str, Any],
     *,
@@ -231,17 +239,14 @@ def shot_carriers(
     sid = str(shot.get("shot_id") or "")
     if rendered_shot_ids is not None and sid not in rendered_shot_ids:
         return []
-    mode = str(shot.get("audio_mode") or "").upper()
     out = []
-    if shot.get("dialogue") and mode in SPOKEN_MODES:
-        spoken_txt = (
-            trimmed_spoken_texts[sid]
-            if (trimmed_spoken_texts is not None and sid in trimmed_spoken_texts)
-            else str(shot["dialogue"])
-        )
+    spoken_field, spoken_txt = _native_speech_carrier(shot)
+    if spoken_txt:
+        spoken_txt = (trimmed_spoken_texts or {}).get(sid, spoken_txt)
         if spoken_txt.strip():
-            out.append(("dialogue", spoken_txt))
-    if shot.get("voiceover_text") and mode in VO_MODES:
+            out.append((spoken_field, spoken_txt))
+    if (str(shot.get("audio_mode") or "").strip().upper() == "HYBRID_VO"
+            and not is_native_offscreen_vo(shot) and shot.get("voiceover_text")):
         out.append(("voiceover_text", str(shot["voiceover_text"])))
     if rendered_card_texts is not None:
         locked_txt = rendered_card_texts.get(sid, "")
@@ -804,17 +809,15 @@ def audit_project(project: Path, srt_path: Path | None = None, master_path: Path
         if (master_path is not None and not lock_error and not rendered_ids)
         else None
     )
-    # R4-C05: on a master-level audit, rendered SPOKEN_MODES dialogue shots MUST have real timed ASR words
-    # (never credit planned manifest dialogue when ASR evidence is completely absent from QC!).
+    # R4-C05: master-level native speech carriers require timed ASR evidence, including offscreen narration.
     if not plan_only and master_path is not None and not lock_error and rendered_ids:
         for _sh in shots:
             _sid = str(_sh.get("shot_id") or "")
-            _mode = str(_sh.get("audio_mode") or "").upper()
-            if _sid in rendered_ids and _mode in SPOKEN_MODES and str(_sh.get("dialogue") or "").strip():
-                if _sid not in trimmed_spoken_texts:
-                    trimmed_spoken_texts[_sid] = ""
-                    if _sid not in asr_unverified_shots:
-                        asr_unverified_shots.append(_sid)
+            _, expected_text = _native_speech_carrier(_sh)
+            if _sid in rendered_ids and expected_text and _sid not in trimmed_spoken_texts:
+                trimmed_spoken_texts[_sid] = ""
+                if _sid not in asr_unverified_shots:
+                    asr_unverified_shots.append(_sid)
     res = audit(shots, chars, cues, rendered_card_texts=rendered_cards, trimmed_durations=trimmed_durs or None,
                 rendered_shot_ids=rendered_ids, planned_inserts=insert_on,
                 rendered_insert_texts=kept_inserts if insert_on else None,

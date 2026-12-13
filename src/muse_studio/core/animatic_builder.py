@@ -190,7 +190,7 @@ class AnimaticBuilder:
         used_real_board = False
         if ff_raw:
             cand = Path(ff_raw)
-            if not cand.is_absolute() and not cand.exists():
+            if not cand.is_absolute():
                 cand = project_dir / ff_raw
             if cand.exists() and cand.is_file():
                 try:
@@ -756,6 +756,12 @@ class AnimaticBuilder:
             "board_sources": board_sources,
             "per_shot_audio": audio_meta.get("per_shot_audio") or [],
         }
+        from .native_readiness import file_digest, host_project, input_digest
+
+        if host_project(project_dir, bible):
+
+            report_doc["inputs_sha256"] = input_digest(project_dir, manifest)
+            report_doc["preview_sha256"] = file_digest(out_mp4)
         report_out.write_text(json.dumps(report_doc, indent=2, ensure_ascii=False), encoding="utf-8")
 
         return {

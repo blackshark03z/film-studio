@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import re
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from typing import Any, Callable
 
 REF_MIN_SCORE = 0.5      # reference portraits: 3/4 anchors score low, the best face of each image is kept
@@ -119,6 +119,35 @@ def human_counts(shots: list[dict[str, Any]], chars: list[dict[str, Any]]) -> di
     return out
 
 
+def anchor_reference_path(raw: Any, anchors_dir: Path) -> Path | None:
+    """Map an authored anchor or view to its exact path, whether or not the file exists.
+
+    A relative path is under the anchor directory. The reserved assets/anchors prefix
+    spells the same root from the project directory. A native absolute path is explicit.
+    """
+    if not isinstance(raw, (str, Path)) or not raw:
+        return None
+    path = Path(raw)
+    if path.is_absolute():
+        return path
+    if path.anchor or PureWindowsPath(raw).anchor:
+        return None
+    path = Path(str(raw).replace("\\", "/"))
+    prefix = Path("assets", "anchors")
+    if path.is_relative_to(prefix):
+        path = path.relative_to(prefix)
+    if not path.name or ".." in path.parts:
+        return None
+    return Path(anchors_dir) / path
+
+
+def legacy_reference_paths(char: dict[str, Any], anchors_dir: Path) -> list[Path]:
+    """Configured anchor and turnarounds, in flag-OFF identity order."""
+    turns = char.get("turnaround_images")
+    names = [char.get("anchor_image")] + (list(turns.values()) if isinstance(turns, dict) else [])
+    return [path for name in names if (path := anchor_reference_path(name, anchors_dir)) is not None]
+
+
 # --- reference pack v2 (world_rules.ref_pack_v2, default OFF): the face gates' reference files -----------------------
 REF_PACK_FLAG = "ref_pack_v2"
 REF_PACK_GATE_SUFFIX = "+refpack2"                                   # appended to the gate version when the flag is ON
@@ -148,10 +177,7 @@ def ref_pack_gate_files(char: dict[str, Any], anchors_dir: Path, ok: Callable[[P
     """Flag-ON reference files of one character: front_neutral first, 3/4 views, wardrobe variants (``__wd_*`` glob), the
     anchor, then the legacy views. Names follow ``<anchor stem>__<key>.png``; a configured ``turnaround_images`` name wins."""
     anchors_dir = Path(anchors_dir)
-    raw = char.get("anchor_image")
-    anchor = None
-    if isinstance(raw, str) and raw:
-        anchor = Path(raw) if Path(raw).is_absolute() else anchors_dir / Path(raw)   # a sub-folder name stays, as with the flag OFF
+    anchor = anchor_reference_path(char.get("anchor_image"), anchors_dir)
     cfg = char.get("turnaround_images") if isinstance(char.get("turnaround_images"), dict) else {}
     files: list[Path] = []
 
@@ -160,11 +186,9 @@ def ref_pack_gate_files(char: dict[str, Any], anchors_dir: Path, ok: Callable[[P
             files.append(p)
 
     def view(key: str) -> Path | None:
-        named = cfg.get(key)
-        if isinstance(named, str) and named:
-            p = Path(named) if Path(named).is_absolute() else anchors_dir / Path(named)
-            if ok(p):
-                return p
+        p = anchor_reference_path(cfg.get(key), anchors_dir)
+        if p is not None and ok(p):
+            return p
         return anchors_dir / f"{view_stem(anchor.stem, key)}__{key}.png" if anchor is not None else None
 
     for key in GATE_VIEW_KEYS:

@@ -16,7 +16,7 @@ from typing import Any, Dict, Iterable, List, Optional, Tuple
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont, ImageStat
 
-from studio_face.characters import extras_last, identity_cast, is_extra   # neutral package (import boundary)
+from studio_face.characters import anchor_reference_path, extras_last, identity_cast, is_extra   # neutral package (import boundary)
 
 # insert_still_v1: does an authored insert show a hand? ("no hand in frame yet" does not)
 _HAND_RE = re.compile(r"\b(?:hands?|fingers?|fingertips?|palms?|wrists?|sleeves?)\b", re.I)
@@ -93,24 +93,19 @@ class KeyframeComposer:
         ),
     }
 
-    @staticmethod
-    def _anchor_path(raw: str, anchors_dir: Path) -> Path:
-        path = Path(raw)
-        return path if path.is_absolute() else anchors_dir / path.name
+    _anchor_path = staticmethod(anchor_reference_path)
 
     @classmethod
     def _turnaround_slots(cls, bible: Dict[str, Any], anchors_dir: Path):
         for char in bible.get("characters", []):
-            if not char.get("anchor_image"):
-                continue
-            anchor = cls._anchor_path(char["anchor_image"], anchors_dir)
-            if not anchor.is_file():
+            anchor = cls._anchor_path(char.get("anchor_image"), anchors_dir)
+            if anchor is None or not anchor.is_file():
                 continue
             refs = char.get("turnaround_images") or {}
             for angle, prompt in cls.TURNAROUND_PROMPTS.items():
                 target = anchors_dir / f"{anchor.stem}__{angle}.png"
-                configured = refs.get(angle) if isinstance(refs, dict) else None
-                if configured and cls._anchor_path(configured, anchors_dir).is_file():
+                configured = cls._anchor_path(refs.get(angle), anchors_dir) if isinstance(refs, dict) else None
+                if configured is not None and configured.is_file():
                     continue
                 yield char, angle, anchor, target, prompt
 
@@ -319,10 +314,9 @@ class KeyframeComposer:
         )
 
         for ch in bible.get("characters", []):
-            anchor_raw = ch.get("anchor_image")
-            if not anchor_raw:
+            target_path = cls._anchor_path(ch.get("anchor_image"), anchors_dir)
+            if target_path is None:
                 continue
-            target_path = cls._anchor_path(anchor_raw, anchors_dir)
             if target_path.is_file() and target_path.stat().st_size >= BatchPackager.MIN_IMAGE_BYTES:
                 continue
 
@@ -682,17 +676,15 @@ class KeyframeComposer:
             return _view_gate.is_ref_ok(path)
 
         turnaround = char_info.get("turnaround_images")
-        if isinstance(turnaround, dict) and turnaround.get(key):
-            tp = cls._anchor_path(turnaround[key], anchors_dir)
+        if isinstance(turnaround, dict):
+            tp = cls._anchor_path(turnaround.get(key), anchors_dir)
+            if tp is not None and tp.is_file() and _gated(tp):
+                return tp
+        anchor = cls._anchor_path(char_info.get("anchor_image"), anchors_dir)
+        if anchor is not None and anchor.is_file():
+            tp = ref_pack._view_target(anchors_dir, anchor, key)
             if tp.is_file() and _gated(tp):
                 return tp
-        anchor_raw = char_info.get("anchor_image")
-        if anchor_raw:
-            anchor = cls._anchor_path(anchor_raw, anchors_dir)
-            if anchor.is_file():
-                tp = ref_pack._view_target(anchors_dir, anchor, key)
-                if tp.is_file() and _gated(tp):
-                    return tp
         cid = str(char_info.get("id") or "")
         if cid:
             tp = Path(anchors_dir) / "views" / f"{cid}__{cls._CODEX_VIEW_NAMES.get(key, key)}.png"
@@ -731,12 +723,8 @@ class KeyframeComposer:
                 if tp is not None:
                     return tp
 
-        anchor_raw = char_info.get("anchor_image")
-        if anchor_raw:
-            ap = KeyframeComposer._anchor_path(anchor_raw, anchors_dir)
-            if ap.is_file():
-                return ap
-        return None
+        anchor = KeyframeComposer._anchor_path(char_info.get("anchor_image"), anchors_dir)
+        return anchor if anchor is not None and anchor.is_file() else None
 
     @classmethod
     def plan_missing_scene_keyframes(

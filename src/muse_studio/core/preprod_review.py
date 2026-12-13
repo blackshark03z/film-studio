@@ -133,6 +133,15 @@ def _is_valid_verify_block(v: Any) -> Tuple[bool, Optional[int]]:
     return True, rnd
 
 
+def _read_review_beats(path: Path) -> List[Dict[str, Any]]:
+    """Both the screenplay list and the authored-contract mirror are read-only lens inputs."""
+    data = P._read_json(path)
+    rows = data.get("beats") if isinstance(data, dict) else data
+    if not isinstance(rows, list) or any(not isinstance(row, dict) for row in rows):
+        raise ValueError(f"{path}: expected a list of beat objects")
+    return rows
+
+
 def _film_chapters_from_beats(project_dir: Path) -> List[str]:
     bp = Path(project_dir) / "beats.json"
     if not bp.is_file():
@@ -2028,7 +2037,7 @@ def story_fact_findings(project_dir: Path, blocking: bool = False) -> List[Dict[
         shot_beat: Dict[str, str] = {}
         if blocking:
             man = P._read_json(Path(project_dir) / "shots_manifest.json")
-            beats = P._read_json(Path(project_dir) / "beats.json")
+            beats = _read_review_beats(Path(project_dir) / "beats.json")
             beats = beats.get("beats") if isinstance(beats, dict) else beats
             bmap = {str(b.get("beat_id")): b for b in beats or [] if isinstance(b, dict) and b.get("beat_id")}
             for s in man.get("shots") or []:
@@ -2427,7 +2436,7 @@ def _refresh_state_hashes(project_dir: Path, bible: Dict[str, Any]) -> None:
     try:
         state = P._read_json(path)
         if isinstance(state, dict) and isinstance(state.get("chapter_hashes"), dict):
-            state["chapter_hashes"] = _chapter_keys(P._read_json(project_dir / "beats.json"))
+            state["chapter_hashes"] = _chapter_keys(_read_review_beats(project_dir / "beats.json"))
             state["bible_hash"] = _bible_key(bible)
             msha = _file_sha256_safe(project_dir / "shots_manifest.json")
             if msha:
@@ -2440,7 +2449,7 @@ def _refresh_state_hashes(project_dir: Path, bible: Dict[str, Any]) -> None:
 def review_prepare(project_dir: Path) -> Dict[str, Any]:
     """Write chapter views and lens tasks. Returns the plan (answer files per lens and chapter)."""
     project_dir = Path(project_dir).resolve()
-    beats = P._read_json(project_dir / "beats.json")
+    beats = _read_review_beats(project_dir / "beats.json")
     bible = P._read_json(project_dir / "story_bible.json")
     manifest = P._read_json(project_dir / "shots_manifest.json")
     found = code_checks(beats, bible, manifest, _unsure_segments(project_dir))
@@ -3423,7 +3432,7 @@ def review_gate(project_dir: Path, audio_mode: str = "native_drama", cinematic_c
     project_dir = Path(project_dir).resolve()
     beats_path = project_dir / "beats.json"
     bible_path = project_dir / "story_bible.json"
-    beats = P._read_json(beats_path)
+    beats = _read_review_beats(beats_path)
     bible = P._read_json(bible_path)
     manifest = P._read_json(project_dir / "shots_manifest.json")
     report: Dict[str, Any] = {"schema_version": P.SCHEMA_VERSION, "checks_version": CHECKS_VERSION,
@@ -3534,8 +3543,17 @@ def review_gate(project_dir: Path, audio_mode: str = "native_drama", cinematic_c
                 report["summary"] = _summary(carried, s1)
             return save(EXIT_REVIEW_WAITING)
         pre_lens = {b["beat_id"]: copy.deepcopy(b) for b in beats}
-        lens_rows = _apply_patches(beats, merge["answers"] if merge else val["ok"], applied, waivers)
-        if merge:
+        authored = manifest.get("authoring_mode") == "model_first_contracts_v1"
+        if authored:
+            # beats.json is a generated mirror. Keep suggestions in the report,
+            # and require changes to the authored source for open HARD findings.
+            lens_rows = _lens_rows_unapplied(val["ok"], beats, set(), waivers or {})
+            for row in lens_rows:
+                if row.get("patch") and row["status"] in {"open", "noted"}:
+                    row["note"] = "Suggested edit to authored_shots.json. Recompile after changes."
+        else:
+            lens_rows = _apply_patches(beats, merge["answers"] if merge else val["ok"], applied, waivers)
+        if merge and not authored:
             _apply_merges(project_dir, beats, val["ok"], merge, lens_rows, pre_lens, s1)
         lens_changed = {b["beat_id"] for b in beats if b["beat_id"] in pre_lens and any(
             b.get(k) != pre_lens[b["beat_id"]].get(k) for k in P.RESTAGE_FIELDS)}   # = preprod_director.changed_beat_ids
@@ -3563,6 +3581,12 @@ def review_gate(project_dir: Path, audio_mode: str = "native_drama", cinematic_c
     lead_edited = bool(ours) and ours != P._sha256(beats_path)   # D8: the manifest may be older than the lead's edit
     changed = bool(auto) or any(r.get("status") == "fixed" and not r.get("no_change") for r in lens_rows) or (
         lead_edited and not code_only)
+    if changed and manifest.get("authoring_mode") == "model_first_contracts_v1":
+        # A screenplay recompile would replace the authored prompts and camera contracts.
+        report.update(keyframes_blocked=True, lenses_verified=False,
+                      reason="Update authored_shots.json and re-run compile-contracts before reviewing changes.",
+                      proposed_fixes=lens_rows, proposed_auto_fixes=auto)
+        return save(EXIT_REVIEW_REJECTED)
     final_manifest = manifest
     ratings = {s["shot_id"]: s.get("generability") or {} for s in manifest.get("shots") or []}
     restage_log: List[Dict[str, Any]] = []
@@ -3823,7 +3847,7 @@ def verify_beats(project_dir: Path, rnd: int) -> List[str]:
     if rp.is_file():
         ids |= {str(r["beat_id"]) for r in P._read_json(rp).get("restaged") or []
                 if isinstance(r, dict) and r.get("beat_id")}
-    order = [str(b.get("beat_id")) for b in P._read_json(project_dir / "beats.json")]
+    order = [str(b.get("beat_id")) for b in _read_review_beats(project_dir / "beats.json")]
     return [b for b in order if b in ids]
 
 
@@ -3929,7 +3953,7 @@ def verify_prepare(project_dir: Path, rnd: int, ids: Optional[Sequence[str]] = N
     """Write the verify view and one task per lens; kept as they are while nothing they show changed. Answers
     asked about other beats or other open rows are set aside to preprod/answers/stale/."""
     project_dir = Path(project_dir).resolve()
-    beats = P._read_json(project_dir / "beats.json")
+    beats = _read_review_beats(project_dir / "beats.json")
     bible = P._read_json(project_dir / "story_bible.json")
     report = P._read_json(project_dir / REPORT_FILE)
     ids = list(verify_beats(project_dir, rnd) if ids is None else ids)

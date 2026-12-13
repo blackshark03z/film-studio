@@ -808,6 +808,7 @@ def build_route_plan(
 
     canonical_docs = [
         "docs/production/OWNER_POLICY.md",
+        "docs/production/DEV_WORKFLOW.md",
         "docs/muse/PIPELINE_SOT_NATIVE_FILM.md",
         "docs/production/MODEL_FIRST_STUDIO_WORKFLOW.md",
         "docs/director/DIRECTOR_PLAYBOOK.md",
@@ -816,7 +817,7 @@ def build_route_plan(
     historical_docs = [
         {"path": "docs/production/RUNBOOK.md", "status": "HISTORICAL_LEGACY_AFP_FLOW", "superseded_by": "docs/muse/PIPELINE_SOT_NATIVE_FILM.md"},
         {"path": "docs/operating/CURRENT_SLICE.md", "status": "HISTORICAL_2026_11_10", "superseded_by": "docs/drama/STATUS.md"},
-        {"path": "IMPLEMENTATION_STATUS.md", "status": "HISTORICAL_2026_11_10", "superseded_by": "docs/drama/STATUS.md"},
+        {"path": "docs/operating/IMPLEMENTATION_STATUS.md", "status": "HISTORICAL_2026_11_10", "superseded_by": "docs/drama/STATUS.md"},
     ]
 
     # Deterministic next step derived from real gate status
@@ -826,6 +827,9 @@ def build_route_plan(
             "command": f"python -m muse_studio.cli route-init \"{pdir}\" --route muse_native",
             "reason": "afp_legacy (RUNBOOK.md R1-R10) is historical; migrate to muse_native or cs_handoff per OWNER_POLICY.md",
         }
+    elif (pdir / "authored_shots.json").is_file() and not man:
+        next_step = {"stage": "compile_contracts", "command": f'python -m muse_studio.cli compile-contracts "{pdir}"',
+                     "reason": "Authored shot contracts are ready for compilation"}
     elif not (pdir / "shots_manifest.json").is_file():
         if (pdir / "preprod" / "manifest.json").is_file():
             next_step = {"stage": "preprod_finish", "command": f"python -m muse_studio.cli preprod finish \"{pdir}\"", "reason": "preprod prepared; finish answers and compile manifest"}
@@ -846,7 +850,33 @@ def build_route_plan(
     elif gates["scene_drama_contract"]["status"] == "FAIL":
         next_step = {"stage": "scene_drama_fix", "command": f"Complete scene_drama objective/obstacle/turn/perceptible/audience fields", "reason": gates["scene_drama_contract"]["detail"]}
     elif gates["qc_audit"]["status"] != "PASS":
-        next_step = {"stage": "render_and_qc", "command": f"Run keyframes/videos via runtime-tag lane (`studio-rt-<yyyymmdd>-<n>`), then `python -m muse_studio.cli qc-audit \"{pdir}\"`", "reason": f"qc_audit gate is {gates['qc_audit']['status']}"}
+        from .native_readiness import board_issues, host_project, next_native_step
+
+        host = host_project(pdir, bible)
+        try:
+            shots = (man or {}).get("shots") or []
+            issues = board_issues(pdir, shots, host=host)
+            pending = next_native_step(pdir, man) if host and not issues else None
+            if not shots:
+                pending = ("compile_contracts" if host else "compile", "No usable shots")
+            elif issues:
+                pending = ("keyframes", f"{len(issues)} unbound or stale shots: {list(issues.items())[:5]}")
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            pending = ("repair_inputs", str(exc))
+        if pending:
+            stage, reason = pending
+            actions = {"keyframes": f'lane-design "{pdir}" plan',
+                       "preflight": f'preflight "{pdir}"', "continuity": f'continuity-audit "{pdir}" build --stage keyframes',
+                       "animatic": f'animatic "{pdir}" --scratch-audio', "preprod_review": f'preprod review "{pdir}"',
+                       "compile_contracts": f'compile-contracts "{pdir}"', "compile": f'compile "{pdir}"'}
+            command = f"python -m muse_studio.cli {actions[stage]}" if stage in actions else "Repair invalid project inputs"
+            next_step = {"stage": stage, "command": command, "reason": reason}
+        elif (pdir / "verified_clips").is_dir() and any((pdir / "verified_clips").glob("*.mp4")):
+            next_step = {"stage": "qc_audit", "command": f'python -m muse_studio.cli qc-audit "{pdir}"',
+                         "reason": "Reconcile existing takes and missing shots before any new dispatch"}
+        else:
+            next_step = {"stage": "native_video", "command": "Reconcile outstanding jobs, then use a verified runtime-tag video plan",
+                         "reason": "Video takes required"}
     elif gates["master_lock"]["status"] != "PASS" or gates["edl_lock"]["status"] != "PASS":
         next_step = {"stage": "assemble", "command": f"python -m muse_studio.cli assemble \"{pdir}\"", "reason": f"master_lock={gates['master_lock']['status']}, edl_lock={gates['edl_lock']['status']}"}
     elif gates["delivery_release"]["status"] != "PASS":

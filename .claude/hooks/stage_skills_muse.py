@@ -1,6 +1,6 @@
 """Stage-skill hint hook for Claude Code and Google Antigravity.
 
-Tells the agent which film skills to load for the Muse stage in play.
+Points the agent to the shared DEV workflow and stage-specific film skills.
 
 Claude Code (.claude/settings.json, snake_case payload):
   * UserPromptSubmit  - matches stage keywords (English + Vietnamese) in the prompt.
@@ -8,10 +8,10 @@ Claude Code (.claude/settings.json, snake_case payload):
   Output: hookSpecificOutput.additionalContext.
 
 Antigravity (.agents/hooks.json, camelCase payload with `hookEventName`):
-  * SessionStart + PreInvocation - match `lastUserInput` plus the muse_studio commands found in the
-    tail of `transcriptPath`. Each stage is hinted once per conversation (state file in the OS temp
-    folder), because PreInvocation fires before every model call. State files older than 7 days are
-    pruned on each run, keeping at most the newest 200.
+  * SessionStart - adds the cross-host resume hint.
+  * PreInvocation - matches `lastUserInput` and the latest recognized Muse stage command in the
+    tail of `transcriptPath`. Stage hints are deduplicated per conversation in the OS temp folder.
+    State files older than 7 days are pruned, keeping at most the newest 200.
   Output: {"injectSteps": [{"systemMessage": {"systemMessage": ...}}]} or {}.
   (Antigravity's PreToolUse output has no context field and requires a permission decision, so the
   command hint is taken from the transcript instead.)
@@ -35,42 +35,49 @@ POST = "post-production review"
 
 # stage id -> (label, phase, skills in load order)
 STAGES = {
+    "resume": ("route and checkpoint", "coordination", []),
     "1-2": ("stage 1-2 SRT/beats/story bible/treatment", PRE,
             ["muse-director", "film-treatment", "film-craft"]),
-    "3a": ("stage 3a compile + staging/generability", PRE, ["muse-director", "film-craft"]),
+    "3a": ("stage 3a contracts + staging/generability", PRE,
+           ["muse-director", "film-director", "film-craft"]),
     "2.5": ("stage 2.5 anchors/plates/keyframes", PRE,
             ["muse-director", "film-craft", "film-creative-review"]),
-    "3b": ("stage 3b final compile + preflight", PRE, ["muse-director", "film-craft"]),
-    "3.5": ("stage 3.5 animatic", PRE, ["muse-director", "film-craft", "film-creative-review"]),
+    "3b": ("stage 3b contract review + preflight", PRE,
+           ["muse-director", "film-craft", "film-creative-review"]),
+    "3.5": ("stage 3.5 scratch-audio animatic", PRE,
+            ["muse-director", "film-craft", "film-creative-review", "film-sound-design"]),
     "sound": ("dialogue/voice/sound plan", PRE, ["film-sound-design"]),
     "4": ("stage 4 generation", "production", ["muse-director", "film-craft", "film-lessons"]),
-    "5": ("stage 5 FilmQC + take review", POST,
+    "5": ("stage 5 QC + dailies/selects/recut", POST,
           ["muse-director", "film-creative-review", "film-lessons"]),
-    "6-7": ("stage 6-7 assemble/mix/master", POST,
+    "6-7": ("stage 6-7 assemble/mix/master continuity", POST,
             ["muse-director", "film-creative-review", "film-lessons", "film-sound-design"]),
     "8": ("stage 8 delivery", POST, ["muse-director", "film-creative-review", "film-lessons"]),
     "defect": ("defect/retry/lesson", POST, ["film-lessons"]),
 }
 
 CLI_STAGE = {
-    "normalize-srt": "1-2", "srt-audit": "1-2", "compile": "3a", "keyframes": "2.5",
-    "preflight": "3b", "animatic": "3.5", "videos": "4", "qc-audit": "5",
-    "assemble": "6-7", "deliver": "8",
+    "route-init": "resume", "preprod": "1-2", "normalize-srt": "1-2", "srt-audit": "1-2",
+    "compile": "3a", "compile-contracts": "3a", "keyframes": "2.5", "lane-design": "2.5",
+    "continuity-audit": "2.5", "preflight": "3b", "animatic": "3.5", "videos": "4",
+    "run-pool": "4", "qc-audit": "5", "dailies-recut": "5", "scene-review": "5",
+    "take-review": "5", "take-verdict": "5", "assemble": "6-7", "deliver": "8",
 }
 
 # Prompt keywords, matched on lower-cased text with Vietnamese diacritics stripped.
 PROMPT_PATTERNS = {
+    "resume": r"\bresume\b|route-init|switch (?:host|client)|\bhandoff\b|tiep tuc|chuyen host|ban giao",
     "1-2": r"\bsrt\b|\bbeats?\b|story.?bible|treatment|\bkich ban\b|\bscript\b|y do dao dien|"
            r"bang mau|color script|colou?r script|mo.?tip|\bmotif|duong cam xuc|tong phim",
     "3a": r"\bcompile\b|\bstaging\b|generab|phan canh|shot list|\bbien dich\b",
-    "2.5": r"keyframe|\banchors?\b|turnaround|\bplates?\b|contact sheet|khung hinh|tao anh",
+    "2.5": r"keyframe|\banchors?\b|turnaround|\bplates?\b|contact sheet|continuity.audit|host.export|host.import|khung hinh|tao anh",
     "3b": r"preflight",
     "3.5": r"animatic|storyboard",
     "sound": r"\bthoai\b|dialogue|\bvoice|\bgiong\b|long tieng|lip.?sync|khau hinh|am thanh|\bsound|"
              r"\bmix\b|\blufs\b|nhac nen|tieng dong|foley|ambience",
     "4": r"pool_runner videos|\bgeneration\b|\bgenerate\b|\brender\b|chay live|luot live|"
          r"\bchay\b.*\b(01|02|shot|canh)\b",
-    "5": r"qc.?audit|\bfilmqc\b|\btakes?\b|duyet take|chon take|\bqc\b",
+    "5": r"qc.?audit|\bfilmqc\b|\btakes?\b|duyet take|chon take|\bqc\b|dailies|recut",
     "6-7": r"\bassembl|\brap\b|ban rap|ban dung|\bmaster\b|rough cut|\bcut\b|dung canh",
     "8": r"\bdeliver|giao hang|trailer|poster|shorts",
     "defect": r"\bloi\b|\bdefect|\bbug\b|retry|tao lai|lam lai|bai hoc|rut kinh nghiem|lesson|"
@@ -86,8 +93,20 @@ def _fold(text: str) -> str:
 
 def stages_for_command(command: str) -> list[str]:
     hits = []
-    for match in re.finditer(r"muse_studio\.(?:cli|pool_runner)\s+([a-z-]+)", command):
-        stage = CLI_STAGE.get(match.group(1))
+    for match in re.finditer(
+        r"""muse_studio\.(?:cli|pool_runner)["']?\s+([a-z-]+)\b([^\r\n;|&]*)""",
+        command,
+    ):
+        name, args = match.groups()
+        stage = CLI_STAGE.get(name)
+        if name == "continuity-audit" and re.search(r"""--stage(?:\s+|=)["']?master\b""", args):
+            stage = "6-7"
+        elif name == "lane-design" and re.search(r"""--kind(?:\s+|=)["']?video\b""", args):
+            stage = "4"
+        elif name == "compile-contracts" and re.search(r"--record-observed-plate(?:\s|=)", args):
+            stage = "2.5"
+        elif name == "preprod" and re.match(r"\s+review\b", args):
+            stage = "3b"
         if stage and stage not in hits:
             hits.append(stage)
     return hits
@@ -98,54 +117,39 @@ def stages_for_prompt(prompt: str) -> list[str]:
     return [stage for stage, pattern in PROMPT_PATTERNS.items() if re.search(pattern, folded)]
 
 
-def build_context(stages: list[str], source: str) -> str:
-    skills: list[str] = []
-    labels = []
-    for stage in stages:
-        label, phase, names = STAGES[stage]
-        labels.append(f"{label} ({phase})")
-        skills.extend(n for n in names if n not in skills)
-    return (
-        f"Muse stage skills ({source}): detected {'; '.join(labels)}. "
-        f"Before acting on this stage, invoke these skills with the Skill tool unless already loaded "
-        f"in this session: {', '.join(skills)}. Their rules apply on top of AGENTS.md "
-        f"(Owner review points unchanged; Muse spend needs no approval, other providers still do)."
-    )
-
-
 REPO_ROOT = Path(__file__).resolve().parents[2]
-SKILL_PATHS = {
-    "muse-director": Path(__file__).resolve().parents[1] / "skills" / "muse-director" / "SKILL.md",
-}
 FILM_SKILLS_DIR = Path.home() / ".claude" / "skills"
 TRANSCRIPT_TAIL_BYTES = 65536
 
 
 def _skill_path(name: str) -> str:
-    if name in SKILL_PATHS:
-        return str(SKILL_PATHS[name])
-    for rel in ((".claude", "skills", name, "SKILL.md"), (".agents", "skills", name, "SKILL.md")):
-        cand = REPO_ROOT.joinpath(*rel)
-        if cand.is_file():
-            return str(cand)
+    for directory in (".claude", ".agents"):
+        candidate = REPO_ROOT / directory / "skills" / name / "SKILL.md"
+        if candidate.is_file():
+            return str(candidate)
     return str(FILM_SKILLS_DIR / name / "SKILL.md")
 
 
-def build_agy_context(stages: list[str], source: str) -> str:
+def build_context(stages: list[str], source: str, *, include_paths: bool = False) -> str:
     skills: list[str] = []
     labels = []
     for stage in stages:
         label, phase, names = STAGES[stage]
         labels.append(f"{label} ({phase})")
-        skills.extend(n for n in names if n not in skills)
-    paths = "; ".join(f"{n} = {_skill_path(n)}" for n in skills)
-    return (
-        f"Muse stage skills ({source}): detected {'; '.join(labels)}. "
-        f"Before acting on this stage, activate these skills unless already loaded in this "
-        f"conversation: {', '.join(skills)}. If one is missing from your skill list, read its file "
-        f"directly: {paths}. Their rules apply on top of AGENTS.md (lane rules and self-review "
-        f"points unchanged)."
+        skills.extend(name for name in names if name not in skills)
+    context = (
+        f"Muse stage hints from {source} for {', '.join(labels)}. "
+        "Follow docs/production/DEV_WORKFLOW.md and the live checkpoint at docs/drama/STATUS.md. "
+        "Verify the same project, checkout, outstanding effects and stage receipts before resuming. "
+        "Current Owner authority and verified DEV runtime gates govern FilmStudio live dispatch. "
+        "Always ask the Owner before falling back to Muse IMAGE."
     )
+    if skills:
+        context += f" Load the relevant skills if needed ({', '.join(skills)})."
+        if include_paths:
+            paths = ", ".join(f"{name} = {_skill_path(name)}" for name in skills)
+            context += f" If discovery is unavailable, read the skill files directly ({paths})."
+    return context
 
 
 def _commands_in(obj, out: list[str]) -> None:
@@ -215,30 +219,42 @@ def _run_antigravity(payload: dict) -> int:
     event = str(payload.get("hookEventName", ""))
     if event not in ("PreInvocation", "SessionStart"):
         return 0  # other events expect other output shapes; stay silent
+    if event == "SessionStart":
+        text = build_context(["resume"], "session start")
+        out = {"injectSteps": [{"systemMessage": {"systemMessage": text}}]}
+        sys.stdout.write(json.dumps(out, ensure_ascii=True))
+        return 0
+
     stages = stages_for_prompt(str(payload.get("lastUserInput") or ""))
     sources = ["prompt"] if stages else []
-    cmd_stages: list[str] = []
-    for command in recent_commands(str(payload.get("transcriptPath") or "")):
-        cmd_stages.extend(s for s in stages_for_command(command) if s not in cmd_stages)
-    if cmd_stages:
-        sources.append("command")
-        stages.extend(s for s in cmd_stages if s not in stages)
-    state = _state_file(str(payload.get("conversationId") or ""))
-    try:
-        seen = set(json.loads(state.read_text(encoding="utf-8")))
-    except (OSError, ValueError, TypeError):
-        seen = set()
-    new = [s for s in stages if s not in seen]
+    commands = recent_commands(str(payload.get("transcriptPath") or ""))
+    for command in reversed(commands):
+        cmd_stages = stages_for_command(command)
+        if cmd_stages:
+            sources.append("command")
+            stages.extend(stage for stage in cmd_stages if stage not in stages)
+            break
+    conversation_id = str(payload.get("conversationId") or "")
+    state = _state_file(conversation_id) if conversation_id else None
+    seen = set()
+    if state:
+        try:
+            seen = set(json.loads(state.read_text(encoding="utf-8")))
+        except (OSError, ValueError, TypeError):
+            pass
+    new = [stage for stage in stages if stage not in seen]
     out: dict = {}
     if new:
-        text = build_agy_context(new, " + ".join(sources))
+        text = build_context(new, " + ".join(sources), include_paths=True)
         out = {"injectSteps": [{"systemMessage": {"systemMessage": text}}]}
-        try:
-            state.parent.mkdir(parents=True, exist_ok=True)
-            state.write_text(json.dumps(sorted(seen | set(new))), encoding="utf-8")
-        except OSError:
-            pass
-    _prune_state(state)
+        if state:
+            try:
+                state.parent.mkdir(parents=True, exist_ok=True)
+                state.write_text(json.dumps(sorted(seen | set(new))), encoding="utf-8")
+            except OSError:
+                pass
+    if state:
+        _prune_state(state)
     sys.stdout.write(json.dumps(out, ensure_ascii=True))
     return 0
 

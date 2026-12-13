@@ -30,7 +30,8 @@ from statistics import median
 from typing import Any, Callable
 
 from studio_face.characters import (
-    REF_MIN_SCORE, REF_PACK_GATE_SUFFIX, is_cast, lead_character, ref_pack_enabled, ref_pack_gate_files, shot_lead, view_stem,
+    REF_MIN_SCORE, REF_PACK_GATE_SUFFIX, anchor_reference_path, is_cast, lead_character, legacy_reference_paths,
+    ref_pack_enabled, ref_pack_gate_files, shot_lead, view_stem,
 )
 from studio_face.design_exempt import UNVERIFIED_BY_DESIGN, UNVERIFIED_PROFILE, gap_g4_enabled, unverified_by_design
 
@@ -999,10 +1000,7 @@ def build_context(shot: dict[str, Any], chars: list[dict[str, Any]], anchors_dir
             if ref_pack_v2:
                 files = ref_pack_gate_files(c, Path(anchors_dir))
             else:
-                turns = c.get("turnaround_images")
-                names = [c.get("anchor_image")] + (list(turns.values()) if isinstance(turns, dict) else [])
-                files = [Path(anchors_dir) / n for n in names if isinstance(n, str) and n]
-                files = [f for f in files if f.is_file()]
+                files = [p for p in legacy_reference_paths(c, anchors_dir) if p.is_file()]
             if files:
                 anchors[str(cid)] = [[str(f), _sha(f)] for f in files]
     ff = shot.get("first_frame_path")
@@ -1024,12 +1022,14 @@ def build_context(shot: dict[str, Any], chars: list[dict[str, Any]], anchors_dir
             for cid in anchors:
                 c = by_id[cid]
                 turns = c.get("turnaround_images") or {}
-                anchor = Path(c.get("anchor_image") or "anchor.png")
+                anchor = anchor_reference_path(c.get("anchor_image") or "anchor.png", anchors_dir)
                 files = []
                 for key in PROFILE_VIEWS:
                     name = turns.get(key) if isinstance(turns, dict) else None
-                    path = Path(anchors_dir) / (name or f"{view_stem(anchor.stem, key)}__{key}.png")
-                    if path.is_file() and path not in files:
+                    if not name and anchor is not None:
+                        name = f"{view_stem(anchor.stem, key)}__{key}.png"
+                    path = anchor_reference_path(name, anchors_dir)
+                    if path is not None and path.is_file() and path not in files:
                         files.append(path)
                 ctx["profile_anchors"][cid] = [[str(f), _sha(f)] for f in files]
     _faceless_crafts = (

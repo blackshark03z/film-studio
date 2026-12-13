@@ -1,13 +1,12 @@
-# FilmStudio — Model-First Studio Operating Workflow (`model_first_contracts_v1`)
+# Model-first film craft and contracts
 
-> **Core Principle (Converged Architecture & Craft Standard):**  
-> Frontier Director Agents (**Antigravity / Claude / Codex**) own **100% of creative filmmaking decisions** across any genre, setting, or language. Python acts strictly as a **Thin Deterministic Kernel**: validating explicit contracts, replaying cross-shot state, tracking Planned vs Observed pixel truth, executing provider lanes, measuring media physically, and logging requested-vs-effective diffs — **never silently rewriting dramatic action or truncating authored prompts**.
+Use [DEV_WORKFLOW.md](DEV_WORKFLOW.md) for the current pilot, runtime, authority and cross-host resume. This reference describes the craft and contract sequence for projects using `world_rules.model_first_contracts_v1`.
 
----
+The director owns creative decisions. Python validates contracts, replays cross-shot state, binds observed pixels, measures media and records provider adaptations without silently rewriting authored action or truncating prompts.
 
 ## 1. The 9-Step Studio Operating Sequence
 
-Run sequential passes under **one accountable Director** and **one integration writer** (no multi-agent bloat):
+Run the passes in order with one accountable director and one integration writer.
 
 1. **Scene Intention (Dramatic Breakdown First)**
    - Before writing a single shot, answer four questions per scene:
@@ -17,7 +16,7 @@ Run sequential passes under **one accountable Director** and **one integration w
      4. *What single physical detail or motif must the audience notice?*
 2. **Look / Voice & Geography Lock (`scene_packages.json`)**
    - Lock character anchors, early voice profiles (`voice_profile`), and only the geography needed to stage the scene: `zones`, `doors`, `barriers`, `movement_lanes`, `camera_islands`, `lighting_motivation` (`key_source`, `key_screen_side_by_island`, `practicals`), and `approved_views` (dedicated master & reverse plates — `horizontal_flip=False` always).
-   - After rendering plates, inspect pixels via independent review (`gpt-6-astra`) and bind **Observed State** (`compile-contracts <P> --record-observed-plate <plate_ref> --scene <SC> --landmarks "..." --reviewer agent:gpt-6-astra`). Editing a plate invalidates stale observed locks automatically.
+   - After reviewing the plates with an independent visual reviewer, bind **Observed State** with `compile-contracts <P> --record-observed-plate <plate_ref> --scene <SC> --landmarks "..." --reviewer <actual_reviewer_id>`. Editing a plate invalidates its observed lock.
 3. **Coverage & Purposeful Performance Cards (`authored_shots.json`)**
    - Direct *purposeful playable action* (`"holds back the accusation until Elena lowers her gaze to the ledger"`), never generic reusable mannerisms (`"jaw tightens"` on every beat) or unfilmable mind-reading prose.
    - Design out AI-hostile micro-physics upfront: restage small-object handoffs, live handwriting, crowd choreography, and unanchored floor-to-face single-clip tilts into pre-placed prop inserts, off-screen sound causality, or 2-shot Match-on-Action cuts.
@@ -34,20 +33,21 @@ Run sequential passes under **one accountable Director** and **one integration w
    - Build the timed Scratch-Audio + Sound-Cue Animatic: `python -m muse_studio.cli animatic <project_dir> --scratch-audio`.
    - Require `animatic_verdict_tier == "CREATIVE_ANIMATIC_ELIGIBLE"` (`0` placeholder slates, `0` clipped spoken lines, audible per-character voice contrast, J/L-cut overlaps, sound bridges, and true-zero `silence_pocket_s`) before dispatching video generation waves.
 6. **Runtime-Lane Video Generation (`studio-rt-*`)**
-   - Dispatch strictly through a verified runtime tag (`studio-rt-<yyyymmdd>-<n>`) across pooled Muse accounts.
+   - Dispatch Muse native video only after the pre-send gates pass and the DEV runtime tag, commit, manifest and route are verified. See [the live procedure](DEV_WORKFLOW.md#pilot-and-stage-gates).
 7. **Technical QC & Compositional Trajectory Verification (`qc-audit`)**
    - Runs stream decode, freeze/blackout, luma flicker, YuNet face identity, Faster-Whisper ASR, and compositional Gate 3E (`camera_contract.motion_primitive`). Unsupported custom camera motions remain explicitly **`UNVERIFIED`** (`DEFECT_CAMERA_TRAJECTORY_UNVERIFIED`) — never inheriting a preset's `PASS`.
 8. **Independent Dailies → Selects → Scene Recut (`dailies-recut`)**
    - Build dailies packet: `python -m muse_studio.cli dailies-recut <project_dir> packet`.
-   - Independent reviewer (`gpt-6-astra`) selects takes & exact `[in_s, out_s]` edit points for **acting conviction, reaction timing, and adjacent-cut luma/motion match** — not merely "longest raw passing window" (eliminating dead air while `dailies_recut` enforces QC bounds and protects every spoken ASR word).
+   - An independent reviewer selects takes and exact `[in_s, out_s]` edit points for **acting conviction, reaction timing and adjacent-cut luma and motion match**. `dailies_recut` enforces QC bounds and protects every spoken ASR word.
    - Apply recut EDL: `python -m muse_studio.cli dailies-recut <project_dir> apply --selects <selects.json>`. Generate pickup coverage only if the recut reveals a real storytelling gap.
 9. **Final Sound Spotting, Master Assembly & Separated Acceptance (`assemble`)**
    - Assemble 1080p @ 24fps master with spotted score (`music_cue`), true-zero `silence_pocket_s` upstream of M&E bus, per-cut `sound_bridge_prelap_s`, `-16.0 LUFS`, and verified M&E stem null-sum (`stem_ok=true`).
-   - Report **`TECHNICAL PASS`**, **`PRODUCT PROOF`**, and **`OWNER ACCEPTANCE`** strictly separately.
+   - Run `continuity-audit <P> build|record|check --stage master` and independently review the assembled picture and sound in playback.
+   - Report **`TECHNICAL PASS`**, **`PRODUCT PASS`** and **`OWNER ACCEPTANCE`** separately.
 
 ---
 
-## 2. AI Video Production Realism Matrix (Muse / Flow)
+## 2. Muse video production realism matrix
 
 | Tier | Filmmaking Techniques | Studio Rule |
 |---|---|---|

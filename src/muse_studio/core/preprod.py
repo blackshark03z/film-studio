@@ -1348,7 +1348,10 @@ def kept_seconds(shot: Dict[str, Any]) -> float:
         lead = KEPT_LEAD_S
         if isinstance(pre, (int, float)) and not isinstance(pre, bool) and math.isfinite(float(pre)) and pre > 0:
             lead = dialogue_budget.SPEECH_START_S + float(pre)
-        return round(min(clip, max(KEPT_MIN_S, lead + speech + KEPT_HOLD_S)), 2)
+        # Authored edits budget the reaction after speech. Never let a short
+        # trim mask a line that needs more time, or inflate legacy estimates.
+        planned = trim if shot.get("model_first_authored") is True and trim <= clip else 0.0
+        return round(min(clip, max(KEPT_MIN_S, lead + speech + KEPT_HOLD_S, planned)), 2)
     return round(min(clip, trim) if trim > 0 else min(clip, 3.5 if clip <= 5.5 else 7.5), 2)
 
 

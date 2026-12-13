@@ -20,7 +20,7 @@ import os
 import tempfile
 import time
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence
+from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence
 
 from studio_face.characters import view_stem
 
@@ -150,9 +150,11 @@ def _planned(project: Path, bible: Dict[str, Any], manifest: Dict[str, Any], gro
     kc = _kf_composer()
     dirs = kc.ensure_asset_dirs(project)
     if group == "anchors":
-        targets = {kc._anchor_path(c["anchor_image"], dirs["anchors"]).stem:
-                   kc._anchor_path(c["anchor_image"], dirs["anchors"])
-                   for c in bible.get("characters", []) if c.get("anchor_image")}
+        targets = {}
+        for char in bible.get("characters", []):
+            target = kc._anchor_path(char.get("anchor_image"), dirs["anchors"])
+            if target is not None:
+                targets[target.stem] = target
         for item in kc.plan_missing_character_anchors(bible, dirs["anchors"]):
             yield "anchor", item, targets[item.kf_id], item.kf_id
     elif group == "turnarounds":
@@ -320,10 +322,27 @@ def _abs_shot(item: Dict[str, Any], project: Path) -> Dict[str, Any]:
     return {**item, "extra_refs": [str(project / r) for r in item["extra_refs"]]}
 
 
+def _fresh_design_items(project: Path, ids: Sequence[str],
+                        design: Mapping[str, Dict[str, Any]]) -> None:
+    groups = GROUPS if any(sid.startswith("KF_") for sid in ids) else ("anchors", "plates", "turnarounds")
+    fresh = _current_plan(project, groups)
+    for sid in ids:
+        if sid not in design:
+            raise LanePlanError("DESIGN_STILL_UNKNOWN", f"{sid} is not in {DESIGN_STILLS_NAME} (run plan first)")
+        if sid not in fresh:
+            raise LanePlanError("DESIGN_STALE", f"{sid} is not planned any more (already made or the plan "
+                                "changed); run lane-design plan again")
+        for field in ("compiled_prompt", "extra_refs", "aspect_ratio", "kf_id", "design_kind", "design_target"):
+            if design[sid][field] != fresh[sid][field]:
+                raise LanePlanError("DESIGN_STALE", f"{sid}: design_stills.json differs from the current planner "
+                                    f"({field}); run lane-design plan again")
+
+
 def spec(project: Path, *, kind: str, ids: Iterable[str], film_root: Path, wave_id: str, account_id: str,
          lease_key: str, epoch: int, muse_tag: str, quality: str = "max", shot_version: int = 1,
          take_index: int = 1, corrections: Optional[Mapping[str, str]] = None,
-         parallel: bool = False, strict_face: Optional[bool] = None) -> Dict[str, Any]:
+         parallel: bool = False, strict_face: Optional[bool] = None,
+         host_request: Optional[Path] = None, muse_image_approval: Optional[Path] = None) -> Dict[str, Any]:
     """The ``afp-film lane prepare`` spec for ``ids`` plus the broker ``--child`` arguments. Stills: design still ids
     (``design_stills.json``); video: manifest shot ids with an existing first frame. A missing reference image is
     refused here, because the fingerprint silently drops it and the take would be made without it. ``corrections``
@@ -358,24 +377,13 @@ def spec(project: Path, *, kind: str, ids: Iterable[str], film_root: Path, wave_
         design = load_design_items(project)
     except (OSError, ValueError, KeyError, TypeError) as exc:
         raise LanePlanError("DESIGN_STILLS_INVALID", f"{type(exc).__name__}: {exc}") from None
-    fresh: Dict[str, Dict[str, Any]] = {}
-    if kind == "stills":  # the recorded prompt/refs must still be what the planner writes now (L45)
-        check_groups = GROUPS if any(str(s).startswith("KF_") for s in ids) else ("anchors", "plates", "turnarounds")
-        fresh = _current_plan(project, check_groups)
+    if kind == "stills":
+        _fresh_design_items(project, ids, design)
     slots: List[Dict[str, Any]] = []
     children: List[str] = []
     for sid in ids:
         child_key = f"{sid}_v{shot_version}_t{take_index}" + (PARALLEL_TAKE_SUFFIX if parallel else "")
         if kind == "stills":
-            if sid not in design:
-                raise LanePlanError("DESIGN_STILL_UNKNOWN", f"{sid} is not in {DESIGN_STILLS_NAME} (run plan first)")
-            if sid not in fresh:
-                raise LanePlanError("DESIGN_STALE", f"{sid} is not planned any more (already made or the plan "
-                                    "changed); run lane-design plan again")
-            for field in ("compiled_prompt", "extra_refs", "aspect_ratio", "kf_id"):
-                if design[sid][field] != fresh[sid][field]:
-                    raise LanePlanError("DESIGN_STALE", f"{sid}: design_stills.json differs from the current planner "
-                                        f"({field}); run lane-design plan again")
             shot = shots[sid]
             refs = [Path(r) for r in shot["extra_refs"]]
             missing = [str(r) for r in refs if not r.is_file()]
@@ -405,7 +413,26 @@ def spec(project: Path, *, kind: str, ids: Iterable[str], film_root: Path, wave_
            "account_id": account_id, "lease_key": lease_key, "epoch": int(epoch), "muse_tag": muse_tag,
            "quality": quality, "slots": slots}
     result: Dict[str, Any] = {"ok": True, "spec": out, "broker_children": children}
+    if kind == "stills":
+        try:
+            from . import host_images
+        except ImportError:
+            from core import host_images
+        fallback = host_images.check_muse_spec(
+            project, host_request, muse_image_approval, scope={
+                "wave_id": wave_id, "muse_tag": muse_tag, "shot_version": shot_version,
+                "take_index": take_index, "parallel": bool(parallel), "quality": quality,
+            }, slots=slots, corrections=corrections,
+        )
+        if fallback is not None:
+            result["muse_image_fallback"] = fallback
     if kind == "video":
+        from .native_readiness import require_native_inputs
+
+        try:
+            require_native_inputs(project)
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            raise LanePlanError("NATIVE_INPUTS_BLOCKED", str(exc)) from exc
         if strict_face is None:
             try:
                 film_bible = _read_json(project / BIBLE_NAME, "BIBLE_INVALID")
@@ -509,8 +536,26 @@ def _sha(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
+def _install_bytes(path: Path, data: bytes, *, replace: bool = False) -> None:
+    """Publish complete bytes on the target filesystem. Exclusive installs preserve a concurrent winner."""
+    fd, name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
+    tmp = Path(name)
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(data)
+            fh.flush()
+            os.fsync(fh.fileno())
+        if replace:
+            os.replace(tmp, path)
+        else:
+            os.link(tmp, path)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
 def promote(project: Path, shot_id: str, take: Path, *, replace: bool = False,
-            expect_sha256: Optional[str] = None) -> Dict[str, Any]:
+            expect_sha256: Optional[str] = None,
+            before_install: Optional[Callable[[Dict[str, Any], Path, str, str], None]] = None) -> Dict[str, Any]:
     """Copy a reviewed lane take of design still ``shot_id`` to its design target. Same bytes already there:
     ``ALREADY_PROMOTED``; different bytes: ``DESIGN_STILL_CONFLICT`` (a design image is never silently replaced). With
     ``replace`` (a deliberate re-key, agy S407) the old image is first archived (exclusive create) under
@@ -536,8 +581,8 @@ def promote(project: Path, shot_id: str, take: Path, *, replace: bool = False,
         raise LanePlanError("TAKE_SHA_MISMATCH", f"{take.name}: SHA-256 is not the expected {expect_sha256[:12]}")
     dest = project / item["design_target"]
     precheck = _still_face_precheck(project, item, dest, data)   # WP slice2 fixes; None (flag OFF) = nothing changes
+    _relative(dest, project, f"{shot_id} target")
     dest.parent.mkdir(parents=True, exist_ok=True)
-    _relative(dest, project, f"{shot_id} target")  # a junction/symlink on the way must not lead outside the project
     # the id checks, the existence check, the write and the bible sync under one lock: never two promotions to one
     # target, never a promotion racing a design writer that turns the id into a manifest shot
     extra: Dict[str, Any] = {}
@@ -550,28 +595,29 @@ def promote(project: Path, shot_id: str, take: Path, *, replace: bool = False,
             raise LanePlanError("DESIGN_STILL_CHANGED", f"{shot_id} changed in {DESIGN_STILLS_NAME}; promote again")
         if shot_id in _manifest_ids(project):
             raise LanePlanError("DESIGN_ID_CONFLICT", f"{shot_id} is also a manifest shot id")
-        try:
-            with open(dest, "xb") as fh:  # exclusive create: an existing file is never replaced
-                fh.write(data)
+        _relative(dest, project, f"{shot_id} target")
+        digest = _sha(data)
+        prev = dest.read_bytes() if dest.exists() else None
+        if prev is None:
             status = "PROMOTED"
-        except FileExistsError:
-            prev = dest.read_bytes()
-            if _sha(prev) == _sha(data):
-                status = "ALREADY_PROMOTED"
-            elif not replace:
-                raise LanePlanError("DESIGN_STILL_CONFLICT", f"{dest} exists with other bytes; not replaced "
-                                    "(promote --replace archives it and re-keys the still)") from None
-            else:
-                extra["archived"] = str(_archive_design(project, dest, prev))
-                extra["previous_sha256"] = _sha(prev)
-                tmp = dest.with_name(f".{dest.name}.{os.getpid()}.promote.tmp")
-                try:
-                    tmp.write_bytes(data)
-                    os.replace(tmp, dest)
-                finally:
-                    if tmp.exists():
-                        tmp.unlink()
-                status = "REPLACED"
+        elif _sha(prev) == digest:
+            status = "ALREADY_PROMOTED"
+        elif not replace:
+            raise LanePlanError("DESIGN_STILL_CONFLICT", f"{dest} exists with other bytes; not replaced "
+                                "(promote --replace archives it and re-keys the still)")
+        else:
+            status = "REPLACED"
+        if before_install:
+            before_install(item, dest, digest, status)
+        if status == "PROMOTED":
+            try:
+                _install_bytes(dest, data)
+            except FileExistsError:
+                raise LanePlanError("DESIGN_STILL_CONFLICT", f"{dest} appeared during promotion") from None
+        elif status == "REPLACED":
+            extra["archived"] = str(_archive_design(project, dest, prev))
+            extra["previous_sha256"] = _sha(prev)
+            _install_bytes(dest, data, replace=True)
         if item["design_kind"] == "turnaround":  # nothing planned: the call only syncs and saves the bible
             bible_path = project / BIBLE_NAME
             bible = _read_json(bible_path, "BIBLE_INVALID")

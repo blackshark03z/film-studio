@@ -26,6 +26,8 @@ from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 import cv2
 import numpy as np
 
+from .native_audio import clip_speech
+
 DAILIES_PACKET_FILE = "dailies_packet.json"
 SCENE_RECUT_REPORT_FILE = "scene_recut_report.json"
 
@@ -309,9 +311,10 @@ def apply_scene_recut(
             q_rec["qc_override_why"] = ovr_why
             per_shot_qc[sid] = q_rec
 
-        # Never allow an editorial trim to chop off spoken dialogue words!
+        # Protect the generated clip's full speech span, including native offscreen narration.
         sp_start, sp_end = _speech_bounds_from_metrics(metrics)
-        if sh.get("dialogue") and sp_start is not None and sp_end is not None:
+        _, spoken_text = clip_speech(sh)
+        if spoken_text and sp_start is not None and sp_end is not None:
             if new_in > sp_start + 0.06 or new_out < sp_end - 0.06:
                 errors.append(
                     f"RECUT_CLIPS_SPOKEN_DIALOGUE ({sid}): requested [{new_in:.2f}, {new_out:.2f}] "

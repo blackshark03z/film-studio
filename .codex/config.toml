@@ -1,0 +1,7 @@
+# DEV only. The current coding host supplies credentials and provider.
+model = "gpt-6.3-astra"
+model_reasoning_effort = "medium"
+
+[agents]
+default_subagent_model = "gpt-6.2-sol"
+default_subagent_reasoning_effort = "high"

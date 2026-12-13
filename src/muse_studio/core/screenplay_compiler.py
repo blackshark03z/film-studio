@@ -16,7 +16,7 @@ import re
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
-from studio_face.characters import extras_last, is_extra   # neutral package (import boundary)
+from studio_face.characters import anchor_reference_path, extras_last, is_extra   # neutral package (import boundary)
 from studio_face import readable_insert as _readable_insert
 
 try:
@@ -606,8 +606,8 @@ class ScreenplayCompiler:
                 seen_anchor_names[anchor_key] = cid
 
             if anchors_dir:
-                resolved = Path(anchor_ref) if Path(anchor_ref).is_absolute() else (anchors_dir / anchor_ref)
-                if not resolved.exists():
+                resolved = anchor_reference_path(anchor_ref, anchors_dir)
+                if resolved is None or not resolved.is_file():
                     if strict_files:
                         errors.append(f"MISSING_ANCHOR_FILE: Không tìm thấy ảnh mỏ neo {resolved} cho {cid}.")
                 else:

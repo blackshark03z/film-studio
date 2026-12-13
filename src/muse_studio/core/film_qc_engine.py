@@ -31,11 +31,13 @@ from PIL import Image, ImageDraw
 try:
     from . import exposure as exposure_mod
     from . import trim_quality as trim_quality_mod
+    from .native_audio import clip_speech, is_native_offscreen_vo, model_first_dialogue_coverage
     from .spoken_line import expected_spoken_text
     from .staging import is_legacy_generated_cutaway
 except ImportError:
     from core import exposure as exposure_mod
     from core import trim_quality as trim_quality_mod
+    from core.native_audio import clip_speech, is_native_offscreen_vo, model_first_dialogue_coverage
     from core.spoken_line import expected_spoken_text
     from core.staging import is_legacy_generated_cutaway
 
@@ -67,7 +69,7 @@ def _run_qc_subprocess(cmd: List[str], **kwargs: Any) -> subprocess.CompletedPro
 # so BUMP IT (any new string) whenever a change can alter what `evaluate_generated_clip` returns for the same clip and
 # shot: a threshold, a gate, a defect rule, the quality score, a metric, the ASR model or its normalisation. Pure
 # refactors, logging and selection-only changes (`choose_best_result`) need no bump.
-QC_ENGINE_VERSION = "2026-12-12.17"
+QC_ENGINE_VERSION = "2026-12-13.1"
 
 # --- Burned-in text (lesson L66): a take with a subtitle drawn into the picture is a QC_REJECT ---------------------
 # Native-audio dialogue takes sometimes burn the spoken line into the frame ("Msr. Quinna" typo, farmer25 S910). The
@@ -470,13 +472,9 @@ class FilmQCEngine:
                 )
 
         # Kiểm tra mâu thuẫn thoại vs im lặng
-        is_offscreen_vo_pre = (
-            str(shot.get("audio_mode") or "").strip().upper() == "NATIVE_OFFSCREEN_VO"
-            or bool(shot.get("offscreen_narrator"))
-        )
-        has_dialogue = bool((shot.get("dialogue") or "").strip()) or (
-            is_offscreen_vo_pre and bool((shot.get("voiceover_text") or "").strip())
-        )
+        is_offscreen_vo_pre = is_native_offscreen_vo(shot)
+        _, clip_text = clip_speech(shot)
+        has_dialogue = bool(clip_text)
         if has_dialogue and (not is_offscreen_vo_pre) and any(
             c in p_lower for c in ("lips stay closed", "nobody speaks", "lips remain completely closed")
         ):
@@ -1318,10 +1316,9 @@ class FilmQCEngine:
         with cls._YUNET_BG_LOCK:
             if cls._YUNET_BG_DET is not None:
                 return cls._YUNET_BG_DET
-            model_root = os.environ.get("FILM_PIPELINE_MODELS") or str(
-                Path.home() / "AppData" / "Local" / "film_pipeline" / "models"
-            )
-            yp = Path(model_root) / "face_detection_yunet_2023mar.onnx"
+            from studio_face.backend import models_dir
+
+            yp = models_dir() / "face_detection_yunet_2023mar.onnx"
             if yp.is_file() and hasattr(cv2, "FaceDetectorYN"):
                 try:
                     cls._YUNET_BG_DET = cv2.FaceDetectorYN.create(str(yp), "", (w, h), 0.55, 0.3, 20)
@@ -4348,20 +4345,27 @@ class FilmQCEngine:
         if not decode_ok:
             defects.append(f"DEFECT_CORRUPT_STREAM: {decode_msg}")
 
-        is_offscreen_vo = (
-            str(shot_spec.get("audio_mode") or "").strip().upper() == "NATIVE_OFFSCREEN_VO"
-            or bool(shot_spec.get("offscreen_narrator"))
-        )
-        vo_expected = str(shot_spec.get("voiceover_text") or "").strip()
-        expected_dialogue = (
-            shot_spec.get("dialogue")
-            or shot_spec.get("dialogue_text")
-            or (vo_expected if is_offscreen_vo else "")
-            or ""
-        ).strip()
+        is_offscreen_vo = is_native_offscreen_vo(shot_spec)
+        speech_field, expected_dialogue = clip_speech(shot_spec)
         has_dialogue = cls.is_spoken_line(expected_dialogue)
         raw_lip_vis = str(shot_spec.get("lip_visibility") or "").strip().lower()
-        if not raw_lip_vis:
+        lip_shot = shot_spec
+        if raw_lip_vis == "clear":
+            raw_lip_vis = "on_camera"
+            lip_shot = {**shot_spec, "lip_visibility": raw_lip_vis}
+        elif (
+            raw_lip_vis == "none" and has_dialogue and not is_offscreen_vo
+            and shot_spec.get("model_first_authored") is True
+            and not (shot_spec.get("camera_contract") or {}).get("forbid_faces")
+        ):
+            # Legacy model-first rows collapsed reaction coverage and no-visible-lips into the same value.
+            raw_lip_vis, listener_id = model_first_dialogue_coverage(
+                str(shot_spec.get("speaker_id") or ""), shot_spec.get("characters_present") or [],
+                shot_spec.get("primary_character_id"),
+                off_lip_reaction=shot_spec.get("dialogue_lip_mode") == "off_lip",
+            )
+            lip_shot = {**shot_spec, "lip_visibility": raw_lip_vis, "on_camera_listener": listener_id}
+        elif not raw_lip_vis:
             has_split_listener = (
                 bool(shot_spec.get("on_camera_listener"))
                 or (
@@ -4482,8 +4486,10 @@ class FilmQCEngine:
         speech_end_s = None
         repeat_cap_out_s: Optional[float] = None
         if has_dialogue:
-            asr_target = vo_expected if (is_offscreen_vo and vo_expected) else expected_dialogue
-            spoken = expected_spoken_text(shot_spec, asr_target)   # WP R2: the clean line when preprod wrote one, else `dialogue`
+            # WP R2's cleaning key belongs to dialogue, so it cannot replace a distinct voiceover.
+            spoken = (
+                expected_spoken_text(shot_spec, expected_dialogue) if speech_field == "dialogue" else expected_dialogue
+            )
             has_asr_wr = g7 or (isinstance(world_rules, dict) and world_rules.get("asr_currency_norm_v1") is True)
             asr_res = (cls.verify_native_dialogue(clip_path, spoken, world_rules=world_rules) if has_asr_wr
                        else cls.verify_native_dialogue(clip_path, spoken))
@@ -4532,7 +4538,7 @@ class FilmQCEngine:
         try:
             audio_res = cls.analyze_audio_signal_and_lipsync(
                 clip_path,
-                has_dialogue=has_dialogue,
+                has_dialogue=is_on_camera_lips,
                 speech_start_s=speech_start_s,
                 speech_end_s=speech_end_s,
             )
@@ -4571,7 +4577,7 @@ class FilmQCEngine:
             else:
                 try:
                     from studio_face import speaker_lip as _sl
-                    ls_res = _sl.listener_silence_check(clip_path, shot_spec, face_gate_ctx, speech_start_s, speech_end_s)
+                    ls_res = _sl.listener_silence_check(clip_path, lip_shot, face_gate_ctx, speech_start_s, speech_end_s)
                 except Exception as lse:
                     ls_res = {"status": "NOT_RUN", "reason": f"CHECK_ERROR: {type(lse).__name__}: {lse}"[:200]}
                 metrics["speaker_lip"] = ls_res
@@ -4590,7 +4596,7 @@ class FilmQCEngine:
                 sl_chars = shot_spec.get("characters")
                 if not (isinstance(sl_chars, list) and sl_chars and all(isinstance(c, dict) for c in sl_chars)):
                     sl_chars = _sl.chars_from_ctx(shot_spec, face_gate_ctx)
-                sl_res = _sl.speaker_lip_check(clip_path, shot_spec, sl_chars, face_gate_ctx,
+                sl_res = _sl.speaker_lip_check(clip_path, lip_shot, sl_chars, face_gate_ctx,
                                                speech_start_s, speech_end_s)
             except Exception as sle:   # recorded, never a silent PASS
                 sl_res = {"status": "NOT_RUN", "reason": f"CHECK_ERROR: {type(sle).__name__}: {sle}"[:200]}

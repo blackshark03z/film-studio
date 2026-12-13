@@ -1,0 +1,5 @@
+name = "reviewer"
+description = "Read-only review of a bounded FilmStudio DEV change."
+model = "gpt-6.3-astra"
+model_reasoning_effort = "medium"
+developer_instructions = "Review only the assigned scope. Do not edit, stage, commit, push, use providers or start other agents. Return concrete findings with path and line, severity and evidence. State what remains unverified."

@@ -31,7 +31,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
-from film_pipeline.agentic import vision_runner
+from studio_face import vision_runner
 
 _JUDGE_SHA_LOCK = threading.Lock()
 _MAX_JUDGE_SHA_CACHE = 512

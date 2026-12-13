@@ -276,6 +276,21 @@ def _stage(film_project: Path, req: Dict[str, Any], req_bytes: bytes, final_dir:
         if slot["shot_id"] not in order:
             order.append(slot["shot_id"])
 
+    if req["kind"] == "stills":
+        from . import host_images
+        from .lane_plan import LanePlanError
+
+        try:
+            host_images.require_approved_batch(film_project, req)
+        except LanePlanError as exc:
+            raise JobDirError(exc.code, str(exc)) from exc
+    if req["kind"] == "video":
+        from .native_readiness import require_native_inputs
+
+        try:
+            require_native_inputs(film_project)
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            raise JobDirError("NATIVE_INPUTS_BLOCKED", str(exc)) from exc
     assets = _Assets(final_dir)
     frozen_shots = [_freeze_shot(by_id[sid], req["kind"], film_project, assets) for sid in order]
 

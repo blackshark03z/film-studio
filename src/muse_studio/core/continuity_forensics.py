@@ -148,7 +148,7 @@ def measure_same_location_set_drift(img_a_bgr: np.ndarray, img_b_bgr: np.ndarray
 
 def _resolve_shot_image_path(project_dir: Path, shot: Mapping[str, Any]) -> Optional[Path]:
     sid = str(shot.get("shot_id") or "")
-    ff = str(shot.get("first_frame_path") or "").strip()
+    ff = str(shot.get("first_frame_path") or shot.get("first_frame_rel") or "").strip()
     candidates: List[Path] = []
     if ff:
         p = Path(ff)
@@ -363,9 +363,10 @@ def build_continuity_forensics_pack(
 
         bgr_head: Optional[np.ndarray] = None
         bgr_tail: Optional[np.ndarray] = None
-        if st == "master" and sid in master_frames:
-            bgr_head, bgr_tail, t0, t1 = master_frames[sid]
-            shot_times[sid] = (t0, t1)
+        if st == "master":
+            if sid in master_frames:
+                bgr_head, bgr_tail, t0, t1 = master_frames[sid]
+                shot_times[sid] = (t0, t1)
         else:
             kp = _resolve_shot_image_path(pdir, sh)
             if kp is not None:
@@ -517,6 +518,10 @@ def build_continuity_forensics_pack(
                 "detail": "Master MP4 file is missing on disk; stage='master' continuity audit cannot pass.",
             })
 
+    if st == "keyframes":
+        for name in ("authored_shots.json", "shots_manifest.json", "scene_packages.json"):
+            if (pdir / name).is_file():
+                file_hashes[name] = _sha256_file(pdir / name)
     pack_sha = _pack_fingerprint(file_hashes)
     packet = {
         "schema": "cold_audience_continuity_packet_v1",
@@ -524,6 +529,7 @@ def build_continuity_forensics_pack(
         "project_dir": str(pdir.resolve()),
         "stage": st,
         "pack_sha256": pack_sha,
+        "reviewed_files": file_hashes,
         "shots_count": len(shots),
         "missing_media_shots": missing_media_shots,
         **({"master_timecode_drift_s": master_drift_s} if master_drift_s is not None else {}),
@@ -668,6 +674,26 @@ def check_cold_audience_gate(
             "recorded_sha256": ver.get("pack_sha256"),
             "current_sha256": pkt.get("pack_sha256"),
         }
+    bound = pkt.get("reviewed_files")
+    if isinstance(bound, dict):
+        if _pack_fingerprint(bound) != pkt.get("pack_sha256"):
+            return {"ok": False, "stage": st, "reason": "STALE_PACK_SHA256"}
+        shots = {}
+        if st == "keyframes":
+            if (pdir / mfc.AUTHORED_SHOTS_FILE).is_file():
+                _, rows = mfc.load_authored_shots(pdir)
+            else:
+                rows = json.loads((pdir / "shots_manifest.json").read_text(encoding="utf-8"))["shots"]
+            shots = {s["shot_id"]: s for s in rows}
+        for key, expected in bound.items():
+            if key.startswith("kf:"):
+                file = _resolve_shot_image_path(pdir, shots.get(key[3:], {}))
+            elif key == "master_mp4":
+                file = pdir / "MASTER_OUTPUT/final_master_1080p.mp4"
+            else:
+                file = pdir / key.removeprefix("plate:")
+            if not file or not file.is_file() or _sha256_file(file) != expected:
+                return {"ok": False, "stage": st, "reason": "STALE_REVIEWED_MEDIA", "input": key}
     if bool(ver.get("self_review")) or not str(ver.get("reviewer") or "").strip():
         return {"ok": False, "stage": st, "reason": "INVALID_REVIEWER"}
     unresolved_hard = _unresolved_hard_alerts(pkt, ver.get("alert_resolutions"))

@@ -1,11 +1,10 @@
-# QUY TRÌNH CHUẨN SẢN XUẤT PHIM AI KHÉP KÍN — CINEMA STUDIO v5.0 (SINGLE SOURCE OF TRUTH)
+# Phim Muse native
 
-> **Phiên bản:** 5.0 (In-Memory QC, Warm Browser Sessions, Character Turnarounds và Cinematic Cutaways)  
-> **Áp dụng:** Toàn bộ hệ thống làm phim `d:\Muse\muse_studio` & Gemini Orchestrator  
-> **Điều phối đa luồng `(N × 6)`:** `python -m muse_studio.pool_runner <capacity|keyframes|videos>`  
-> **Điều phối biên dịch, Animatic, QC & hậu kỳ:** `python -m muse_studio.cli <normalize-srt|srt-audit|compile|keyframes|animatic|preflight|qc-audit|assemble|deliver>`
+Dùng [DEV_WORKFLOW.md](../production/DEV_WORKFLOW.md) để chạy pilot hiện hành. Tài liệu đó quy định cách tiếp tục sau khi đổi host, các cổng kiểm tra và điều kiện gửi qua runtime đã xác minh.
 
----
+## Lưu trữ Cinema Studio v5.0
+
+Bản lưu ngày 18–19/11/2026 mô tả checkout Muse độc lập và quy trình Gemini Orchestrator thời điểm đó. Các lệnh, cờ, số liệu và kết quả bên dưới dùng để đối chiếu lịch sử.
 
 ## 1. QUY TRÌNH 9 KHÂU CHUẨN NGÀNH ĐIỆN ẢNH
 

@@ -54,6 +54,7 @@ try:
     from . import scene_grade as scene_grade_mod
     from . import otio_export
     from . import trim_quality as trim_quality_mod
+    from .native_audio import clip_speech
     from .srt_export import publish_delivered_srt
 except ImportError:
     from core.cinema_audio_engine import CinemaAudioEngine, VoiceTimbreMatcher
@@ -64,6 +65,7 @@ except ImportError:
     from core import scene_grade as scene_grade_mod
     from core import otio_export
     from core import trim_quality as trim_quality_mod
+    from core.native_audio import clip_speech
     from core.srt_export import publish_delivered_srt
 
 
@@ -132,7 +134,7 @@ class MasterAssembler:
             wav, dur = narration_vo[p["shot_id"]]
             dialogue_seg_specs.append({"wav_path": wav, "start_s": p["start_s"], "duration_s": dur,
                                        "pre_lap_wav": None, "post_lap_wav": None})
-        spoken = {str(s["shot_id"]) for s in usable_shots if str(s.get("dialogue") or "").strip()}
+        spoken = {str(s["shot_id"]) for s in usable_shots if clip_speech(s)[1]}
         overlaps: List[str] = []
         for p in plan["placements"]:
             for row in shot_timeline:

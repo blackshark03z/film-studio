@@ -5,10 +5,11 @@ description: Direct a film through muse_studio stages 1-8 (SRT -> bible -> compi
 
 # Muse director (domain essentials)
 
-## Order & Traps
-- **Model-First Open Contract Lane (`world_rules.model_first_contracts_v1: true`, `docs/production/MODEL_FIRST_STUDIO_WORKFLOW.md`)**:
-  - Author `story_bible.json` + `treatment.json` + `scene_packages.json` (with `physical_world` enclosure/weather boundary) + `authored_shots.json` (framing-scoped wardrobe, 3/4 torso-shoulder yaw aligned with lateral gaze, uniform garment fastener state, explicit `scene_transition` & `entrance_mode`) -> `compile-contracts <P>` (`0` silent mutations, enforces physical weather/enclosure, lower-body/waist-button token stripping, `ANATOMY_HEAD_TORSO_TORSION_RISK`, `WARDROBE_FASTENER_STATE_CONTRADICTION`, `STATE_AXIAL_JUMPCUT_SAME_SUBJECT`, visible-zone occupancy, cross-scene & entrance causality) -> render & inspect anchors/plates via `lane-design` & record pixel truth (`compile-contracts <P> --record-observed-plate ...`) -> render keyframes -> **`continuity-audit <P> build|record|check --stage keyframes`** (1280x776 4-quadrant shadow-lifted `gamma=1.45` cervical + torso/fastener + lower-limb cards + neutral `A | B` cut-pairs + 7-check Cold-Audience blind verdict including `cervical_head_torso_alignment`, NEVER dark `420px` thumbnail-only review!) -> `animatic <P> --scratch-audio` (require `CREATIVE_ANIMATIC_ELIGIBLE`, `0` slates) -> runtime video waves -> `qc-audit <P>` -> `dailies-recut <P> packet` -> independent selects -> `dailies-recut <P> apply --selects <json>` -> `assemble <P>` -> **`continuity-audit <P> build|record|check --stage master`**.
-- **Legacy Compiler Lane (`model_first_contracts_v1` OFF)**: Stage 3 runs twice: `compile --beats <abs beats.json> [--cinematic-cutaways]` -> `keyframes` -> `compile` (same flags) -> `preflight <P> --no-srt-gate` (for excerpts).
+## Order and gates
+
+- Use [DEV_WORKFLOW.md](../../../docs/production/DEV_WORKFLOW.md) to resume, select the host image tool, verify the runtime and apply the gate order. Always ask the Owner before Muse IMAGE fallback.
+- The 120-second The Last Train pilot uses the model-first contracts in [the craft reference](../../../docs/production/MODEL_FIRST_STUDIO_WORKFLOW.md). Record independent plate review with the actual reviewer identity. Hold video until the hash-bound continuity verdict and creative scratch-audio animatic pass. Dispatch authorized native Muse video from the verified DEV runtime.
+- Legacy compiler commands remain available for regression fixtures. Keep their outputs separate from the fresh pilot.
 - Pass `--beats` / `--srt` / `--output` as **absolute paths** with `PYTHONIOENCODING=utf-8`.
 - Never hand-edit `compiled_prompt` or `shots_manifest.json`; fix `beats.json` / `story_bible.json` and recompile.
 - Strict compile requires `id`, `look_verbatim`, `anchor_image` (ASCII filename) per character, and `look_verbatim` per location.
@@ -28,4 +29,4 @@ description: Direct a film through muse_studio stages 1-8 (SRT -> bible -> compi
   - Static profiles: `environment_static`, `high_diagonal_35_static`, `authority_low_static`, `footwear_detail_static`, `frame_within_frame_static`, `short_sided_tension_static`, `depth_layer_two_shot_static`.
   - Motion profiles (Gate 3E trajectory + profile-face + line-orientation roll verified): `environment_lateral_slider`, `dolly_push_in_slow`, `rack_focus_static`, `arrival_tilt_feet_to_hand` (paired in 4-Beat Dramatic Arrival: `arrival_tilt_feet_to_hand` -> `character_entrance` -> `occupant_turn_reaction` -> `character_cross`).
   - Keep `<= 20%` specialty ratio, `0` adjacent specialty shots, approved dedicated plates, and ordinary static fallback if 2 takes fail.
-- **Timed Speech Capacity & Dual-Gateway Parity**: budget `required_s = pre_action + words/2.4 + pause + reaction + handles` within active route ceilings (`Muse` ~10s / `<= 20` words; `Flow Veo 3.1 - Lite` `4..8s` / `<= 14` words; `Flow Omni 1.2 Flash` `3..15s`); restage `RED` actions before stills; review media as downscaled contact sheets (`<= 1280px`) AND verify timecoded cut boundaries + sound.
+- **Timed speech capacity.** Budget `required_s = pre_action + words/2.4 + pause + reaction + handles` inside the effective Muse request ceiling. Restage RED before stills. Verify contact sheets, full playback, timecoded cut boundaries and sound.

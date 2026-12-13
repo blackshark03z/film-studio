@@ -25,6 +25,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
+from .native_audio import model_first_dialogue_coverage
+
 FLAG = "model_first_contracts_v1"
 SCENE_PACKAGES_FILE = "scene_packages.json"
 AUTHORED_SHOTS_FILE = "authored_shots.json"
@@ -1576,6 +1578,8 @@ def compile_authored_contracts(
     loc_by_id = {str(l.get("id") or ""): l for l in (bible.get("locations") or []) if isinstance(l, Mapping) and l.get("id")}
 
     manifest_shots: List[Dict[str, Any]] = []
+    from .preprod import rate_shot
+
     beats_mirror: List[Dict[str, Any]] = []
     adaptation_entries: List[Dict[str, Any]] = []
 
@@ -1670,6 +1674,22 @@ def compile_authored_contracts(
         spk_name = str((char_by_id.get(spk_id) or {}).get("name") or sh.get("speaker") or "").strip() or None
         dlg_text = str(sh.get("dialogue") or "").strip() or None
         narr_text = str(sh.get("narration") or "").strip() or None
+        audio_mode = "SILENT_ACTION"
+        lip_visibility, listener_id = "none", None
+        if dlg_text:
+            audio_mode = "NATIVE_DIALOGUE"
+            if not spk_id and spk_name:
+                matching_ids = [
+                    cid for cid, char in char_by_id.items()
+                    if spk_name.casefold() in (cid.casefold(), str(char.get("name") or "").strip().casefold())
+                ]
+                if len(matching_ids) == 1:
+                    spk_id = matching_ids[0]
+            lip_visibility, listener_id = model_first_dialogue_coverage(
+                spk_id, [] if forbid_faces else in_frame, prim_cid, off_lip_reaction=bool(ed.get("off_lip_reaction")),
+            )
+        elif narr_text:
+            audio_mode = "NATIVE_OFFSCREEN_VO"
 
         screen_positions = {
             cid: str(cinfo.get("screen_side") or "center")
@@ -1694,8 +1714,12 @@ def compile_authored_contracts(
             "characters_present": in_frame,
             "scene_cast": present_all,
             "primary_character_id": prim_cid,
-            "lip_visibility": "clear" if (dlg_text and spk_id in in_frame and not ed.get("off_lip_reaction")) else "none",
-            "dialogue_lip_mode": "off_lip" if ed.get("off_lip_reaction") else ("sync" if dlg_text else "silent"),
+            "lip_visibility": lip_visibility,
+            "dialogue_lip_mode": (
+                "sync" if lip_visibility == "on_camera" else "off_lip" if dlg_text or narr_text else "silent"
+            ),
+            **({"speaker_in_frame": spk_id in in_frame} if dlg_text and spk_id else {}),
+            **({"on_camera_listener": listener_id} if listener_id else {}),
             "duration_s": eff_dur,
             "target_trim_duration_s": trim_dur,
             "framing": str(cc.get("framing") or "Medium Shot"),
@@ -1721,8 +1745,10 @@ def compile_authored_contracts(
             "speaker_id": spk_id or None,
             "dialogue": dlg_text,
             "narration": narr_text,
-            "voiceover_text": narr_text,
-            "audio_mode": "DIALOGUE" if dlg_text else ("VOICEOVER" if narr_text else "SILENT_ACTION"),
+            "voiceover_text": narr_text if audio_mode == "NATIVE_OFFSCREEN_VO" else None,
+            "audio_mode": audio_mode,
+            **({"voice_character_id": spk_id} if spk_id and (dlg_text or narr_text) else {}),
+            **({key: sh[key] for key in ("enforce_lipsync_qc", "enforce_speaker_lip_qc") if key in sh}),
             "action_summary": str(perf.get("physical_action") or sh.get("action_summary") or ""),
             "subtext": str(perf.get("subtext_hold") or perf.get("objective") or "") or None,
             "performance_card": dict(perf),
@@ -1765,8 +1791,14 @@ def compile_authored_contracts(
                 "allow_native_motion": not is_static,
             }
 
+        if sh.get("addressee"):
+            m_shot["addressee"] = sh["addressee"]
+        m_shot["generability"] = rate_shot(m_shot, bible)
         manifest_shots.append(m_shot)
         beats_mirror.append({
+            "model_first_authored": True,
+            "generability": m_shot["generability"],
+            **({"addressee": sh["addressee"]} if sh.get("addressee") else {}),
             "beat_id": beat_id,
             "shot_id": sid,
             "chapter_id": chapter_id,
@@ -1780,6 +1812,10 @@ def compile_authored_contracts(
             "dialogue": dlg_text,
             "speaker": spk_name,
             "speaker_id": spk_id or None,
+            "narration": narr_text,
+            "voiceover_text": m_shot["voiceover_text"],
+            "audio_mode": audio_mode,
+            "scene_turn": m_shot["is_scene_turn"],
             "duration_s": eff_dur,
             "target_trim_duration_s": trim_dur,
             "lead_face_required": lead_face_req,
