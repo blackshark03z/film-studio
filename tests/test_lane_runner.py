@@ -6,12 +6,13 @@ import json
 import threading
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
+from uuid import uuid4
 
 import pytest
 
 from film_pipeline.agentic import lane_runner as LR
 
-TOKEN = "TOK-SECRET-123"
+TOKEN = uuid4().hex  # Unique redaction sentinel for this fake broker process.
 
 
 @pytest.fixture(autouse=True)
@@ -2046,6 +2047,63 @@ def test_busy_backoff_never_exceeds_backoff_s(tmp_path):
     run(make_plan(tmp_path, [wave("w1")], accounts=("A",), backoff_s=20, max_wait_s=600, max_account_waits=10),
         fake, sleeps)
     assert sleeps == [13.0, 21.0, 21.0]
+
+
+def test_wait_limit_counts_consecutive_refusals_between_grants(tmp_path):
+    fake = Fake()
+    _scripted_acquire(fake, [COOL, GRANT, BUSY, GRANT, COOL, BUSY])
+    sleeps = []
+    plan = make_plan(tmp_path, [wave(f"w{i}") for i in range(3)], accounts=("A",),
+                     max_account_waits=1, backoff_s=60, max_wait_s=120)
+    out = run(plan, fake, sleeps)
+    assert sleeps == [31.0, 13.0, 31.0]
+    assert out["counts"]["DONE"] == len(fake.of("pool_runner")) == 2
+    assert out["waves"]["w2"]["state"] == "NOT_RUN"
+    assert "without a lease" in out["accounts"]["A"]["retired"]
+
+
+def test_failed_wave_without_lease_does_not_reset_wait_limit(tmp_path):
+    fake = Fake()
+    _scripted_acquire(fake, [COOL, {"code": "BATCH_INVALID"}, COOL])
+    plan = make_plan(tmp_path, [wave("w1"), wave("w2")], accounts=("A",), max_account_waits=1,
+                     max_wave_attempts=1)
+    out = run(plan, fake)
+    assert out["counts"]["FAILED"] == out["counts"]["NOT_RUN"] == 1
+    assert not fake.of("pool_runner")
+
+
+def test_ten_workers_overlap_once_per_account_and_persist_all_waves(tmp_path):
+    accounts = tuple(f"A{i}" for i in range(10))
+    plan = make_plan(tmp_path, [wave(f"w{i}", ids=[f"s{i}"]) for i in range(24)], accounts=accounts)
+    fake = Fake()
+    barrier = threading.Barrier(len(accounts), timeout=10)
+    first, sent = set(), []
+
+    def produce(acct, wid):
+        with fake.lock:
+            wait = acct not in first
+            first.add(acct)
+            sent.append(wid)
+        if wait:
+            barrier.wait()
+        return 0
+
+    fake.producer_rc = produce
+    runner = LR.LaneRunner(plan, runner=fake, sleep=lambda s: None, base_env={})
+    save = runner._save_state
+    results = []
+
+    def record_save():
+        results.append(ok := save())
+        return ok
+
+    runner._save_state = record_save
+    out = runner.run()
+    assert first == set(accounts) and not barrier.broken
+    assert len(results) >= 24 and all(results)
+    assert len(sent) == len(set(sent)) == out["counts"]["DONE"] == 24
+    saved = json.loads((Path(plan["logs_dir"]) / "runner_state.json").read_text(encoding="utf-8"))
+    assert saved["waves"] == json.loads(json.dumps(out["waves"])) and not saved.get("state_write_error")
 
 
 def test_collect_polls_early_then_settle_at_the_interval(tmp_path, submitted):

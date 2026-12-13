@@ -292,7 +292,7 @@ def load_plan(raw: Mapping[str, Any]) -> Dict[str, Any]:
         # T4: a "busy" refusal (the account's lease is still ACTIVE) is retried after busy_backoff_first_s, doubling up to
         # backoff_s; the counter resets on any admitted wave. Cooldown / quota / outage waits are NOT shortened.
         "busy_backoff_first_s": max(1.0, float(raw.get("busy_backoff_first_s", 12))),
-        "max_account_waits": int(raw.get("max_account_waits", 60)),
+        "max_account_waits": int(raw.get("max_account_waits", 60)),   # consecutive waits without a granted lease
         "max_park_s": float(raw.get("max_park_s", 86400)),   # longest broker quota park a lane sits out (else retire)
         "max_wave_attempts": int(raw.get("max_wave_attempts", 6)),
         "intake_retries": max(0, int(raw.get("intake_retries", 2))),
@@ -907,6 +907,12 @@ class LaneRunner:
             return True
         if self.qc_parallel:
             return self._save_state_serialized()
+        # Account workers finish concurrently even with parallel QC off. Keep
+        # snapshot and replace together: all writers share one temporary path.
+        with self.cond:
+            return self._save_state_locked()
+
+    def _save_state_locked(self) -> bool:
         try:
             doc = self.summary()
             tmp = self.logs / "runner_state.json.tmp"
@@ -2295,6 +2301,9 @@ class LaneRunner:
             self._journal_drop(lease_key)
             return self._on_refusal(w, acct, code, str(acq.get("reason") or ""))
         cust["token"] = token
+        # Reset only after the broker grants a lease. A wave may also finish
+        # without a lease (failed spec, fatal refusal), which is no progress here.
+        self.accounts[acct].waits = 0
         tok_line = json.dumps({"lease_token": token}) + "\n"
         rc, out = self._step("prepare", self._cmd("film_pipeline.cli", "lane", "prepare", "--spec", str(spec_path)),
                              stem, w, acct, scrub=[token])

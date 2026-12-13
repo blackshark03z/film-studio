@@ -147,6 +147,31 @@ def _streams(p: Path):
 
 
 @needs_ffmpeg
+def test_native_post_preserves_picture_and_omits_automatic_footsteps(tmp_path: Path):
+    manifest, clips = _project(tmp_path)
+    manifest["shots"][0]["action_summary"] = "He walks across the room."
+    mp4 = tmp_path / "out" / "m.mp4"
+    report = MasterAssembler.assemble_project(
+        shots_manifest=manifest, clip_paths_by_shot=clips, output_mp4=mp4, native_post=True,
+        story_bible={"world_rules": {"foley_on_action_v1": True}}, enable_film_grain=False,
+    )
+    assert report["native_post"] and report["foley_log"] == dict.fromkeys(clips, [])
+    assert report["stem_ok"] and "foley_timing" not in report
+
+    def video(path):
+        data = subprocess.check_output([
+            "ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries",
+            "stream=nb_frames,start_time", "-of", "json", str(path),
+        ])
+        return json.loads(data)["streams"][0]
+
+    picture = video(mp4)
+    assert float(picture["start_time"]) == 0
+    assert int(picture["nb_frames"]) == sum(int(video(s["norm_clip"])["nb_frames"]) for s in report["shot_timeline"])
+    assert any('"audio"' in s for s in _streams(mp4))
+
+
+@needs_ffmpeg
 def test_flag_on_keeps_length_streams_loudness_and_exposure(tmp_path: Path):
     off = _assemble(tmp_path / "a", tmp_path / "off", fast=False)
     on = _assemble(tmp_path / "b", tmp_path / "on", fast=True)

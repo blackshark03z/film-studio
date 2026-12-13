@@ -1860,6 +1860,7 @@ class MasterAssembler:
         prewarm_open_shots: Optional[Collection[str]] = None,
         _lock_held: bool = False,
         enable_character_tags: bool = True,
+        native_post: bool = False,
     ) -> Dict[str, Any]:
         """
         Hậu kỳ & xuất bản Master 1920x1080 @ 24fps hoàn chỉnh:
@@ -1947,7 +1948,7 @@ class MasterAssembler:
         wr_cfg = wr_cfg if isinstance(wr_cfg, dict) else {}
         gap_g6_on = wr_cfg.get("gap_g6_v1") is True
         jl_speech_on = jl_speech_mod.enabled(story_bible)   # jl_speech_v1: default OFF
-        foley_action_on = foley_timing_mod.enabled(story_bible)   # foley_on_action_v1: default OFF
+        foley_action_on = not native_post and foley_timing_mod.enabled(story_bible)
         foley_timing_log: Dict[str, str] = {}
         scene_grade_on = scene_grade_mod.enabled(story_bible)   # scene_grade_v1: default OFF
         tq_on = trim_quality_mod.enabled(story_bible)   # trim_by_quality_v1: default OFF
@@ -3189,7 +3190,7 @@ class MasterAssembler:
 
             # Foley: only ACTION events of the shot's own action text; logged per shot.
             action_text = f"{s.get('pre_action') or ''} {s.get('action_summary') or ''}".strip()
-            fired = CinemaAudioEngine.foley_kinds_for_text(action_text)
+            fired = [] if native_post else CinemaAudioEngine.foley_kinds_for_text(action_text)
             foley_log[sid] = fired
             if foley_action_on and fired:
                 if idx_job in foley_prefetched:
@@ -3200,7 +3201,7 @@ class MasterAssembler:
                     )
                 foley_timing_log[sid] = foley_how
                 sfx_events.extend(foley_events)
-            else:
+            elif not native_post:
                 sfx_events.extend(
                     CinemaAudioEngine.detect_foley_events(
                         action_text,
@@ -3299,10 +3300,13 @@ class MasterAssembler:
             encoding="utf-8",
         )
         concat_mp4 = work_dir / "concat_video.mp4"
+        # The final mux takes audio from the mix bus. AAC priming in the unused
+        # concat track can shift picture PTS and trim tail frames at -shortest.
+        concat_args = ["-map", "0:v:0", "-c:v", "copy", "-an"] if native_post else ["-c:v", "copy", "-c:a", "copy"]
         _run_subproc(
             [
                 "ffmpeg", "-y", "-f", "concat", "-safe", "0", "-i", str(concat_txt),
-                "-c:v", "copy", "-c:a", "copy", str(concat_mp4),
+                *concat_args, str(concat_mp4),
             ],
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
@@ -3773,6 +3777,7 @@ class MasterAssembler:
             "film_title": str(project_title),
             "music_policy": music_info,
             "foley_log": foley_log,
+            **({"native_post": True} if native_post else {}),
             "super_log": super_log,
             "dissolve_boundaries": dissolve_boundaries,
             "shot_timeline": shot_timeline,

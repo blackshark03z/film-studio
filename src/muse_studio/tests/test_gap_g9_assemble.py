@@ -81,8 +81,19 @@ def test_character_tag_option_reaches_assembler(tmp_path, monkeypatch, command, 
     args = CLI.build_parser().parse_args([command, str(proj), *options])
     assert args.func(args) == 0
     assert calls[0]["enable_character_tags"] is enabled
+    assert calls[0]["native_post"] is False
     assert calls[0]["with_titles"] is False
     assert calls[0]["shots_manifest"] == MANIFEST
+
+
+@pytest.mark.parametrize("command", ["assemble", "assemble-prewarm"])
+def test_native_post_option_is_independent_of_titles(tmp_path, monkeypatch, command):
+    proj, _, _ = _world(tmp_path, {"assemble_prewarm_v1": True, "assemble_fast_v1": True})
+    calls = _stub_assembler(monkeypatch)
+    args = CLI.build_parser().parse_args([command, str(proj), "--native-post"])
+    assert args.func(args) == 0
+    assert calls[0]["native_post"] is True
+    assert calls[0]["enable_character_tags"] is True
 
 
 def test_flag_off_never_runs_the_temporal_check(tmp_path, monkeypatch):

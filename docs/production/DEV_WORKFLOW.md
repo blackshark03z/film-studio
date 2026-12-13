@@ -24,6 +24,14 @@
 4. For live **Muse native video**, pin the approved DEV runtime tag, commit, manifest hash, route, project, inputs and active authorization. Check the manifest before spawning with `studio runtime check <manifest> --manifest-sha256 <sha256>` and let the child enforce its launch guard. Dispatch only from that verified lane. Neither the DEV source checkout nor standalone `D:\Muse` is a live runner. Stable, Flow and Vilao are outside this pilot.
 5. Reconcile every wave and retain provider receipts, lease closure and accepted artifact lineage. Run technical QC, independent playback and dailies selects, then assemble and review the master. Apply the [ship stop line](SHIP_STOP_LINE.md) and report technical, product and Owner decisions separately. Master assembly does not authorize publication or promotion.
 
+## Parallel Muse video and native post
+
+Use the current DEV broker inventory when preparing a new plan. Include only approved, available accounts in the plan's `accounts` list. One worker runs per distinct account. For independent video shots, use one shot per wave and one clip per ZIP. Preserve `after` dependencies and any per-wave account restrictions. A worker still needs a broker lease for each job. Keep the cooldown, capacity, halt, disk, custody and QC checks in force. Cached availability can change before acquisition.
+
+The runner counts `max_account_waits` consecutively per account. A confirmed grant resets the count. A failed spec or a wave rejected before acquiring a lease leaves it unchanged. Check every saved wave and the custody journal when resuming. Reconcile submitted or ambiguous jobs before planning any outstanding work. Never replay completed shots for a throughput test.
+
+For a native soundtrack with its own action sounds, pass `--native-post` to `assemble` and any matching `assemble-prewarm` command. This skips automatic Foley and concatenates picture alone before adding the mixed audio. The ambience, score, dialogue processing, stem checks and loudness targets still apply. Name overlays are controlled separately by `--no-character-tags`. Export each review variant to its own directory so its master and EDL locks stay together. Verify the frame count, audio length, actual dialogue and cut points against the selected edit. A new soundtrack needs its own playback review.
+
 ## Host image handoff
 
 Plan the still targets with `lane-design <project_dir> plan` and enable `world_rules.host_images_v1` for the host image workflow. Export the exact planned still IDs with `lane-design <project_dir> host-export --ids <ids> --host <codex|antigravity|other>`. Supply `--image-tool <tool>` for Antigravity or another authorized host. These are local file operations. The agent invokes the selected host tool with the reviewed request.
