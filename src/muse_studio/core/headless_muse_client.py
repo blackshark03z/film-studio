@@ -254,13 +254,13 @@ def download_timeout_ms(env: Optional[Dict[str, str]] = None) -> int:
 def download_start_timeout_ms(env: Optional[Dict[str, str]] = None, *, is_video_zip: bool = False) -> int:
     """Wait for the browser download event, which can lag the result card by several minutes.
 
-    Video ZIPs get the full configured download budget by default. An explicit start
-    setting retains the 180 s video floor and all waits respect the operator's cap.
+    Keep the browser wait separate from the gateway's own media request timeout.
+    An explicit start setting retains the 180 s video floor and respects the operator's cap.
     """
     env = os.environ if env is None else env
     cap = download_timeout_ms(env)
     raw = str(env.get(DOWNLOAD_START_TIMEOUT_MS_ENV, "")).strip()
-    default = cap if is_video_zip else min(cap, DOWNLOAD_START_TIMEOUT_MS)
+    default = min(cap, DOWNLOAD_START_TIMEOUT_MS)
     if not raw:
         return default
     try:
@@ -1851,13 +1851,21 @@ class HeadlessMuseClient:
             return False
         await halt_gate()
         await self._check_page_errors(page, account_id)
+        started = time.time()
         try:
             data = await muse_rpc.read_sandbox_file(page, entry["path"], expected_size=entry["byte_len"],
                                                     timeout_ms=download_timeout_ms())
         except (BlockedException, QuotaExceededException, HaltedException):
             raise
-        except Exception:
+        except Exception as exc:
             await self._check_page_errors(page, account_id)   # a challenge in place of the bytes is a block
+            # The caller preserves the browser exception. Keep the distinct gateway cause in the
+            # batch's own timing file even during read-only recovery, which has no producer sink.
+            gateway_timeout = (isinstance(exc, muse_rpc.MuseRpcError)
+                               and "media request timed out" in str(exc).lower())
+            stage_timings.record(expected_result_zip.parent, "download.media", started, time.time(),
+                                 "GATEWAY_MEDIA_TIMEOUT" if gateway_timeout else "READ_FAILED",
+                                 reason=f"announced_bytes={entry['byte_len']}")
             return False
         await self._check_page_errors(page, account_id)
         try:

@@ -171,6 +171,30 @@ def test_no_button_then_the_rpc_saves_the_exact_zip(tmp_path: Path, quiet: List[
     assert quiet == []
 
 
+@pytest.mark.parametrize("message,expected", [
+    ("GatewayRequestError: media request timed out: fs.raw", "GATEWAY_MEDIA_TIMEOUT"),
+    ("muse_rpc: timeout fs.raw", "READ_FAILED"),
+])
+def test_readonly_media_failure_reports_safe_cause_and_never_writes_zip(
+    tmp_path: Path, quiet: List[Any], monkeypatch: Any, message: str, expected: str,
+) -> None:
+    receipt(tmp_path)
+    page = Page()
+    async def failed_read(*args, **kwargs):
+        raise muse_rpc.MuseRpcError(message + " private-provider-detail")
+
+    monkeypatch.setattr(muse_rpc, "read_sandbox_file", failed_read)
+    monkeypatch.setattr(H, "download_button_wait_seconds", lambda: 0)
+    with pytest.raises(GenerationFailedException):
+        download(tmp_path, page)
+    assert nothing_written(tmp_path)
+    text = (tmp_path / "timings.jsonl").read_text(encoding="utf8")
+    row = json.loads(text)
+    assert row["stage"] == "download.media" and row["status"] == expected
+    assert row["reason"] == f"announced_bytes={len(GOOD)}"
+    assert "private-provider-detail" not in text and HANDOFF not in text and not quiet
+
+
 def test_a_session_already_in_the_receipt_skips_the_listing(tmp_path: Path, quiet: List[Any]) -> None:
     receipt(tmp_path, muse_session_id="s_a", muse_session_source="sessions.list")
     page = Page()

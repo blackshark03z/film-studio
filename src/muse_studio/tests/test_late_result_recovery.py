@@ -252,13 +252,19 @@ class _ChallengeAfterClickPage:
         return _Nothing()
 
 
-@pytest.mark.parametrize("name,expected_ms", [("b1_result.zip", 600000), ("b1_kf_result.zip", 180000)])
-def test_result_start_budget_reaches_browser(tmp_path, monkeypatch, name, expected_ms):
+@pytest.mark.parametrize("name,override,expected_ms", [
+    ("b1_result.zip", None, 180000),
+    ("b1_result.zip", "600000", 600000),
+    ("b1_kf_result.zip", None, 180000),
+])
+def test_result_start_budget_reaches_browser(tmp_path, monkeypatch, name, override, expected_ms):
     """A slow video attachment can be ready long before the browser raises its download event."""
     from muse_studio.core import headless_muse_client as H
 
     for var in (H.DOWNLOAD_START_TIMEOUT_MS_ENV, H.DOWNLOAD_TIMEOUT_MS_ENV, "MUSE_RPC_DOWNLOAD_FIRST"):
         monkeypatch.delenv(var, raising=False)
+    if override is not None:
+        monkeypatch.setenv(H.DOWNLOAD_START_TIMEOUT_MS_ENV, override)
     monkeypatch.setattr(H.asyncio, "sleep", AsyncMock())
     client = object.__new__(H.HeadlessMuseClient)
     click = AsyncMock()
@@ -298,10 +304,13 @@ def test_result_start_budget_reaches_browser(tmp_path, monkeypatch, name, expect
 def test_video_start_budget_respects_cap_and_explicit_setting():
     from muse_studio.core import headless_muse_client as H
 
-    assert H.download_start_timeout_ms({H.DOWNLOAD_TIMEOUT_MS_ENV: "260000"}, is_video_zip=True) == 260000
+    assert H.download_start_timeout_ms({H.DOWNLOAD_TIMEOUT_MS_ENV: "260000"}, is_video_zip=True) == 180000
+    assert H.download_start_timeout_ms(
+        {H.DOWNLOAD_START_TIMEOUT_MS_ENV: "600000", H.DOWNLOAD_TIMEOUT_MS_ENV: "260000"}, is_video_zip=True,
+    ) == 260000
     assert H.download_start_timeout_ms({H.DOWNLOAD_START_TIMEOUT_MS_ENV: "270000"}, is_video_zip=True) == 270000
     for raw in ("not-a-number", "inf", "nan"):
-        assert H.download_start_timeout_ms({H.DOWNLOAD_START_TIMEOUT_MS_ENV: raw}, is_video_zip=True) == 600000
+        assert H.download_start_timeout_ms({H.DOWNLOAD_START_TIMEOUT_MS_ENV: raw}, is_video_zip=True) == 180000
 
 
 class _Card:
