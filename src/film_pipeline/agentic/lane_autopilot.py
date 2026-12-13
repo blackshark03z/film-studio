@@ -174,10 +174,11 @@ def _file_sha256_safe(path: Path) -> Optional[str]:
 
 _PREPROD_SCHEMA_VERSION = "preprod/1"
 _VALID_CHECKS_VERSIONS = frozenset({
-    "preprod-review/3",
-    "preprod-review/4",
-    "preprod-review/3+gap-g7/1",
-    "preprod-review/4+gap-g7/1",
+    f"{base}{g7}{sd}{p1c}"
+    for base in ("preprod-review/3", "preprod-review/4")
+    for g7 in ("", "+gap-g7/1")
+    for sd in ("", "+scene-drama/1")
+    for p1c in ("", "+p1-causality/1")
 })
 _S1_CHECKS_VERSION_FLAGS = (
     "review_s1_v1",
@@ -199,8 +200,231 @@ def _expected_checks_version(bible: Any) -> str:
     edge_on = rules.get("blocking_v1") is True and rules.get("presence_edge_v1") is True
     changed = edge_on or any(rules.get(k) is True for k in _S1_CHECKS_VERSION_FLAGS)
     ver = "preprod-review/4" if changed else "preprod-review/3"
-    return ver + "+gap-g7/1" if rules.get("gap_g7_v1") is True else ver
+    if rules.get("gap_g7_v1") is True:
+        ver += "+gap-g7/1"
+    if rules.get("scene_drama_contract_v1") is True:
+        ver += "+scene-drama/1"
+    if (
+        rules.get("model_first_preprod_v1") is True
+        or rules.get("sequence_continuity_v1") is True
+        or rules.get("cinema_staging_v2") is True
+    ):
+        ver += "+p1-causality/1"
+    return ver
 _PREPROD_LENSES = ("continuity", "story_flow", "generability")
+_AP_S1_WORD_RE = re.compile(
+    r"(?:TIME|DAY|NIGHT|DAYTIME|NIGHTTIME|DAYLIGHT|OPENING|ARRIV\w*|APPEAR\w*|DISAPPEAR\w*|VANISH\w*|"
+    r"EXIT\w*|CUSTODY|LOCK|LOCKED|UNESTABLISH\w*|UNPLANT\w*)"
+)
+
+
+def _ap_is_s1_class(name: Any) -> bool:
+    """Pure-stdlib mirror of preprod_review.is_s1_class (R8-H01: whole-word match, so CLOCK_MOTION_RISK is not LOCK)."""
+    words = re.findall(r"[A-Z0-9]+", str(name).upper())
+    if any(_AP_S1_WORD_RE.fullmatch(w) for w in words) or "_MUST_SHOW_" in f"_{'_'.join(words)}_":
+        return True
+    if {"PROP", "PROPS"} & set(words) and "STATE" in words:
+        return True
+    return "STATE" in words and any(w.startswith(("MISMATCH", "JUMP")) for w in words)
+
+
+def _ap_norm_ft(text: Any) -> str:
+    return " ".join(str(text or "").split()).casefold()
+
+
+def _ap_ft_digest(text: Any) -> str:
+    return hashlib.sha256(_ap_norm_ft(text).encode("utf-8")).hexdigest()
+
+
+class _ApSettledIndex:
+    """Pure-stdlib mirror of preprod_review._SettledIndex (exact wording, one settled row per answer finding)."""
+
+    def __init__(self, findings_list: Sequence[Any]) -> None:
+        self.exact: Dict[Tuple[str, str, str, str], int] = {}
+        self.cover_digest: Dict[Tuple[str, str, str], int] = {}
+        self.waivers = {}
+        self.used_waivers = {}
+        for fr in findings_list:
+            if not isinstance(fr, dict):
+                continue
+            src = str(fr.get("source") or "").strip()
+            cls = str(fr.get("class") or "").strip().upper()
+            bid = str(fr.get("beat_id") or "").strip()
+            raw_txt = str(fr.get("finding") or "")
+            if str(fr.get("status") or "open").strip().lower() in ("fixed", "waived"):
+                mf_list = fr.get("merged_findings")
+                segs = [s for s in (_ap_norm_ft(x) for x in mf_list) if s] if isinstance(mf_list, list) and mf_list else []
+                for seg in segs or [_ap_norm_ft(raw_txt)]:
+                    k = (src, cls, bid, seg)
+                    counts = self.waivers if fr.get("status") == "waived" else self.exact
+                    counts[k] = counts.get(k, 0) + 1
+            if cls == "COVERAGE_ELSEWHERE":
+                dg = fr.get("orig_finding_sha256")
+                if isinstance(dg, str) and dg:
+                    k3 = (src, bid, dg)
+                    self.cover_digest[k3] = self.cover_digest.get(k3, 0) + 1
+
+    def consume(self, lens: str, cls: str, bid: str, text: Any) -> bool:
+        nt = _ap_norm_ft(text)
+        if not nt:
+            return False
+        k = (lens, cls, bid, nt)
+        if self.used_waivers.get(k, 0) < self.waivers.get(k, 0):
+            self.used_waivers[k] = self.used_waivers.get(k, 0) + 1
+            return True
+        if self.exact.get(k, 0) > 0:
+            self.exact[k] -= 1
+            return True
+        if re.search(r"MUST[\W_]*SHOW", cls):
+            k3 = (lens, bid, _ap_ft_digest(text))
+            if self.cover_digest.get(k3, 0) > 0:
+                self.cover_digest[k3] -= 1
+                return True
+        return False
+
+
+def _ap_unsettled_blocking_lens_finding(
+    ans_dir: Path,
+    ans_hashes: Dict[str, Any],
+    findings_list: List[Any],
+    *,
+    s1_on: bool,
+) -> Optional[str]:
+    settled = _ApSettledIndex(findings_list)
+    for aname in sorted(ans_hashes.keys()):
+        ap = ans_dir / Path(str(aname)).name
+        if not ap.is_file():
+            return f"missing answer file {aname}"
+        try:
+            adoc = json.loads(ap.read_text(encoding="utf-8-sig"))
+        except (OSError, ValueError):
+            return f"unreadable answer file {aname}"
+        if not isinstance(adoc, dict) or not isinstance(adoc.get("findings"), list):
+            return f"malformed answer file {aname}"
+        alens = str(adoc.get("lens") or "").strip()
+        for af in adoc["findings"]:
+            if not isinstance(af, dict):
+                return f"non-object finding in {aname}"
+            asev = str(af.get("severity") or "").strip().upper()
+            acls = str(af.get("class") or "").strip().upper()
+            abid = str(af.get("beat_id") or "").strip()
+            is_s1_warn = s1_on and asev == "WARN" and _ap_is_s1_class(acls)
+            if (asev == "HARD" or is_s1_warn) and not settled.consume(alens, acls, abid, af.get("finding")):
+                return f"{alens}|{acls}|{abid} in {aname}"
+    return None
+
+
+_AP_VERIFY_STATE_RE = re.compile(r"verify_r(\d+)_state\.json$")
+
+
+def _ap_verify_answer_unsettled(adoc: Dict[str, Any], lens: str, findings_list: List[Any], *, s1_on: bool,
+                                index: Optional[_ApSettledIndex] = None) -> Optional[str]:
+    idx = index if index is not None else _ApSettledIndex(findings_list)
+    for af in adoc.get("findings") or []:
+        if not isinstance(af, dict):
+            return "non-object finding"
+        asev = str(af.get("severity") or "").strip().upper()
+        acls = str(af.get("class") or "").strip().upper()
+        abid = str(af.get("beat_id") or "").strip()
+        if (asev == "HARD" or (s1_on and asev == "WARN" and _ap_is_s1_class(acls))) and not idx.consume(lens, acls, abid, af.get("finding")):
+            return f"{lens}|{acls}|{abid}"
+    return None
+
+
+def _valid_verify_tasks(doc: dict, rnd: int) -> bool:
+    tasks = doc.get("tasks")
+    skipped = doc.get("skipped")
+    digest = doc.get("digest")
+    if (doc.get("round") != rnd or not isinstance(tasks, list) or len(tasks) != len(_PREPROD_LENSES)
+            or not isinstance(skipped, list) or len(skipped) >= len(_PREPROD_LENSES)
+            or not isinstance(digest, str) or not digest.strip()):
+        return False
+    if not all(isinstance(t, dict) and t.get("lens") in _PREPROD_LENSES and
+               Path(str(t.get("answer"))).name == f"verify_r{rnd:02d}_{t['lens']}.{digest[:8]}.json"
+               for t in tasks):
+        return False
+    if sorted(t["lens"] for t in tasks) != sorted(_PREPROD_LENSES) or not all(x in _PREPROD_LENSES for x in skipped):
+        return False
+    if len(set(skipped)) != len(skipped):
+        return False
+    applied = doc.get("applied")
+    return applied is None or (isinstance(applied, dict) and applied.get("round") == rnd
+                               and applied.get("skipped") == skipped
+                               and applied.get("answered") == sorted(set(_PREPROD_LENSES) - set(skipped)))
+
+
+def _valid_verify_findings(rows: Any) -> bool:
+    return isinstance(rows, list) and all(
+        isinstance(f, dict) and f.get("severity") in ("HARD", "WARN", "OK")
+        and all(isinstance(f.get(k), str) and f[k].strip() for k in ("beat_id", "class", "finding"))
+        for f in rows
+    )
+
+
+def _ap_verify_history_broken(
+    pdir: Path,
+    current_round: Optional[int],
+    findings_list: Optional[List[Any]] = None,
+    *,
+    shared_idx: Optional[_ApSettledIndex] = None,
+    s1_on: bool = False,
+) -> Optional[str]:
+    rdir = pdir / "preprod" / "review"
+    adir = pdir / "preprod" / "answers"
+    if not rdir.is_dir():
+        return None
+    idx = shared_idx or _ApSettledIndex(findings_list or [])
+    for sp in sorted(rdir.glob("verify_r*_state.json")):
+        m = _AP_VERIFY_STATE_RE.search(sp.name)
+        if not m or sp.name != f"verify_r{int(m.group(1)):02d}_state.json":
+            return "invalid verify state filename"
+        if int(m.group(1)) == current_round:
+            continue
+        rr = int(m.group(1))
+        try:
+            sdoc = json.loads(sp.read_text(encoding="utf-8-sig"))
+        except (OSError, ValueError):
+            return f"verify round {rr} state unreadable"
+        if not isinstance(sdoc, dict) or not _valid_verify_tasks(sdoc, rr):
+            return f"verify round {rr} state malformed"
+        applied_doc = sdoc.get("applied")
+        if isinstance(applied_doc, dict) and applied_doc.get("full_review_invalidated") is True:
+            return f"verify round {rr} invalidated the full review"
+        skipped = {str(x) for x in (sdoc.get("skipped") or [])}
+        tasks = [t for t in sdoc["tasks"] if isinstance(t, dict)]
+        names = [(str(t.get("lens") or "").strip(), Path(str(t.get("answer") or "")).name) for t in tasks]
+        any_answer = any(n and (adir / n).is_file() for _l, n in names)
+        if not isinstance(applied_doc, dict) and not any_answer:
+            continue
+        if not isinstance(applied_doc, dict):
+            return f"verify round {rr} has unapplied answers"
+        # verify_gate deduplicates active waivers across rounds. Fixed rows stay consumed.
+        idx.used_waivers.clear()
+        for tlens, tname in names:
+            if tlens in skipped:
+                if (adir / tname).is_file():
+                    return f"verify round {rr} skipped answer present"
+                continue
+            apth = adir / tname if tname else None
+            if apth is None or not apth.is_file():
+                return f"verify round {rr} answer {tname or tlens} missing"
+            try:
+                adoc = json.loads(apth.read_text(encoding="utf-8-sig"))
+            except (OSError, ValueError):
+                return f"verify round {rr} answer {tname} unreadable"
+            if (
+                not isinstance(adoc, dict)
+                or adoc.get("lens") != tlens
+                or adoc.get("round") != rr
+                or not _valid_verify_findings(adoc.get("findings"))
+                or not isinstance(adoc.get("closed"), list)
+            ):
+                return f"verify round {rr} answer {tname} invalid"
+            if findings_list is not None:
+                bad = _ap_verify_answer_unsettled(adoc, tlens, findings_list or [], s1_on=s1_on, index=idx)
+                if bad:
+                    return f"verify round {rr} answer {tname} has unsettled blocking finding ({bad})"
+    return None
 
 
 def _is_sha256_hex(val: Any) -> bool:
@@ -229,7 +453,7 @@ def _film_chapters_from_beats(project_dir: Path) -> List[str]:
     if not bp.is_file():
         return []
     try:
-        raw = json.loads(bp.read_text(encoding="utf-8"))
+        raw = json.loads(bp.read_text(encoding="utf-8-sig"))
         if isinstance(raw, dict):
             raw = raw.get("beats") or []
         if not isinstance(raw, list):
@@ -245,11 +469,11 @@ def _film_chapters_from_beats(project_dir: Path) -> List[str]:
         return []
 
 
-def _valid_lens_answer_file(path: Path, expected_lens: str = "") -> bool:
+def _valid_lens_answer_file(path: Path, expected_lens: str = "", expected_chapter: str = "") -> bool:
     if not path.is_file():
         return False
     try:
-        doc = json.loads(path.read_text(encoding="utf-8"))
+        doc = json.loads(path.read_text(encoding="utf-8-sig"))
     except (OSError, ValueError):
         return False
     if not isinstance(doc, dict):
@@ -260,6 +484,8 @@ def _valid_lens_answer_file(path: Path, expected_lens: str = "") -> bool:
         return False
     if expected_lens and lens_v != expected_lens:
         return False
+    if expected_chapter and ch_v != expected_chapter:
+        return False
     return True
 
 
@@ -269,7 +495,7 @@ def _pending_lens_tasks(project_dir: Path) -> Tuple[bool, int, List[str]]:
     if not state_path.is_file():
         return False, 0, []
     try:
-        st = json.loads(state_path.read_text(encoding="utf-8"))
+        st = json.loads(state_path.read_text(encoding="utf-8-sig"))
     except (OSError, ValueError):
         return True, 1, []
     tasks = st.get("lens_tasks") if isinstance(st, dict) else None
@@ -278,6 +504,7 @@ def _pending_lens_tasks(project_dir: Path) -> Tuple[bool, int, List[str]]:
     ans_dir = Path(project_dir) / "preprod" / "answers"
     unanswered = 0
     seen_pairs: Set[Tuple[str, str]] = set()
+    seen_answer_files: Dict[str, Tuple[str, str]] = {}
     ans_names: List[str] = []
     for t in tasks:
         if not isinstance(t, dict):
@@ -290,9 +517,14 @@ def _pending_lens_tasks(project_dir: Path) -> Tuple[bool, int, List[str]]:
         raw_ans = str(t.get("answer") or "").strip()
         ans_name = Path(raw_ans).name if raw_ans else ""
         if ans_name:
+            prev_pair = seen_answer_files.get(ans_name)
+            if prev_pair is not None and prev_pair != (ch_id, lens_name):
+                unanswered += 1
+            else:
+                seen_answer_files[ans_name] = (ch_id, lens_name)
             ans_names.append(ans_name)
         local_ans = (ans_dir / ans_name) if ans_name else None
-        if not (local_ans and _valid_lens_answer_file(local_ans, lens_name)):
+        if not (local_ans and _valid_lens_answer_file(local_ans, expected_lens=lens_name, expected_chapter=ch_id)):
             unanswered += 1
     state_chapters = [str(ch or "").strip() for ch in (st.get("chapters") or []) if str(ch or "").strip()] if isinstance(st.get("chapters"), list) else []
     film_chapters = _film_chapters_from_beats(project_dir)
@@ -318,12 +550,13 @@ def keyframes_block(project_dir: Path) -> str:
         if (pdir / "shots_manifest.json").is_file() and (
             (pdir / "preprod" / "manifest.json").is_file()
             or (pdir / "story_bible.json").is_file()
+            or (pdir / "handoff_lock.json").is_file()
             or (pdir / "cs_handoff_meta.json").is_file()
         ):
             return f"{_PREPROD_REPORT_FILE} missing (film has not completed preprod review)"
         return ""
     try:
-        rep = json.loads(path.read_text(encoding="utf-8"))
+        rep = json.loads(path.read_text(encoding="utf-8-sig"))
         if not isinstance(rep, dict):
             return f"{_PREPROD_REPORT_FILE} cannot be read (TypeError)"
         kb = rep.get("keyframes_blocked")
@@ -368,15 +601,21 @@ def keyframes_block(project_dir: Path) -> str:
             return ""
         if rep.get("schema_version") != _PREPROD_SCHEMA_VERSION:
             return f"{_PREPROD_REPORT_FILE} is incomplete (invalid schema_version {rep.get('schema_version')!r})"
+        if rep.get("full_review_invalidated") is True or (
+            isinstance(rep.get("verify"), dict) and rep["verify"].get("full_review_invalidated") is True
+        ):
+            return f"{_PREPROD_REPORT_FILE}: full review invalidated by a verify pass (run the full review again)"
         expected_cv: Optional[str] = None
+        _b_kb: Dict[str, Any] = {}
         bible_path_kb = pdir / "story_bible.json"
         if bible_path_kb.is_file():
             try:
-                _b_kb = json.loads(bible_path_kb.read_text(encoding="utf-8"))
-                if isinstance(_b_kb, dict):
-                    expected_cv = _expected_checks_version(_b_kb)
+                _b_kb = json.loads(bible_path_kb.read_text(encoding="utf-8-sig"))
             except (OSError, ValueError):
-                expected_cv = None
+                return f"{_PREPROD_REPORT_FILE} cannot verify checks_version (story_bible.json unreadable)"
+            if not isinstance(_b_kb, dict):
+                return f"{_PREPROD_REPORT_FILE} cannot verify checks_version (story_bible.json invalid)"
+            expected_cv = _expected_checks_version(_b_kb)
         if expected_cv is not None:
             if rep.get("checks_version") != expected_cv:
                 return f"{_PREPROD_REPORT_FILE} has mismatched checks_version ({rep.get('checks_version')!r} != {expected_cv!r})"
@@ -398,6 +637,15 @@ def keyframes_block(project_dir: Path) -> str:
         rev_hashes = rep.get("reviewed_hashes")
         if not isinstance(rev_hashes, dict):
             return f"{_PREPROD_REPORT_FILE} is incomplete (missing reviewed_hashes)"
+        if "full_review_hashes" in rep:
+            full_rh = rep.get("full_review_hashes")
+            if not isinstance(full_rh, dict) or not full_rh:
+                return f"{_PREPROD_REPORT_FILE} is incomplete (invalid full_review_hashes)"
+            for fk_rh in ("beats_sha256", "bible_sha256", "manifest_sha256", "review_state_sha256", "answers_sha256"):
+                if fk_rh in full_rh or fk_rh in rev_hashes:
+                    if full_rh.get(fk_rh) != rev_hashes.get(fk_rh):
+                        return f"{_PREPROD_REPORT_FILE} is inconsistent (reviewed_hashes disagrees with full_review_hashes on {fk_rh})"
+        _s1_ap = bool(isinstance(_b_kb.get("world_rules"), dict) and _b_kb["world_rules"].get("review_s1_v1") is True)
         for fname, hkey in (
             ("beats.json", "beats_sha256"),
             ("story_bible.json", "bible_sha256"),
@@ -406,16 +654,19 @@ def keyframes_block(project_dir: Path) -> str:
             want = rev_hashes.get(hkey)
             exists_now = (pdir / fname).is_file()
             cur = _file_sha256_safe(pdir / fname)
-            if want:
-                if not _is_sha256_hex(want):
-                    return f"{_PREPROD_REPORT_FILE} is incomplete (invalid {hkey})"
-                if not cur:
-                    return f"{_PREPROD_REPORT_FILE} is stale ({fname} missing after review)"
-                if cur != want:
-                    return f"{_PREPROD_REPORT_FILE} is stale ({fname} changed after review)"
-            elif exists_now:
-                return f"{_PREPROD_REPORT_FILE} is incomplete (missing {hkey})"
+            if not want or not _is_sha256_hex(want):
+                return f"{_PREPROD_REPORT_FILE} is incomplete (missing or invalid {hkey})"
+            if not exists_now or not cur:
+                return f"{_PREPROD_REPORT_FILE} is stale ({fname} missing after review)"
+            if cur != want:
+                return f"{_PREPROD_REPORT_FILE} is stale ({fname} changed after review)"
         has_verify_key = "verify" in rep and rep.get("verify") is not None
+        if not has_verify_key and any(k in rev_hashes for k in ("verify_state_sha256", "verify_answers_sha256")):
+            return f"{_PREPROD_REPORT_FILE} is incomplete (verify block missing but reviewed_hashes record a verify pass)"
+        if not has_verify_key:
+            broken_trail = _ap_verify_history_broken(pdir, None, findings_list, s1_on=_s1_ap)
+            if broken_trail:
+                return f"{_PREPROD_REPORT_FILE} is stale ({broken_trail})"
         if has_verify_key:
             valid_v, v_rnd = _is_valid_verify_block(rep.get("verify"))
             if not valid_v or v_rnd is None:
@@ -427,7 +678,7 @@ def keyframes_block(project_dir: Path) -> str:
             if _file_sha256_safe(vst_path) != want_vst:
                 return f"{_PREPROD_REPORT_FILE} is stale (verify state missing or changed after review)"
             try:
-                vst_doc = json.loads(vst_path.read_text(encoding="utf-8"))
+                vst_doc = json.loads(vst_path.read_text(encoding="utf-8-sig"))
             except (OSError, ValueError):
                 return f"{_PREPROD_REPORT_FILE} is incomplete (unreadable verify state)"
             v_block = rep.get("verify")
@@ -437,7 +688,7 @@ def keyframes_block(project_dir: Path) -> str:
                 or not (isinstance(vst_doc.get("digest"), str) and vst_doc["digest"].strip())
                 or vst_doc.get("applied") != v_block
                 or not isinstance(vst_doc.get("tasks"), list)
-                or not vst_doc["tasks"]
+                or not _valid_verify_tasks(vst_doc, v_rnd)
             ):
                 return f"{_PREPROD_REPORT_FILE} is incomplete (invalid verify state contents)"
             v_task_lenses = {
@@ -454,34 +705,72 @@ def keyframes_block(project_dir: Path) -> str:
             if not isinstance(v_ans_hashes, dict) or not v_ans_hashes:
                 return f"{_PREPROD_REPORT_FILE} is incomplete (missing verify_answers_sha256)"
             ans_dir = pdir / "preprod" / "answers"
+            v_idx = _ApSettledIndex(findings_list)
             for t in vst_doc["tasks"]:
                 if not isinstance(t, dict):
                     return f"{_PREPROD_REPORT_FILE} is incomplete (malformed verify task)"
                 tlens = str(t.get("lens") or "").strip()
-                if tlens in v_skipped:
-                    continue
                 tname = Path(str(t.get("answer") or "")).name
+                if tlens in v_skipped:
+                    if (ans_dir / tname).is_file():
+                        return f"verify round {v_rnd} skipped answer present"
+                    continue
                 if not tname or tname not in v_ans_hashes:
                     return f"{_PREPROD_REPORT_FILE} is incomplete (verify answer {tname or tlens} missing from reviewed_hashes)"
                 v_ap = ans_dir / tname
                 if not _is_sha256_hex(v_ans_hashes.get(tname)) or _file_sha256_safe(v_ap) != v_ans_hashes.get(tname):
                     return f"{_PREPROD_REPORT_FILE} is stale (verify answer {tname} missing or changed after review)"
                 try:
-                    v_adoc = json.loads(v_ap.read_text(encoding="utf-8"))
+                    v_adoc = json.loads(v_ap.read_text(encoding="utf-8-sig"))
                 except (OSError, ValueError):
                     return f"{_PREPROD_REPORT_FILE} is stale (verify answer {tname} unreadable)"
                 if (
                     not isinstance(v_adoc, dict)
                     or v_adoc.get("lens") != tlens
                     or v_adoc.get("round") != v_rnd
-                    or not isinstance(v_adoc.get("findings"), list)
+                    or not _valid_verify_findings(v_adoc.get("findings"))
                     or not isinstance(v_adoc.get("closed"), list)
                 ):
                     return f"{_PREPROD_REPORT_FILE} is stale (verify answer {tname} invalid)"
+                unsettled_va = _ap_verify_answer_unsettled(v_adoc, tlens, findings_list, s1_on=_s1_ap, index=v_idx)
+                if unsettled_va:
+                    return f"{_PREPROD_REPORT_FILE} has unverified blocking verify finding ({unsettled_va} in {tname})"
+            broken_hist = _ap_verify_history_broken(pdir, v_rnd, findings_list, s1_on=_s1_ap, shared_idx=v_idx)
+            if broken_hist:
+                return f"{_PREPROD_REPORT_FILE} is stale ({broken_hist})"
             for aname, want_asha in v_ans_hashes.items():
                 if not _is_sha256_hex(want_asha) or _file_sha256_safe(ans_dir / Path(aname).name) != want_asha:
                     return f"{_PREPROD_REPORT_FILE} is stale (verify answer {aname} missing or changed after review)"
-            if has_state:
+            rdir_kb = pdir / "preprod" / "review"
+            prior_verify_full = False
+            if rdir_kb.is_dir():
+                for vp_kb in rdir_kb.glob("verify_r*_state.json"):
+                    if not vp_kb.is_file():
+                        continue
+                    try:
+                        vdoc_kb = json.loads(vp_kb.read_text(encoding="utf-8-sig"))
+                        if not isinstance(vdoc_kb, dict) or vdoc_kb.get("had_full_review") is True:
+                            prior_verify_full = True
+                            break
+                    except (OSError, ValueError):
+                        prior_verify_full = True
+                        break
+            has_prior_full_trace = (
+                v_rnd > 1
+                or v_block.get("had_full_review") is True
+                or vst_doc.get("had_full_review") is True
+                or isinstance(rep.get("full_review_hashes"), dict)
+                or prior_verify_full
+                or (rdir_kb.is_dir() and any(
+                    p_kb.name.startswith("review_")
+                    or (p_kb.name.endswith("_view.md") and not p_kb.name.startswith("verify_"))
+                    or p_kb.name in ("applied_patches.json", "merge_state.json")
+                    for p_kb in rdir_kb.iterdir()
+                ))
+            )
+            if has_state or has_prior_full_trace or rev_hashes.get("review_state_sha256") or rev_hashes.get("answers_sha256"):
+                if not has_state:
+                    return f"{_PREPROD_REPORT_FILE} is stale (review_state.json missing after review)"
                 if unanswered > 0:
                     return f"{_PREPROD_REPORT_FILE}: lens review pending ({unanswered} unanswered or invalid lens answer(s))"
                 want_st = rev_hashes.get("review_state_sha256")
@@ -496,6 +785,9 @@ def keyframes_block(project_dir: Path) -> str:
                 for aname, want_asha in ans_hashes.items():
                     if not _is_sha256_hex(want_asha) or _file_sha256_safe(ans_dir / Path(aname).name) != want_asha:
                         return f"{_PREPROD_REPORT_FILE} is stale (lens answer {aname} changed after review)"
+                unsettled_v = _ap_unsettled_blocking_lens_finding(ans_dir, ans_hashes, findings_list, s1_on=_s1_ap)
+                if unsettled_v:
+                    return f"{_PREPROD_REPORT_FILE} has unverified blocking lens finding ({unsettled_v})"
         else:
             if not has_state:
                 return f"{_PREPROD_REPORT_FILE}: lens review pending (preprod review_state.json missing)"
@@ -522,8 +814,245 @@ def keyframes_block(project_dir: Path) -> str:
                     return f"{_PREPROD_REPORT_FILE} is stale (lens answer {aname} missing after review)"
                 if cur_asha != want_asha:
                     return f"{_PREPROD_REPORT_FILE} is stale (lens answer {aname} changed after review)"
+            unsettled_f = _ap_unsettled_blocking_lens_finding(ans_dir, ans_hashes, findings_list, s1_on=_s1_ap)
+            if unsettled_f:
+                return f"{_PREPROD_REPORT_FILE} has unverified blocking lens finding ({unsettled_f})"
     except (OSError, ValueError, AttributeError) as exc:
         return f"{_PREPROD_REPORT_FILE} cannot be read ({type(exc).__name__})"
+    rt_blk = _runtime_drift_block(pdir)
+    if rt_blk:
+        return rt_blk
+    return ""
+
+
+def _runtime_drift_block(pdir: Path) -> str:
+    """Pure-stdlib mirror of G04 runtime drift decision block in preprod_review.keyframes_block (M3 boundary-safe,
+    R3-H01/R3-H02 exact parity)."""
+    bible_p = pdir / "story_bible.json"
+    man_p = pdir / "shots_manifest.json"
+    if not (bible_p.is_file() and man_p.is_file()):
+        return ""
+    try:
+        bible = json.loads(bible_p.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError):
+        return "runtime drift undecided (INPUT_UNREADABLE): story_bible.json is malformed or unreadable JSON"
+    if not isinstance(bible, dict):
+        return "runtime drift undecided (INPUT_UNREADABLE): story_bible.json must be a JSON object"
+    wr = bible.get("world_rules") if isinstance(bible.get("world_rules"), dict) else {}
+    if wr.get("model_first_preprod_v1") is not True:
+        return ""
+    try:
+        man = json.loads(man_p.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError):
+        return "runtime drift undecided (INPUT_UNREADABLE): shots_manifest.json is malformed or unreadable JSON"
+    if not isinstance(man, dict):
+        return "runtime drift undecided (INPUT_UNREADABLE): shots_manifest.json must be a JSON object"
+    raw_shots = man.get("shots")
+    if raw_shots is None or raw_shots == []:
+        return ""
+    if not isinstance(raw_shots, list):
+        return "runtime drift undecided (MANIFEST_SHOTS_INVALID): shots_manifest.json shots must be a list"
+    for idx, sh in enumerate(raw_shots):
+        if not isinstance(sh, dict):
+            return f"runtime drift undecided (MANIFEST_SHOTS_INVALID): shots_manifest.json shot[{idx}] is not a JSON object"
+        sid = str(sh.get("shot_id") or f"shot[{idx}]")
+        if "duration_s" in sh and sh["duration_s"] is not None:
+            d = sh["duration_s"]
+            if isinstance(d, bool) or not isinstance(d, (int, float)) or not math.isfinite(float(d)) or float(d) <= 0.0:
+                return f"runtime drift undecided (MANIFEST_SHOTS_INVALID): {sid}: invalid duration_s ({d!r})"
+        if "target_trim_duration_s" in sh and sh["target_trim_duration_s"] is not None:
+            t = sh["target_trim_duration_s"]
+            if isinstance(t, bool) or not isinstance(t, (int, float)) or not math.isfinite(float(t)) or float(t) < 0.0:
+                return f"runtime drift undecided (MANIFEST_SHOTS_INVALID): {sid}: invalid target_trim_duration_s ({t!r})"
+        if "pre_action_s" in sh and sh["pre_action_s"] is not None:
+            pa = sh["pre_action_s"]
+            if isinstance(pa, bool) or not isinstance(pa, (int, float)) or not math.isfinite(float(pa)) or float(pa) < 0.0:
+                return f"runtime drift undecided (MANIFEST_SHOTS_INVALID): {sid}: invalid pre_action_s ({pa!r})"
+    shots = list(raw_shots)
+
+    def _pos_num(val: Any, lbl: str) -> Tuple[Optional[float], Optional[str]]:
+        if val is None:
+            return None, None
+        if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(float(val)) or float(val) <= 0.0:
+            return None, f"invalid {lbl} ({val!r})"
+        return float(val), None
+
+    bible_t: Optional[float] = None
+    for lbl, raw in (("story_bible.target_runtime_s", bible.get("target_runtime_s")), ("world_rules.target_runtime_s", wr.get("target_runtime_s"))):
+        v, e = _pos_num(raw, lbl)
+        if e:
+            return f"runtime drift undecided (ROUTE_INIT_UNREADABLE): {e}"
+        if v is not None:
+            if bible_t is not None and abs(bible_t - v) > 0.5:
+                return f"runtime drift undecided (TARGET_CONFLICT): conflicting {lbl} ({v:.1f}s vs {bible_t:.1f}s)"
+            if bible_t is None:
+                bible_t = v
+    for lbl, raw_m in (("story_bible.target_minutes", bible.get("target_minutes")), ("world_rules.target_minutes", wr.get("target_minutes"))):
+        v, e = _pos_num(raw_m, lbl)
+        if e:
+            return f"runtime drift undecided (ROUTE_INIT_UNREADABLE): {e}"
+        if v is not None:
+            v_sec = v * 60.0
+            if bible_t is not None and abs(bible_t - v_sec) > 0.5:
+                return f"runtime drift undecided (TARGET_CONFLICT): conflicting {lbl} ({v_sec:.1f}s vs {bible_t:.1f}s)"
+            if bible_t is None:
+                bible_t = v_sec
+    ri_t: Optional[float] = None
+    if (pdir / "route_init.json").is_file():
+        try:
+            ri = json.loads((pdir / "route_init.json").read_text(encoding="utf-8-sig"))
+        except (OSError, ValueError):
+            return "runtime drift undecided (ROUTE_INIT_UNREADABLE): route_init.json is malformed or unreadable JSON"
+        if not isinstance(ri, dict):
+            return "runtime drift undecided (ROUTE_INIT_UNREADABLE): route_init.json must be a JSON object"
+        tgt = ri.get("target")
+        if tgt is not None and not isinstance(tgt, dict):
+            return "runtime drift undecided (ROUTE_INIT_UNREADABLE): route_init.json target field must be an object"
+        if isinstance(tgt, dict):
+            v_ts, e_ts = _pos_num(tgt.get("target_s"), "route_init.target.target_s")
+            if e_ts:
+                return f"runtime drift undecided (ROUTE_INIT_UNREADABLE): {e_ts}"
+            v_tm, e_tm = _pos_num(tgt.get("target_minutes"), "route_init.target.target_minutes")
+            if e_tm:
+                return f"runtime drift undecided (ROUTE_INIT_UNREADABLE): {e_tm}"
+            if v_ts is not None and v_tm is not None and abs(v_ts - v_tm * 60.0) > 0.5:
+                return f"runtime drift undecided (TARGET_CONFLICT): route_init.json target_s ({v_ts:.1f}s) conflicts with target_minutes ({v_tm * 60.0:.1f}s)"
+            if v_ts is not None:
+                ri_t = v_ts
+            elif v_tm is not None:
+                ri_t = v_tm * 60.0
+    pm_t: Optional[float] = None
+    if (pdir / "preprod" / "manifest.json").is_file():
+        try:
+            pm = json.loads((pdir / "preprod" / "manifest.json").read_text(encoding="utf-8-sig"))
+        except (OSError, ValueError):
+            return "runtime drift undecided (ROUTE_INIT_UNREADABLE): preprod/manifest.json is malformed or unreadable JSON"
+        if not isinstance(pm, dict):
+            return "runtime drift undecided (ROUTE_INIT_UNREADABLE): preprod/manifest.json must be a JSON object"
+        v_pm, e_pm = _pos_num(pm.get("target_minutes"), "preprod/manifest.json target_minutes")
+        if e_pm:
+            return f"runtime drift undecided (ROUTE_INIT_UNREADABLE): {e_pm}"
+        if v_pm is not None:
+            pm_t = v_pm * 60.0
+    if bible_t is not None and ri_t is not None and abs(bible_t - ri_t) > 0.15:
+        return f"runtime drift undecided (TARGET_CONFLICT): story_bible target ({bible_t:.1f}s) conflicts with route_init.json ({ri_t:.1f}s)"
+    target_s: Optional[float] = bible_t if bible_t is not None else (ri_t if ri_t is not None else pm_t)
+
+    # Check ANIMATIC/animatic_report.json BEFORE returning early on missing target (R2-H01 parity!)
+    anim_s: Optional[float] = None
+    anim_sha: Optional[str] = None
+    anim_p = pdir / "ANIMATIC" / "animatic_report.json"
+    if anim_p.is_file():
+        anim_sha = _file_sha256_safe(anim_p)
+        try:
+            adoc = json.loads(anim_p.read_text(encoding="utf-8-sig"))
+        except (OSError, ValueError):
+            return "runtime drift undecided (ANIMATIC_REPORT_UNREADABLE): ANIMATIC/animatic_report.json is malformed or unreadable JSON"
+        if not isinstance(adoc, dict):
+            return "runtime drift undecided (ANIMATIC_REPORT_UNREADABLE): ANIMATIC/animatic_report.json must be a JSON object"
+        ad = adoc.get("duration_s")
+        if isinstance(ad, bool) or not isinstance(ad, (int, float)) or not math.isfinite(float(ad)) or float(ad) <= 0:
+            return f"runtime drift undecided (ANIMATIC_REPORT_UNREADABLE): ANIMATIC/animatic_report.json has invalid duration_s ({ad!r})"
+        anim_s = float(ad)
+
+    dec_p = pdir / "runtime_decision.json"
+    dec_doc: Optional[Dict[str, Any]] = None
+    if dec_p.is_file():
+        try:
+            raw_d = json.loads(dec_p.read_text(encoding="utf-8-sig"))
+            if not isinstance(raw_d, dict):
+                return "runtime drift undecided (DECISION_UNREADABLE): runtime_decision.json must be a JSON object"
+            dec_doc = raw_d
+        except (OSError, ValueError):
+            return "runtime drift undecided (DECISION_UNREADABLE): runtime_decision.json is malformed JSON"
+    elif isinstance(bible.get("runtime_decision"), dict):
+        dec_doc = dict(bible["runtime_decision"])
+
+    if target_s is None or target_s <= 0:
+        if dec_doc is not None:
+            _ch_nt = dec_doc.get("decision").strip().lower() if isinstance(dec_doc.get("decision"), str) else ""
+            _ra_nt = dec_doc.get("animatic_report_sha256").strip().lower() if isinstance(dec_doc.get("animatic_report_sha256"), str) else ""
+            if _ra_nt and anim_sha is None:
+                return "runtime drift undecided (DECISION_STALE): decision references animatic_report_sha256 but ANIMATIC/animatic_report.json is missing"
+            if _ch_nt == "restage_script":
+                return "runtime drift undecided (RESTAGE_REQUIRED): decision=restage_script holds keyframes until restaged"
+        return ""
+
+    def _kept_s(sh: Dict[str, Any]) -> float:
+        clip = 10.0 if sh.get("duration_s") is None else float(sh["duration_s"])
+        trim = 0.0 if sh.get("target_trim_duration_s") is None else float(sh["target_trim_duration_s"])
+        stg = sh.get("staging") or sh.get("staging_plan")
+        if isinstance(stg, dict) and stg.get("kind") == "source_action":
+            return round(trim if sh.get("short_use") and trim > 0 and clip > trim + 0.5 else clip, 2)
+        line = sh.get("dialogue")
+        wcnt = len(re.findall(r"[^\W_]+(?:'[^\W_]+)*", line)) if isinstance(line, str) else 0
+        if wcnt > 0:
+            speech = wcnt / 2.4
+            pre = sh.get("pre_action_s")
+            lead = (0.5 + float(pre)) if (pre is not None and float(pre) > 0) else 0.25
+            return round(min(clip, max(1.5, lead + speech + 0.60)), 2)
+        return round(min(clip, trim) if trim > 0 else min(clip, 3.5 if clip <= 5.5 else 7.5), 2)
+
+    est_exact = sum(int(round(_kept_s(s) * 100)) for s in shots) / 100.0
+    est_s = round(est_exact, 1)
+    tol = 0.10
+    kept_drift = abs(est_exact - target_s) > tol * target_s + 1e-9
+    anim_drift = (anim_s is not None) and (abs(anim_s - target_s) > tol * target_s + 1e-9)
+    if not kept_drift and not anim_drift:
+        if dec_doc is not None:
+            _ch_nd = dec_doc.get("decision").strip().lower() if isinstance(dec_doc.get("decision"), str) else ""
+            _ra_nd = dec_doc.get("animatic_report_sha256").strip().lower() if isinstance(dec_doc.get("animatic_report_sha256"), str) else ""
+            if _ra_nd and anim_sha is None:
+                return "runtime drift undecided (DECISION_STALE): decision references animatic_report_sha256 but ANIMATIC/animatic_report.json is missing"
+            if _ch_nd == "restage_script":
+                return "runtime drift undecided (RESTAGE_REQUIRED): decision=restage_script holds keyframes until restaged"
+        return ""
+    if dec_doc is None:
+        return f"runtime drift undecided (UNDECIDED): kept={est_s}s vs target={target_s:.1f}s; record runtime_decision.json before keyframes"
+    raw_choice = dec_doc.get("decision")
+    raw_by = dec_doc.get("decided_by")
+    raw_reason = dec_doc.get("reason")
+    choice = raw_choice.strip().lower() if isinstance(raw_choice, str) else ""
+    if choice not in ("accept_shortfall", "accept_overrun", "adjust_target", "restage_script"):
+        return f"runtime drift undecided (INVALID_DECISION): invalid decision {raw_choice!r}"
+    if (
+        not isinstance(raw_by, str)
+        or not raw_by.strip()
+        or not isinstance(raw_reason, str)
+        or len(raw_reason.strip()) < 10
+    ):
+        return "runtime drift undecided (INVALID_DECISION): requires string decided_by and reason (>=10 chars)"
+    cur_msha = _file_sha256_safe(man_p)
+    rec_msha = str(dec_doc.get("manifest_sha256") or "").strip().lower()
+    if not rec_msha or (cur_msha and rec_msha != cur_msha.lower()):
+        return "runtime drift undecided (DECISION_STALE): manifest_sha256 missing or stale vs current shots_manifest.json"
+    rec_tgt = dec_doc.get("target_s")
+    if isinstance(rec_tgt, bool) or not isinstance(rec_tgt, (int, float)) or not math.isfinite(float(rec_tgt)) or abs(float(rec_tgt) - target_s) > 0.15:
+        return f"runtime drift undecided (DECISION_STALE): target_s ({rec_tgt!r}) missing or stale vs current target={target_s:.1f}s"
+    rec_asha = str(dec_doc.get("animatic_report_sha256") or "").strip().lower()
+    if anim_sha is not None:
+        if not rec_asha or rec_asha != anim_sha.lower():
+            return "runtime drift undecided (DECISION_STALE): animatic_report_sha256 missing or stale vs current ANIMATIC/animatic_report.json"
+    elif rec_asha:
+        return "runtime drift undecided (DECISION_STALE): decision references animatic_report_sha256 but ANIMATIC/animatic_report.json is missing"
+    if choice == "restage_script":
+        return "runtime drift undecided (RESTAGE_REQUIRED): decision=restage_script holds keyframes until restaged"
+    drifting_vals: List[Tuple[str, float]] = []
+    if kept_drift:
+        drifting_vals.append(("kept", est_exact))
+    if anim_drift and anim_s is not None:
+        drifting_vals.append(("animatic", anim_s))
+    if choice == "accept_shortfall" and any(val >= target_s for _, val in drifting_vals):
+        return "runtime drift undecided (DECISION_DIRECTION_MISMATCH): accept_shortfall cannot waive an overrun"
+    if choice == "accept_overrun" and any(val <= target_s for _, val in drifting_vals):
+        return "runtime drift undecided (DECISION_DIRECTION_MISMATCH): accept_overrun cannot waive a shortfall"
+    if choice == "adjust_target":
+        nt = dec_doc.get("new_target_s")
+        if isinstance(nt, bool) or not isinstance(nt, (int, float)) or not math.isfinite(float(nt)) or float(nt) <= 0:
+            return "runtime drift undecided (INVALID_DECISION): adjust_target requires positive numeric new_target_s"
+        nt_f = float(nt)
+        if abs(est_exact - nt_f) > tol * nt_f + 1e-9 or (anim_s is not None and abs(anim_s - nt_f) > tol * nt_f + 1e-9):
+            return "runtime drift undecided (INVALID_DECISION): new_target_s still disagrees with measured runtime"
     return ""
 
 

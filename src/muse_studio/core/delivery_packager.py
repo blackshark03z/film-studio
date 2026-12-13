@@ -7,7 +7,9 @@ Cinema Delivery Packager (v4 Post-Production):
 - Commercial Promo & Distribution Kit: Trailer, Face-Centered 9:16 Vertical Shorts & 1080p Poster (`build_delivery_kit`)
 """
 
+import hashlib
 import json
+import math
 import os
 import re
 import shutil
@@ -1901,3 +1903,1328 @@ class DeliveryPackager:
             pass
         subprocess.run(cmd, check=True, **low_kw)
         return out_jpg
+
+    # ----------------- G18: DELIVERY MANIFEST, RIGHTS LEDGER, VERTICAL SAFE-ZONE & RELEASE SEPARATION -----------------
+    DELIVERY_MANIFEST_NAME = "delivery_manifest.json"
+    RIGHTS_LEDGER_NAME = "rights_ledger.json"
+    DELIVERY_ATTESTATION_NAME = "delivery_attestation.json"
+    REQUIRED_KIT_ARTIFACTS: Tuple[str, ...] = ("trailer_mp4", "shorts_mp4", "poster_png")
+    VALID_RIGHTS_KINDS = frozenset({"voice", "music", "sfx", "ambience", "foley", "visual", "script", "font"})
+    CLEARED_LICENSE_STATUSES = frozenset({"cleared", "original", "cc0", "licensed"})
+    VERTICAL_SAFE_ZONE_SPEC: Dict[str, Any] = {
+        "width": 1080,
+        "height": 1920,
+        "top_margin_pct": 15.0,
+        "bottom_margin_pct": 20.0,
+        "side_margin_pct": 6.0,
+        "safe_box_px": [65, 288, 1015, 1536],  # [x_min, y_min, x_max, y_max]
+    }
+
+    @staticmethod
+    def _file_sha256_safe(path: Path) -> Optional[str]:
+        try:
+            p = Path(path)
+            if not p.is_file():
+                return None
+            h = hashlib.sha256()
+            with open(p, "rb") as fh:
+                for chunk in iter(lambda: fh.read(1 << 20), b""):
+                    h.update(chunk)
+            return h.hexdigest()
+        except OSError:
+            return None
+
+    @classmethod
+    def validate_vertical_safe_zone(cls, layout: Any) -> Dict[str, Any]:
+        """Validate 9:16 vertical shorts overlay/subtitle boxes against platform UI safe margins (G18 / H06)."""
+        spec = cls.VERTICAL_SAFE_ZONE_SPEC
+        xmin, ymin, xmax, ymax = spec["safe_box_px"]
+        if layout is None:
+            return {"ok": True, "checked": False, "spec": spec, "errors": []}
+        if not isinstance(layout, dict):
+            return {"ok": False, "checked": True, "spec": spec, "errors": ["vertical_safe_zone must be an object"]}
+        w = layout.get("width")
+        h = layout.get("height")
+        if (
+            isinstance(w, bool) or isinstance(h, bool)
+            or w != spec["width"] or h != spec["height"]
+        ):
+            return {"ok": False, "checked": True, "spec": spec, "errors": [f"expected explicit 1080x1920 vertical canvas, got {w!r}x{h!r}"]}
+        boxes = layout.get("boxes")
+        no_overlays = layout.get("no_overlays") is True
+        if boxes is None:
+            if no_overlays:
+                return {"ok": True, "checked": True, "spec": spec, "boxes_checked": 0, "no_overlays": True, "errors": []}
+            return {"ok": False, "checked": True, "spec": spec, "errors": ["vertical_safe_zone requires non-empty boxes list or explicit no_overlays=true"]}
+        if not isinstance(boxes, list):
+            return {"ok": False, "checked": True, "spec": spec, "errors": ["vertical_safe_zone.boxes must be a list"]}
+        if len(boxes) == 0 and not no_overlays:
+            return {"ok": False, "checked": True, "spec": spec, "errors": ["vertical_safe_zone.boxes is empty without explicit no_overlays=true"]}
+        errors: List[str] = []
+        for idx, bx in enumerate(boxes):
+            if not isinstance(bx, dict):
+                errors.append(f"box[{idx}] is not an object")
+                continue
+            label = str(bx.get("label") or f"box[{idx}]")
+            coords = [bx.get(k) for k in ("x1", "y1", "x2", "y2")]
+            if any(isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(float(v)) for v in coords):
+                errors.append(f"{label}: coordinates x1/y1/x2/y2 must be finite numbers")
+                continue
+            x1, y1, x2, y2 = (float(v) for v in coords)
+            if x2 <= x1 or y2 <= y1:
+                errors.append(f"{label}: non-positive box [{x1},{y1},{x2},{y2}]")
+                continue
+            if x1 < xmin or y1 < ymin or x2 > xmax or y2 > ymax:
+                errors.append(
+                    f"{label}: box [{x1:.0f},{y1:.0f},{x2:.0f},{y2:.0f}] violates 9:16 safe zone [{xmin},{ymin},{xmax},{ymax}]"
+                )
+        return {"ok": len(errors) == 0, "checked": True, "spec": spec, "boxes_checked": len(boxes), "errors": errors}
+
+    _PLACEHOLDER_STR_LITERALS = frozenset({
+        "true", "false", "none", "null", "n/a", "na", "undefined", "nil", "unknown", "tbd", "todo", "-",
+    })
+
+    @classmethod
+    def _clean_non_placeholder_str(cls, val: Any) -> str:
+        if not isinstance(val, str):
+            return ""
+        s = val.strip()
+        if not s or s.lower() in cls._PLACEHOLDER_STR_LITERALS:
+            return ""
+        return s
+
+    @classmethod
+    def validate_rights_ledger(cls, ledger: Any) -> Dict[str, Any]:
+        """Validate audio/voice/music/visual rights ledger (G18): every asset must be cleared & commercial_ok=True."""
+        if not isinstance(ledger, dict):
+            return {"ok": False, "asset_count": 0, "errors": ["rights_ledger missing or not a JSON object"]}
+        assets = ledger.get("assets")
+        if not isinstance(assets, list) or not assets:
+            return {"ok": False, "asset_count": 0, "errors": ["rights_ledger.assets must be a non-empty list"]}
+        errors: List[str] = []
+        for idx, item in enumerate(assets):
+            if not isinstance(item, dict):
+                errors.append(f"asset[{idx}] is not an object")
+                continue
+            raw_aid = item.get("asset_id")
+            raw_kind = item.get("kind")
+            raw_src = item.get("source")
+            raw_lic = item.get("license_status")
+            aid = cls._clean_non_placeholder_str(raw_aid)
+            kind = raw_kind.strip().lower() if isinstance(raw_kind, str) else ""
+            src = cls._clean_non_placeholder_str(raw_src)
+            lic = raw_lic.strip().lower() if isinstance(raw_lic, str) else ""
+            comm = item.get("commercial_ok")
+            if not aid:
+                errors.append(f"asset[{idx}]: missing or placeholder asset_id")
+            if kind not in cls.VALID_RIGHTS_KINDS:
+                errors.append(f"{aid or f'asset[{idx}]'}: invalid kind {kind!r}")
+            if not src:
+                errors.append(f"{aid or f'asset[{idx}]'}: missing or placeholder source")
+            if lic not in cls.CLEARED_LICENSE_STATUSES:
+                errors.append(f"{aid or f'asset[{idx}]'}: license_status {lic!r} is not cleared")
+            if comm is not True:
+                errors.append(f"{aid or f'asset[{idx}]'}: commercial_ok must be true (got {comm!r})")
+        return {"ok": len(errors) == 0, "asset_count": len(assets), "errors": errors}
+
+    _SRT_CUE_LINE_RE = re.compile(
+        r"^[ \t]*(\d{2}):(\d{2}):(\d{2}),(\d{3})[ \t]+-->[ \t]+(\d{2}):(\d{2}):(\d{2}),(\d{3})[ \t]*$"
+    )
+    _VTT_CUE_LINE_RE = re.compile(
+        r"^[ \t]*(?:(\d{2,}):)?(\d{2}):(\d{2})\.(\d{3})[ \t]+-->[ \t]+(?:(\d{2,}):)?(\d{2}):(\d{2})\.(\d{3})(?:[ \t]+([^\r\n]*))?$"
+    )
+    _VALID_CARRIER_FIELDS = frozenset({
+        "dialogue", "voiceover_text", "scene_card_overlay", "readable_insert",
+        "action_card", "title_card", "on_screen_text",
+    })
+
+    _MALFORMED_ARROW_LINE_RE = re.compile(
+        r"^\s*\d{1,2}:\d{2}(?::\d{2})?[.,]\d{2,3}\s*-+>\s*\d{1,2}:\d{2}"
+    )
+
+    @classmethod
+    def _parse_subtitle_timing_line(cls, ln: str, *, is_vtt: bool) -> bool:
+        if is_vtt:
+            m = cls._VTT_CUE_LINE_RE.match(ln)
+            if not m:
+                return False
+            vtt_settings = m.group(9) or ""
+            if "-->" in vtt_settings or "->" in vtt_settings:
+                return False
+            h1 = int(m.group(1) or 0)
+            m1, s1, ms1 = int(m.group(2)), int(m.group(3)), int(m.group(4))
+            h2 = int(m.group(5) or 0)
+            m2, s2, ms2 = int(m.group(6)), int(m.group(7)), int(m.group(8))
+        else:
+            m = cls._SRT_CUE_LINE_RE.match(ln)
+            if not m:
+                return False
+            h1, m1, s1, ms1, h2, m2, s2, ms2 = (int(g) for g in m.groups())
+        if m1 > 59 or s1 > 59 or m2 > 59 or s2 > 59:
+            return False
+        t1_ms = ((h1 * 60 + m1) * 60 + s1) * 1000 + ms1
+        t2_ms = ((h2 * 60 + m2) * 60 + s2) * 1000 + ms2
+        return t2_ms > t1_ms
+
+    @classmethod
+    def _has_valid_subtitle_cue(cls, text: str, ext: str = ".srt") -> bool:
+        """Validate SRT/VTT syntax strictly block-by-block (R4-H07 / R5-M04 / R6-M02):
+        - `.vtt` requires a `WEBVTT` header block, skips `NOTE`/`STYLE`/`REGION` blocks (never crediting fake
+          timestamps inside comments), and requires `.` millisecond timestamps on every cue block.
+        - `.srt` requires every blank-line-separated block to be a valid `,` millisecond cue block (rejecting
+          malformed single-arrow `->`, `.` timestamps, or trailing empty/broken cues).
+        - EVERY cue block must have 0<=mm<=59, 0<=ss<=59, end_ms > start_ms, AND non-empty caption payload text."""
+        clean_text = text[1:] if text.startswith("\ufeff") else text   # R9-M03: one optional BOM, never several
+        lines = clean_text.splitlines()
+        ext_l = str(ext or ".srt").strip().lower()
+        blocks: List[List[str]] = []
+        cur_blk: List[str] = []
+        for ln in lines:
+            if ln.strip() == "":
+                if cur_blk:
+                    blocks.append(cur_blk)
+                    cur_blk = []
+            else:
+                cur_blk.append(ln)
+        if cur_blk:
+            blocks.append(cur_blk)
+        if not blocks:
+            return False
+
+        valid_cues = 0
+        if ext_l == ".vtt":
+            # R8-M02: the signature is line 0, column 0 (after an optional BOM): no leading blank line, no leading space
+            first_raw = lines[0] if lines else ""
+            if not (first_raw == "WEBVTT" or first_raw.startswith(("WEBVTT ", "WEBVTT\t"))):
+                return False
+            hdr0 = blocks[0][0].strip()
+            if (
+                not (hdr0 == "WEBVTT" or hdr0.startswith(("WEBVTT ", "WEBVTT\t")))
+                or "-->" in hdr0
+                or "->" in hdr0
+            ):
+                return False
+            for hln in blocks[0][1:]:
+                if "-->" in hln or cls._MALFORMED_ARROW_LINE_RE.match(hln):
+                    return False
+            cue_blocks = blocks[1:]
+            for blk in cue_blocks:
+                first = blk[0].strip()
+                if (
+                    first in ("NOTE", "STYLE", "REGION")
+                    or first.startswith(("NOTE ", "NOTE\t", "STYLE ", "STYLE\t", "REGION ", "REGION\t"))
+                ):
+                    continue
+                if cls._parse_subtitle_timing_line(blk[0], is_vtt=True):
+                    t_idx = 0
+                elif (
+                    len(blk) >= 2
+                    and "-->" not in blk[0]
+                    and not cls._MALFORMED_ARROW_LINE_RE.match(blk[0])
+                    and cls._parse_subtitle_timing_line(blk[1], is_vtt=True)
+                ):
+                    t_idx = 1
+                else:
+                    return False
+                payload = blk[t_idx + 1:]
+                if not payload or not any(pl.strip() for pl in payload):
+                    return False
+                if any("-->" in pl or cls._MALFORMED_ARROW_LINE_RE.match(pl) for pl in payload):
+                    return False
+                valid_cues += 1
+            return valid_cues >= 1
+
+        for blk in blocks:
+            if cls._parse_subtitle_timing_line(blk[0], is_vtt=False):
+                t_idx = 0
+            elif len(blk) >= 2 and blk[0].strip().isdigit() and cls._parse_subtitle_timing_line(blk[1], is_vtt=False):
+                t_idx = 1
+            else:
+                return False
+            payload = blk[t_idx + 1:]
+            if not payload or not any(pl.strip() for pl in payload):
+                return False
+            if any("-->" in pl or cls._MALFORMED_ARROW_LINE_RE.match(pl) for pl in payload):
+                return False
+            valid_cues += 1
+        return valid_cues >= 1
+
+    @classmethod
+    def _live_recompute_story_fact_errors(
+        cls,
+        project_dir: Path,
+        bible: Optional[Dict[str, Any]],
+        master_mp4: Path,
+        master_lock: Optional[Dict[str, Any]],
+        sfa_doc: Dict[str, Any],
+    ) -> List[str]:
+        """Re-run pure-Python `story_fact_audit.audit_project()` + clamped card/insert readability check live
+        against current source, manifest, and master_lock so forged/duplicated/stale `story_fact_audit.json`
+        payloads cannot pass (R5-H04)."""
+        from . import story_fact_audit as _sfa_live
+        errs: List[str] = []
+        try:
+            live = _sfa_live.audit_project(Path(project_dir), master_path=Path(master_mp4))
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            return [f"story_fact_audit live recomputation failed ({type(exc).__name__})"]
+        for ek in ("srt_error", "lock_error", "audit_error", "timeline_error"):
+            if live.get(ek):
+                errs.append(f"story_fact_audit live {ek}: {live.get(ek)}")
+        if live.get("asr_unverified_shots"):
+            errs.append(f"story_fact_audit live has unverified ASR shot(s): {live['asr_unverified_shots']}")
+        if str(live.get("verification_status") or "").strip().upper() in ("FAIL", "PARTIAL"):
+            errs.append(f"story_fact_audit live verification_status={live.get('verification_status')}")
+        live_high = [f for f in (live.get("facts") or []) if isinstance(f, dict) and f.get("severity") == "HIGH"]
+        has_condense_full = (Path(project_dir) / "preprod" / "segments_full.json").is_file()
+        asr_impacted = bool(live.get("trimmed_out_shots") or live.get("asr_unverified_shots"))
+        unplaced = [f for f in live_high if f.get("status") == "MISSING_CARRIER" and not f.get("shot_id")]
+        if live.get("source_kind") in ("fountain", "story_facts") or not has_condense_full or asr_impacted:
+            dropped = list(unplaced)
+        else:
+            from .preprod_review import dropped_segment as _drop_seg
+            dropped = [f for f in unplaced if _drop_seg(Path(project_dir), f) is not None]
+        live_missing = [f for f in live_high if f.get("status") == "MISSING_CARRIER" and f.get("shot_id")] + dropped
+        if live_missing:
+            errs.append(f"story_fact_audit live recomputation found {len(live_missing)} missing HIGH fact(s)")
+
+        # Re-check clamped card/insert readability against master_lock.super_log & insert_log
+        lock_m = master_lock if isinstance(master_lock, dict) else {}
+        cards = {
+            str(x.get("shot_id")): x for x in (lock_m.get("super_log") or [])
+            if isinstance(x, dict) and x.get("kind") == "card"
+        }
+        inserts: Dict[str, Dict[str, Any]] = {}
+        try:
+            from studio_face import readable_insert as _ri_l
+            if _ri_l.enabled(bible):
+                inserts = _sfa_live.parse_insert_log(lock_m)[0]
+            ri_field, ri_eps = _ri_l.FIELD, _ri_l.EPS_S
+            ri_read_s = _ri_l.read_s
+        except Exception:
+            ri_field, ri_eps, ri_read_s = "readable_insert", 0.0, _sfa_live.card_read_s
+        on_picture = {"scene_card_overlay", ri_field}
+        md_raw = lock_m.get("duration_s")
+        md_val = float(md_raw) if (isinstance(md_raw, (int, float)) and not isinstance(md_raw, bool) and math.isfinite(float(md_raw)) and float(md_raw) > 0.0) else None
+        unreadable_n = 0
+        for lf in live_high:
+            hits = lf.get("carriers") or [] if lf.get("status") == "CARRIED" else []
+            if not hits or any(h.get("field") not in on_picture for h in hits):
+                continue
+
+            def _shown_l(h: Dict[str, Any]) -> float:
+                c = (inserts if h.get("field") == ri_field else cards).get(str(h.get("shot_id"))) or {}
+                t0_r, t1_r = c.get("t0_s"), c.get("t1_s")
+                if isinstance(t0_r, bool) or isinstance(t1_r, bool):
+                    return 0.0
+                try:
+                    t0, t1 = float(t0_r), float(t1_r)
+                except (TypeError, ValueError):
+                    return 0.0
+                if not (math.isfinite(t0) and math.isfinite(t1)) or t1 <= t0:
+                    return 0.0
+                v0 = max(0.0, t0)
+                v1 = min(t1, md_val) if md_val is not None else t1
+                return max(0.0, v1 - v0)
+
+            def _need_l(h: Dict[str, Any]) -> float:
+                c = (inserts if h.get("field") == ri_field else cards).get(str(h.get("shot_id"))) or {}
+                txt = str(c.get("text") or "")
+                return ri_read_s(txt) if h.get("field") == ri_field else _sfa_live.card_read_s(txt)
+
+            best = max(hits, key=(lambda h: _shown_l(h) - _need_l(h)) if any(h.get("field") == ri_field for h in hits) else _shown_l)
+            if _shown_l(best) < _need_l(best) - (ri_eps if best.get("field") == ri_field else 0.0):
+                unreadable_n += 1
+        if unreadable_n:
+            errs.append(f"story_fact_audit live recomputation found {unreadable_n} unreadable card/insert HIGH fact(s)")
+
+        # Verify persisted sfa_doc["facts"] matches live audit_project() facts across BOTH HIGH and MEDIUM rows (R5-H04 / R6-M01)
+        live_all = [f for f in (live.get("facts") or []) if isinstance(f, dict)]
+        if live_all or "facts" in sfa_doc:
+            doc_facts = sfa_doc.get("facts")
+            if not isinstance(doc_facts, list):
+                errs.append("story_fact_audit missing required facts list for live fact identity check")
+            else:
+                def _canon_fact_sig(row: Dict[str, Any]) -> Optional[Tuple[Any, ...]]:
+                    try:
+                        fk = _sfa_live._fact_key(row)
+                    except (KeyError, TypeError, ValueError):
+                        return None
+                    raw_c_sig = row.get("carriers")
+                    if raw_c_sig is not None and not isinstance(raw_c_sig, list):
+                        return None
+                    carriers_sig = tuple(sorted(
+                        (str(c.get("shot_id") or "").strip(), str(c.get("field") or "").strip())
+                        for c in (raw_c_sig or [])
+                        if isinstance(c, dict)
+                    ))
+                    return (
+                        str(row.get("shot_id") or "").strip(),
+                        str(row.get("kind") or "").strip().upper(),
+                        fk,
+                        " ".join(str(row.get("text") or "").split()).strip().lower(),
+                        str(row.get("severity") or "").strip().upper(),
+                        str(row.get("status") or "").strip().upper(),
+                        carriers_sig,
+                    )
+
+                doc_sigs: List[Tuple[Any, ...]] = []
+                bad_sig = False
+                for df in doc_facts:
+                    if not isinstance(df, dict):
+                        bad_sig = True
+                        break
+                    cs = _canon_fact_sig(df)
+                    if cs is None:
+                        bad_sig = True
+                        break
+                    doc_sigs.append(cs)
+                live_sigs = [cs for lf in live_all for cs in (_canon_fact_sig(lf),) if cs is not None]
+                if bad_sig:
+                    errs.append("story_fact_audit persisted facts contain invalid fact identity fields")
+                else:
+                    if live_high:
+                        doc_high_keys = {s[2] for s in doc_sigs if s[4] == "HIGH"}
+                        req_keys = {_sfa_live._fact_key(lf) for lf in live_high}
+                        missing_keys = req_keys - doc_high_keys
+                        if missing_keys:
+                            errs.append(f"story_fact_audit persisted facts missing {len(missing_keys)} live HIGH fact identity key(s)")
+                    if sorted(doc_sigs) != sorted(live_sigs):
+                        errs.append("story_fact_audit persisted facts disagree with live recomputation")
+        return errs
+
+    @classmethod
+    def compute_story_source_details(
+        cls,
+        project_dir: Path,
+        bible: Optional[Dict[str, Any]] = None,
+    ) -> Tuple[Optional[str], str, int, Optional[str]]:
+        """Compute `(source_sha256, source_kind, min_source_high_count, source_path_str)` for the project's current story source."""
+        from . import story_fact_audit as _sfa_src
+        pdir = Path(project_dir)
+
+        def _count_high(cues: Optional[List[Tuple[int, str]]]) -> int:
+            keys = set()
+            for _, txt in cues or []:
+                for f in _sfa_src.extract_facts(txt):
+                    if f.get("kind") in _sfa_src.HIGH_KINDS:
+                        keys.add(_sfa_src._fact_key(f))
+            return len(keys)
+
+        srt_p, _ = _sfa_src.resolve_source_srt(pdir)
+        if srt_p is not None and Path(srt_p).is_file():
+            try:
+                cues = _sfa_src._srt_cues(Path(srt_p))
+            except (OSError, ValueError):
+                cues = []
+            return cls._file_sha256_safe(Path(srt_p)), "srt", _count_high(cues), str(Path(srt_p))
+        skind, sscript, cues = _sfa_src.resolve_non_srt_source(pdir, bible if isinstance(bible, dict) else {})
+        if skind == "fountain" and sscript is not None and Path(sscript).is_file():
+            return cls._file_sha256_safe(Path(sscript)), "fountain", _count_high(cues), str(Path(sscript))
+        if skind == "story_facts" and isinstance(bible, dict) and isinstance(bible.get("story_facts"), list):
+            canon = json.dumps(bible["story_facts"], sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+            return hashlib.sha256(canon.encode("utf-8")).hexdigest(), "story_facts", _count_high(cues), None
+        return None, "none", 0, None
+
+    @classmethod
+    def compute_story_source_info(
+        cls,
+        project_dir: Path,
+        bible: Optional[Dict[str, Any]] = None,
+    ) -> Tuple[Optional[str], str, int]:
+        """Compute `(source_sha256, source_kind, min_source_high_count)` for the project's current story source
+        (SRT, Fountain, or bible.story_facts) so stale audits or stripped `facts` lists fail closed (R3-H06 / R4-H06)."""
+        sha, kind, hi_cnt, _ = cls.compute_story_source_details(project_dir, bible=bible)
+        return sha, kind, hi_cnt
+
+    @classmethod
+    def compute_current_story_source_sha256(
+        cls,
+        project_dir: Path,
+        bible: Optional[Dict[str, Any]] = None,
+    ) -> Tuple[Optional[str], str]:
+        sha, kind, _ = cls.compute_story_source_info(project_dir, bible=bible)
+        return sha, kind
+
+    @classmethod
+    def validate_story_fact_audit_doc(
+        cls,
+        sfa_doc: Any,
+        *,
+        master_mp4_name: str = "",
+        master_sha256: str = "",
+        master_lock_sha256: str = "",
+        current_source_sha256: str = "",
+        has_condense_full: bool = False,
+        strict_release: bool = False,
+        master_lock: Optional[Dict[str, Any]] = None,
+        min_source_high_count: int = 0,
+        project_dir: Optional[Path] = None,
+        bible: Optional[Dict[str, Any]] = None,
+        master_mp4: Optional[Path] = None,
+    ) -> Tuple[bool, List[str]]:
+        """Validate MASTER_OUTPUT/story_fact_audit.json schema, final master gate status, readability, facts
+        consistency (including real locked shot_timeline carrier binding & non-omitted source HIGH facts), source
+        freshness, and master_sha256 + master_lock_sha256 binding (R2-H06 / R3-06 / R3-H06 / R4-H06)."""
+        if not isinstance(sfa_doc, dict):
+            return False, ["story_fact_audit.json must be a JSON object"]
+        errs: List[str] = []
+        vs = str(sfa_doc.get("verification_status") or "").strip().upper()
+        if "missing_high" not in sfa_doc:
+            errs.append("story_fact_audit missing required integer field missing_high")
+            mh: Optional[int] = None
+        else:
+            raw_mh = sfa_doc.get("missing_high")
+            if type(raw_mh) is not int or raw_mh < 0:
+                errs.append(f"story_fact_audit invalid missing_high ({raw_mh!r})")
+                mh = None
+            else:
+                mh = raw_mh
+                if mh > 0:
+                    errs.append(f"story_fact_audit missing_high={mh}")
+        from . import story_fact_audit as _sfa_val
+        sfa_skind = str(sfa_doc.get("source_kind") or "").strip().lower()
+        timeline_shot_ids = {
+            str(r.get("shot_id") or "").strip()
+            for r in ((master_lock or {}).get("shot_timeline") or [])
+            if isinstance(r, dict) and str(r.get("shot_id") or "").strip()
+        }
+        has_super_log = isinstance(master_lock, dict) and isinstance(master_lock.get("super_log"), list)
+        card_text_map: Dict[str, str] = {
+            str(x.get("shot_id") or "").strip(): str(x.get("text") or "")
+            for x in ((master_lock or {}).get("super_log") or [])
+            if isinstance(x, dict) and x.get("kind") == "card" and str(x.get("shot_id") or "").strip()
+        } if has_super_log else {}
+        ri_enabled = False
+        insert_text_map: Dict[str, str] = {}
+        try:
+            from studio_face import readable_insert as _ri_v
+            ri_enabled = bool(_ri_v.enabled(bible))
+        except Exception:
+            ri_enabled = False
+        if ri_enabled and isinstance(master_lock, dict):
+            parsed_ins, ins_err = _sfa_val.parse_insert_log(master_lock)
+            if ins_err:
+                errs.append(f"story_fact_audit master_lock insert_log invalid: {ins_err}")
+            else:
+                insert_text_map = {str(k).strip(): str(v.get("text") or "") for k, v in parsed_ins.items()}
+
+        exp_src_sha_pre = str(current_source_sha256 or "").strip().lower()
+        has_cur_src = len(exp_src_sha_pre) == 64 and all(ch in "0123456789abcdef" for ch in exp_src_sha_pre)
+        cur_resolved_kind = "none"
+        cur_resolved_path: Optional[str] = None
+        if project_dir is not None:
+            _, cur_resolved_kind, _, cur_resolved_path = cls.compute_story_source_details(Path(project_dir), bible=bible)
+        if "missing_total" in sfa_doc:
+            raw_mt = sfa_doc.get("missing_total")
+            if type(raw_mt) is not int or raw_mt < 0:
+                errs.append(f"story_fact_audit invalid missing_total ({raw_mt!r})")
+        if "missing_by_shot" in sfa_doc and not isinstance(sfa_doc.get("missing_by_shot"), dict):
+            errs.append("story_fact_audit missing_by_shot must be an object")
+        # R7-M01: validate sfa_doc source_kind, source_script, and source_srt against the actual story source on disk!
+        if cur_resolved_kind in ("srt", "fountain", "story_facts"):
+            if ("source_kind" in sfa_doc or strict_release) and sfa_skind != cur_resolved_kind:
+                errs.append(f"story_fact_audit source_kind ({sfa_skind!r}) disagrees with current story source ({cur_resolved_kind!r})")
+        for sp_field, req_kind in (("source_srt", "srt"), ("source_script", "fountain")):
+            if sp_field in sfa_doc and sfa_doc[sp_field] is not None:
+                raw_spf = sfa_doc[sp_field]
+                if not isinstance(raw_spf, str) or not raw_spf.strip():
+                    errs.append(f"story_fact_audit {sp_field} must be a non-empty string or null")
+                else:
+                    cand_spf = Path(raw_spf.strip())
+                    if not cand_spf.is_absolute() and project_dir is not None:
+                        cand_spf = Path(project_dir) / cand_spf
+                    if not cand_spf.is_file():
+                        errs.append(f"story_fact_audit {sp_field} does not exist on disk ({raw_spf!r})")
+                    elif sfa_skind and sfa_skind != req_kind:
+                        errs.append(f"story_fact_audit declares {sp_field} while source_kind={sfa_skind!r}")
+                    elif cur_resolved_kind != "none" and cur_resolved_kind != req_kind:
+                        errs.append(f"story_fact_audit declares {sp_field} while project source is {cur_resolved_kind!r}")
+                    elif cur_resolved_path is not None:
+                        try:
+                            if os.path.normcase(str(cand_spf.resolve())) != os.path.normcase(str(Path(cur_resolved_path).resolve())):
+                                errs.append(f"story_fact_audit {sp_field} disagrees with project story source path")
+                        except OSError:
+                            errs.append(f"story_fact_audit {sp_field} cannot be resolved")
+        # R6-H04: fail closed if bible, preprod/manifest.json, or story_fact_audit declares a story source that is missing on disk!
+        if isinstance(bible, dict):
+            for src_key in ("source_srt_path", "source_script_path"):
+                if src_key in bible and bible[src_key] is not None:
+                    raw_sp = bible[src_key]
+                    if not isinstance(raw_sp, str) or not raw_sp.strip():
+                        errs.append(f"story_fact_audit invalid {src_key} in story_bible.json")
+                    else:
+                        cand_sp = Path(raw_sp.strip())
+                        if not cand_sp.is_absolute() and project_dir is not None:
+                            cand_sp = Path(project_dir) / cand_sp
+                        if not cand_sp.is_file() or not has_cur_src:
+                            errs.append(f"story_fact_audit declared {src_key} missing on disk ({raw_sp!r})")
+        if project_dir is not None and (Path(project_dir) / "preprod" / "manifest.json").is_file():
+            try:
+                pm_doc = json.loads((Path(project_dir) / "preprod" / "manifest.json").read_text(encoding="utf-8-sig"))
+                if not isinstance(pm_doc, dict):
+                    errs.append("story_fact_audit preprod/manifest.json must be a JSON object")
+                elif strict_release and not (isinstance(pm_doc.get("source_path"), str) and pm_doc["source_path"].strip()):
+                    # R9-M02: preprod always writes a string source_path; any other shape cannot vouch for the audited source
+                    errs.append("story_fact_audit preprod/manifest.json must be an object with a non-empty string source_path")
+                elif pm_doc.get("source_path") is not None:
+                    raw_pms = pm_doc.get("source_path")
+                    if not isinstance(raw_pms, str) or not raw_pms.strip():
+                        errs.append("story_fact_audit invalid preprod/manifest.json source_path")
+                    else:
+                        cand_pms = Path(raw_pms.strip())
+                        if not cand_pms.is_absolute():
+                            cand_pms = Path(project_dir) / cand_pms
+                        if not cand_pms.is_file() or not has_cur_src:
+                            errs.append("story_fact_audit declared preprod/manifest.json source_path missing on disk")
+                        elif cur_resolved_path is not None:
+                            try:
+                                if os.path.normcase(str(cand_pms.resolve())) != os.path.normcase(str(Path(cur_resolved_path).resolve())):
+                                    errs.append("story_fact_audit preprod/manifest.json source_path disagrees with the audited story source")
+                            except OSError:
+                                errs.append("story_fact_audit preprod/manifest.json source_path cannot be resolved")
+            except (OSError, ValueError):
+                errs.append("story_fact_audit preprod/manifest.json unreadable")
+        if not has_cur_src:
+            if sfa_skind in ("srt", "fountain", "story_facts"):
+                errs.append(f"story_fact_audit declares source_kind={sfa_skind!r} but current story source is missing")
+            elif sfa_doc.get("source_srt") or sfa_doc.get("source_script"):
+                errs.append("story_fact_audit declares source file path but current story source is missing")
+
+        valid_all_kinds = frozenset({"MONEY", "DEADLINE", "STAKE", "NUMBER", "NAME"})
+        if "facts" in sfa_doc:
+            raw_facts = sfa_doc.get("facts")
+            if not isinstance(raw_facts, list):
+                errs.append("story_fact_audit facts field must be a list")
+            else:
+                if "facts_total" in sfa_doc:
+                    ft = sfa_doc.get("facts_total")
+                    if type(ft) is not int or ft != len(raw_facts):
+                        errs.append(f"story_fact_audit facts_total ({ft!r}) disagrees with len(facts)={len(raw_facts)}")
+                bad_fact_rows = [i for i, f in enumerate(raw_facts) if not isinstance(f, dict)]
+                if bad_fact_rows:
+                    errs.append(f"story_fact_audit facts contains non-object row(s) at {bad_fact_rows[:5]}")
+                else:
+                    missing_shot_high = []
+                    missing_unplaced_high = []
+                    empty_carried_facts = []
+                    ghost_carrier_facts = []
+                    bad_status_high = []
+                    tampered_identity_facts = []
+                    bad_carriers_field_facts = []
+                    high_count_in_doc = 0
+                    actual_missing_total = 0
+                    actual_missing_high = 0
+                    for f in raw_facts:
+                        if "carriers" in f and f["carriers"] is not None and not isinstance(f["carriers"], list):
+                            bad_carriers_field_facts.append(f)
+                        sev_f = str(f.get("severity") or "").strip().upper()
+                        is_high = sev_f == "HIGH"
+                        if is_high:
+                            high_count_in_doc += 1
+                        elif sev_f != "MEDIUM":
+                            bad_status_high.append(f)
+                            continue
+                        raw_st_cnt = f.get("status")
+                        if isinstance(raw_st_cnt, str) and raw_st_cnt.strip().upper() == "MISSING_CARRIER":
+                            actual_missing_total += 1
+                            if is_high:
+                                actual_missing_high += 1
+                        # R6-M01: if kind/text/stem/value/key fields are present (or required under strict_release/source),
+                        # verify text -> extract_facts() -> _fact_key() consistency so text="deadline" + stem="midnight" fails!
+                        has_id_fields = any(k in f for k in ("kind", "text", "stem", "value", "key"))
+                        if has_id_fields or has_cur_src or strict_release:
+                            f_kind = str(f.get("kind") or "").strip().upper()
+                            f_text = f.get("text")
+                            exp_sev = "HIGH" if f_kind in _sfa_val.HIGH_KINDS else "MEDIUM"
+                            if (
+                                f_kind not in valid_all_kinds
+                                or exp_sev != sev_f
+                                or not isinstance(f_text, str)
+                                or not f_text.strip()
+                            ):
+                                tampered_identity_facts.append(f)
+                            else:
+                                try:
+                                    claimed_fk = _sfa_val._fact_key(f)
+                                    extracted_matches = any(
+                                        ef.get("kind") == f_kind and _sfa_val._fact_key(ef) == claimed_fk
+                                        for probe_txt in (f_text, f"x {f_text}")
+                                        for ef in _sfa_val.extract_facts(probe_txt)
+                                    )
+                                except (KeyError, TypeError, ValueError):
+                                    extracted_matches = False
+                                if not extracted_matches:
+                                    tampered_identity_facts.append(f)
+                        raw_st_f = f.get("status")
+                        st_f = raw_st_f.strip().upper() if isinstance(raw_st_f, str) else ""
+                        if st_f == "MISSING_CARRIER":
+                            if is_high:
+                                if str(f.get("shot_id") or "").strip():
+                                    missing_shot_high.append(f)
+                                elif sfa_skind in ("fountain", "story_facts") or not has_condense_full:
+                                    missing_unplaced_high.append(f)
+                        elif st_f == "CARRIED":
+                            c_list = f.get("carriers")
+                            if (
+                                not isinstance(c_list, list)
+                                or not c_list
+                                or not all(
+                                    isinstance(c, dict)
+                                    and isinstance(c.get("shot_id"), str) and c["shot_id"].strip()
+                                    and isinstance(c.get("field"), str) and c["field"].strip() in cls._VALID_CARRIER_FIELDS
+                                    for c in c_list
+                                )
+                            ):
+                                empty_carried_facts.append(f)
+                            elif timeline_shot_ids:
+                                def _carrier_valid_in_lock(c_item: Dict[str, Any], fact_row: Dict[str, Any]) -> bool:
+                                    csid = c_item["shot_id"].strip()
+                                    cfld = c_item["field"].strip()
+                                    if csid not in timeline_shot_ids:
+                                        return False
+                                    if cfld == "scene_card_overlay":
+                                        if not has_super_log:
+                                            return True
+                                        if csid not in card_text_map:
+                                            return False
+                                        if fact_row.get("kind") in valid_all_kinds and isinstance(fact_row.get("text"), str):
+                                            try:
+                                                return bool(_sfa_val._carries(fact_row, card_text_map[csid]))
+                                            except (KeyError, TypeError, ValueError):
+                                                return False
+                                        return True
+                                    if cfld == "readable_insert":
+                                        if not ri_enabled or csid not in insert_text_map:
+                                            return False
+                                        if fact_row.get("kind") in valid_all_kinds and isinstance(fact_row.get("text"), str):
+                                            try:
+                                                return bool(_sfa_val._carries(fact_row, insert_text_map[csid]))
+                                            except (KeyError, TypeError, ValueError):
+                                                return False
+                                        return True
+                                    return True
+
+                                if not all(_carrier_valid_in_lock(c, f) for c in c_list):
+                                    ghost_carrier_facts.append(f)
+                        elif st_f == "WAIVED":
+                            raw_wv = f.get("waiver")
+                            if not isinstance(raw_wv, str) or not raw_wv.strip():
+                                if is_high:
+                                    bad_status_high.append(f)
+                        else:
+                            if is_high or strict_release:
+                                bad_status_high.append(f)
+                    if bad_carriers_field_facts:
+                        errs.append(f"story_fact_audit facts list has {len(bad_carriers_field_facts)} fact(s) with non-list carriers")
+                    if mh is not None and mh != actual_missing_high:
+                        errs.append(f"story_fact_audit missing_high ({mh}) disagrees with facts list ({actual_missing_high})")
+                    if "missing_total" in sfa_doc and type(sfa_doc.get("missing_total")) is int and sfa_doc["missing_total"] != actual_missing_total:
+                        errs.append(f"story_fact_audit missing_total ({sfa_doc['missing_total']}) disagrees with facts list ({actual_missing_total})")
+                    if "missing_by_shot" in sfa_doc and isinstance(sfa_doc.get("missing_by_shot"), dict):
+                        if actual_missing_total == 0 and sfa_doc["missing_by_shot"] and not strict_release:
+                            errs.append("story_fact_audit missing_by_shot non-empty while 0 facts are MISSING_CARRIER")
+                    if strict_release:
+                        # R8-M01: under strict release the summary counters are required, and must equal the facts list
+                        if "facts_total" not in sfa_doc:
+                            errs.append("story_fact_audit facts_total is required under strict release")
+                        if "missing_total" not in sfa_doc:
+                            errs.append("story_fact_audit missing_total is required under strict release")
+                        if "missing_by_shot" not in sfa_doc:
+                            errs.append("story_fact_audit missing_by_shot is required under strict release")
+                        elif isinstance(sfa_doc.get("missing_by_shot"), dict):
+                            exp_mbs: Dict[str, List[str]] = {}
+                            for f_m in raw_facts:
+                                if isinstance(f_m.get("status"), str) and f_m["status"].strip().upper() == "MISSING_CARRIER":
+                                    exp_mbs.setdefault(str(f_m.get("shot_id")), []).append(f"{f_m.get('kind')}:{f_m.get('text')}")
+                            got_mbs = {
+                                str(k): (sorted(v) if isinstance(v, list) and all(isinstance(x, str) for x in v) else "__bad__")
+                                for k, v in sfa_doc["missing_by_shot"].items()
+                            }
+                            if got_mbs != {k: sorted(v) for k, v in exp_mbs.items()}:
+                                errs.append("story_fact_audit missing_by_shot disagrees with the MISSING_CARRIER facts")
+                    if tampered_identity_facts:
+                        errs.append(f"story_fact_audit facts list has {len(tampered_identity_facts)} fact(s) with invalid or mismatched text/stem identity")
+                    if missing_shot_high:
+                        errs.append(f"story_fact_audit facts list has {len(missing_shot_high)} missing HIGH shot fact(s)")
+                    if missing_unplaced_high:
+                        errs.append(f"story_fact_audit facts list has {len(missing_unplaced_high)} missing unplaced HIGH source fact(s)")
+                    if empty_carried_facts:
+                        errs.append(f"story_fact_audit facts list has {len(empty_carried_facts)} CARRIED fact(s) without valid carriers")
+                    if ghost_carrier_facts:
+                        errs.append(f"story_fact_audit facts list has {len(ghost_carrier_facts)} CARRIED fact(s) referencing shots or cards/inserts absent from locked master_lock")
+                    if bad_status_high:
+                        errs.append(f"story_fact_audit facts list has {len(bad_status_high)} fact(s) with invalid or unwaived status")
+                    if min_source_high_count > 0 and high_count_in_doc < min_source_high_count:
+                        errs.append(
+                            f"story_fact_audit facts list has {high_count_in_doc} HIGH fact(s), fewer than {min_source_high_count} required by current story source"
+                        )
+        elif strict_release and (has_cur_src or min_source_high_count > 0):
+            errs.append("story_fact_audit missing required facts list for project with story source")
+        if "plan_only" in sfa_doc:
+            if type(sfa_doc["plan_only"]) is not bool or sfa_doc["plan_only"] is not False:
+                errs.append(f"story_fact_audit plan_only must be boolean false (got {sfa_doc['plan_only']!r})")
+        if (
+            str(sfa_doc.get("scope") or "").strip().lower() == "plan"
+            or (sfa_doc.get("advisory") is True and "gate_ok" not in sfa_doc and "master_sha256" not in sfa_doc)
+        ):
+            errs.append("story_fact_audit is a plan-only report, not a master gate report")
+        if "gate_ok" in sfa_doc:
+            if sfa_doc.get("gate_ok") is not True:
+                errs.append(f"story_fact_audit master gate_ok={sfa_doc.get('gate_ok')!r}")
+        elif strict_release:
+            errs.append("story_fact_audit missing master gate_ok=true")
+        if "unreadable" in sfa_doc:
+            unr = sfa_doc.get("unreadable")
+            if not isinstance(unr, list):
+                errs.append("story_fact_audit unreadable field must be a list")
+            elif unr:
+                errs.append(f"story_fact_audit has {len(unr)} unreadable card/insert HIGH fact(s)")
+        if "unreadable_high" in sfa_doc:
+            uh = sfa_doc.get("unreadable_high")
+            if type(uh) is not int or uh != 0:
+                errs.append(f"story_fact_audit unreadable_high={uh!r}")
+        if "gate_errors" in sfa_doc:
+            ge = sfa_doc.get("gate_errors")
+            if not isinstance(ge, dict) or ge:
+                errs.append(f"story_fact_audit gate_errors present ({ge!r})")
+        for ek in ("srt_error", "lock_error", "audit_error", "asr_error", "timeline_error"):
+            if sfa_doc.get(ek):
+                errs.append(f"story_fact_audit {ek}: {sfa_doc.get(ek)}")
+        if "asr_unverified_shots" in sfa_doc:
+            unv_asr = sfa_doc.get("asr_unverified_shots")
+            if not isinstance(unv_asr, list):
+                errs.append("story_fact_audit asr_unverified_shots must be a list")
+            elif unv_asr:
+                errs.append(f"story_fact_audit has {len(unv_asr)} unverified ASR shot(s)")
+        if vs in ("FAIL", "PARTIAL") or (strict_release and vs != "PASS"):
+            errs.append(f"story_fact_audit verification_status={vs or 'UNKNOWN'}")
+
+        exp_sha = str(master_sha256 or "").strip().lower()
+        exp_sha_ok = len(exp_sha) == 64 and all(ch in "0123456789abcdef" for ch in exp_sha)
+        exp_lock_sha = str(master_lock_sha256 or "").strip().lower()
+        exp_lock_sha_ok = len(exp_lock_sha) == 64 and all(ch in "0123456789abcdef" for ch in exp_lock_sha)
+        exp_src_sha = str(current_source_sha256 or "").strip().lower()
+        exp_src_sha_ok = len(exp_src_sha) == 64 and all(ch in "0123456789abcdef" for ch in exp_src_sha)
+        exp_mp4 = str(master_mp4_name or "").strip()
+        check_binding = strict_release or ("master_sha256" in sfa_doc) or ("master_mp4" in sfa_doc)
+        if check_binding:
+            sfa_msha = sfa_doc.get("master_sha256")
+            sfa_msha_ok = (
+                isinstance(sfa_msha, str)
+                and len(sfa_msha) == 64
+                and sfa_msha == sfa_msha.lower()
+                and all(ch in "0123456789abcdef" for ch in sfa_msha)
+            )
+            if not sfa_msha_ok or (exp_sha_ok and sfa_msha != exp_sha):
+                errs.append("story_fact_audit master_sha256 missing or mismatched vs locked master")
+            sfa_mp4 = sfa_doc.get("master_mp4")
+            if not isinstance(sfa_mp4, str) or not sfa_mp4.strip() or (exp_mp4 and sfa_mp4.strip() != exp_mp4):
+                errs.append(f"story_fact_audit master_mp4 missing or mismatched (got {sfa_mp4!r}, expected {exp_mp4!r})")
+        if exp_lock_sha_ok and (strict_release or "master_lock_sha256" in sfa_doc):
+            sfa_lsha = sfa_doc.get("master_lock_sha256")
+            sfa_lsha_ok = (
+                isinstance(sfa_lsha, str)
+                and len(sfa_lsha) == 64
+                and sfa_lsha == sfa_lsha.lower()
+                and all(ch in "0123456789abcdef" for ch in sfa_lsha)
+            )
+            if not sfa_lsha_ok or sfa_lsha != exp_lock_sha:
+                errs.append("story_fact_audit master_lock_sha256 missing or stale vs master_lock.json")
+        if exp_src_sha_ok and (strict_release or "source_sha256" in sfa_doc):
+            sfa_ssha = sfa_doc.get("source_sha256")
+            sfa_ssha_ok = (
+                isinstance(sfa_ssha, str)
+                and len(sfa_ssha) == 64
+                and sfa_ssha == sfa_ssha.lower()
+                and all(ch in "0123456789abcdef" for ch in sfa_ssha)
+            )
+            if not sfa_ssha_ok or sfa_ssha != exp_src_sha:
+                errs.append("story_fact_audit source_sha256 missing or stale vs current story source")
+        elif strict_release and sfa_doc.get("source_sha256"):
+            errs.append("story_fact_audit references source_sha256 but current story source is missing")
+        if (
+            project_dir is not None
+            and master_mp4 is not None
+            and Path(master_mp4).is_file()
+            and has_cur_src
+            and isinstance(master_lock, dict)
+            and (strict_release or "facts" in sfa_doc)
+        ):
+            errs.extend(cls._live_recompute_story_fact_errors(Path(project_dir), bible, Path(master_mp4), master_lock, sfa_doc))
+        return (len(errs) == 0), errs
+
+    @classmethod
+    def validate_delivery_attestation(
+        cls,
+        project_dir: Path,
+        master_mp4: Path,
+        master_lock: Dict[str, Any],
+        *,
+        bible: Optional[Dict[str, Any]] = None,
+        strict_release: bool = False,
+    ) -> Dict[str, Any]:
+        """Validate G18 release attestation bound to locked `master_sha256` while strictly separating
+        `deliver` != `upload` != `owner_acceptance`."""
+        pdir = Path(project_dir)
+        m_sha = str((master_lock or {}).get("sha256") or "").strip().lower()
+        errors: List[str] = []
+        warnings: List[str] = []
+
+        # 1. Load rights ledger (rights_ledger.json -> delivery_attestation.rights_ledger -> bible.rights_ledger)
+        att_path = pdir / cls.DELIVERY_ATTESTATION_NAME
+        att_sha = cls._file_sha256_safe(att_path) if att_path.is_file() else None
+        att_doc: Optional[Dict[str, Any]] = None
+        if att_path.is_file():
+            try:
+                raw_att = json.loads(att_path.read_text(encoding="utf-8-sig"))
+                if not isinstance(raw_att, dict):
+                    errors.append(f"{cls.DELIVERY_ATTESTATION_NAME} must be a JSON object")
+                else:
+                    att_doc = raw_att
+            except (OSError, ValueError):
+                errors.append(f"{cls.DELIVERY_ATTESTATION_NAME} is unreadable JSON")
+
+        rights_path = pdir / cls.RIGHTS_LEDGER_NAME
+        rights_sha = cls._file_sha256_safe(rights_path) if rights_path.is_file() else None
+        rights_doc: Any = None
+        rights_present = False
+        if rights_path.is_file():
+            rights_present = True
+            try:
+                rights_doc = json.loads(rights_path.read_text(encoding="utf-8-sig"))
+            except (OSError, ValueError):
+                rights_doc = None
+                errors.append(f"{cls.RIGHTS_LEDGER_NAME} is unreadable JSON")
+        elif isinstance(att_doc, dict) and "rights_ledger" in att_doc:
+            rights_present = True
+            rights_doc = att_doc.get("rights_ledger")
+        elif isinstance(bible, dict) and "rights_ledger" in bible:
+            rights_present = True
+            rights_doc = bible.get("rights_ledger")
+
+        rights_res = cls.validate_rights_ledger(rights_doc) if rights_present else {"ok": False, "asset_count": 0, "errors": ["rights_ledger not provided"]}
+        if rights_present and not rights_res["ok"]:
+            errors.extend(f"rights_ledger: {e}" for e in rights_res["errors"])
+        elif not rights_present:
+            if strict_release:
+                errors.append("rights_ledger missing (required for strict release delivery)")
+            else:
+                warnings.append("rights_ledger not provided (UNVERIFIED)")
+
+        # 2. AI disclosure metadata
+        ai_disc = att_doc.get("ai_disclosure") if isinstance(att_doc, dict) else None
+        ai_ok = False
+        if ai_disc is not None:
+            if not isinstance(ai_disc, dict):
+                errors.append("ai_disclosure must be an object")
+            else:
+                syn = ai_disc.get("synthetic_media")
+                lbl = cls._clean_non_placeholder_str(ai_disc.get("disclosure_label"))
+                if not isinstance(syn, bool) or not lbl:
+                    errors.append("ai_disclosure requires boolean synthetic_media and non-empty string disclosure_label")
+                else:
+                    ai_ok = True
+        elif strict_release:
+            errors.append("ai_disclosure missing (required for strict release delivery)")
+        else:
+            warnings.append("ai_disclosure not provided (UNVERIFIED)")
+
+        # 3. Master lock gates (loudness/stems/story_fact_audit) + creative & poster approval bound to locked master_sha256
+        if isinstance(master_lock, dict) and master_lock:
+            if master_lock.get("loudness_ok") is False or (strict_release and master_lock.get("loudness_ok") is not True):
+                errors.append("master_lock loudness_ok gate not passed")
+            if master_lock.get("stem_ok") is False or (strict_release and master_lock.get("stem_ok") is not True):
+                errors.append("master_lock stem_ok gate not passed")
+
+        sfa_path = pdir / "MASTER_OUTPUT" / "story_fact_audit.json"
+        sfa_sha = cls._file_sha256_safe(sfa_path) if sfa_path.is_file() else None
+        ml_file_sha = cls._file_sha256_safe(Path(master_mp4).parent / "master_lock.json") or ""
+        cur_src_sha, _, min_src_hi = cls.compute_story_source_info(pdir, bible=bible)
+        has_condense = (pdir / "preprod" / "segments_full.json").is_file()
+        sfa_verified = False
+        if sfa_path.is_file():
+            try:
+                sfa_doc = json.loads(sfa_path.read_text(encoding="utf-8-sig"))
+                sfa_valid, sfa_errs = cls.validate_story_fact_audit_doc(
+                    sfa_doc,
+                    master_mp4_name=master_mp4.name,
+                    master_sha256=m_sha,
+                    master_lock_sha256=ml_file_sha,
+                    current_source_sha256=cur_src_sha or "",
+                    has_condense_full=has_condense,
+                    strict_release=strict_release,
+                    master_lock=master_lock,
+                    min_source_high_count=min_src_hi,
+                    project_dir=pdir,
+                    bible=bible,
+                    master_mp4=master_mp4,
+                )
+                if not sfa_valid:
+                    errors.extend(sfa_errs)
+                else:
+                    sfa_verified = True
+            except (OSError, ValueError, TypeError):
+                errors.append("story_fact_audit.json is unreadable JSON")
+        elif strict_release:
+            errors.append("master story_fact_audit.json missing (required for strict release delivery)")
+        else:
+            warnings.append("master story_fact_audit.json not provided (UNVERIFIED)")
+
+        disk_m_sha = cls._file_sha256_safe(master_mp4) if Path(master_mp4).is_file() else None
+        m_sha_valid = len(m_sha) == 64 and all(ch in "0123456789abcdef" for ch in m_sha)
+        if m_sha_valid and disk_m_sha and m_sha != disk_m_sha:
+            errors.append("master_lock sha256 does not match master MP4 bytes on disk")
+        elif strict_release and not m_sha_valid:
+            errors.append("master_lock missing valid 64-hex sha256 (required for strict release delivery)")
+        creative = att_doc.get("creative_approval") if isinstance(att_doc, dict) else None
+        creative_ok = False
+        if creative is not None:
+            if not isinstance(creative, dict):
+                errors.append("creative_approval must be an object")
+            else:
+                c_sha = str(creative.get("master_sha256") or "").strip().lower()
+                c_by = cls._clean_non_placeholder_str(creative.get("approved_by"))
+                if creative.get("approved") is not True or not c_by:
+                    errors.append("creative_approval requires approved=true and non-empty non-placeholder string approved_by")
+                elif not m_sha_valid or not c_sha or c_sha != m_sha:
+                    errors.append(f"creative_approval master_sha256 stale or mismatched (got {c_sha[:12]!r}, locked {m_sha[:12]!r})")
+                else:
+                    creative_ok = True
+        elif strict_release:
+            errors.append("creative_approval missing (required for strict release delivery)")
+        else:
+            warnings.append("creative_approval not provided (UNVERIFIED)")
+
+        poster = att_doc.get("poster_approval") if isinstance(att_doc, dict) else None
+        poster_ok = False
+        if poster is not None:
+            p_by = cls._clean_non_placeholder_str(poster.get("approved_by")) if isinstance(poster, dict) else ""
+            if not isinstance(poster, dict) or poster.get("approved") is not True or not p_by:
+                errors.append("poster_approval requires approved=true and non-empty non-placeholder string approved_by")
+            else:
+                p_sha = str(poster.get("master_sha256") or "").strip().lower()
+                if not m_sha_valid or not p_sha or p_sha != m_sha:
+                    errors.append(f"poster_approval master_sha256 missing or mismatched (got {p_sha[:12]!r}, locked {m_sha[:12]!r})")
+                else:
+                    poster_ok = True
+        elif strict_release:
+            errors.append("poster_approval missing (required for strict release delivery)")
+        else:
+            warnings.append("poster_approval not provided (UNVERIFIED)")
+
+        # 4. Channel subtitles binding & policy (required disposition in strict mode; R3-H07 strict schema + SRT cue validation)
+        subs = att_doc.get("subtitles") if isinstance(att_doc, dict) else None
+        subs_meta: Dict[str, Any] = {"checked": False}
+        subs_ok = False
+        if subs is not None:
+            if not isinstance(subs, dict):
+                errors.append("subtitles spec must be an object")
+            else:
+                subs_meta["checked"] = True
+                raw_burned = subs.get("burned_in_languages")
+                burned_valid = isinstance(raw_burned, list) and all(isinstance(x, str) and x.strip() for x in raw_burned)
+                if not burned_valid:
+                    errors.append("subtitles.burned_in_languages must be a list of strings (use [] when none burned in)")
+                forb_raw = subs.get("forbidden_burned_in_languages")
+                forb_valid = forb_raw is None or (isinstance(forb_raw, list) and all(isinstance(x, str) for x in forb_raw))
+                if not forb_valid:
+                    errors.append("subtitles.forbidden_burned_in_languages must be a list of strings")
+                    forb_burn: List[str] = []
+                else:
+                    forb_burn = [x.strip().lower() for x in (forb_raw or []) if x.strip()]
+                burned = [x.strip().lower() for x in raw_burned] if burned_valid else []
+                overlap_forb = sorted(set(forb_burn) & set(burned))
+                if overlap_forb:
+                    errors.append(f"subtitles policy violation: forbidden burned-in language(s) {overlap_forb}")
+                raw_srt = subs.get("srt_path")
+                raw_nsr = subs.get("no_subtitles_reason")
+                srt_rel = ""
+                if raw_srt is not None:
+                    if not isinstance(raw_srt, str) or not raw_srt.strip():
+                        errors.append("subtitles.srt_path must be a non-empty string path")
+                    else:
+                        srt_rel = raw_srt.strip()
+                no_sub_reason = ""
+                if raw_nsr is not None:
+                    if (
+                        not isinstance(raw_nsr, str)
+                        or len(raw_nsr.strip()) < 5
+                        or raw_nsr.strip().lower() in ("true", "false", "none", "null", "n/a", "na")
+                    ):
+                        errors.append("subtitles.no_subtitles_reason must be a descriptive string (>=5 chars)")
+                    else:
+                        no_sub_reason = raw_nsr.strip()
+                if srt_rel:
+                    srt_p = Path(srt_rel) if Path(srt_rel).is_absolute() else (pdir / srt_rel)
+                    srt_is_master = False
+                    try:
+                        srt_is_master = os.path.normcase(str(srt_p.resolve())) == os.path.normcase(str(Path(master_mp4).resolve()))
+                    except OSError:
+                        srt_is_master = False
+                    srt_sha = cls._file_sha256_safe(srt_p) if (srt_p.is_file() and srt_p.stat().st_size > 0) else None
+                    raw_srt_sha = subs.get("srt_sha256")
+                    exp_srt_sha_ok = (
+                        isinstance(raw_srt_sha, str)
+                        and len(raw_srt_sha) == 64
+                        and raw_srt_sha == raw_srt_sha.lower()
+                        and all(ch in "0123456789abcdef" for ch in raw_srt_sha)
+                    )
+                    if srt_p.suffix.lower() not in (".srt", ".vtt"):
+                        errors.append(f"subtitles srt_path must be an .srt or .vtt subtitle file ({srt_p.name})")
+                    elif srt_is_master:
+                        errors.append("subtitles srt_path cannot alias the master MP4 file")
+                    elif not srt_sha:
+                        errors.append(f"subtitles srt_path missing, empty, or unreadable ({srt_rel})")
+                    elif not exp_srt_sha_ok or raw_srt_sha != srt_sha:
+                        errors.append("subtitles srt_sha256 missing or mismatch vs file on disk")
+                    else:
+                        try:
+                            srt_txt = srt_p.read_text(encoding="utf-8")   # R9-M03: the validator owns the single optional BOM
+                        except (OSError, UnicodeDecodeError):
+                            srt_txt = ""
+                        if not cls._has_valid_subtitle_cue(srt_txt, ext=srt_p.suffix.lower()):
+                            errors.append(f"subtitles srt_path is not a valid SRT/VTT cue file ({srt_p.name})")
+                        else:
+                            subs_meta["srt_sha256"] = srt_sha
+                            subs_ok = not overlap_forb and burned_valid and forb_valid
+                elif no_sub_reason:
+                    subs_meta["no_subtitles_reason"] = no_sub_reason
+                    subs_ok = not overlap_forb and burned_valid and forb_valid
+                elif strict_release and raw_srt is None and raw_nsr is None:
+                    errors.append("subtitles must specify srt_path+srt_sha256 or explicit no_subtitles_reason")
+        elif strict_release:
+            errors.append("subtitles declaration missing (required for strict release delivery)")
+        else:
+            warnings.append("subtitles declaration not provided (UNVERIFIED)")
+
+        # 5. Vertical 9:16 safe-zone validation
+        vsz_in = att_doc.get("vertical_safe_zone") if isinstance(att_doc, dict) else None
+        vsz_res = cls.validate_vertical_safe_zone(vsz_in)
+        if not vsz_res["ok"]:
+            errors.extend(f"vertical_safe_zone: {e}" for e in vsz_res["errors"])
+        elif not vsz_res["checked"]:
+            if strict_release:
+                errors.append("vertical_safe_zone missing (required for strict release delivery)")
+            else:
+                warnings.append("vertical_safe_zone not provided (UNVERIFIED)")
+
+        # 6. Enforce strict separation: deliver NEVER auto-marks upload or publish acceptance!
+        if isinstance(att_doc, dict):
+            if str(att_doc.get("upload_status") or "").strip().upper() == "UPLOADED":
+                errors.append("deliver cannot mark upload_status=UPLOADED (deliver and upload are separate actions)")
+            if str(att_doc.get("publish_acceptance_status") or "").strip().upper() in ("APPROVED", "ACCEPTED", "PUBLISHED"):
+                errors.append("deliver cannot auto-approve publish_acceptance_status (Owner acceptance is separate)")
+
+        release_ready = (
+            len(errors) == 0
+            and rights_res["ok"]
+            and ai_ok
+            and creative_ok
+            and poster_ok
+            and subs_ok
+            and sfa_verified
+            and vsz_res["ok"]
+            and vsz_res["checked"]
+        )
+        return {
+            "ok": len(errors) == 0,
+            "strict_release": bool(strict_release),
+            "release_ready": release_ready,
+            "master_mp4": master_mp4.name,
+            "master_sha256": m_sha,
+            "rights_ledger": rights_res,
+            "ai_disclosure_verified": ai_ok,
+            "creative_approval_verified": creative_ok,
+            "poster_approval_verified": poster_ok,
+            "subtitles_verified": subs_ok,
+            "story_fact_audit_verified": sfa_verified,
+            "subtitles": subs_meta,
+            "vertical_safe_zone": vsz_res,
+            "evidence_hashes": {
+                k: v for k, v in (
+                    ("rights_ledger_sha256", rights_sha),
+                    ("delivery_attestation_sha256", att_sha),
+                    ("story_fact_audit_sha256", sfa_sha),
+                ) if v
+            },
+            "delivery_status": "DELIVERED" if len(errors) == 0 else "REFUSED",
+            "upload_status": "NOT_UPLOADED",
+            "publish_acceptance_status": "PENDING_OWNER_ACCEPTANCE",
+            "errors": errors,
+            "warnings": warnings,
+        }
+
+    @classmethod
+    def write_delivery_manifest(
+        cls,
+        kit_dir: Path,
+        kit: Dict[str, Any],
+        attestation: Dict[str, Any],
+    ) -> Path:
+        """Write `DELIVERY_KIT/delivery_manifest.json` binding kit artifacts + SHA-256 digests, live evidence hashes,
+        rights, AI disclosure, safe-zone, and non-conflatable 3-state release statuses to `master_sha256` (G18)."""
+        kdir = Path(kit_dir)
+        kdir.mkdir(parents=True, exist_ok=True)
+        out_p = kdir / cls.DELIVERY_MANIFEST_NAME
+        artifacts = {
+            "trailer_mp4": kit.get("trailer_mp4"),
+            "shorts_mp4": kit.get("shorts_mp4"),
+            "poster_png": kit.get("poster_png"),
+            "audio_source": kit.get("audio_source"),
+        }
+        artifacts_sha256: Dict[str, str] = {}
+        for ak in ("trailer_mp4", "shorts_mp4", "poster_png"):
+            aval = artifacts.get(ak)
+            if isinstance(aval, str) and aval.strip():
+                ap = Path(aval)
+                if ap.is_file() and ap.stat().st_size > 0:
+                    asha = cls._file_sha256_safe(ap)
+                    if asha:
+                        artifacts_sha256[ak] = asha
+        manifest = {
+            "schema_version": 1,
+            "master_mp4": attestation.get("master_mp4"),
+            "master_sha256": attestation.get("master_sha256"),
+            "delivery_status": "DELIVERED",
+            "upload_status": "NOT_UPLOADED",
+            "publish_acceptance_status": "PENDING_OWNER_ACCEPTANCE",
+            "release_ready": bool(attestation.get("release_ready")),
+            "artifacts": artifacts,
+            "artifacts_sha256": artifacts_sha256,
+            "evidence_hashes": dict(attestation.get("evidence_hashes") or {}),
+            "attestation": {
+                "rights_ok": bool((attestation.get("rights_ledger") or {}).get("ok")),
+                "rights_asset_count": int((attestation.get("rights_ledger") or {}).get("asset_count") or 0),
+                "ai_disclosure_verified": bool(attestation.get("ai_disclosure_verified")),
+                "creative_approval_verified": bool(attestation.get("creative_approval_verified")),
+                "poster_approval_verified": bool(attestation.get("poster_approval_verified")),
+                "subtitles_verified": bool(attestation.get("subtitles_verified")),
+                "story_fact_audit_verified": bool(attestation.get("story_fact_audit_verified")),
+                "vertical_safe_zone_checked": bool((attestation.get("vertical_safe_zone") or {}).get("checked")),
+                "vertical_safe_zone_ok": bool(
+                    (attestation.get("vertical_safe_zone") or {}).get("ok")
+                    and (attestation.get("vertical_safe_zone") or {}).get("checked")
+                ),
+                "subtitles": attestation.get("subtitles") or {},
+                "warnings": list(attestation.get("warnings") or []),
+            },
+        }
+        out_p.write_text(json.dumps(manifest, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        return out_p
+
+    @classmethod
+    def validate_delivery_manifest_live(
+        cls,
+        project_dir: Path,
+        master_lock: Optional[Dict[str, Any]],
+        *,
+        bible: Optional[Dict[str, Any]] = None,
+        master_verified: bool = True,
+        edl_ok: bool = True,
+        edl_present: bool = True,
+        qc_ok: bool = True,
+        qc_status: Optional[str] = None,
+        edl_status: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Shared live validator for `effective_profile` (G18 / H05 / R3-06 / R3-H05 / R3-H07 / R4-H05 / R5-H03):
+        never trusts persisted approval booleans alone; re-validates QC, EDL presence/freshness, rights/attestation/
+        master/story-fact gates, evidence hashes, and 3 distinct non-master kit artifacts."""
+        pdir = Path(project_dir)
+        deliv_path = pdir / "MASTER_OUTPUT" / "DELIVERY_KIT" / cls.DELIVERY_MANIFEST_NAME
+        if not deliv_path.is_file():
+            return {"status": "NOT_RUN", "detail": "no DELIVERY_KIT/delivery_manifest.json"}
+        try:
+            deliv_doc = json.loads(deliv_path.read_text(encoding="utf-8-sig"))
+        except (OSError, ValueError):
+            return {"status": "FAIL", "detail": "delivery_manifest.json unreadable JSON"}
+        if not isinstance(deliv_doc, dict) or not deliv_doc:
+            return {"status": "FAIL", "detail": "delivery_manifest.json empty or invalid"}
+        if not master_verified or not isinstance(master_lock, dict) or not master_lock:
+            return {"status": "FAIL", "detail": "delivery_manifest.json master unverified"}
+        q_st = str(qc_status or ("PASS" if qc_ok else "FAIL")).strip().upper()
+        e_st = str(edl_status or (("PASS" if edl_present else "NOT_RUN") if edl_ok else "FAIL")).strip().upper()
+        if not qc_ok or q_st == "FAIL":
+            return {"status": "FAIL", "detail": "delivery_manifest.json blocked by failed qc_audit"}
+        if not edl_ok or e_st in ("FAIL", "STALE"):
+            return {"status": "FAIL", "detail": "delivery_manifest.json blocked by failed or stale edl_lock"}
+        if deliv_doc.get("release_ready") is True:
+            if q_st != "PASS":
+                return {"status": "FAIL", "detail": f"delivery_manifest.json release_ready=true requires qc_audit=PASS (got {q_st})"}
+            if e_st != "PASS" or not edl_present:
+                return {"status": "FAIL", "detail": f"delivery_manifest.json release_ready=true requires verified edl_lock=PASS (got {e_st})"}
+        d_sha = str(deliv_doc.get("master_sha256") or "").strip().lower()
+        l_sha = str(master_lock.get("sha256") or "").strip().lower()
+        if not d_sha or not l_sha or d_sha != l_sha:
+            return {"status": "FAIL", "detail": "delivery_manifest.json master_sha256 stale vs master_lock.json"}
+        if str(deliv_doc.get("upload_status") or "").upper() != "NOT_UPLOADED":
+            return {"status": "FAIL", "detail": "delivery_manifest.json conflates deliver with upload"}
+        if str(deliv_doc.get("publish_acceptance_status") or "").upper() != "PENDING_OWNER_ACCEPTANCE":
+            return {"status": "FAIL", "detail": "delivery_manifest.json conflates deliver with Owner acceptance"}
+        if str(deliv_doc.get("delivery_status") or "").upper() != "DELIVERED":
+            return {"status": "FAIL", "detail": f"delivery_manifest.json delivery_status={deliv_doc.get('delivery_status')!r}"}
+
+        # Verify ALL 3 required delivery kit artifacts exist as DISTINCT non-master files with matching extensions & digests (R2-H05 / R3-H07)
+        m_mp4 = pdir / "MASTER_OUTPUT" / str(master_lock.get("master_mp4") or "")
+        norm_master = os.path.normcase(str(m_mp4.resolve())) if m_mp4.name else ""
+        arts = deliv_doc.get("artifacts")
+        arts_sha = deliv_doc.get("artifacts_sha256")
+        if not isinstance(arts, dict) or not isinstance(arts_sha, dict):
+            return {"status": "FAIL", "detail": "delivery_manifest.json missing artifacts or artifacts_sha256 object"}
+        expected_exts = {
+            "trailer_mp4": (".mp4",),
+            "shorts_mp4": (".mp4",),
+            "poster_png": (".png", ".jpg", ".jpeg"),
+        }
+        seen_resolved: Dict[str, str] = {}
+        seen_shas: Dict[str, str] = {}
+        for ak in cls.REQUIRED_KIT_ARTIFACTS:
+            aval = arts.get(ak)
+            if not isinstance(aval, str) or not aval.strip():
+                return {"status": "FAIL", "detail": f"delivery_manifest.json missing required kit artifact ({ak})"}
+            ap = Path(aval)
+            if ap.suffix.lower() not in expected_exts[ak]:
+                return {"status": "FAIL", "detail": f"delivered artifact has invalid extension ({ak}: {ap.name})"}
+            if not ap.is_file() or ap.stat().st_size <= 0:
+                return {"status": "FAIL", "detail": f"delivered artifact missing or empty ({ak}: {ap.name})"}
+            norm_res = os.path.normcase(str(ap.resolve()))
+            if norm_master and norm_res == norm_master:
+                return {"status": "FAIL", "detail": f"delivered artifact {ak} aliases the locked master MP4"}
+            if norm_res in seen_resolved:
+                return {"status": "FAIL", "detail": f"delivered artifact {ak} aliases {seen_resolved[norm_res]}"}
+            seen_resolved[norm_res] = ak
+            exp_asha = arts_sha.get(ak)
+            exp_asha_ok = (
+                isinstance(exp_asha, str)
+                and len(exp_asha) == 64
+                and exp_asha == exp_asha.lower()
+                and all(ch in "0123456789abcdef" for ch in exp_asha)
+            )
+            cur_asha = cls._file_sha256_safe(ap)
+            if not exp_asha_ok or not cur_asha or cur_asha != exp_asha:
+                return {"status": "FAIL", "detail": f"delivered artifact sha256 missing or mismatched ({ak})"}
+            if cur_asha == l_sha:
+                return {"status": "FAIL", "detail": f"delivered artifact {ak} has identical bytes to master MP4"}
+            if cur_asha in seen_shas:
+                return {"status": "FAIL", "detail": f"delivered artifact {ak} has identical bytes to {seen_shas[cur_asha]}"}
+            seen_shas[cur_asha] = ak
+        extra_sha_keys = [k for k in arts_sha.keys() if k not in cls.REQUIRED_KIT_ARTIFACTS]
+        if extra_sha_keys:
+            return {"status": "FAIL", "detail": f"delivery_manifest.json unexpected artifacts_sha256 keys ({extra_sha_keys})"}
+
+        # Re-run live attestation & master-gate validation against current files on disk
+        want_strict = bool(deliv_doc.get("release_ready"))
+        live_att = cls.validate_delivery_attestation(
+            pdir, m_mp4, master_lock, bible=bible, strict_release=want_strict,
+        )
+        if not live_att["ok"]:
+            return {"status": "FAIL", "detail": f"live release validation failed: {'; '.join(live_att['errors'][:3])}"}
+
+        # Verify persisted evidence hashes match current on-disk files
+        rec_ev = deliv_doc.get("evidence_hashes") if isinstance(deliv_doc.get("evidence_hashes"), dict) else {}
+        cur_ev = live_att.get("evidence_hashes") or {}
+        if rec_ev != cur_ev:
+            return {"status": "FAIL", "detail": "release evidence files changed since delivery_manifest.json was written"}
+
+        if deliv_doc.get("release_ready") is True and live_att.get("release_ready") is True:
+            return {"status": "PASS", "detail": "DELIVERED (PENDING_OWNER_ACCEPTANCE)"}
+        return {"status": "PARTIAL", "detail": "delivered locally with unverified rights/disclosure/creative attestation"}

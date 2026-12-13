@@ -36,7 +36,7 @@ import time
 import zipfile
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Set, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
 # `run-pool` is the real send path: verify the data marker before `core.config` (imported below) creates anything.
 # Process-level check on the command line; main() repeats it for in-process callers. Lane mode is refused in main().
@@ -3357,6 +3357,110 @@ def cmd_temporal_check(args) -> int:
     return 1 if held else 0
 
 
+def _effective_beats(pdir: Path, bible: Any, beats: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """R9-H05: shots are compiled from `beats.directed.json` when the director pass ran; it is authoritative only while
+    fresh (source beats AND bible inputs hash-match), preserving authored causal keys from beats.json."""
+    if not beats or not (pdir / "beats.directed.json").is_file():
+        return beats
+    try:
+        from .core import director_wiring as _dw
+        from .core import sequence_continuity as _seq_eb
+        directed, state = _dw.read_directed(pdir, beats, bible if isinstance(bible, dict) else None)
+    except Exception:
+        return beats
+    if state != "fresh" or not directed:
+        return beats
+    src_by_id = {
+        str(b.get("beat_id") or "").strip(): b
+        for b in beats
+        if isinstance(b, dict) and str(b.get("beat_id") or "").strip()
+    }
+    # Input hashes alone cannot authenticate inserted rows or a reordered source.
+    ids = [b.get("beat_id") for b in directed]
+    if (len(src_by_id) != len(beats) or not all(isinstance(i, str) for i in ids)
+            or len(set(ids)) != len(ids) or [i for i in ids if i in src_by_id] != list(src_by_id)):
+        return beats
+    fills = {}
+    if len(ids) > len(beats):
+        if not _dw.report_matches(pdir, beats, bible):
+            return beats
+        try:
+            report = json.loads((pdir / _dw.REPORT_NAME).read_text(encoding="utf-8-sig"))
+            for item in report.get("added", []) + report.get("kept_fills", []):
+                fills[item["beat_id"]] = item
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            return beats
+        if report.get("beats_after") != len(ids) or set(fills) != set(ids) - set(src_by_id):
+            return beats
+    merged: List[Dict[str, Any]] = []
+    for db in directed:
+        row = dict(db)
+        src_b = src_by_id.get(str(row.get("beat_id") or "").strip())
+        if src_b:
+            for ck in _seq_eb.CAUSAL_DEPENDENCY_KEYS:
+                if ck in src_b:
+                    row[ck] = src_b[ck]
+            if not _beat_has_content(src_b):
+                return beats
+        else:
+            item = fills[row["beat_id"]]
+            meta = row.get("director_pass")
+            anchor = item.get("anchor_beat_id")
+            kind = item.get("class")
+            if (not isinstance(meta, dict) or meta.get("inserted") is not True
+                    or not isinstance(anchor, str) or anchor not in src_by_id
+                    or not isinstance(kind, str) or not kind
+                    or meta.get("anchor_beat_id") != anchor or meta.get("class") != kind
+                    or not row["beat_id"].startswith(f"{anchor}__dp_")
+                    or ("action_summary" in item and item["action_summary"] != row.get("action_summary"))):
+                return beats
+        merged.append(row)
+    return merged
+
+
+def _beat_has_content(beat: Dict[str, Any]) -> bool:
+    return any(isinstance(beat.get(k), str) and beat[k].strip()
+               for k in ("action_summary", "opening_state", "dialogue", "narration"))
+
+
+def _beats_json_gap(pdir: Path, bible: Any, shots: Sequence[Any], beats: Sequence[Any]) -> List[str]:
+    """R8-H04 / R9-H03 / R9-H05: a film assembled from beat-bound shots needs a readable, non-empty beats.json whose
+    beats carry real content (not bare id stubs) and cover every beat the shots claim (including fresh directed fills).
+    Legacy films (no beats.json and no model-first/continuity flag) are unaffected."""
+    rules = (bible or {}).get("world_rules") if isinstance(bible, dict) else None
+    strict = isinstance(rules, dict) and any(rules.get(k) is True for k in ("model_first_preprod_v1", "sequence_continuity_v1", "cinema_staging_v2"))
+    has_file = (pdir / "beats.json").is_file()
+    claimed = {str(s.get("beat_id") or "").strip() for s in shots if isinstance(s, dict) and s.get("beat_id")}
+    beat_by_id = {
+        str(b.get("beat_id") or "").strip(): b
+        for b in beats
+        if isinstance(b, dict) and str(b.get("beat_id") or "").strip()
+    }
+    known = set(beat_by_id.keys())
+    out: List[str] = []
+    if not has_file:
+        if strict:
+            out.append("BEATS_JSON_MISSING")
+    elif not known:
+        if strict or claimed:
+            out.append("BEATS_JSON_EMPTY_OR_UNMAPPED")
+    elif claimed - known:
+        out.append("BEATS_JSON_EMPTY_OR_UNMAPPED")
+    if has_file and known:
+        if any(not _beat_has_content(beat_by_id[bid]) for bid in (claimed & known if claimed else known)):
+            out.append("BEATS_JSON_MALFORMED_OR_STRIPPED")
+    if has_file and (pdir / "PREPROD_REVIEW.json").is_file():
+        # R9-H03: beats.json rewritten after the review (e.g. reduced to bare ids) no longer speaks for the reviewed film
+        try:
+            rep_h = json.loads((pdir / "PREPROD_REVIEW.json").read_text(encoding="utf-8-sig"))
+            want_b = ((rep_h.get("reviewed_hashes") or {}).get("beats_sha256") if isinstance(rep_h, dict) else None)
+            if isinstance(want_b, str) and want_b and hashlib.sha256((pdir / "beats.json").read_bytes()).hexdigest() != want_b:
+                out.append("BEATS_JSON_CHANGED_AFTER_REVIEW")
+        except (OSError, ValueError, AttributeError):
+            out.append("BEATS_JSON_CHANGED_AFTER_REVIEW")
+    return out
+
+
 def _assemble(args) -> int:
     MasterAssembler = _lazy("MasterAssembler")
     NO_FINGERPRINT = _lazy("NO_FINGERPRINT")
@@ -3387,7 +3491,22 @@ def _assemble(args) -> int:
     clip_map: Dict[str, Path] = {}
     qc_reports: Dict[str, Dict[str, Any]] = {}
     if audit_path.exists():
-        audit = json.loads(audit_path.read_text(encoding="utf-8"))
+        try:
+            audit = json.loads(audit_path.read_text(encoding="utf-8-sig"))
+        except (OSError, ValueError) as exc:
+            print(json.dumps({
+                "success": False,
+                "error": "QC_AUDIT_UNREADABLE",
+                "message": f"{audit_path} cannot be parsed ({type(exc).__name__}); re-run `qc-audit`. Nothing was assembled.",
+            }, indent=2, ensure_ascii=False))
+            return 1
+        if not isinstance(audit, dict):
+            print(json.dumps({
+                "success": False,
+                "error": "QC_AUDIT_UNREADABLE",
+                "message": f"{audit_path} must be a JSON object; re-run `qc-audit`. Nothing was assembled.",
+            }, indent=2, ensure_ascii=False))
+            return 1
         if "audit_scope" in audit and not prewarm:   # (prewarm: the scoped audit carries the other shots' passes)
             # WP-S1: a wave-scoped audit carries other shots' verdicts as of an older run; never cut from it.
             print(json.dumps({
@@ -3396,7 +3515,7 @@ def _assemble(args) -> int:
                 "message": f"{audit_path} is a scoped (partial) qc-audit; run a full `qc-audit` before assembling.",
             }, indent=2, ensure_ascii=False))
             return 1
-        qc_reports = audit.get("per_shot_qc", {}) or {}
+        qc_reports = audit.get("per_shot_qc") if isinstance(audit.get("per_shot_qc"), dict) else {}
         # G13 / P0-05 / P0-07: single shared validator with effective_profile (no legacy SHA bypass, strict promote-take provenance)
         from .core import effective_profile as _ep_qc
         _mf_prod_on = isinstance((bible or {}).get("world_rules"), dict) and bible["world_rules"].get("model_first_preprod_v1") is True
@@ -3410,7 +3529,10 @@ def _assemble(args) -> int:
         )
         verdict_contradictions = qc_chk["verdict_contradictions"]
         sha_mismatches = qc_chk["sha_mismatches"]
-        for sid, p in audit.get("passed_clips", {}).items():
+        passed_map_raw = audit.get("passed_clips") if isinstance(audit.get("passed_clips"), dict) else {}
+        for sid, p in passed_map_raw.items():
+            if not isinstance(p, str) or not p.strip():
+                continue
             rec = qc_reports.get(sid) if isinstance(qc_reports, dict) else None
             clip_p = Path(p)
             # The audit may predate an integrity failure: re-check the current exclusion list per clip.
@@ -3533,9 +3655,27 @@ def _assemble(args) -> int:
                     if orig_index.get(c_id, 0) - orig_index.get(p_id, 0) > 1:
                         issues = _seq_cut.detect_pair_transition_issues(prev_s, curr_s)
                         if not seq_strict:
-                            issues = [x for x in issues if x.startswith("SEQ_CROSS_SCENE_UNMOTIVATED_JUMP")]
+                            issues = [x for x in issues if x.startswith("SEQ_CROSS_SCENE_UNMOTIVATED_")]
                         if issues:
                             broken_cuts.append({"from": p_id, "to": c_id, "issues": issues})
+                _beats_cut: List[Dict[str, Any]] = []
+                if (pdir / "beats.json").is_file():
+                    try:
+                        _raw_bc = json.loads((pdir / "beats.json").read_text(encoding="utf-8-sig"))
+                        if isinstance(_raw_bc, list):
+                            _beats_cut = _raw_bc
+                        elif isinstance(_raw_bc, dict) and isinstance(_raw_bc.get("beats"), list):
+                            _beats_cut = list(_raw_bc["beats"])
+                        else:
+                            broken_cuts.append({"from": "beats.json", "to": "assemble", "issues": ["BEATS_JSON_MALFORMED"]})
+                    except (OSError, ValueError):
+                        broken_cuts.append({"from": "beats.json", "to": "assemble", "issues": ["BEATS_JSON_UNREADABLE"]})
+                _beats_cut = _effective_beats(pdir, bible, _beats_cut)
+                for pb_cut in _seq_cut.merge_and_check_causal_dependencies(_beats_cut, surviving_shots, all_shots=orig_shots, bible=bible):
+                    broken_cuts.append({"from": pb_cut["required_id"], "to": pb_cut["shot_id"], "issues": [pb_cut["issue"]]})
+                if not any("BEATS_JSON_" in str(x) for bc in broken_cuts for x in bc.get("issues", [])):
+                    for _gap in _beats_json_gap(pdir, bible, orig_shots, _beats_cut):
+                        broken_cuts.append({"from": "beats.json", "to": "assemble", "issues": [_gap]})
                 if broken_cuts:
                     print(json.dumps({
                         "success": False,
@@ -3666,9 +3806,27 @@ def _assemble(args) -> int:
             if _idx_m.get(_cid, 0) - _idx_m.get(_pid, 0) > 1:
                 _iss = _seq_miss.detect_pair_transition_issues(_ps, _cs)
                 if not _seq_strict_m:
-                    _iss = [x for x in _iss if x.startswith("SEQ_CROSS_SCENE_UNMOTIVATED_JUMP")]
+                    _iss = [x for x in _iss if x.startswith("SEQ_CROSS_SCENE_UNMOTIVATED_")]
                 if _iss:
                     _broken_m.append({"from": _pid, "to": _cid, "issues": _iss})
+        _beats_miss: List[Dict[str, Any]] = []
+        if (pdir / "beats.json").is_file():
+            try:
+                _raw_bm = json.loads((pdir / "beats.json").read_text(encoding="utf-8-sig"))
+                if isinstance(_raw_bm, list):
+                    _beats_miss = _raw_bm
+                elif isinstance(_raw_bm, dict) and isinstance(_raw_bm.get("beats"), list):
+                    _beats_miss = list(_raw_bm["beats"])
+                else:
+                    _broken_m.append({"from": "beats.json", "to": "assemble", "issues": ["BEATS_JSON_MALFORMED"]})
+            except (OSError, ValueError):
+                _broken_m.append({"from": "beats.json", "to": "assemble", "issues": ["BEATS_JSON_UNREADABLE"]})
+        _beats_miss = _effective_beats(pdir, bible, _beats_miss)
+        for _pbm in _seq_miss.merge_and_check_causal_dependencies(_beats_miss, _kept_m, all_shots=_all_sh_m, bible=bible):
+            _broken_m.append({"from": _pbm["required_id"], "to": _pbm["shot_id"], "issues": [_pbm["issue"]]})
+        if not any("BEATS_JSON_" in str(x) for bm in _broken_m for x in bm.get("issues", [])):
+            for _gapm in _beats_json_gap(pdir, bible, _all_sh_m, _beats_miss):
+                _broken_m.append({"from": "beats.json", "to": "assemble", "issues": [_gapm]})
         if _broken_m:
             print(json.dumps({
                 "success": False,
@@ -3678,6 +3836,45 @@ def _assemble(args) -> int:
                 "message": "--allow-missing dropped a required bridge/transition and created an unmotivated jump; nothing was assembled.",
             }, indent=2, ensure_ascii=False))
             return 1
+    elif not prewarm:
+        # R9-H03: full-clip assemble (no CUT / no --allow-missing) on a beat-bound strict film OR any project with
+        # beats.json on disk still enforces beats.json integrity and causal dependency mapping before assembling!
+        _all_sh_n = [x for x in manifest.get("shots", []) if isinstance(x, dict)]
+        _rules_n = (bible or {}).get("world_rules") if isinstance(bible, dict) else None
+        _strict_n = isinstance(_rules_n, dict) and any(
+            _rules_n.get(k) is True for k in ("model_first_preprod_v1", "sequence_continuity_v1", "cinema_staging_v2")
+        )
+        _has_beats_n = (pdir / "beats.json").is_file()
+        _has_beat_ids_n = any(bool(str(s.get("beat_id") or "").strip()) for s in _all_sh_n)
+        if _has_beats_n or (_strict_n and _has_beat_ids_n):
+            from .core import sequence_continuity as _seq_norm
+            _broken_n: List[Dict[str, Any]] = []
+            _beats_norm: List[Dict[str, Any]] = []
+            if _has_beats_n:
+                try:
+                    _raw_bn = json.loads((pdir / "beats.json").read_text(encoding="utf-8-sig"))
+                    if isinstance(_raw_bn, list):
+                        _beats_norm = _raw_bn
+                    elif isinstance(_raw_bn, dict) and isinstance(_raw_bn.get("beats"), list):
+                        _beats_norm = list(_raw_bn["beats"])
+                    else:
+                        _broken_n.append({"from": "beats.json", "to": "assemble", "issues": ["BEATS_JSON_MALFORMED"]})
+                except (OSError, ValueError):
+                    _broken_n.append({"from": "beats.json", "to": "assemble", "issues": ["BEATS_JSON_UNREADABLE"]})
+            _beats_norm = _effective_beats(pdir, bible, _beats_norm)
+            for _pbn in _seq_norm.merge_and_check_causal_dependencies(_beats_norm, _all_sh_n, all_shots=_all_sh_n, bible=bible):
+                _broken_n.append({"from": _pbn["required_id"], "to": _pbn["shot_id"], "issues": [_pbn["issue"]]})
+            if not any("BEATS_JSON_" in str(x) for bn in _broken_n for x in bn.get("issues", [])):
+                for _gapn in _beats_json_gap(pdir, bible, _all_sh_n, _beats_norm):
+                    _broken_n.append({"from": "beats.json", "to": "assemble", "issues": [_gapn]})
+            if _broken_n:
+                print(json.dumps({
+                    "success": False,
+                    "error": "POST_CUT_CONTINUITY_BROKEN",
+                    "broken_cuts": _broken_n,
+                    "message": "beats.json integrity or causal continuity check failed before assemble; nothing was assembled.",
+                }, indent=2, ensure_ascii=False))
+                return 1
 
     # C03 (G15): compute current EDL BEFORE assembling and enforce against any reviewed EDL lock!
     _pre_edl: Optional[Dict[str, Any]] = None
@@ -3835,12 +4032,6 @@ def _master_story_fact_gate(pdir: Path, bible: Any, out_mp4: Path) -> Optional[D
         rep = audit_project(pdir, master_path=Path(out_mp4))
     except (OSError, ValueError, KeyError, TypeError) as exc:
         rep = {"missing_high": 0, "audit_error": f"{type(exc).__name__}: {exc}"[:200]}
-    report_path = Path(out_mp4).parent / "story_fact_audit.json"
-    try:
-        report_path.parent.mkdir(parents=True, exist_ok=True)
-        report_path.write_text(json.dumps(rep, indent=2, ensure_ascii=False), encoding="utf-8")
-    except OSError:
-        report_path = None
     from .core.story_fact_audit import card_read_s
     high = [f for f in rep.get("facts") or [] if isinstance(f, dict) and f.get("severity") == "HIGH"]
     # a fact only an SRT cue states (shot_id None) fails the master when its line is one condense dropped: preprod
@@ -3858,16 +4049,19 @@ def _master_story_fact_gate(pdir: Path, bible: Any, out_mp4: Path) -> Optional[D
     missing = [f for f in high if f.get("status") == "MISSING_CARRIER" and f.get("shot_id")] + dropped
     source_only = [f for f in unplaced if f not in dropped]
     # a fact carried only by burned-in cards must stay up long enough to read (lock super_log t0 / t1)
+    lock_doc: Dict[str, Any] = {}
     cards: Dict[str, Dict[str, Any]] = {}
     inserts: Dict[str, Dict[str, Any]] = {}   # readable_insert_v1: lock insert_log, one per shot
     try:
-        lock = json.loads((Path(out_mp4).parent / "master_lock.json").read_text(encoding="utf-8"))
-        cards = {str(x.get("shot_id")): x for x in lock.get("super_log") or []
-                 if isinstance(x, dict) and x.get("kind") == "card"}
-        from studio_face import readable_insert as _ri0
-        if _ri0.enabled(bible):      # flag OFF: the key is never read (a stray insert_log cannot crash the gate)
-            from .core.story_fact_audit import parse_insert_log
-            inserts = parse_insert_log(lock)[0]
+        raw_lock = json.loads((Path(out_mp4).parent / "master_lock.json").read_text(encoding="utf-8-sig"))
+        if isinstance(raw_lock, dict):
+            lock_doc = raw_lock
+            cards = {str(x.get("shot_id")): x for x in lock_doc.get("super_log") or []
+                     if isinstance(x, dict) and x.get("kind") == "card"}
+            from studio_face import readable_insert as _ri0
+            if _ri0.enabled(bible):      # flag OFF: the key is never read (a stray insert_log cannot crash the gate)
+                from .core.story_fact_audit import parse_insert_log
+                inserts = parse_insert_log(lock_doc)[0]
     except (OSError, ValueError, AttributeError, TypeError):
         cards = {}
     from studio_face import readable_insert as _ri
@@ -3884,7 +4078,20 @@ def _master_story_fact_gate(pdir: Path, bible: Any, out_mp4: Path) -> Optional[D
         def _shown(h: Dict[str, Any]) -> float:
             c = _log(h)
             try:
-                return float(c.get("t1_s")) - float(c.get("t0_s"))
+                t0_raw, t1_raw = c.get("t0_s"), c.get("t1_s")
+                if isinstance(t0_raw, bool) or isinstance(t1_raw, bool):
+                    return 0.0
+                t0, t1 = float(t0_raw), float(t1_raw)
+                if not (math.isfinite(t0) and math.isfinite(t1)) or t1 <= t0:
+                    return 0.0
+                # R3-06: clamp visibility strictly inside actual master bounds [0, master_dur]
+                v0 = max(0.0, t0)
+                md_raw = lock_doc.get("duration_s")
+                if isinstance(md_raw, (int, float)) and not isinstance(md_raw, bool) and math.isfinite(float(md_raw)) and float(md_raw) > 0.0:
+                    v1 = min(t1, float(md_raw))
+                else:
+                    v1 = t1
+                return max(0.0, v1 - v0)
             except (TypeError, ValueError):
                 return 0.0
 
@@ -3898,15 +4105,59 @@ def _master_story_fact_gate(pdir: Path, bible: Any, out_mp4: Path) -> Optional[D
         if _shown(best) < need - (_ri.EPS_S if best.get("field") == _ri.FIELD else 0.0):
             unreadable.append({"kind": f.get("kind"), "text": f.get("text"), "shot_id": best.get("shot_id"),
                                "shown_s": round(_shown(best), 2), "needs_s": round(need, 2)})
-    errors = {k: rep[k] for k in ("srt_error", "lock_error", "audit_error") if rep.get(k)}
+    errors = {k: rep[k] for k in ("srt_error", "lock_error", "audit_error", "timeline_error") if rep.get(k)}
     if rep.get("asr_unverified_shots"):
         errors["asr_error"] = f"UnverifiedASR: missing or invalid ASR evidence on {rep['asr_unverified_shots']}"
+    raw_vs = str(rep.get("verification_status") or "").strip().upper()
     ok = (
         not errors
         and not missing
         and not unreadable
-        and str(rep.get("verification_status") or "").upper() not in ("FAIL", "PARTIAL")
+        and raw_vs not in ("FAIL", "PARTIAL")
     )
+    # R2-H06 / R3-06: persist the FINAL master gate verdict (including readability failures, master_sha256 & master_lock_sha256 binding) to disk!
+    lock_sha = str(lock_doc.get("sha256") or "").strip().lower()
+    if not (len(lock_sha) == 64 and all(ch in "0123456789abcdef" for ch in lock_sha)):
+        lock_sha = ""
+        if Path(out_mp4).is_file() and Path(out_mp4).stat().st_size > 0:
+            try:
+                from .core import edl_lock as _edl_sfa
+                lock_sha = _edl_sfa._file_sha256(Path(out_mp4)).lower()
+            except OSError:
+                lock_sha = ""
+    lock_file_p = Path(out_mp4).parent / "master_lock.json"
+    lock_file_sha = ""
+    if lock_file_p.is_file():
+        try:
+            from .core import edl_lock as _edl_sfa2
+            lock_file_sha = _edl_sfa2._file_sha256(lock_file_p).lower()
+        except OSError:
+            lock_file_sha = ""
+    final_rep = dict(rep)
+    final_rep["plan_only"] = False
+    final_rep["master_mp4"] = Path(out_mp4).name
+    final_rep["master_sha256"] = lock_sha
+    if lock_file_sha:
+        final_rep["master_lock_sha256"] = lock_file_sha
+    try:
+        from .core.delivery_packager import DeliveryPackager as _dp_src_sfa
+        _src_sha_sfa, _ = _dp_src_sfa.compute_current_story_source_sha256(pdir, bible=bible if isinstance(bible, dict) else None)
+        if _src_sha_sfa:
+            final_rep["source_sha256"] = _src_sha_sfa
+    except Exception:
+        pass
+    final_rep["missing_high"] = len(missing)
+    final_rep["unreadable"] = unreadable[:20]
+    final_rep["unreadable_high"] = len(unreadable)
+    final_rep["gate_errors"] = dict(errors)
+    final_rep["gate_ok"] = bool(ok)
+    final_rep["verification_status"] = "PASS" if ok else (raw_vs if raw_vs in ("FAIL", "PARTIAL") else "FAIL")
+    report_path = Path(out_mp4).parent / "story_fact_audit.json"
+    try:
+        report_path.parent.mkdir(parents=True, exist_ok=True)
+        report_path.write_text(json.dumps(final_rep, indent=2, ensure_ascii=False), encoding="utf-8")
+    except OSError:
+        report_path = None
     return {"ok": ok, "missing_high": len(missing), **errors,
             "missing": [{k: f.get(k) for k in ("kind", "text", "shot_id") if f.get(k) is not None}
                         for f in missing][:20],
@@ -4045,9 +4296,19 @@ def cmd_deliver(args) -> int:
     pdir = Path(args.project_dir)
     manifest, bible = _load_manifest_and_bible(pdir)
     audit_path = pdir / "qc_audit_report.json"
+    qc_doc_full: Optional[Dict[str, Any]] = None
     qc_reports: Dict[str, Dict[str, Any]] = {}
+    qc_unreadable_err: Optional[str] = None
     if audit_path.exists():
-        qc_reports = json.loads(audit_path.read_text(encoding="utf-8")).get("per_shot_qc", {})
+        try:
+            raw_qc = json.loads(audit_path.read_text(encoding="utf-8-sig"))
+            if isinstance(raw_qc, dict):
+                qc_doc_full = raw_qc
+                qc_reports = raw_qc.get("per_shot_qc", {}) if isinstance(raw_qc.get("per_shot_qc"), dict) else {}
+            else:
+                qc_unreadable_err = "qc_audit_report.json must be a JSON object"
+        except (OSError, ValueError) as exc:
+            qc_unreadable_err = f"qc_audit_report.json unreadable ({type(exc).__name__})"
 
     # The master is the one the last assemble/mix step LOCKED (MASTER_OUTPUT/master_lock.json), never a guessed
     # file name; --master overrides; an ambiguous folder is refused instead of picking one.
@@ -4083,24 +4344,94 @@ def cmd_deliver(args) -> int:
         if lock.get("normalized_clips_dir")
         else master_mp4.parent / f"_build_{master_mp4.stem}" / "normalized_clips"
     )
-    # A stale timeline is refused, never bypassed.
+    strict_release = bool(getattr(args, "strict_release", False)) or (
+        isinstance((bible or {}).get("world_rules"), dict)
+        and bible["world_rules"].get("model_first_preprod_v1") is True
+    )
+    # A stale or invalid timeline is refused, never bypassed (R2-H07: shared edl_lock validator for strict delivery!).
     try:
-        if abs(MasterAssembler._probe_duration(master_mp4) - float(lock["duration_s"])) > 0.2:
+        lock_dur = float(lock["duration_s"])
+        if not math.isfinite(lock_dur) or lock_dur <= 0.0:
+            raise ValueError("invalid master duration_s")
+        if abs(MasterAssembler._probe_duration(master_mp4) - lock_dur) > 0.2:
             raise ValueError("master duration differs from the lock")
-        master_timeline = {
-            t["shot_id"]: {
-                "start_s": t["start_s"],
-                "duration_s": t["duration_s"],
+        master_timeline: Dict[str, Dict[str, float]] = {}
+        for t in lock["shot_timeline"]:
+            st_s = float(t["start_s"])
+            du_s = float(t["duration_s"])
+            if not (math.isfinite(st_s) and math.isfinite(du_s)) or st_s < 0.0 or du_s <= 0.0:
+                raise ValueError(f"invalid start_s/duration_s for {t.get('shot_id')}")
+            if st_s + du_s > lock_dur + 0.35:
+                raise ValueError(f"shot {t.get('shot_id')} exceeds master duration ({st_s + du_s:.2f}s > {lock_dur:.2f}s)")
+            if "end_s" in t and t.get("end_s") is not None:
+                en_s = float(t["end_s"])
+                if not math.isfinite(en_s) or en_s <= st_s or en_s > lock_dur + 0.35:
+                    raise ValueError(f"invalid end_s for {t.get('shot_id')} ({en_s:.2f}s vs master {lock_dur:.2f}s)")
+            master_timeline[t["shot_id"]] = {
+                "start_s": st_s,
+                "duration_s": du_s,
                 "ov_in_s": float(t.get("ov_in_s") or 0.0),
                 "ov_out_s": float(t.get("ov_out_s") or 0.0),
             }
-            for t in lock["shot_timeline"]
-        }
         if not master_timeline:
             raise ValueError("the lock has no shot timeline")
+        has_ot = (
+            ("opening_title_s" in lock and lock.get("opening_title_s") is not None)
+            or ("opening_title_slate" in lock and lock.get("opening_title_slate") is not None)
+        )
+        from .core import edl_lock as _edl_deliv
+        edl_verified_present = False
+        if strict_release or has_ot:
+            tl_schema = _edl_deliv.validate_master_timeline_schema(lock, master_output_dir=master_mp4.parent)
+            if not tl_schema.get("ok"):
+                raise ValueError(f"master_lock timeline schema invalid ({tl_schema.get('reason')})")
+            edl_live = _edl_deliv.verify_live_edl_for_master(
+                pdir, master_mp4, lock, manifest=manifest, qc_doc=qc_doc_full, strict_release=strict_release,
+            )
+            if not edl_live.get("ok"):
+                raise ValueError(str(edl_live.get("reason") or "EDL freshness check failed"))
+            edl_verified_present = bool(edl_live.get("edl_present"))
+        else:
+            edl_probe = _edl_deliv.verify_live_edl_for_master(
+                pdir, master_mp4, lock, manifest=manifest, qc_doc=qc_doc_full, strict_release=False,
+            )
+            edl_verified_present = bool(edl_probe.get("ok") and edl_probe.get("edl_present"))
     except Exception as exc:  # noqa: BLE001 - any doubt about the timeline refuses
         print(f"deliver: refused - stale or incomplete master lock ({exc}). Re-run assemble.")
         return 2
+    from .core import effective_profile as _ep_deliv
+    _ep_gates = _ep_deliv.build_effective_profile(pdir)["gates"]
+    _qc_gate = _ep_gates["qc_audit"]
+    _edl_gate = _ep_gates["edl_lock"]
+    _man_shots_deliv = {
+        str(s.get("shot_id")): s
+        for s in (manifest.get("shots") or [])
+        if isinstance(s, dict) and s.get("shot_id")
+    }
+    _qc_strict_override_ok = (_qc_gate["status"] == "PASS")
+    if _qc_strict_override_ok and isinstance(qc_doc_full, dict):
+        _qc_so = _ep_deliv.validate_qc_audit_records(
+            qc_doc_full,
+            strict_model_first=bool(
+                isinstance((bible or {}).get("world_rules"), dict)
+                and bible["world_rules"].get("model_first_preprod_v1") is True
+            ),
+            strict_override_provenance=True,
+            manifest_shots=_man_shots_deliv,
+        )
+        _qc_strict_override_ok = bool(_qc_so.get("ok"))
+    qc_strict_pass = (not qc_unreadable_err) and (_qc_gate["status"] == "PASS") and _qc_strict_override_ok
+    edl_strict_pass = (_edl_gate["status"] == "PASS") and edl_verified_present
+    if strict_release:
+        if qc_unreadable_err:
+            print(f"deliver: refused - qc_audit gate FAILED ({qc_unreadable_err})")
+            return 2
+        if _qc_gate["status"] != "PASS" or not _qc_strict_override_ok:
+            print(f"deliver: refused - qc_audit gate not PASS ({_qc_gate['status']}: {_qc_gate['detail']})")
+            return 2
+        if _edl_gate["status"] != "PASS":
+            print(f"deliver: refused - edl_lock gate not PASS ({_edl_gate['status']}: {_edl_gate['detail']})")
+            return 2
     usable_shots: List[Dict[str, Any]] = []
     norm_clips: List[Path] = []
     for s in manifest.get("shots", []):
@@ -4120,6 +4451,12 @@ def cmd_deliver(args) -> int:
     lt = (lock or {}).get("loudness_target") if isinstance((lock or {}).get("loudness_target"), dict) else {}
     tgt_lufs = float(lt["integrated_lufs"]) if isinstance(lt.get("integrated_lufs"), (int, float)) else def_lufs
     tgt_tp = float(lt["true_peak_dbfs"]) if isinstance(lt.get("true_peak_dbfs"), (int, float)) else def_tp
+    attestation = DeliveryPackager.validate_delivery_attestation(
+        pdir, master_mp4, lock, bible=bible, strict_release=strict_release,
+    )
+    if not attestation["ok"]:
+        print(f"deliver: refused - release attestation failed ({'; '.join(attestation['errors'])})")
+        return 2
     try:
         kit = DeliveryPackager.build_delivery_kit(
             output_mp4=master_mp4,
@@ -4134,9 +4471,108 @@ def cmd_deliver(args) -> int:
     except ValueError as exc:  # id-like title, or a promo that missed the loudness gate
         print(f"deliver: refused - {exc}")
         return 2
+    expected_exts = {"trailer_mp4": (".mp4",), "shorts_mp4": (".mp4",), "poster_png": (".png", ".jpg", ".jpeg")}
+    missing_arts: List[str] = []
+    kit_strict_errors: List[str] = []
+    seen_art_paths: Dict[str, str] = {}
+    seen_art_shas: Dict[str, str] = {}
+    norm_master_p = os.path.normcase(str(master_mp4.resolve()))
+    lock_m_sha = str((lock or {}).get("sha256") or "").strip().lower()
+    for ak in DeliveryPackager.REQUIRED_KIT_ARTIFACTS:
+        raw_ap = kit.get(ak)
+        if not isinstance(raw_ap, str) or not raw_ap.strip():
+            missing_arts.append(ak)
+            continue
+        ap = Path(raw_ap)
+        if ap.suffix.lower() not in expected_exts[ak] or not ap.is_file() or ap.stat().st_size <= 0:
+            missing_arts.append(ak)
+            continue
+        norm_ap = os.path.normcase(str(ap.resolve()))
+        if norm_ap == norm_master_p:
+            kit_strict_errors.append(f"delivery kit artifact {ak} aliases the locked master MP4")
+            continue
+        if norm_ap in seen_art_paths:
+            kit_strict_errors.append(f"delivery kit artifact {ak} aliases {seen_art_paths[norm_ap]}")
+            continue
+        a_sha = DeliveryPackager._file_sha256_safe(ap)
+        if lock_m_sha and a_sha and a_sha == lock_m_sha:
+            kit_strict_errors.append(f"delivery kit artifact {ak} has identical bytes to master MP4")
+            continue
+        if a_sha and a_sha in seen_art_shas:
+            kit_strict_errors.append(f"delivery kit artifact {ak} has identical bytes to {seen_art_shas[a_sha]}")
+            continue
+        seen_art_paths[norm_ap] = ak
+        if a_sha:
+            seen_art_shas[a_sha] = ak
+    if missing_arts:
+        kit_strict_errors.append(f"incomplete delivery kit missing required artifact(s): {missing_arts}")
+    if strict_release and kit_strict_errors:
+        print(f"deliver: refused - {kit_strict_errors[0]}")
+        return 2
     kit["master"] = str(master_mp4)
     kit["master_source"] = picked["source"]
+    kit["delivery_status"] = "DELIVERED"
+    kit["upload_status"] = "NOT_UPLOADED"
+    kit["publish_acceptance_status"] = "PENDING_OWNER_ACCEPTANCE"
+    if strict_release:
+        strict_att_ready = bool(attestation["release_ready"])
+    else:
+        strict_att_chk = DeliveryPackager.validate_delivery_attestation(
+            pdir, master_mp4, lock, bible=bible, strict_release=True,
+        )
+        strict_att_ready = bool(strict_att_chk["release_ready"])
+    effective_release_ready = bool(strict_att_ready and not kit_strict_errors and edl_strict_pass and qc_strict_pass)
+    attestation["release_ready"] = effective_release_ready
+    kit["release_ready"] = effective_release_ready
+    kit_dir_p = Path(kit["kit_dir"]) if kit.get("kit_dir") else (master_mp4.parent / "DELIVERY_KIT")
+    man_p = DeliveryPackager.write_delivery_manifest(kit_dir_p, kit, attestation)
+    kit["delivery_manifest"] = str(man_p)
     print(json.dumps(kit, indent=2, ensure_ascii=False))
+    return 0
+
+
+def cmd_route_init(args) -> int:
+    from .core import effective_profile as _ep_ri, preprod as _pp_ri
+    pdir = Path(args.project_dir)
+    tm_arg = getattr(args, "target_minutes", None)
+    if tm_arg is not None:
+        if isinstance(tm_arg, bool) or not isinstance(tm_arg, (int, float)) or not math.isfinite(float(tm_arg)) or float(tm_arg) <= 0:
+            print(f"route-init: refused - INVALID_TARGET_MINUTES ({tm_arg!r})")
+            return 2
+    if getattr(args, "write", False):
+        bible_p_ri = pdir / "story_bible.json"
+        if bible_p_ri.is_file() and _ep_ri._read_json_safe(bible_p_ri) is None:
+            print("route-init: refused - STORY_BIBLE_UNREADABLE: story_bible.json is malformed or unreadable JSON")
+            return 2
+        bible_ri = _ep_ri._read_json_safe(bible_p_ri) or {}
+        if tm_arg is not None:
+            bible_t_ri, bible_err_ri = _pp_ri._resolve_authored_target_info(None, bible_ri)
+            if bible_err_ri:
+                print(f"route-init: refused - TARGET_INVALID: {bible_err_ri}")
+                return 2
+            exp_t_ri = float(tm_arg) * 60.0
+            if bible_t_ri is not None and abs(bible_t_ri - exp_t_ri) > 0.15:
+                print(
+                    f"route-init: refused - TARGET_CONFLICT: --target-minutes ({exp_t_ri:.1f}s) conflicts with "
+                    f"authored story_bible target ({bible_t_ri:.1f}s). Update story_bible.json or match the authored target."
+                )
+                return 2
+        else:
+            _, existing_t_err = _pp_ri._resolve_authored_target_info(pdir, bible_ri)
+            if existing_t_err:
+                print(f"route-init: refused - TARGET_INVALID: {existing_t_err}")
+                return 2
+    plan = _ep_ri.build_route_plan(
+        pdir,
+        route=getattr(args, "route", None),
+        target_minutes=tm_arg,
+    )
+    if getattr(args, "write", False):
+        pdir.mkdir(parents=True, exist_ok=True)
+        out_p = pdir / "route_init.json"
+        out_p.write_text(json.dumps(plan, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        plan["written_to"] = str(out_p)
+    print(json.dumps(plan, indent=2, ensure_ascii=False))
     return 0
 
 
@@ -4459,7 +4895,16 @@ def build_parser() -> argparse.ArgumentParser:
     p_del = sub.add_parser("deliver")
     p_del.add_argument("project_dir")
     p_del.add_argument("--master", default=None, help="Đường dẫn file Master MP4 nguồn")
+    p_del.add_argument("--strict-release", action="store_true",
+                       help="Require cleared rights_ledger, AI disclosure, master-bound creative/poster approval, and 9:16 safe-zone")
     p_del.set_defaults(func=cmd_deliver)
+
+    p_ri = sub.add_parser("route-init", help="Emit canonical route, authority, runtime lane, effective profile, target budget, and next step (G01)")
+    p_ri.add_argument("project_dir")
+    p_ri.add_argument("--route", choices=["muse_native", "cs_handoff", "afp_legacy"], default=None)
+    p_ri.add_argument("--target-minutes", type=float, default=None)
+    p_ri.add_argument("--write", action="store_true", help="Write route_init.json inside project_dir")
+    p_ri.set_defaults(func=cmd_route_init)
 
     p_jd = sub.add_parser("job-dir", help="Build <film_project>/jobs/<batch_id> from a lane batch_request.json")
     p_jd.add_argument("film_project", help="Muse film project dir (holds shots_manifest.json)")

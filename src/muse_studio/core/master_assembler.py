@@ -1615,6 +1615,8 @@ class MasterAssembler:
         loudness_target: Optional[Dict[str, float]] = None,
         super_log: Optional[List[Dict[str, Any]]] = None,
         insert_log: Optional[List[Dict[str, Any]]] = None,
+        opening_title_s: Optional[float] = None,
+        opening_title_slate: Optional[Dict[str, Any]] = None,
     ) -> Path:
         """Records THE delivered master (and the shot timeline inside it) next to it.
 
@@ -1647,6 +1649,10 @@ class MasterAssembler:
         }
         if insert_log:  # readable_insert_v1 only: a lock without inserts stays byte-identical
             lock_doc["insert_log"] = insert_log
+        if opening_title_s is not None and float(opening_title_s) > 0.0:
+            lock_doc["opening_title_s"] = round(float(opening_title_s), 3)
+        if isinstance(opening_title_slate, dict) and opening_title_slate:
+            lock_doc["opening_title_slate"] = dict(opening_title_slate)
         lock_path.write_text(json.dumps(lock_doc, indent=2, ensure_ascii=False), encoding="utf-8")
         return lock_path
 
@@ -2083,6 +2089,8 @@ class MasterAssembler:
         concat_files: List[Path] = []
         capcut_clip_segments: List[Dict[str, Any]] = []
         timeline_cursor_s = 0.0
+        opening_title_s: Optional[float] = None
+        opening_title_slate: Optional[Dict[str, Any]] = None
 
         cold_open_on = editorial_v5_on and (wr_cfg.get("cold_open_v1", True) is not False)
         if with_titles and not cold_open_on:
@@ -2098,6 +2106,12 @@ class MasterAssembler:
             concat_files.append(opening_mp4)
             capcut_clip_segments.append({"path": opening_mp4, "start_s": 0.0, "duration_s": open_dur})
             timeline_cursor_s += open_dur
+            opening_title_s = round(open_dur, 3)
+            opening_title_slate = {
+                "filename": opening_mp4.name,
+                "duration_s": opening_title_s,
+                "sha256": _file_sha256(opening_mp4),
+            }
 
         _stage_marks.append(("colour_stats", time.perf_counter()))
         # 2. Chuẩn hóa từng shot (DI Color + Grain + 1080p24 + Face-Aware Tag + Dialogue Cleanup + Timbre Lock)
@@ -3885,6 +3899,7 @@ class MasterAssembler:
                 output_mp4, shot_timeline, master_dur, work_dir, title=str(project_title), music_policy=music_info,
                 stem_ok=stem_check.get("stem_ok"), loudness_ok=loudness_ok, loudness=loudness,
                 loudness_target=loudness_target_dict, super_log=super_log, insert_log=insert_log,
+                opening_title_s=opening_title_s, opening_title_slate=opening_title_slate,
             )
         )
         # The delivered SRT follows this edited timeline; the compile-time one (source times) is only a preview.

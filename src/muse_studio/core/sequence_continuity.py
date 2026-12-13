@@ -1125,8 +1125,116 @@ _MOTIVATED_TRANSITION_KINDS = frozenset({
 })
 
 
-def _is_motivated_cross_scene_transition(prev_shot: Mapping[str, Any], curr_shot: Mapping[str, Any]) -> bool:
-    """Return True when a location change across scenes has a visible film bridge, exit, arrival, or time ellipsis."""
+_TRIVIAL_MOTIVATION_RE = re.compile(
+    r"\b(?:no\s+reason|blah|lorem|ipsum|placeholder|dummy|tbd|todo|random|just\s+cut|"
+    r"hard\s+cut|jump\s+cut|direct\s+cut|straight\s+cut|smash\s+cut)\b",
+    re.IGNORECASE,
+)
+_FILMIC_TRANSITION_CUE_RE = re.compile(
+    r"\b(?:sound\s+bridge|audio\s+bridge|pre-?lap|j-?cut|l-?cut|voiceover|narration|match\s+cut|"
+    r"time\s+jump|time\s+ellipsis|ellipsis|later|morning|dawn|dusk|evening|night|next\s+day|"
+    r"hours?\s+later|minutes?\s+later|days?\s+later|weeks?\s+later|arrival|arrives?|enters?|entering|"
+    r"exits?|exiting|departs?|departure|walks?|walking|drives?|driving|travels?|corridor|hallway|"
+    r"doorway|threshold|flashback|intercut|parallel|montage|dissolve|fade|title\s+card|time\s+card|"
+    r"exterior|establishing|reaction\s+cut|cutaway|footsteps|phone\s+ring|knock|bus|train|rain)\b",
+    re.IGNORECASE,
+)
+
+
+_NEGATED_MOTIVATION_RE = re.compile(
+    r"\b(?:no|not|never|none|nobody|nothing|without|neither|nor|zero|absent|missing|lacks?|lacking|"
+    r"omitted|omits?|omit|skipped|skips?|skip|excluded|excludes?|removed|removes?|dropped|drops?|"
+    r"cancelled|canceled|cancels?|rejected|rejects?|declined|declines?|refused|refuses?|"
+    r"abandoned|abandons?|denied|denies?|voided|prevented|blocked|cut\s+out|left\s+out|"
+    r"fails?|failed|failing|unable|incapable|hesitates?|hesitated|stops?\s+short|stops?\s+before|turns?\s+back|"
+    r"isn't|aren't|wasn't|weren't|doesn't|don't|didn't|won't|wouldn't|can't|cannot|couldn't|shouldn't|"
+    r"hasn't|haven't|hadn't)\b",
+    re.IGNORECASE,
+)
+_IMAGINED_TRANSITION_RE = re.compile(
+    r"\b(?:imagines?|imagined|imagining|dreams?|dreamed|wishes?|wished|pretends?|pretended|fantasizes?)\b",
+    re.IGNORECASE,
+)
+_CLAUSE_SPLIT_RE = re.compile(
+    r"(?<!\bext)(?<!\bint)[.!?]+(?:\s+|$)|[;\n]+|,\s*(?:and|but|while|though|although|yet)\b",
+    re.IGNORECASE,
+)
+_POST_CUE_CANCEL_RE = re.compile(
+    r"^\s*(?:not\b|never\b|none\b|false\b|no\b|[:\-—]+\s*(?:no|none|false|omitted|absent|cancelled|canceled)\b|"
+    r"(?:[\w\s]{0,25})\b(?:is|was|were|are)\s+(?:omitted|absent|cancelled|canceled|skipped|rejected|denied|impossible)\b)",
+    re.IGNORECASE,
+)
+_CAUSAL_TEXT_STOP = frozenset({
+    "the", "and", "with", "from", "that", "this", "into", "over", "onto", "then", "than",
+    "they", "them", "their", "there", "while", "where", "when", "his", "her", "its", "for",
+    "are", "was", "were", "has", "have", "had", "not", "but", "out", "off", "she", "him",
+})
+
+
+def _shot_has_unnegated_cue(
+    shot: Mapping[str, Any],
+    fields: Sequence[str],
+    cue_re: "re.Pattern[str]",
+    *,
+    strict_p1: bool,
+) -> bool:
+    """R6-M04 / R7-M04: evaluate departure/arrival cues per field and independent clause, rejecting pre-cue
+    negation/inability/imagination (`never`, `fails to`, `unable to`, `refuses to`, `imagines`) and direct
+    post-cue cancellation (`is omitted/absent`), while allowing benign trailing manner phrases (`without speaking`)
+    and preserving exact P0 joined matching when `strict_p1=False`."""
+    if not strict_p1:
+        joined = " ".join(str(shot.get(k) or "") for k in fields)
+        return bool(cue_re.search(joined))
+    for k in fields:
+        raw_val = str(shot.get(k) or "").strip()
+        if not raw_val:
+            continue
+        for clause in _CLAUSE_SPLIT_RE.split(raw_val):
+            cl = clause.strip()
+            if not cl:
+                continue
+            cl_norm = cl.lower().replace("\u2019", "'").replace("\u2018", "'").replace("\u2032", "'")
+            for m_cue in cue_re.finditer(cl):
+                prefix = cl_norm[:m_cue.end()]
+                suffix = cl_norm[m_cue.end():]
+                if (
+                    not _NEGATED_MOTIVATION_RE.search(prefix)
+                    and not _IMAGINED_TRANSITION_RE.search(prefix)
+                    and not _POST_CUE_CANCEL_RE.search(suffix)
+                ):
+                    return True
+    return False
+
+
+def _valid_transition_motivation(text: Any) -> bool:
+    """True only for a genuine filmic transition rationale (R2-M01 / R3-08 / R3-M02 / R4-M01 / R5-M02: rejects filler,
+    punctuation variants, contractions, imagined/non-real wording, and absence/omission/cancellation wording)."""
+    if not isinstance(text, str):
+        return False
+    raw_low = text.lower().replace("\u2019", "'").replace("\u2018", "'").replace("\u2032", "'")
+    if _NEGATED_MOTIVATION_RE.search(raw_low) or _IMAGINED_TRANSITION_RE.search(raw_low):
+        return False
+    norm = " ".join(re.sub(r"[^a-zA-Z0-9\s]", " ", raw_low).split())
+    if len(norm) < 12 or _TRIVIAL_MOTIVATION_RE.search(norm) or _NEGATED_MOTIVATION_RE.search(norm):
+        return False
+    letters_only = re.sub(r"[^a-z]", "", norm)
+    if len(set(letters_only)) < 5:
+        return False
+    words = re.findall(r"[a-z]{2,}", norm)
+    if len(words) < 3 or len(set(words)) < 3:
+        return False
+    return bool(_FILMIC_TRANSITION_CUE_RE.search(norm))
+
+
+def _is_motivated_cross_scene_transition(
+    prev_shot: Mapping[str, Any],
+    curr_shot: Mapping[str, Any],
+    *,
+    has_shared_char: bool = True,
+    strict_p1: bool = True,
+) -> bool:
+    """Return True when a location change across scenes has a visible film bridge, exit, arrival, time ellipsis,
+    genuine establishing wide, or (in strict_p1) validated transition_motivation (Audit G07 / G07-P1 / R3-M02)."""
     tr_prev = str(prev_shot.get("scene_transition") or "").strip().lower().replace("-", "_").replace(" ", "_")
     tr_curr = str(curr_shot.get("scene_transition") or "").strip().lower().replace("-", "_").replace(" ", "_")
     if (
@@ -1135,6 +1243,10 @@ def _is_motivated_cross_scene_transition(prev_shot: Mapping[str, Any], curr_shot
         or tr_prev in _MOTIVATED_TRANSITION_KINDS or tr_curr in _MOTIVATED_TRANSITION_KINDS
         or curr_shot.get("scene_card_overlay") or curr_shot.get("super_text") or curr_shot.get("time_card")
         or prev_shot.get("is_intercut") or curr_shot.get("is_intercut")
+        or (strict_p1 and (
+            _valid_transition_motivation(curr_shot.get("transition_motivation"))
+            or _valid_transition_motivation(prev_shot.get("transition_motivation"))
+        ))
     ):
         return True
     blk_a = prev_shot.get("blocking") if isinstance(prev_shot.get("blocking"), Mapping) else {}
@@ -1145,41 +1257,535 @@ def _is_motivated_cross_scene_transition(prev_shot: Mapping[str, Any], curr_shot
     framing_b = str(curr_shot.get("framing") or "").lower()
     tier_b = str(blk_b.get("tier") or "").lower()
 
-    # Wide / establishing / arrival / threshold shot opening the new location
-    if (
-        "wide" in framing_b
-        or "establishing" in framing_b
-        or tier_b in ("wide", "establishing", "insert")
-        or "insert" in framing_b
-        or role_b in ("character_entrance", "scene_establishing", "establishing", "v3_arrival_tilt_feet_to_hand")
-        or shot_role_b == "establishing"
-        or bool(blk_b.get("enters"))
-    ):
-        return True
+    if not strict_p1:
+        # P0 compatibility mode (exact match to P0 HEAD for legacy review_s1_v1-only bibles without P1 flags — R2-H03 / R3-02)
+        if (
+            "wide" in framing_b
+            or "establishing" in framing_b
+            or "insert" in framing_b
+            or tier_b in ("wide", "establishing", "insert")
+            or role_b in ("character_entrance", "scene_establishing", "establishing", "v3_arrival_tilt_feet_to_hand")
+            or shot_role_b == "establishing"
+            or bool(blk_b.get("enters"))
+        ):
+            return True
+    else:
+        # Genuine establishing / arrival / threshold shot opening the new location (G07-P1: bare Medium Wide or bare Insert
+        # with no establishing/departure/arrival/ellipsis/match-cut cue does NOT exempt a cross-scene teleport!)
+        is_genuine_establishing = (
+            "establishing" in framing_b
+            or tier_b == "establishing"
+            or role_b in ("character_entrance", "scene_establishing", "establishing", "v3_arrival_tilt_feet_to_hand")
+            or shot_role_b == "establishing"
+            or bool(blk_b.get("enters"))
+        )
+        if is_genuine_establishing:
+            return True
+        # Pure Wide Shot (NOT Medium Wide) opening a different-cast scene or empty location establishes the new space
+        if (not has_shared_char) and ("wide" in framing_b and "medium" not in framing_b) and not _shot_in_frame(curr_shot):
+            return True
 
     # Preceding shot explicitly exited / departed the previous location (visible fields only, never hidden subtext)
     if role_a == "character_exit" or bool(blk_a.get("exits")):
         return True
-    prev_txt = " ".join(str(prev_shot.get(k) or "") for k in ("action_summary", "opening_state", "narration"))
-    if _DEPARTURE_CUE_RE.search(prev_txt):
+    if _shot_has_unnegated_cue(prev_shot, ("action_summary", "opening_state", "narration"), _DEPARTURE_CUE_RE, strict_p1=strict_p1):
         return True
 
-    # Current shot states explicit visible time ellipsis or arrival/exterior bridge (never hidden subtext)
-    curr_txt = " ".join(str(curr_shot.get(k) or "") for k in ("action_summary", "opening_state", "narration", "location_name"))
-    if _TIME_ELLIPSIS_RE.search(curr_txt) or _ARRIVAL_BRIDGE_RE.search(curr_txt):
+    # Current shot states explicit visible time ellipsis or arrival/exterior bridge (never hidden subtext; R4-M01/R5-M02/R6-M04: per-clause negation/imagined check)
+    curr_fields = ("action_summary", "opening_state", "narration", "location_name")
+    if _shot_has_unnegated_cue(curr_shot, curr_fields, _TIME_ELLIPSIS_RE, strict_p1=strict_p1):
+        return True
+    if _shot_has_unnegated_cue(curr_shot, curr_fields, _ARRIVAL_BRIDGE_RE, strict_p1=strict_p1):
         return True
     return False
 
 
-def detect_pair_transition_issues(prev_shot: Mapping[str, Any], curr_shot: Mapping[str, Any]) -> List[str]:
-    """Inspect a single cut `(prev_shot -> curr_shot)` for same-scene axial/setup jump cuts AND cross-scene teleports (G07)."""
+CAUSAL_DEPENDENCY_KEYS: Tuple[str, ...] = (
+    "requires_beat_id",
+    "requires_shot_id",
+    "causal_precondition_beat_id",
+    "causal_precondition_shot_id",
+    "transition_bridge_for",
+)
+
+
+def _canon_dep_set(raw: Any) -> Optional[List[str]]:
+    if raw is None:
+        return []
+    if isinstance(raw, str):
+        s = raw.strip()
+        return [s] if s else []
+    if isinstance(raw, (list, tuple)):
+        if not all(isinstance(x, str) and x.strip() for x in raw):
+            return None
+        return [x.strip() for x in raw]
+    return None
+
+
+def merge_and_check_causal_dependencies(
+    beats: Sequence[Mapping[str, Any]],
+    kept_shots: Sequence[Mapping[str, Any]],
+    *,
+    all_shots: Optional[Sequence[Mapping[str, Any]]] = None,
+    bible: Optional[Mapping[str, Any]] = None,
+) -> List[Dict[str, Any]]:
+    """Shared G07-P1 / R3-H04 validator across preprod_review.code_checks() AND cli._assemble() post-cut paths:
+    checks authored beat order, compiled shot order, rejects manifest null/[]/replacement overrides that conflict
+    with authored beat dependencies, and enforces the union of authored + compiled dependencies on execution order."""
+    beat_list = [b for b in (beats or []) if isinstance(b, Mapping)]
+    shot_list = [s for s in (kept_shots or []) if isinstance(s, Mapping)]
+    all_list = [s for s in (all_shots if all_shots is not None else shot_list) if isinstance(s, Mapping)]
+
+    shot_to_beat: Dict[str, str] = {
+        str(s["shot_id"]): str(s["beat_id"])
+        for s in all_list
+        if s.get("shot_id") and s.get("beat_id")
+    }
+    beat_by_id: Dict[str, Dict[str, Any]] = {}
+    beat_order: Dict[str, int] = {}
+    duplicate_beat_ids: List[str] = []
+    for idx_ord, b_item in enumerate(beat_list):
+        raw_bid = str(b_item.get("beat_id") or "").strip()
+        if not raw_bid:
+            continue
+        if raw_bid not in beat_by_id:
+            beat_by_id[raw_bid] = dict(b_item)
+            beat_order[raw_bid] = idx_ord
+        else:
+            if raw_bid not in duplicate_beat_ids:
+                duplicate_beat_ids.append(raw_bid)
+            existing_b = beat_by_id[raw_bid]
+            # R6-H03: never allow a duplicate authored beat_id without dependencies to overwrite an earlier dependency!
+            for ck_dup in CAUSAL_DEPENDENCY_KEYS:
+                v_old = _canon_dep_set(existing_b.get(ck_dup)) or []
+                v_new = _canon_dep_set(b_item.get(ck_dup))
+                if v_new is None and ck_dup in b_item and b_item[ck_dup] is not None:
+                    existing_b[ck_dup] = b_item[ck_dup]
+                else:
+                    merged_dup = list(dict.fromkeys(list(v_old) + list(v_new or [])))
+                    if merged_dup:
+                        existing_b[ck_dup] = merged_dup if len(merged_dup) > 1 else merged_dup[0]
+
+    breaks: List[Dict[str, Any]] = []
+    seen: set = set()
+
+    def _add(pb: Dict[str, Any]) -> None:
+        k = (pb["shot_id"], pb["issue"])
+        if k not in seen:
+            seen.add(k)
+            breaks.append(pb)
+
+    for dup_bid in duplicate_beat_ids:
+        _add({
+            "shot_id": dup_bid,
+            "required_id": "beat_id",
+            "issue": f"CAUSAL_PRECONDITION_CONFLICT:{dup_bid}->duplicate_authored_beat_id",
+        })
+
+    if beat_list and all_shots is None:
+        for pb in detect_causal_precondition_breaks(beat_list, shot_to_beat=shot_to_beat):
+            _add(pb)
+
+    def _enrich(src_shots: Sequence[Mapping[str, Any]], check_conflicts: bool) -> List[Dict[str, Any]]:
+        enriched: List[Dict[str, Any]] = []
+        for s in src_shots:
+            merged = dict(s)
+            sid = str(s.get("shot_id") or s.get("beat_id") or "")
+            b_src = beat_by_id.get(str(s.get("beat_id") or ""))
+            if b_src:
+                for ck in CAUSAL_DEPENDENCY_KEYS:
+                    if ck not in b_src or b_src[ck] is None:
+                        continue
+                    b_vals = _canon_dep_set(b_src[ck])
+                    if not b_vals:
+                        continue
+                    if ck not in s:
+                        merged[ck] = list(b_vals) if len(b_vals) > 1 else b_vals[0]
+                    else:
+                        s_vals = _canon_dep_set(s[ck])
+                        if s_vals is None:
+                            # Malformed shot value will also be flagged by detect_causal_precondition_breaks
+                            if check_conflicts:
+                                _add({
+                                    "shot_id": sid,
+                                    "required_id": ck,
+                                    "issue": f"CAUSAL_PRECONDITION_CONFLICT:{sid}->{ck}(authored={b_vals},shot=malformed)",
+                                })
+                            merged[ck] = list(b_vals) if len(b_vals) > 1 else b_vals[0]
+                        else:
+                            missing_from_shot = [v for v in b_vals if v not in s_vals]
+                            if missing_from_shot and check_conflicts:
+                                _add({
+                                    "shot_id": sid,
+                                    "required_id": missing_from_shot[0],
+                                    "issue": f"CAUSAL_PRECONDITION_CONFLICT:{sid}->{ck}(authored={b_vals},shot={s_vals})",
+                                })
+                            union_vals = list(dict.fromkeys(list(b_vals) + list(s_vals)))
+                            merged[ck] = union_vals if len(union_vals) > 1 else union_vals[0]
+            enriched.append(merged)
+        return enriched
+
+    if shot_list:
+        # R4-H04 / R5-H02: validate authored causal dependencies unconditionally (malformed objects, missing beat_id
+        # on authored causal beats, unmapped causal beats, AND surviving shots stripped of beat_id when beats declare causality!)
+        mapped_beats_in_all = {str(s.get("beat_id") or "") for s in all_list if s.get("beat_id")}
+        any_authored_causal = False
+        for idx_b, b in enumerate(beat_list):
+            bid_b = str(b.get("beat_id") or "").strip()
+            has_authored_dep = False
+            for ck in CAUSAL_DEPENDENCY_KEYS:
+                if ck not in b or b[ck] is None:
+                    continue
+                b_vals = _canon_dep_set(b[ck])
+                if b_vals is None:
+                    any_authored_causal = True
+                    _add({
+                        "shot_id": bid_b or f"beat[{idx_b}]",
+                        "required_id": ck,
+                        "issue": f"CAUSAL_PRECONDITION_MALFORMED:{bid_b or f'beat[{idx_b}]'}->{ck}(authored_malformed)",
+                    })
+                elif b_vals:
+                    has_authored_dep = True
+                    any_authored_causal = True
+            if has_authored_dep:
+                if not bid_b:
+                    _add({
+                        "shot_id": f"beat[{idx_b}]",
+                        "required_id": "beat_id",
+                        "issue": f"CAUSAL_PRECONDITION_MALFORMED:beat[{idx_b}]->authored_causal_beat_missing_beat_id",
+                    })
+                elif bid_b not in mapped_beats_in_all:
+                    _add({
+                        "shot_id": bid_b,
+                        "required_id": bid_b,
+                        "issue": f"CAUSAL_PRECONDITION_CONFLICT:{bid_b}->unmapped_beat_id_in_manifest",
+                    })
+        if any_authored_causal and beat_by_id:
+            for s in shot_list:
+                sid_s = str(s.get("shot_id") or "")
+                bid_s = str(s.get("beat_id") or "").strip()
+                if not bid_s or bid_s not in beat_by_id:
+                    _add({
+                        "shot_id": sid_s or "unknown_shot",
+                        "required_id": "beat_id",
+                        "issue": f"CAUSAL_PRECONDITION_CONFLICT:{sid_s or 'unknown_shot'}->surviving_shot_missing_or_unknown_beat_id({bid_s!r})",
+                    })
+
+            def _norm_act(m: Mapping[str, Any]) -> str:
+                return " ".join(str(m.get("action_summary") or "").split()).strip().lower()
+
+            def _content_toks(m: Mapping[str, Any], keys: Sequence[str]) -> set:
+                txt = " ".join(str(m.get(k) or "") for k in keys)
+                return {w for w in re.findall(r"[a-z]{3,}", txt.lower()) if w not in _CAUSAL_TEXT_STOP}
+
+            beat_toks_map = {
+                bid_k: _content_toks(b_obj, ("action_summary", "dialogue", "narration", "opening_state"))
+                for bid_k, b_obj in beat_by_id.items()
+            }
+            beat_act_map = {bid_k: _norm_act(b_obj) for bid_k, b_obj in beat_by_id.items()}
+
+            # R7-H03: when `bible` is available, compile canonical reference shots from `beat_list` so `shot_id` -> `beat_id`
+            # and `compiled_prompt` -> `beat_id` bindings are verified directly against ScreenplayCompiler (defeating
+            # swap+reverse+stripped-action, swap+reverse+swapped-action, and near-identical trailing-period edits)!
+            ref_sid_to_bid: Dict[str, str] = {}
+            ref_bid_prompts: Dict[str, set] = {}
+            locs_fallback = False
+            if isinstance(bible, Mapping) and not duplicate_beat_ids:
+                try:
+                    from .screenplay_compiler import ScreenplayCompiler as _sc_causal
+                except Exception:
+                    _sc_causal = None
+                if _sc_causal is not None:
+                    bible_dict = dict(bible)
+                    if not isinstance(bible_dict.get("locations"), list) or not bible_dict.get("locations"):
+                        # R8-H04: deleting bible.locations must not switch the canonical shot_id/prompt binding off
+                        locs_fallback = True
+                        bible_dict["locations"] = [{"id": "LOC_DEFAULT", "name": "Default", "look_verbatim": "room"}]
+                    beats_clean = [dict(bx) for bx in beat_list if isinstance(bx, Mapping) and bx.get("beat_id")]
+                    for _idx_ls, _ls in enumerate((None, False, True)):
+                        for _am in ("native_drama", "hybrid_narrated", "narrated_drama"):
+                            try:
+                                _cref = _sc_causal.compile_shots(
+                                    bible_dict, copy.deepcopy(beats_clean), audio_mode=_am, strict_bible=False, long_shots=_ls,
+                                )
+                            except Exception:
+                                continue
+                            for _rsh in (_cref.get("shots") or []):
+                                if not isinstance(_rsh, Mapping):
+                                    continue
+                                _rsid = str(_rsh.get("shot_id") or "").strip()
+                                _rbid = str(_rsh.get("beat_id") or "").strip()
+                                _rp = _rsh.get("compiled_prompt")
+                                if _idx_ls == 0 and _am == "native_drama" and _rsid and _rbid and _rsid not in ref_sid_to_bid:
+                                    ref_sid_to_bid[_rsid] = _rbid
+                                if _rbid and isinstance(_rp, str) and _rp.strip():
+                                    ref_bid_prompts.setdefault(_rbid, set()).add(_rp)
+            manifest_looks_compiled = bool(ref_sid_to_bid) and (
+                any(isinstance(x.get("compiled_prompt"), str) and x["compiled_prompt"].strip() for x in all_list)
+                or any(str(x.get("shot_id") or "").strip() in ref_sid_to_bid for x in all_list)
+            )
+
+            def _fold(txt: Any) -> str:
+                return " ".join(str(txt or "").split()).lower()
+
+            beat_act_fold = {bk: _fold(bo.get("action_summary")) for bk, bo in beat_by_id.items()}
+            beat_spoken_fold = {
+                bk: [s_f for s_f in (_fold(bo.get("dialogue")), _fold(bo.get("narration"))) if len(s_f) >= 10]
+                for bk, bo in beat_by_id.items()
+            }
+
+            # R8-H04: ScreenplayCompiler numbers SHOT_NNN in beat order, so a larger shot number may never carry an earlier
+            # beat (independent of bible.locations, beats.json prompts and action_summary on the shot)
+            numbered: List[Tuple[int, str, str]] = []
+            for s_num in all_list:
+                m_num = re.match(r"SHOT_(\d+)", str(s_num.get("shot_id") or "").strip())
+                b_num = str(s_num.get("beat_id") or "").strip()
+                if m_num and b_num in beat_order:
+                    numbered.append((int(m_num.group(1)), str(s_num.get("shot_id")), b_num))
+            numbered.sort(key=lambda x: x[0])
+            max_ord_seen = -1
+            for _n, sid_n, bid_n in numbered:
+                if beat_order[bid_n] < max_ord_seen:
+                    _add({
+                        "shot_id": sid_n,
+                        "required_id": bid_n,
+                        "issue": f"CAUSAL_PRECONDITION_CONFLICT:{sid_n}->shot_id_number_order_contradicts_beat_order({bid_n})",
+                    })
+                max_ord_seen = max(max_ord_seen, beat_order[bid_n])
+
+            # R6-H03 / R7-H03: enforce authored beat order, canonical compiled shot_id/prompt mapping, & shot-to-beat integrity
+            prev_ord = -1
+            prev_bid_seen = ""
+            for s_chk in all_list:
+                sid_chk = str(s_chk.get("shot_id") or s_chk.get("beat_id") or "unknown_shot").strip()
+                bid_chk = str(s_chk.get("beat_id") or "").strip()
+                if not bid_chk or bid_chk not in beat_by_id:
+                    continue
+                if sid_chk in ref_sid_to_bid and ref_sid_to_bid[sid_chk] != bid_chk:
+                    _add({
+                        "shot_id": sid_chk,
+                        "required_id": ref_sid_to_bid[sid_chk],
+                        "issue": f"CAUSAL_PRECONDITION_CONFLICT:{sid_chk}->compiled_shot_id_belongs_to_{ref_sid_to_bid[sid_chk]}_not_{bid_chk}",
+                    })
+                if manifest_looks_compiled and ref_bid_prompts.get(bid_chk):
+                    sp_raw = s_chk.get("compiled_prompt")
+                    if not isinstance(sp_raw, str) or not sp_raw.strip():
+                        _add({
+                            "shot_id": sid_chk,
+                            "required_id": bid_chk,
+                            "issue": f"CAUSAL_PRECONDITION_CONFLICT:{sid_chk}->compiled_prompt_missing_for_{bid_chk}",
+                        })
+                    elif sp_raw not in ref_bid_prompts[bid_chk] and any(
+                        sp_raw in op_set for obid, op_set in ref_bid_prompts.items() if obid != bid_chk
+                    ):
+                        _add({
+                            "shot_id": sid_chk,
+                            "required_id": bid_chk,
+                            "issue": f"CAUSAL_PRECONDITION_CONFLICT:{sid_chk}->compiled_prompt_belongs_to_other_beat(claimed={bid_chk})",
+                        })
+                cp_fold = _fold(s_chk.get("compiled_prompt"))
+                if cp_fold:
+                    own_act = beat_act_fold.get(bid_chk, "")
+                    own_in = len(own_act) >= 8 and own_act in cp_fold
+                    other_hit = next(
+                        (ob for ob, oa in beat_act_fold.items()
+                         if ob != bid_chk and len(oa) >= 8 and oa != own_act and oa not in own_act and oa in cp_fold),
+                        None,
+                    )
+                    if not other_hit:
+                        own_spoken = set(beat_spoken_fold.get(bid_chk, ()))
+                        other_hit = next(
+                            (ob for ob, sp_list in beat_spoken_fold.items()
+                             if ob != bid_chk and any(sp not in own_spoken and sp in cp_fold for sp in sp_list)),
+                            None,
+                        )
+                    if other_hit and not own_in:
+                        _add({
+                            "shot_id": sid_chk,
+                            "required_id": bid_chk,
+                            "issue": f"CAUSAL_PRECONDITION_CONFLICT:{sid_chk}->compiled_prompt_action_belongs_to_{other_hit}(claimed={bid_chk})",
+                        })
+                src_bid_raw = str(s_chk.get("source_beat_id") or "").strip()
+                if src_bid_raw and src_bid_raw != bid_chk:
+                    _add({
+                        "shot_id": sid_chk,
+                        "required_id": src_bid_raw,
+                        "issue": f"CAUSAL_PRECONDITION_CONFLICT:{sid_chk}->source_beat_id_mismatch(beat_id={bid_chk},source_beat_id={src_bid_raw})",
+                    })
+                cur_ord = beat_order.get(bid_chk, -1)
+                if cur_ord >= 0 and prev_ord >= 0 and cur_ord < prev_ord:
+                    _add({
+                        "shot_id": sid_chk,
+                        "required_id": prev_bid_seen,
+                        "issue": f"CAUSAL_PRECONDITION_REORDERED:{sid_chk}->manifest_beat_order({bid_chk}_after_{prev_bid_seen})",
+                    })
+                if cur_ord >= 0:
+                    prev_ord = max(prev_ord, cur_ord)
+                    if cur_ord == prev_ord:
+                        prev_bid_seen = bid_chk
+                s_act = _norm_act(s_chk)
+                claimed_act = beat_act_map.get(bid_chk, "")
+                if s_act and claimed_act and s_act != claimed_act:
+                    matched_other = next(
+                        (obid for obid, oact in beat_act_map.items() if obid != bid_chk and oact == s_act),
+                        None,
+                    )
+                    if matched_other is not None:
+                        _add({
+                            "shot_id": sid_chk,
+                            "required_id": matched_other,
+                            "issue": f"CAUSAL_PRECONDITION_CONFLICT:{sid_chk}->swapped_beat_id(claimed={bid_chk},content_matches={matched_other})",
+                        })
+                        continue
+                s_toks = _content_toks(s_chk, ("action_summary", "dialogue", "narration", "opening_state"))
+                if not s_toks:
+                    s_toks = _content_toks(s_chk, ("visual_prompt", "compiled_prompt", "prompt"))
+                c_toks = beat_toks_map.get(bid_chk) or set()
+                if s_toks and c_toks:
+                    for obid, o_toks in beat_toks_map.items():
+                        if obid == bid_chk or not o_toks:
+                            continue
+                        uniq_c = c_toks - o_toks
+                        uniq_o = o_toks - c_toks
+                        if uniq_c and uniq_o and len(s_toks & uniq_c) == 0 and len(s_toks & uniq_o) >= 2:
+                            _add({
+                                "shot_id": sid_chk,
+                                "required_id": obid,
+                                "issue": f"CAUSAL_PRECONDITION_CONFLICT:{sid_chk}->swapped_beat_id_tokens(claimed={bid_chk},content_matches={obid})",
+                            })
+                            break
+        enr_kept = _enrich(shot_list, check_conflicts=True)
+        enr_all = _enrich(all_list, check_conflicts=True) if all_shots is not None else None
+        if enr_all is not None:
+            for pb_all in detect_causal_precondition_breaks(enr_all):
+                _add(pb_all)
+        for pb in detect_causal_precondition_breaks(enr_kept, enr_all):
+            _add(pb)
+    return breaks
+
+
+def detect_causal_precondition_breaks(
+    kept_shots: Sequence[Mapping[str, Any]],
+    all_shots: Optional[Sequence[Mapping[str, Any]]] = None,
+    *,
+    shot_to_beat: Optional[Mapping[str, str]] = None,
+) -> List[Dict[str, Any]]:
+    """Audit G07-P1 / R2-H04: verify causal preconditions (`requires_beat_id`, `requires_shot_id`,
+    `causal_precondition_shot_id`, `causal_precondition_beat_id`, `transition_bridge_for`) are well-typed,
+    present in their exact beat/shot namespace (never cross-contaminating beat_id with shot_id), AND ordered
+    strictly BEFORE every dependent shot."""
+    breaks: List[Dict[str, Any]] = []
+    beat_pos: Dict[str, int] = {}
+    shot_pos: Dict[str, int] = {}
+    for idx, sh in enumerate(kept_shots):
+        bval = str(sh.get("beat_id") or "").strip()
+        sval = str(sh.get("shot_id") or "").strip()
+        if bval and bval not in beat_pos:
+            beat_pos[bval] = idx
+        if sval and sval not in shot_pos:
+            shot_pos[sval] = idx
+    if shot_to_beat:
+        for sid_k, bid_v in shot_to_beat.items():
+            sk, bv = str(sid_k or "").strip(), str(bid_v or "").strip()
+            if sk and bv and bv in beat_pos and sk not in shot_pos:
+                shot_pos[sk] = beat_pos[bv]
+
+    def _parse_ids(raw: Any, cur_id: str, fld: str) -> List[str]:
+        if raw is None:
+            return []
+        if isinstance(raw, str):
+            s = raw.strip()
+            if not s:
+                breaks.append({"shot_id": cur_id, "required_id": fld, "issue": f"CAUSAL_PRECONDITION_MALFORMED:{cur_id}->{fld}(empty)"})
+                return []
+            return [s]
+        if isinstance(raw, (list, tuple)):
+            if not raw:
+                return []
+            out_ids: List[str] = []
+            for item in raw:
+                if isinstance(item, str) and item.strip():
+                    out_ids.append(item.strip())
+                else:
+                    breaks.append({"shot_id": cur_id, "required_id": fld, "issue": f"CAUSAL_PRECONDITION_MALFORMED:{cur_id}->{fld}({type(item).__name__})"})
+            return out_ids
+        breaks.append({"shot_id": cur_id, "required_id": fld, "issue": f"CAUSAL_PRECONDITION_MALFORMED:{cur_id}->{fld}({type(raw).__name__})"})
+        return []
+
+    def _resolve_bridge_target_pos(tgt: str) -> Optional[int]:
+        if tgt in shot_pos:
+            return shot_pos[tgt]
+        if tgt in beat_pos:
+            return beat_pos[tgt]
+        return None
+
+    for idx, sh in enumerate(kept_shots):
+        cur_id = str(sh.get("shot_id") or sh.get("beat_id") or f"#{idx + 1}")
+        for fld in ("requires_beat_id", "causal_precondition_beat_id"):
+            if fld in sh:
+                for rid in _parse_ids(sh.get(fld), cur_id, fld):
+                    if rid not in beat_pos:
+                        breaks.append({"shot_id": cur_id, "required_id": rid, "issue": f"CAUSAL_PRECONDITION_DROPPED:{cur_id}->missing({rid})"})
+                    elif beat_pos[rid] >= idx:
+                        breaks.append({"shot_id": cur_id, "required_id": rid, "issue": f"CAUSAL_PRECONDITION_REORDERED:{cur_id}->after({rid})"})
+        for fld in ("requires_shot_id", "causal_precondition_shot_id"):
+            if fld in sh:
+                for rid in _parse_ids(sh.get(fld), cur_id, fld):
+                    if rid not in shot_pos:
+                        breaks.append({"shot_id": cur_id, "required_id": rid, "issue": f"CAUSAL_PRECONDITION_DROPPED:{cur_id}->missing({rid})"})
+                    elif shot_pos[rid] >= idx:
+                        breaks.append({"shot_id": cur_id, "required_id": rid, "issue": f"CAUSAL_PRECONDITION_REORDERED:{cur_id}->after({rid})"})
+        # Check surviving transition bridge ordering: bridge MUST precede its target!
+        if "transition_bridge_for" in sh:
+            for tgt in _parse_ids(sh.get("transition_bridge_for"), cur_id, "transition_bridge_for"):
+                tpos = _resolve_bridge_target_pos(tgt)
+                if tpos is not None and idx >= tpos:
+                    breaks.append({
+                        "shot_id": tgt,
+                        "required_id": cur_id,
+                        "issue": f"CAUSAL_BRIDGE_REORDERED:{tgt}->bridge_after({cur_id})",
+                    })
+    # Also detect if an authored transition bridge shot (`transition_bridge_for`) was dropped while its target survived
+    if all_shots is not None:
+        kept_shot_ids = set(shot_pos.keys())
+        kept_beat_ids = set(beat_pos.keys())
+        for sh in all_shots:
+            s_id = str(sh.get("shot_id") or "").strip()
+            b_id = str(sh.get("beat_id") or "").strip()
+            bid_s = s_id or b_id
+            if not bid_s:
+                continue
+            still_present = (s_id and s_id in kept_shot_ids) or (not s_id and b_id in kept_beat_ids)
+            if still_present:
+                continue
+            if "transition_bridge_for" in sh:
+                for tgt in _parse_ids(sh.get("transition_bridge_for"), bid_s, "transition_bridge_for"):
+                    if _resolve_bridge_target_pos(tgt) is not None:
+                        breaks.append({
+                            "shot_id": tgt,
+                            "required_id": bid_s,
+                            "issue": f"CAUSAL_BRIDGE_DROPPED:{tgt}->missing_bridge({bid_s})",
+                        })
+    return breaks
+
+
+def detect_pair_transition_issues(
+    prev_shot: Mapping[str, Any],
+    curr_shot: Mapping[str, Any],
+    *,
+    strict_p1: bool = True,
+) -> List[str]:
+    """Inspect a single cut `(prev_shot -> curr_shot)` for same-scene axial/setup jump cuts AND cross-scene teleports (G07 / G07-P1)."""
     in_a, in_b = _shot_in_frame(prev_shot), _shot_in_frame(curr_shot)
     if _shot_scene_key(prev_shot) != _shot_scene_key(curr_shot):
         loc_a = str(prev_shot.get("location") or prev_shot.get("location_id") or "").strip()
         loc_b = str(curr_shot.get("location") or curr_shot.get("location_id") or "").strip()
         shared = sorted(set(in_a) & set(in_b))
-        if loc_a and loc_b and loc_a != loc_b and shared and not _is_motivated_cross_scene_transition(prev_shot, curr_shot):
-            return [f"SEQ_CROSS_SCENE_UNMOTIVATED_JUMP:{loc_a}->{loc_b}({','.join(shared)})"]
+        if loc_a and loc_b and loc_a != loc_b:
+            if shared and not _is_motivated_cross_scene_transition(prev_shot, curr_shot, has_shared_char=True, strict_p1=strict_p1):
+                return [f"SEQ_CROSS_SCENE_UNMOTIVATED_JUMP:{loc_a}->{loc_b}({','.join(shared)})"]
+            if strict_p1 and (not shared) and not _is_motivated_cross_scene_transition(prev_shot, curr_shot, has_shared_char=False, strict_p1=True):
+                return [f"SEQ_CROSS_SCENE_UNMOTIVATED_CUT:{loc_a}->{loc_b}(no_shared_char)"]
         return []
     issues: List[str] = []
     if not in_a or not in_b:

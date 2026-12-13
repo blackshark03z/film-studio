@@ -387,6 +387,16 @@ def import_fs_handoff_project(
         "knowledge_facts": payload.get("knowledge_facts") or [],
         "motifs": payload.get("motifs") or [],
         "must_show_evidence": payload.get("must_show_evidence") or [],
+        "scene_drama": {
+            str(sc["scene_id"]): {
+                k: sc[k]
+                for k in ("objective", "obstacle", "turn", "value_shift", "perceptible_action", "audience_before", "audience_after")
+                if sc.get(k) is not None
+            }
+            for sc in (payload.get("scenes") or [])
+            if isinstance(sc, dict) and sc.get("scene_id")
+            and any(sc.get(k) is not None for k in ("objective", "obstacle", "turn", "value_shift", "perceptible_action", "audience_before", "audience_after"))
+        },
     }
 
     utts_by_id = {str(u["utt_id"]): u for u in (payload.get("utterances") or [])}
@@ -568,6 +578,11 @@ def import_fs_handoff_project(
         }
         if b.get("opening_state"):
             beat_entry["opening_state"] = _restage_figurative_red_action(str(b["opening_state"]).strip())
+        for _k_p1 in ("requires_beat_id", "requires_shot_id", "causal_precondition_shot_id", "causal_precondition_beat_id", "transition_bridge_for", "transition_motivation", "scene_transition"):
+            if _k_p1 in b and b.get(_k_p1) is not None:
+                beat_entry[_k_p1] = b[_k_p1]
+        if b.get("scene_turn") is True or b.get("is_scene_turn") is True:
+            beat_entry["scene_turn"] = True
         if b.get("scene_cast") is not None:
             beat_entry["scene_cast"] = list(b.get("scene_cast") or [])
         if b.get("scene_events") is not None:
@@ -753,6 +768,13 @@ def import_fs_handoff_project(
             "anchored_prop_context",
             "readable_insert",
             "addressee",
+            "requires_beat_id",
+            "requires_shot_id",
+            "causal_precondition_shot_id",
+            "causal_precondition_beat_id",
+            "transition_bridge_for",
+            "transition_motivation",
+            "scene_transition",
         ):
             if src_b.get(k_copy) is not None and not shot.get(k_copy):
                 shot[k_copy] = src_b[k_copy]

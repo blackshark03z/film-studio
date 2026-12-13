@@ -212,6 +212,7 @@ def verify_master_timeline(
     master_lock_doc: Mapping[str, Any],
     *,
     tolerance_s: float = 0.35,
+    master_output_dir: Optional[Path] = None,
 ) -> Dict[str, Any]:
     """Compare expected EDL shot order, resolved durations, start/end contiguity, trim windows, speed, and clip hashes
     against master_lock.json strictly (P0-B / R4-C02: missing/malformed duration or metadata fails closed)."""
@@ -227,6 +228,143 @@ def verify_master_timeline(
     if exp_ids != act_ids:
         return {"ok": False, "reason": "TIMELINE_MISMATCH", "expected_ids": exp_ids, "actual_ids": act_ids}
     mismatches: List[Dict[str, Any]] = []
+    master_dur_num: Optional[float] = None
+    if "duration_s" in master_lock_doc:
+        master_dur_num = _finite_num(master_lock_doc.get("duration_s"))
+        if master_dur_num is None or master_dur_num <= 0.0:
+            mismatches.append({
+                "shot_id": exp_ids[0], "field": "master_duration_s",
+                "reason": "INVALID_MASTER_DURATION", "actual": master_lock_doc.get("duration_s"),
+            })
+            master_dur_num = None
+
+    expected_initial_start = 0.0
+    has_ot_s = "opening_title_s" in master_lock_doc and master_lock_doc.get("opening_title_s") is not None
+    has_ot_slate = "opening_title_slate" in master_lock_doc and master_lock_doc.get("opening_title_slate") is not None
+    if has_ot_s or has_ot_slate:
+        if master_dur_num is None and "duration_s" not in master_lock_doc:
+            mismatches.append({
+                "shot_id": exp_ids[0], "field": "master_duration_s",
+                "reason": "MISSING_MASTER_DURATION",
+            })
+        slate = master_lock_doc.get("opening_title_slate")
+        ot_num = _finite_num(master_lock_doc.get("opening_title_s")) if has_ot_s else None
+        if not isinstance(slate, Mapping):
+            mismatches.append({
+                "shot_id": exp_ids[0], "field": "opening_title_slate",
+                "reason": "OPENING_TITLE_UNVERIFIED", "actual": slate,
+            })
+        else:
+            sl_name = str(slate.get("filename") or "").strip()
+            sl_sha = str(slate.get("sha256") or "").strip()
+            sl_dur = _finite_num(slate.get("duration_s"))
+            sl_sha_ok = (
+                isinstance(slate.get("sha256"), str)
+                and slate["sha256"] == sl_sha.lower()
+                and len(sl_sha) == 64
+                and all(ch in "0123456789abcdef" for ch in sl_sha)
+            )
+            master_sha_l = str(master_lock_doc.get("sha256") or "").strip().lower()
+            shot_shas = {
+                str(r.get("clip_sha256") or "").strip().lower()
+                for r in tl_rows
+                if isinstance(r.get("clip_sha256"), str)
+            }
+            if (
+                sl_name != "00_opening_title.mp4"
+                or not sl_sha_ok
+                or sl_dur is None
+                or sl_dur <= 0.0
+                or sl_dur > 6.0
+                or (ot_num is not None and abs(ot_num - sl_dur) > 0.15)
+                or (has_ot_s and ot_num is None)
+            ):
+                mismatches.append({
+                    "shot_id": exp_ids[0], "field": "opening_title_s",
+                    "reason": "INVALID_OPENING_TITLE_SLATE", "actual": dict(slate),
+                })
+            elif master_sha_l and sl_sha == master_sha_l:
+                mismatches.append({
+                    "shot_id": exp_ids[0], "field": "opening_title_slate",
+                    "reason": "OPENING_TITLE_SLATE_ALIASES_MASTER",
+                })
+            elif sl_sha in shot_shas:
+                mismatches.append({
+                    "shot_id": exp_ids[0], "field": "opening_title_slate",
+                    "reason": "OPENING_TITLE_SLATE_ALIASES_CLIP",
+                })
+            else:
+                # R2-H07 / R3-M04: fail closed unless normalized_clips_dir is a trusted normalized_clips dir inside
+                # the master output tree (when master_abs is known) and 00_opening_title.mp4 SHA-256 matches on disk!
+                ncd_raw = master_lock_doc.get("normalized_clips_dir")
+                slate_disk_ok = False
+                if not isinstance(ncd_raw, str) or not ncd_raw.strip():
+                    mismatches.append({
+                        "shot_id": exp_ids[0], "field": "opening_title_slate",
+                        "reason": "OPENING_TITLE_SLATE_UNVERIFIED",
+                        "detail": "normalized_clips_dir missing from master_lock",
+                    })
+                else:
+                    ncd_p = Path(ncd_raw)
+                    m_abs_raw = master_lock_doc.get("master_abs")
+                    untrusted_dir = ncd_p.name != "normalized_clips"
+                    trusted_root: Optional[Path] = None
+                    if master_output_dir is not None:
+                        try:
+                            trusted_root = Path(master_output_dir).resolve()
+                        except (OSError, ValueError):
+                            untrusted_dir = True
+                        if not untrusted_dir and isinstance(m_abs_raw, str) and m_abs_raw.strip():
+                            try:
+                                if Path(m_abs_raw).resolve().parent != trusted_root:
+                                    untrusted_dir = True
+                            except (OSError, ValueError):
+                                untrusted_dir = True
+                    elif isinstance(m_abs_raw, str) and m_abs_raw.strip():
+                        try:
+                            trusted_root = Path(m_abs_raw).resolve().parent
+                        except (OSError, ValueError):
+                            untrusted_dir = True
+                    else:
+                        untrusted_dir = True
+                    if not untrusted_dir and trusted_root is not None:
+                        try:
+                            if not ncd_p.resolve().is_relative_to(trusted_root):
+                                untrusted_dir = True
+                        except (OSError, ValueError):
+                            untrusted_dir = True
+                    if untrusted_dir:
+                        mismatches.append({
+                            "shot_id": exp_ids[0], "field": "opening_title_slate",
+                            "reason": "OPENING_TITLE_SLATE_UNTRUSTED_DIR",
+                            "path": str(ncd_p),
+                        })
+                    elif not ncd_p.is_dir():
+                        mismatches.append({
+                            "shot_id": exp_ids[0], "field": "opening_title_slate",
+                            "reason": "OPENING_TITLE_SLATE_UNVERIFIED",
+                            "path": str(ncd_p),
+                            "detail": "normalized_clips_dir does not exist on disk",
+                        })
+                    else:
+                        sl_p = ncd_p / sl_name
+                        if not sl_p.is_file() or sl_p.stat().st_size <= 0:
+                            mismatches.append({
+                                "shot_id": exp_ids[0], "field": "opening_title_slate",
+                                "reason": "OPENING_TITLE_SLATE_MISSING", "path": str(sl_p),
+                            })
+                        else:
+                            act_sl_sha = _file_sha256(sl_p)
+                            if not act_sl_sha or act_sl_sha.lower() != sl_sha:
+                                mismatches.append({
+                                    "shot_id": exp_ids[0], "field": "opening_title_slate",
+                                    "reason": "OPENING_TITLE_SLATE_SHA_MISMATCH",
+                                    "expected": sl_sha, "actual": act_sl_sha,
+                                })
+                            else:
+                                slate_disk_ok = True
+                if slate_disk_ok:
+                    expected_initial_start = round(sl_dur, 3)
     prev_end_s: Optional[float] = None
     for idx_r, (e, r) in enumerate(zip(edl_entries, tl_rows)):
         sid = str(e["shot_id"])
@@ -277,10 +415,10 @@ def verify_master_timeline(
         if act_dur is not None and exp_dur is not None and abs(act_dur - exp_dur) > tolerance_s:
             mismatches.append({"shot_id": sid, "field": "duration_s", "expected": exp_dur, "actual": act_dur})
 
-        # Timeline contiguity checks (R4-C02 / R5-C02: first shot must start at ~0s; later shots must abut previous end_s)
+        # Timeline contiguity checks (R4-C02 / R5-C02: first shot starts at 0.0s or verified opening_title_s; later shots abut prev_end_s)
         if start_num is not None:
-            if idx_r == 0 and abs(start_num - 0.0) > tolerance_s:
-                mismatches.append({"shot_id": sid, "field": "start_s", "reason": "NONZERO_INITIAL_START", "expected": 0.0, "actual": start_num})
+            if idx_r == 0 and abs(start_num - expected_initial_start) > tolerance_s:
+                mismatches.append({"shot_id": sid, "field": "start_s", "reason": "NONZERO_INITIAL_START", "expected": expected_initial_start, "actual": start_num})
             elif idx_r > 0 and prev_end_s is not None:
                 if start_num < prev_end_s - 1.5 or start_num > prev_end_s + tolerance_s:
                     mismatches.append({
@@ -288,6 +426,11 @@ def verify_master_timeline(
                         "prev_end_s": round(prev_end_s, 3), "actual": start_num,
                     })
         if end_num is not None:
+            if master_dur_num is not None and end_num > master_dur_num + tolerance_s:
+                mismatches.append({
+                    "shot_id": sid, "field": "end_s", "reason": "TIMELINE_EXCEEDS_MASTER_DURATION",
+                    "master_duration_s": round(master_dur_num, 3), "actual_end_s": round(end_num, 3),
+                })
             prev_end_s = end_num
         elif start_num is not None and act_dur is not None:
             prev_end_s = start_num + act_dur
@@ -347,8 +490,102 @@ def verify_master_timeline(
     return {"ok": True, "reason": "MATCH", "expected_ids": exp_ids, "actual_ids": act_ids}
 
 
-def validate_master_timeline_schema(master_lock: Mapping[str, Any], tolerance_s: float = 0.35) -> Dict[str, Any]:
-    """Validate canonical 7-field shot_timeline schema even when no EDL is available (R6-C01 / R6-C02)."""
+def verify_edl_self_hash(edl_doc: Any) -> Tuple[bool, str]:
+    """Verify that an on-disk `edl_lock.json` carries a canonical lowercase 64-hex `edl_sha256` matching the
+    exact canonical JSON digest of its non-empty `entries` list (R3-06)."""
+    if not isinstance(edl_doc, Mapping):
+        return False, "edl_lock must be a JSON object"
+    rec_sha = edl_doc.get("edl_sha256")
+    if not (
+        isinstance(rec_sha, str)
+        and len(rec_sha) == 64
+        and rec_sha == rec_sha.lower()
+        and all(ch in "0123456789abcdef" for ch in rec_sha)
+    ):
+        return False, f"edl_lock invalid edl_sha256 ({rec_sha!r})"
+    entries = edl_doc.get("entries")
+    if not isinstance(entries, list) or not entries or not all(isinstance(e, Mapping) for e in entries):
+        return False, "edl_lock entries must be a non-empty list of objects"
+    canonical = json.dumps(list(entries), sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+    actual_sha = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+    if actual_sha != rec_sha:
+        return False, "edl_lock edl_sha256 does not match entries digest"
+    return True, ""
+
+
+def verify_live_edl_for_master(
+    project_dir: Path,
+    master_mp4: Path,
+    master_lock: Mapping[str, Any],
+    manifest: Optional[Mapping[str, Any]] = None,
+    qc_doc: Optional[Mapping[str, Any]] = None,
+    *,
+    strict_release: bool = False,
+) -> Dict[str, Any]:
+    """Shared EDL freshness & self-hash validator for CLI `cmd_deliver` and `effective_profile` (R3-H05):
+    verifies `edl_lock.json` (mandatory in strict_release), live EDL built from current manifest+QC clips,
+    and any reviewed EDL lock against `master_lock.json`."""
+    pdir = Path(project_dir)
+    m_out_dir = Path(master_mp4).parent
+    edl_p = m_out_dir / EDL_LOCK_NAME
+    edl_doc: Optional[Dict[str, Any]] = None
+    if edl_p.is_file():
+        try:
+            raw_e = json.loads(edl_p.read_text(encoding="utf-8-sig"))
+        except (OSError, ValueError) as exc:
+            return {"ok": False, "reason": f"edl_lock.json unreadable ({type(exc).__name__})"}
+        self_ok, self_err = verify_edl_self_hash(raw_e)
+        if not self_ok:
+            return {"ok": False, "reason": f"edl_lock.json invalid self-hash ({self_err})"}
+        edl_doc = dict(raw_e)
+        tl_edl = verify_master_timeline(edl_doc, master_lock, master_output_dir=m_out_dir)
+        if not tl_edl.get("ok"):
+            return {"ok": False, "reason": f"master_lock timeline disagrees with edl_lock.json ({tl_edl.get('reason')})"}
+    elif strict_release:
+        return {"ok": False, "reason": "edl_lock.json missing (required for strict release delivery)"}
+
+    live_edl: Optional[Dict[str, Any]] = None
+    if (
+        isinstance(manifest, Mapping)
+        and isinstance(qc_doc, Mapping)
+        and isinstance(qc_doc.get("passed_clips"), Mapping)
+        and qc_doc["passed_clips"]
+    ):
+        live_edl = compute_edl(
+            [s for s in (manifest.get("shots") or []) if isinstance(s, Mapping) and str(s.get("shot_id")) in qc_doc["passed_clips"]],
+            qc_doc["passed_clips"],
+            qc_doc.get("per_shot_qc") if isinstance(qc_doc.get("per_shot_qc"), Mapping) else {},
+        )
+    if live_edl is not None:
+        tl_live = verify_master_timeline(live_edl, master_lock, master_output_dir=m_out_dir)
+        if not tl_live.get("ok"):
+            return {"ok": False, "reason": f"master_lock timeline mismatch vs live_edl ({tl_live.get('reason')})"}
+        if edl_doc is not None:
+            st_live = check_edl_staleness(edl_doc, live_edl)
+            if st_live.get("stale"):
+                return {"ok": False, "reason": f"edl_lock.json stale vs live clips/QC ({st_live.get('changed_shots')})"}
+
+    try:
+        rev_edl = load_reviewed_edl(pdir)
+    except (OSError, ValueError) as exc:
+        return {"ok": False, "reason": f"reviewed EDL unreadable ({type(exc).__name__})"}
+    if rev_edl is not None:
+        tl_rev = verify_master_timeline(rev_edl, master_lock, master_output_dir=m_out_dir)
+        if not tl_rev.get("ok"):
+            return {"ok": False, "reason": f"master_lock timeline disagrees with reviewed EDL ({tl_rev.get('reason')})"}
+        if live_edl is not None and check_edl_staleness(rev_edl, live_edl).get("stale"):
+            return {"ok": False, "reason": "reviewed EDL stale vs live clips/QC"}
+
+    return {"ok": True, "reason": "MATCH", "edl_present": edl_doc is not None}
+
+
+def validate_master_timeline_schema(
+    master_lock: Mapping[str, Any],
+    tolerance_s: float = 0.35,
+    *,
+    master_output_dir: Optional[Path] = None,
+) -> Dict[str, Any]:
+    """Validate canonical 7-field shot_timeline schema even when no EDL is available (R6-C01 / R6-C02 / R4-H08)."""
     tl = master_lock.get("shot_timeline") if isinstance(master_lock, Mapping) else None
     if not isinstance(tl, list) or not tl:
         return {"ok": False, "reason": "MASTER_TIMELINE_MISSING"}
@@ -359,4 +596,6 @@ def validate_master_timeline_schema(master_lock: Mapping[str, Any], tolerance_s:
     ]
     if len(synth_entries) != len(tl):
         return {"ok": False, "reason": "MASTER_TIMELINE_MALFORMED_ROW"}
-    return verify_master_timeline({"entries": synth_entries}, master_lock, tolerance_s=tolerance_s)
+    return verify_master_timeline(
+        {"entries": synth_entries}, master_lock, tolerance_s=tolerance_s, master_output_dir=master_output_dir,
+    )

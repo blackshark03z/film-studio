@@ -104,10 +104,11 @@ def _file_sha256_safe(path: Path) -> Optional[str]:
 
 
 _VALID_CHECKS_VERSIONS = frozenset({
-    "preprod-review/3",
-    "preprod-review/4",
-    "preprod-review/3+gap-g7/1",
-    "preprod-review/4+gap-g7/1",
+    f"{base}{g7}{sd}{p1c}"
+    for base in ("preprod-review/3", "preprod-review/4")
+    for g7 in ("", "+gap-g7/1")
+    for sd in ("", "+scene-drama/1")
+    for p1c in ("", "+p1-causality/1")
 })
 
 
@@ -137,7 +138,7 @@ def _film_chapters_from_beats(project_dir: Path) -> List[str]:
     if not bp.is_file():
         return []
     try:
-        raw = json.loads(bp.read_text(encoding="utf-8"))
+        raw = json.loads(bp.read_text(encoding="utf-8-sig"))
         if isinstance(raw, dict):
             raw = raw.get("beats") or []
         if not isinstance(raw, list):
@@ -153,11 +154,11 @@ def _film_chapters_from_beats(project_dir: Path) -> List[str]:
         return []
 
 
-def _valid_lens_answer_file(path: Path, expected_lens: str = "") -> bool:
+def _valid_lens_answer_file(path: Path, expected_lens: str = "", expected_chapter: str = "") -> bool:
     if not path.is_file():
         return False
     try:
-        doc = json.loads(path.read_text(encoding="utf-8"))
+        doc = json.loads(path.read_text(encoding="utf-8-sig"))
     except (OSError, ValueError):
         return False
     if not isinstance(doc, dict):
@@ -167,6 +168,8 @@ def _valid_lens_answer_file(path: Path, expected_lens: str = "") -> bool:
     if not lens_v or not ch_v or not isinstance(doc.get("findings"), list):
         return False
     if expected_lens and lens_v != expected_lens:
+        return False
+    if expected_chapter and ch_v != expected_chapter:
         return False
     return True
 
@@ -227,7 +230,7 @@ def _pending_lens_tasks(project_dir: Path) -> Tuple[bool, int, List[str]]:
     if not state_path.is_file():
         return False, 0, []
     try:
-        st = json.loads(state_path.read_text(encoding="utf-8"))
+        st = json.loads(state_path.read_text(encoding="utf-8-sig"))
     except (OSError, ValueError):
         return True, 1, []
     tasks = st.get("lens_tasks") if isinstance(st, dict) else None
@@ -236,6 +239,7 @@ def _pending_lens_tasks(project_dir: Path) -> Tuple[bool, int, List[str]]:
     ans_dir = Path(project_dir) / "preprod" / "answers"
     unanswered = 0
     seen_pairs: Set[Tuple[str, str]] = set()
+    seen_answer_files: Dict[str, Tuple[str, str]] = {}
     ans_names: List[str] = []
     for t in tasks:
         if not isinstance(t, dict):
@@ -248,9 +252,14 @@ def _pending_lens_tasks(project_dir: Path) -> Tuple[bool, int, List[str]]:
         raw_ans = str(t.get("answer") or "").strip()
         ans_name = Path(raw_ans).name if raw_ans else ""
         if ans_name:
+            prev_pair = seen_answer_files.get(ans_name)
+            if prev_pair is not None and prev_pair != (ch_id, lens_name):
+                unanswered += 1
+            else:
+                seen_answer_files[ans_name] = (ch_id, lens_name)
             ans_names.append(ans_name)
         local_ans = (ans_dir / ans_name) if ans_name else None
-        if not (local_ans and _valid_lens_answer_file(local_ans, lens_name)):
+        if not (local_ans and _valid_lens_answer_file(local_ans, expected_lens=lens_name, expected_chapter=ch_id)):
             unanswered += 1
     state_chapters = [str(ch or "").strip() for ch in (st.get("chapters") or []) if str(ch or "").strip()] if isinstance(st.get("chapters"), list) else []
     film_chapters = _film_chapters_from_beats(project_dir)
@@ -262,6 +271,243 @@ def _pending_lens_tasks(project_dir: Path) -> Tuple[bool, int, List[str]]:
             if (ch_s, req_lens) not in seen_pairs:
                 unanswered += 1
     return True, unanswered, sorted(set(ans_names))
+
+
+def _unsettled_blocking_lens_finding(
+    ans_dir: Path,
+    ans_hashes: Mapping[str, Any],
+    findings_list: Sequence[Any],
+    *,
+    s1_on: bool,
+) -> Optional[str]:
+    """R7-H01: verify every HARD (and S1-blocking WARN when `s1_on`) finding inside the chapter lens answer files on disk
+    has a corresponding `fixed` or `waived` row in `PREPROD_REVIEW.json['findings']`, so replacing a chapter lens answer
+    and refreshing `reviewed_hashes` (or both hash dicts) can NEVER preserve a false PASS."""
+    settled = _settled_index(findings_list)
+    for aname in sorted(ans_hashes.keys()):
+        ap = ans_dir / Path(str(aname)).name
+        if not ap.is_file():
+            return f"missing answer file {aname}"
+        try:
+            adoc = json.loads(ap.read_text(encoding="utf-8-sig"))
+        except (OSError, ValueError):
+            return f"unreadable answer file {aname}"
+        if not isinstance(adoc, dict) or not isinstance(adoc.get("findings"), list):
+            return f"malformed answer file {aname}"
+        alens = str(adoc.get("lens") or "").strip()
+        for af in adoc["findings"]:
+            if not isinstance(af, dict):
+                return f"non-object finding in {aname}"
+            asev = str(af.get("severity") or "").strip().upper()
+            acls = str(af.get("class") or "").strip().upper()
+            abid = str(af.get("beat_id") or "").strip()
+            is_s1_warn = s1_on and asev == "WARN" and is_s1_class(acls)
+            if (asev == "HARD" or is_s1_warn) and not _finding_settled(settled, alens, acls, abid, af.get("finding")):
+                return f"{alens}|{acls}|{abid} in {aname}"
+    return None
+
+
+def _norm_ft(text: Any) -> str:
+    return " ".join(str(text or "").split()).casefold()
+
+
+def _ft_digest(text: Any) -> str:
+    return hashlib.sha256(_norm_ft(text).encode("utf-8")).hexdigest()
+
+
+class _SettledIndex:
+    """R8-H02 / R9-H01: what a report row settles is bound to (lens, class, beat_id, exact finding text), one row per
+    answer finding (a second HARD with the same wording needs a second settled row). A row the D32 coverage-elsewhere
+    pass rewrote carries `orig_finding_sha256`, the digest of the full original wording."""
+
+    def __init__(self, findings_list: Sequence[Any]) -> None:
+        self.exact: Dict[Tuple[str, str, str, str], int] = {}
+        self.cover_digest: Dict[Tuple[str, str, str], int] = {}
+        self.waivers = {}
+        self.used_waivers = {}
+        for fr in findings_list:
+            if not isinstance(fr, Mapping):
+                continue
+            src = str(fr.get("source") or "").strip()
+            cls = str(fr.get("class") or "").strip().upper()
+            bid = str(fr.get("beat_id") or "").strip()
+            raw_txt = str(fr.get("finding") or "")
+            if str(fr.get("status") or "open").strip().lower() in ("fixed", "waived"):
+                mf_list = fr.get("merged_findings")
+                segs = [s for s in (_norm_ft(x) for x in mf_list) if s] if isinstance(mf_list, list) and mf_list else []
+                for seg in segs or [_norm_ft(raw_txt)]:
+                    k = (src, cls, bid, seg)
+                    counts = self.waivers if fr.get("status") == "waived" else self.exact
+                    counts[k] = counts.get(k, 0) + 1
+            if cls == "COVERAGE_ELSEWHERE":
+                dg = fr.get("orig_finding_sha256")
+                if isinstance(dg, str) and dg:
+                    k3 = (src, bid, dg)
+                    self.cover_digest[k3] = self.cover_digest.get(k3, 0) + 1
+
+    def consume(self, lens: str, cls: str, bid: str, text: Any) -> bool:
+        nt = _norm_ft(text)
+        if not nt:
+            return False
+        k = (lens, cls, bid, nt)
+        if self.used_waivers.get(k, 0) < self.waivers.get(k, 0):
+            self.used_waivers[k] = self.used_waivers.get(k, 0) + 1
+            return True
+        if self.exact.get(k, 0) > 0:
+            self.exact[k] -= 1
+            return True
+        if re.search(r"MUST[\W_]*SHOW", cls):
+            k3 = (lens, bid, _ft_digest(text))
+            if self.cover_digest.get(k3, 0) > 0:
+                self.cover_digest[k3] -= 1
+                return True
+        return False
+
+
+def _settled_index(findings_list: Sequence[Any]) -> _SettledIndex:
+    return _SettledIndex(findings_list)
+
+
+def _finding_settled(index: _SettledIndex, lens: str, cls: str, bid: str, text: Any) -> bool:
+    return index.consume(lens, cls, bid, text)
+
+
+_VERIFY_STATE_RE = re.compile(r"verify_r(\d+)_state\.json$")
+
+
+def _archive_verify_trail(project_dir: Path) -> None:
+    """R9-H02 / R9-M01: a fresh full `review_gate(code_only=False)` supersedes any prior verify trail on disk by moving
+    live `verify_r*` files into `stale/`, so live files in `preprod/review/` always belong strictly to the active review."""
+    rdir = review_dir(project_dir)
+    adir = P.preprod_dir(project_dir) / "answers"
+    tag = str(int(time.time() * 1000))
+    for base_d, pat in ((rdir, "verify_r*"), (adir, "verify_r*.json")):
+        if not base_d.is_dir():
+            continue
+        for fp in sorted(base_d.glob(pat)):
+            if not fp.is_file():
+                continue
+            dst_dir = base_d / STALE_DIR
+            dst_dir.mkdir(parents=True, exist_ok=True)
+            dst = dst_dir / fp.name
+            if dst.exists():
+                dst = dst_dir / f"{fp.stem}.{tag}{fp.suffix}"
+            fp.replace(dst)
+
+
+def _valid_verify_tasks(doc: dict, rnd: int) -> bool:
+    tasks = doc.get("tasks")
+    skipped = doc.get("skipped")
+    digest = doc.get("digest")
+    if (doc.get("round") != rnd or not isinstance(tasks, list) or len(tasks) != len(LENSES)
+            or not isinstance(skipped, list) or len(skipped) >= len(LENSES)
+            or not isinstance(digest, str) or not digest.strip()):
+        return False
+    if not all(isinstance(t, dict) and t.get("lens") in LENSES and
+               Path(str(t.get("answer"))).name == f"verify_r{rnd:02d}_{t['lens']}.{digest[:8]}.json"
+               for t in tasks):
+        return False
+    if sorted(t["lens"] for t in tasks) != sorted(LENSES) or not all(x in LENSES for x in skipped):
+        return False
+    if len(set(skipped)) != len(skipped):
+        return False
+    applied = doc.get("applied")
+    return applied is None or (isinstance(applied, dict) and applied.get("round") == rnd
+                               and applied.get("skipped") == skipped
+                               and applied.get("answered") == sorted(set(LENSES) - set(skipped)))
+
+
+def _valid_verify_findings(rows: Any) -> bool:
+    return isinstance(rows, list) and all(
+        isinstance(f, dict) and f.get("severity") in SEVERITIES
+        and all(isinstance(f.get(k), str) and f[k].strip() for k in ("beat_id", "class", "finding"))
+        for f in rows
+    )
+
+
+def _verify_history_broken(
+    pdir: Path,
+    current_round: Optional[int],
+    findings_list: Optional[Sequence[Any]] = None,
+    *,
+    shared_idx: Optional[_SettledIndex] = None,
+    s1_on: bool = False,
+) -> Optional[str]:
+    """R8-H03 / R9-H02: every live verify round other than the current round in `preprod/review/` that was ever applied (or left
+    answers on disk) must be readable, non-invalidated, with non-skipped answers present and valid, and (when
+    `findings_list` is given) every HARD / S1-blocking finding in those answers must be a settled row of the report.
+    No file-local anchor skip is trusted; only a fresh full `review_gate(code_only=False)` archives old trails."""
+    rdir = pdir / "preprod" / "review"
+    adir = pdir / "preprod" / "answers"
+    if not rdir.is_dir():
+        return None
+    idx = shared_idx or _SettledIndex(findings_list or [])
+    for sp in sorted(rdir.glob("verify_r*_state.json")):
+        m = _VERIFY_STATE_RE.search(sp.name)
+        if not m or sp.name != f"verify_r{int(m.group(1)):02d}_state.json":
+            return "invalid verify state filename"
+        if int(m.group(1)) == current_round:
+            continue
+        rr = int(m.group(1))
+        try:
+            sdoc = json.loads(sp.read_text(encoding="utf-8-sig"))
+        except (OSError, ValueError):
+            return f"verify round {rr} state unreadable"
+        if not isinstance(sdoc, dict) or not _valid_verify_tasks(sdoc, rr):
+            return f"verify round {rr} state malformed"
+        applied_doc = sdoc.get("applied")
+        if isinstance(applied_doc, dict) and applied_doc.get("full_review_invalidated") is True:
+            return f"verify round {rr} invalidated the full review"
+        skipped = {str(x) for x in (sdoc.get("skipped") or [])}
+        tasks = [t for t in sdoc["tasks"] if isinstance(t, dict)]
+        names = [(str(t.get("lens") or "").strip(), Path(str(t.get("answer") or "")).name) for t in tasks]
+        any_answer = any(n and (adir / n).is_file() for _l, n in names)
+        if not isinstance(applied_doc, dict) and not any_answer:
+            continue   # prepared, never applied, nothing answered
+        if not isinstance(applied_doc, dict):
+            return f"verify round {rr} has unapplied answers"
+        # verify_gate deduplicates active waivers across rounds. Fixed rows stay consumed.
+        idx.used_waivers.clear()
+        for tlens, tname in names:
+            if tlens in skipped:
+                if (adir / tname).is_file():
+                    return f"verify round {rr} skipped answer present"
+                continue
+            ap = adir / tname if tname else None
+            if ap is None or not ap.is_file():
+                return f"verify round {rr} answer {tname or tlens} missing"
+            try:
+                adoc = json.loads(ap.read_text(encoding="utf-8-sig"))
+            except (OSError, ValueError):
+                return f"verify round {rr} answer {tname} unreadable"
+            if (
+                not isinstance(adoc, dict)
+                or adoc.get("lens") != tlens
+                or adoc.get("round") != rr
+                or not _valid_verify_findings(adoc.get("findings"))
+                or not isinstance(adoc.get("closed"), list)
+            ):
+                return f"verify round {rr} answer {tname} invalid"
+            if findings_list is not None:
+                bad = _verify_answer_unsettled(adoc, tlens, findings_list or [], s1_on=s1_on, index=idx)
+                if bad:
+                    return f"verify round {rr} answer {tname} has unsettled blocking finding ({bad})"
+    return None
+
+
+def _verify_answer_unsettled(adoc: Mapping[str, Any], lens: str, findings_list: Sequence[Any], *, s1_on: bool,
+                             index: Optional[_SettledIndex] = None) -> Optional[str]:
+    """R8-H03: a HARD (or S1-blocking WARN) finding inside a verify answer on disk must be a settled row of the report."""
+    idx = index if index is not None else _SettledIndex(findings_list)
+    for af in adoc.get("findings") or []:
+        if not isinstance(af, Mapping):
+            return "non-object finding"
+        asev = str(af.get("severity") or "").strip().upper()
+        acls = str(af.get("class") or "").strip().upper()
+        abid = str(af.get("beat_id") or "").strip()
+        if (asev == "HARD" or (s1_on and asev == "WARN" and is_s1_class(acls))) and not idx.consume(lens, acls, abid, af.get("finding")):
+            return f"{lens}|{acls}|{abid}"
+    return None
 
 
 def keyframes_block(project_dir: Path) -> str:
@@ -278,12 +524,13 @@ def keyframes_block(project_dir: Path) -> str:
         if (pdir / "shots_manifest.json").is_file() and (
             (pdir / "preprod" / "manifest.json").is_file()
             or (pdir / "story_bible.json").is_file()
+            or (pdir / "handoff_lock.json").is_file()
             or (pdir / "cs_handoff_meta.json").is_file()
         ):
             return f"{REPORT_FILE} missing (film has not completed preprod review)"
         return ""
     try:
-        rep = json.loads(path.read_text(encoding="utf-8"))
+        rep = json.loads(path.read_text(encoding="utf-8-sig"))
         if not isinstance(rep, dict):
             return f"{REPORT_FILE} cannot be read (TypeError)"
         kb = rep.get("keyframes_blocked")
@@ -293,6 +540,7 @@ def keyframes_block(project_dir: Path) -> str:
             (pdir / "beats.json").is_file()
             or (pdir / "story_bible.json").is_file()
             or (pdir / "preprod" / "manifest.json").is_file()
+            or (pdir / "handoff_lock.json").is_file()
             or (pdir / "cs_handoff_meta.json").is_file()
             or has_state
             or bool(rep.get("lenses_verified"))
@@ -328,15 +576,22 @@ def keyframes_block(project_dir: Path) -> str:
             return ""
         if rep.get("schema_version") != P.SCHEMA_VERSION:
             return f"{REPORT_FILE} is incomplete (invalid schema_version {rep.get('schema_version')!r})"
+        # R8-H03: a verify pass that found the full review tampered stays invalidated until review_gate() runs again
+        if rep.get("full_review_invalidated") is True or (
+            isinstance(rep.get("verify"), dict) and rep["verify"].get("full_review_invalidated") is True
+        ):
+            return f"{REPORT_FILE}: full review invalidated by a verify pass (run the full review again)"
         expected_cv: Optional[str] = None
+        _b_kb: Dict[str, Any] = {}
         bible_path_kb = pdir / "story_bible.json"
         if bible_path_kb.is_file():
             try:
-                _b_kb = json.loads(bible_path_kb.read_text(encoding="utf-8"))
-                if isinstance(_b_kb, dict):
-                    expected_cv = _checks_version(_b_kb)
+                _b_kb = json.loads(bible_path_kb.read_text(encoding="utf-8-sig"))
             except (OSError, ValueError):
-                expected_cv = None
+                return f"{REPORT_FILE} cannot verify checks_version (story_bible.json unreadable)"
+            if not isinstance(_b_kb, dict):
+                return f"{REPORT_FILE} cannot verify checks_version (story_bible.json invalid)"
+            expected_cv = _checks_version(_b_kb)
         if expected_cv is not None:
             if rep.get("checks_version") != expected_cv:
                 return f"{REPORT_FILE} has mismatched checks_version ({rep.get('checks_version')!r} != {expected_cv!r})"
@@ -358,6 +613,15 @@ def keyframes_block(project_dir: Path) -> str:
         rev_hashes = rep.get("reviewed_hashes")
         if not isinstance(rev_hashes, dict):
             return f"{REPORT_FILE} is incomplete (missing reviewed_hashes)"
+        if "full_review_hashes" in rep:
+            full_rh = rep.get("full_review_hashes")
+            if not isinstance(full_rh, dict) or not full_rh:
+                return f"{REPORT_FILE} is incomplete (invalid full_review_hashes)"
+            for fk_rh in ("beats_sha256", "bible_sha256", "manifest_sha256", "review_state_sha256", "answers_sha256"):
+                if fk_rh in full_rh or fk_rh in rev_hashes:
+                    if full_rh.get(fk_rh) != rev_hashes.get(fk_rh):
+                        return f"{REPORT_FILE} is inconsistent (reviewed_hashes disagrees with full_review_hashes on {fk_rh})"
+        _s1_kb = s1_enabled(_b_kb) if _b_kb else False
         for fname, hkey in (
             ("beats.json", "beats_sha256"),
             ("story_bible.json", "bible_sha256"),
@@ -366,16 +630,20 @@ def keyframes_block(project_dir: Path) -> str:
             want = rev_hashes.get(hkey)
             exists_now = (pdir / fname).is_file()
             cur = _file_sha256_safe(pdir / fname)
-            if want:
-                if not _is_sha256_hex(want):
-                    return f"{REPORT_FILE} is incomplete (invalid {hkey})"
-                if not cur:
-                    return f"{REPORT_FILE} is stale ({fname} missing after review)"
-                if cur != want:
-                    return f"{REPORT_FILE} is stale ({fname} changed after review)"
-            elif exists_now:
-                return f"{REPORT_FILE} is incomplete (missing {hkey})"
+            if not want or not _is_sha256_hex(want):
+                return f"{REPORT_FILE} is incomplete (missing or invalid {hkey})"
+            if not exists_now or not cur:
+                return f"{REPORT_FILE} is stale ({fname} missing after review)"
+            if cur != want:
+                return f"{REPORT_FILE} is stale ({fname} changed after review)"
         has_verify_key = "verify" in rep and rep.get("verify") is not None
+        if not has_verify_key and any(k in rev_hashes for k in ("verify_state_sha256", "verify_answers_sha256")):
+            return f"{REPORT_FILE} is incomplete (verify block missing but reviewed_hashes record a verify pass)"
+        if not has_verify_key:
+            # R9-H02: deleting the verify block and its hashes does not hide a verify trail of this full review on disk
+            broken_trail = _verify_history_broken(pdir, None, findings_list, s1_on=_s1_kb)
+            if broken_trail:
+                return f"{REPORT_FILE} is stale ({broken_trail})"
         if has_verify_key:
             valid_v, v_rnd = _is_valid_verify_block(rep.get("verify"))
             if not valid_v or v_rnd is None:
@@ -387,7 +655,7 @@ def keyframes_block(project_dir: Path) -> str:
             if _file_sha256_safe(vst_path) != want_vst:
                 return f"{REPORT_FILE} is stale (verify state missing or changed after review)"
             try:
-                vst_doc = json.loads(vst_path.read_text(encoding="utf-8"))
+                vst_doc = json.loads(vst_path.read_text(encoding="utf-8-sig"))
             except (OSError, ValueError):
                 return f"{REPORT_FILE} is incomplete (unreadable verify state)"
             v_block = rep.get("verify")
@@ -397,7 +665,7 @@ def keyframes_block(project_dir: Path) -> str:
                 or not (isinstance(vst_doc.get("digest"), str) and vst_doc["digest"].strip())
                 or vst_doc.get("applied") != v_block
                 or not isinstance(vst_doc.get("tasks"), list)
-                or not vst_doc["tasks"]
+                or not _valid_verify_tasks(vst_doc, v_rnd)
             ):
                 return f"{REPORT_FILE} is incomplete (invalid verify state contents)"
             v_task_lenses = {
@@ -414,34 +682,72 @@ def keyframes_block(project_dir: Path) -> str:
             if not isinstance(v_ans_hashes, dict) or not v_ans_hashes:
                 return f"{REPORT_FILE} is incomplete (missing verify_answers_sha256)"
             ans_dir = pdir / "preprod" / "answers"
+            v_idx = _SettledIndex(findings_list)
             for t in vst_doc["tasks"]:
                 if not isinstance(t, dict):
                     return f"{REPORT_FILE} is incomplete (malformed verify task)"
                 tlens = str(t.get("lens") or "").strip()
-                if tlens in v_skipped:
-                    continue
                 tname = Path(str(t.get("answer") or "")).name
+                if tlens in v_skipped:
+                    if (ans_dir / tname).is_file():
+                        return f"verify round {v_rnd} skipped answer present"
+                    continue
                 if not tname or tname not in v_ans_hashes:
                     return f"{REPORT_FILE} is incomplete (verify answer {tname or tlens} missing from reviewed_hashes)"
                 v_ap = ans_dir / tname
                 if not _is_sha256_hex(v_ans_hashes.get(tname)) or _file_sha256_safe(v_ap) != v_ans_hashes.get(tname):
                     return f"{REPORT_FILE} is stale (verify answer {tname} missing or changed after review)"
                 try:
-                    v_adoc = json.loads(v_ap.read_text(encoding="utf-8"))
+                    v_adoc = json.loads(v_ap.read_text(encoding="utf-8-sig"))
                 except (OSError, ValueError):
                     return f"{REPORT_FILE} is stale (verify answer {tname} unreadable)"
                 if (
                     not isinstance(v_adoc, dict)
                     or v_adoc.get("lens") != tlens
                     or v_adoc.get("round") != v_rnd
-                    or not isinstance(v_adoc.get("findings"), list)
+                    or not _valid_verify_findings(v_adoc.get("findings"))
                     or not isinstance(v_adoc.get("closed"), list)
                 ):
                     return f"{REPORT_FILE} is stale (verify answer {tname} invalid)"
+                unsettled_va = _verify_answer_unsettled(v_adoc, tlens, findings_list, s1_on=_s1_kb, index=v_idx)
+                if unsettled_va:
+                    return f"{REPORT_FILE} has unverified blocking verify finding ({unsettled_va} in {tname})"
+            broken_hist = _verify_history_broken(pdir, v_rnd, findings_list, s1_on=_s1_kb, shared_idx=v_idx)
+            if broken_hist:
+                return f"{REPORT_FILE} is stale ({broken_hist})"
             for aname, want_asha in v_ans_hashes.items():
                 if not _is_sha256_hex(want_asha) or _file_sha256_safe(ans_dir / Path(aname).name) != want_asha:
                     return f"{REPORT_FILE} is stale (verify answer {aname} missing or changed after review)"
-            if has_state:
+            rdir_kb = pdir / "preprod" / "review"
+            prior_verify_full = False
+            if rdir_kb.is_dir():
+                for vp_kb in rdir_kb.glob("verify_r*_state.json"):
+                    if not vp_kb.is_file():
+                        continue
+                    try:
+                        vdoc_kb = json.loads(vp_kb.read_text(encoding="utf-8-sig"))
+                        if not isinstance(vdoc_kb, dict) or vdoc_kb.get("had_full_review") is True:
+                            prior_verify_full = True
+                            break
+                    except (OSError, ValueError):
+                        prior_verify_full = True
+                        break
+            has_prior_full_trace = (
+                v_rnd > 1
+                or v_block.get("had_full_review") is True
+                or vst_doc.get("had_full_review") is True
+                or isinstance(rep.get("full_review_hashes"), dict)
+                or prior_verify_full
+                or (rdir_kb.is_dir() and any(
+                    p_kb.name.startswith("review_")
+                    or (p_kb.name.endswith("_view.md") and not p_kb.name.startswith("verify_"))
+                    or p_kb.name in ("applied_patches.json", "merge_state.json")
+                    for p_kb in rdir_kb.iterdir()
+                ))
+            )
+            if has_state or has_prior_full_trace or rev_hashes.get("review_state_sha256") or rev_hashes.get("answers_sha256"):
+                if not has_state:
+                    return f"{REPORT_FILE} is stale (review_state.json missing after review)"
                 if unanswered > 0:
                     return f"{REPORT_FILE}: lens review pending ({unanswered} unanswered or invalid lens answer(s))"
                 want_st = rev_hashes.get("review_state_sha256")
@@ -456,6 +762,9 @@ def keyframes_block(project_dir: Path) -> str:
                 for aname, want_asha in ans_hashes.items():
                     if not _is_sha256_hex(want_asha) or _file_sha256_safe(ans_dir / Path(aname).name) != want_asha:
                         return f"{REPORT_FILE} is stale (lens answer {aname} changed after review)"
+                unsettled_v = _unsettled_blocking_lens_finding(ans_dir, ans_hashes, findings_list, s1_on=_s1_kb)
+                if unsettled_v:
+                    return f"{REPORT_FILE} has unverified blocking lens finding ({unsettled_v})"
         else:
             if not has_state:
                 return f"{REPORT_FILE}: lens review pending (preprod review_state.json missing)"
@@ -482,9 +791,45 @@ def keyframes_block(project_dir: Path) -> str:
                     return f"{REPORT_FILE} is stale (lens answer {aname} missing after review)"
                 if cur_asha != want_asha:
                     return f"{REPORT_FILE} is stale (lens answer {aname} changed after review)"
+            unsettled_f = _unsettled_blocking_lens_finding(ans_dir, ans_hashes, findings_list, s1_on=_s1_kb)
+            if unsettled_f:
+                return f"{REPORT_FILE} has unverified blocking lens finding ({unsettled_f})"
     except (OSError, ValueError, AttributeError) as exc:
         return f"{REPORT_FILE} cannot be read ({type(exc).__name__})"
+    # G04: live pre-keyframe check for runtime drift decision under model_first_preprod_v1 (R3-H01/R3-H02 fail-closed parity!)
+    if (pdir / "story_bible.json").is_file() and (pdir / "shots_manifest.json").is_file():
+        try:
+            _bbl_rt = json.loads((pdir / "story_bible.json").read_text(encoding="utf-8-sig"))
+        except (OSError, ValueError):
+            return "runtime drift undecided (INPUT_UNREADABLE): story_bible.json is malformed or unreadable JSON"
+        if not isinstance(_bbl_rt, dict):
+            return "runtime drift undecided (INPUT_UNREADABLE): story_bible.json must be a JSON object"
+        _wr_rt = _bbl_rt.get("world_rules") if isinstance(_bbl_rt.get("world_rules"), dict) else {}
+        if _wr_rt.get(MODEL_FIRST_FLAG) is True:
+            try:
+                _man_rt = json.loads((pdir / "shots_manifest.json").read_text(encoding="utf-8-sig"))
+            except (OSError, ValueError):
+                return "runtime drift undecided (INPUT_UNREADABLE): shots_manifest.json is malformed or unreadable JSON"
+            if not isinstance(_man_rt, dict):
+                return "runtime drift undecided (INPUT_UNREADABLE): shots_manifest.json must be a JSON object"
+            _raw_shots_rt = _man_rt.get("shots")
+            if _raw_shots_rt is not None and _raw_shots_rt != []:
+                _rt_chk = P.evaluate_runtime_drift_decision(pdir, _raw_shots_rt, _bbl_rt)
+                if not _rt_chk.get("ok"):
+                    return f"runtime drift undecided ({_rt_chk.get('status')}): {_rt_chk.get('detail')}"
     return ""
+
+
+def _runtime_rows(pdir_rt: Path, bbl_rt: Dict[str, Any], man_rt: Optional[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    shots_rt = list((man_rt or {}).get("shots") or []) if isinstance(man_rt, dict) else []
+    if not shots_rt:
+        return []
+    rt_chk = P.evaluate_runtime_drift_decision(pdir_rt, shots_rt, bbl_rt)
+    if rt_chk.get("ok"):
+        return []
+    wr_rt = bbl_rt.get("world_rules") if isinstance(bbl_rt.get("world_rules"), dict) else {}
+    sev_rt = "HARD" if wr_rt.get(MODEL_FIRST_FLAG) is True else "WARN"
+    return [_finding("RUNTIME_DRIFT_UNDECIDED", sev_rt, None, str(rt_chk.get("detail") or "runtime drift undecided"))]
 
 
 def s1_enabled(bible: Any) -> bool:
@@ -554,6 +899,8 @@ def _s1_judge(row: Dict[str, Any], waivers: Dict[str, str]) -> bool:
 def _lens_row(lens: str, f: Dict[str, Any]) -> Dict[str, Any]:
     row = _finding(str(f["class"]).strip().upper(), f["severity"], f["beat_id"], str(f["finding"]).strip(), lens=lens)
     row.update(patch=f.get("patch"), status="open")
+    if isinstance(f.get("orig_finding_sha256"), str):
+        row["orig_finding_sha256"] = f["orig_finding_sha256"]
     return row
 
 
@@ -1272,19 +1619,20 @@ def code_checks(beats: List[Dict[str, Any]], bible: Dict[str, Any], manifest: Op
             elif not same_scene and prev.get("location") and b.get("location") and prev.get("location") != b.get("location") and not (
                     _is_intercut(prev) or _is_intercut(b)):
                 from . import sequence_continuity as _seq_cc
-                x_issues = [x for x in _seq_cc.detect_pair_transition_issues(prev, b)
-                            if x.startswith("SEQ_CROSS_SCENE_UNMOTIVATED_JUMP")]
+                wr_cc = bible.get("world_rules") if isinstance(bible.get("world_rules"), dict) else {}
+                p1_caus_on = (
+                    wr_cc.get("model_first_preprod_v1") is True
+                    or _seq_cc.enabled(bible)
+                    or wr_cc.get("cinema_staging_v2") is True
+                )
+                x_issues = [x for x in _seq_cc.detect_pair_transition_issues(prev, b, strict_p1=p1_caus_on)
+                            if x.startswith("SEQ_CROSS_SCENE_UNMOTIVATED_")]
                 if x_issues:
-                    wr_cc = bible.get("world_rules") if isinstance(bible.get("world_rules"), dict) else {}
-                    sev_cc = "HARD" if (
-                        wr_cc.get("model_first_preprod_v1") is True
-                        or _seq_cc.enabled(bible)
-                        or s1_enabled(bible)
-                    ) else "WARN"
+                    sev_cc = "HARD" if (p1_caus_on or s1_enabled(bible)) else "WARN"
                     out.append(_finding(
                         "CROSS_SCENE_LOCATION_JUMP", sev_cc, bid,
                         f"unmotivated cross-scene location jump {prev.get('location')} -> {b.get('location')} "
-                        f"({x_issues[0]}); add an exit/departure, establishing wide bridge, or time ellipsis",
+                        f"({x_issues[0]}); add an exit/departure, establishing wide bridge, time ellipsis, or transition_motivation",
                     ))
             ps, cs = prev.get("source_start_s"), b.get("source_start_s")
             if (isinstance(ps, (int, float)) and isinstance(cs, (int, float)) and cs < ps - 2.0
@@ -1327,6 +1675,29 @@ def code_checks(beats: List[Dict[str, Any]], bible: Dict[str, Any], manifest: Op
                     f.get("class") == "PROP_NO_SIZE_WORD" and str(prop.get("id")) in str(f) for f in out):
                 out.append(_finding("PROP_NO_SIZE_WORD", "WARN", None,
                                     f"{prop.get('id')}: author physical size in the prop description"))
+
+    # G05: cross-route scene drama contract (HARD when scene_drama_contract_v1=True; validated when scene_drama authored)
+    wr_dr = bible.get("world_rules") if isinstance(bible.get("world_rules"), dict) else {}
+    if wr_dr.get("scene_drama_contract_v1") is True or isinstance(bible.get("scene_drama"), dict):
+        from .director_pass import validate_scene_drama_contract
+        dr_sev = "HARD" if wr_dr.get("scene_drama_contract_v1") is True else "WARN"
+        out.extend(
+            _finding(f["code"], f["severity"], f["beat_id"], f["detail"])
+            for f in validate_scene_drama_contract(beats, bible, severity=dr_sev)
+        )
+
+    # G07-P1 / R2-H04 / R3-H04: validate BOTH authored beats AND compiled manifest shots with conflict & union enforcement
+    from . import sequence_continuity as _seq_pc
+    _man_shots_pc = [s for s in ((manifest.get("shots") or []) if isinstance(manifest, dict) else []) if isinstance(s, dict)]
+    pc_breaks = _seq_pc.merge_and_check_causal_dependencies(beats or [], _man_shots_pc, bible=bible)
+    if pc_breaks:
+        pc_sev = "HARD" if (
+            wr_dr.get("model_first_preprod_v1") is True
+            or _seq_pc.enabled(bible)
+            or wr_dr.get("cinema_staging_v2") is True
+        ) else "WARN"
+        for pb in pc_breaks:
+            out.append(_finding("CAUSAL_PRECONDITION_BROKEN", pc_sev, pb["shot_id"], pb["issue"]))
 
     # must_show: each item needs one beat whose text covers >=50% of its significant words WITHOUT negation or role reversal
     for item in bible.get("must_show") or []:
@@ -2392,6 +2763,7 @@ def validate_review_answers(project_dir: Path, beats: List[Dict[str, Any]], bibl
                 why = _covered_elsewhere(f, beat_ids, cover) if cover else None
                 if why:
                     f.update({"class": "COVERAGE_ELSEWHERE", "severity": "WARN", "patch": None,
+                              "orig_finding_sha256": _ft_digest(str(f["finding"]).strip()),
                               "finding": f"{why} (the lens saw one chapter): {str(f['finding']).strip()[:160]}"})
             errs.extend(_patch_rejections(data, t["lens"], beats, idx, work, bible, applied, patching, waivers,
                                           audio_mode, cinematic_cutaways, merged))
@@ -2908,8 +3280,19 @@ def _checks_version(bible: Dict[str, Any]) -> str:
     changed = (s1_enabled(bible) or _addr.enabled(bible) or _blk.edge_enabled(bible) or _stale.enabled(bible)
                or _sfguard.enabled(bible) or _a1.enabled(bible) or _g1.enabled(bible) or _mio.enabled(bible)
                or _cv.enabled(bible))
+    wr = bible.get("world_rules") if isinstance(bible, dict) and isinstance(bible.get("world_rules"), dict) else {}
     version = CHECKS_VERSION_S1 if changed else CHECKS_VERSION
-    return version + "+gap-g7/1" if (bible.get("world_rules") or {}).get("gap_g7_v1") is True else version
+    if wr.get("gap_g7_v1") is True:
+        version += "+gap-g7/1"
+    if wr.get("scene_drama_contract_v1") is True:
+        version += "+scene-drama/1"
+    if (
+        wr.get("model_first_preprod_v1") is True
+        or wr.get("sequence_continuity_v1") is True
+        or wr.get("cinema_staging_v2") is True
+    ):
+        version += "+p1-causality/1"
+    return version
 
 
 def _stale_rows(project_dir: Path, bible: Dict[str, Any], beats: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
@@ -3107,7 +3490,8 @@ def review_gate(project_dir: Path, audio_mode: str = "native_drama", cinematic_c
     t = time.perf_counter()
     first = (code_checks(beats, bible, manifest, _unsure_segments(project_dir)) + _stale_rows(project_dir, bible, beats)
              + _segment_rows(project_dir, bible, beats) + _set_fact_rows(bible) + _story_rows(bible, beats)
-             + _g1_rows(bible, beats) + _mio_rows(bible, beats) + _cv_rows(bible, beats) + _scc_rows(bible, manifest))
+             + _g1_rows(bible, beats) + _mio_rows(bible, beats) + _cv_rows(bible, beats) + _scc_rows(bible, manifest)
+             + _runtime_rows(project_dir, bible, manifest))
     phases["code_checks_1"] = round(time.perf_counter() - t, 3)
     lens_rows: List[Dict[str, Any]] = []
     if not code_only:
@@ -3248,7 +3632,7 @@ def review_gate(project_dir: Path, audio_mode: str = "native_drama", cinematic_c
     final = (code_checks(beats, bible, final_manifest, _unsure_segments(project_dir)) + _stale_rows(project_dir, bible, beats)
              + _segment_rows(project_dir, bible, beats) + _set_fact_rows(bible) + _story_rows(bible, beats)
              + _g1_rows(bible, beats) + _mio_rows(bible, beats) + _cv_rows(bible, beats)
-             + _scc_rows(bible, final_manifest))
+             + _scc_rows(bible, final_manifest) + _runtime_rows(project_dir, bible, final_manifest))
     phases["code_checks_2"] = round(time.perf_counter() - t, 3)
     def key_of(f: Dict[str, Any]) -> Tuple[Any, ...]:
         # severity is part of the identity: a WARN that turns HARD in the fix round is a new open problem
@@ -3284,7 +3668,11 @@ def review_gate(project_dir: Path, audio_mode: str = "native_drama", cinematic_c
         "levels_final": P._count_levels(ratings) if ratings else {},
         "keyframes_blocked": bool(opened) or (code_only and prior_pending),
     })
+    if not code_only:
+        _archive_verify_trail(project_dir)
     cur_hashes = _collect_reviewed_hashes(project_dir)
+    if not code_only:
+        report["full_review_hashes"] = cur_hashes
     if not code_only and not opened:
         report["lenses_verified"] = True
         report["reviewed_hashes"] = cur_hashes
@@ -3292,9 +3680,38 @@ def review_gate(project_dir: Path, audio_mode: str = "native_drama", cinematic_c
         # Preserve an existing verified full-review stamp only if all hashes (including answers) still match disk
         prev_rep = prior_report
         prev_h = prev_rep.get("reviewed_hashes") if isinstance(prev_rep.get("reviewed_hashes"), dict) else {}
-        if prev_rep.get("lenses_verified") is True and prev_h == cur_hashes:
+        verify_trail = (
+            prev_rep.get("lenses_verified") is True
+            and isinstance(prev_rep.get("verify"), dict)
+            and any(k in prev_h for k in ("verify_state_sha256", "verify_answers_sha256"))
+            and all(prev_h.get(k) == v for k, v in cur_hashes.items())
+        )
+        if verify_trail:
+            # R9-M01: a code-only run after a valid narrow verify keeps the verify block, its rows and its hashes, so the
+            # PASS survives and the verify trail stays checkable
+            carried_keys = {
+                row_key(r) for r in prev_rep.get("findings") or []
+                if isinstance(r, dict) and r.get("source") in LENSES and (r.get("verify_new") or r.get("verified") or r.get("verify_closed"))
+            }
+            findings[:] = [f for f in findings if not (isinstance(f, dict) and f.get("source") in LENSES and row_key(f) in carried_keys)]
+            findings.extend(
+                copy.deepcopy(r) for r in prev_rep.get("findings") or []
+                if isinstance(r, dict) and r.get("source") in LENSES and row_key(r) in carried_keys
+            )
+            opened = hard_open(findings)
+            report["summary"] = _summary(findings, s1)
+            report["keyframes_blocked"] = bool(opened)
+            report["verify"] = copy.deepcopy(prev_rep["verify"])
+            report["reviewed_hashes"] = prev_h
+            if isinstance(prev_rep.get("full_review_hashes"), dict):
+                report["full_review_hashes"] = copy.deepcopy(prev_rep["full_review_hashes"])
+            if not opened:
+                report["lenses_verified"] = True
+        elif prev_rep.get("lenses_verified") is True and prev_h == cur_hashes:
             report["lenses_verified"] = True
             report["reviewed_hashes"] = cur_hashes
+            if isinstance(prev_rep.get("full_review_hashes"), dict):
+                report["full_review_hashes"] = copy.deepcopy(prev_rep["full_review_hashes"])
         elif (
             prev_rep.get("lenses_verified") is True
             and prev_h
@@ -3518,12 +3935,24 @@ def verify_prepare(project_dir: Path, rnd: int, ids: Optional[Sequence[str]] = N
     ids = list(verify_beats(project_dir, rnd) if ids is None else ids)
     paths = _verify_paths(project_dir, rnd)
     old = P._read_json(paths["state"]) if paths["state"].is_file() else {}
+    carried_full = bool(
+        (isinstance(old, dict) and old.get("had_full_review") is True)
+        or (isinstance(report.get("verify"), dict) and report["verify"].get("had_full_review") is True)
+        or (review_dir(project_dir) / "review_state.json").is_file()
+        or isinstance(report.get("full_review_hashes"), dict)
+        or (isinstance(report.get("reviewed_hashes"), dict) and (
+            report["reviewed_hashes"].get("review_state_sha256") or report["reviewed_hashes"].get("answers_sha256")
+        ))
+    )
     rows = {lens: _verify_rows(report, lens, ids, rnd) for lens in LENSES}
     s1 = s1_enabled(bible)
     view = _verify_view(project_dir, rnd, ids, beats, bible, P._read_json(project_dir / "shots_manifest.json"))
     digest = _verify_digest(ids, view, rows, s1)
     if (old.get("digest") == digest and paths["view"].is_file()
             and all(Path(t["task"]).is_file() for t in old.get("tasks") or [])):
+        if carried_full and old.get("had_full_review") is not True:
+            old["had_full_review"] = True
+            P._write_json(paths["state"], old)
         return old
     adir = P.preprod_dir(project_dir) / "answers"
     for a in sorted(adir.glob(f"verify_r{rnd:02d}_*.json")) if adir.is_dir() else []:
@@ -3540,7 +3969,8 @@ def verify_prepare(project_dir: Path, rnd: int, ids: Optional[Sequence[str]] = N
                               encoding="utf-8")
         tasks.append({"lens": lens, "task": str(lp["task"]), "answer": str(lp["answer"]),
                       "keys": [k for k, _ in _listed(rows[lens])]})
-    state = {"round": rnd, "beats": ids, "digest": digest, "tasks": tasks, "rejects": {}, "skipped": []}
+    state = {"round": rnd, "beats": ids, "digest": digest, "tasks": tasks, "rejects": {}, "skipped": [],
+             **({"had_full_review": True} if carried_full else {})}
     P._write_json(paths["state"], state)
     return state
 
@@ -3676,6 +4106,7 @@ def verify_gate(project_dir: Path, rnd: int, ids: Optional[Sequence[str]] = None
             row = _lens_row(lens, {**x, "patch": None})
             k = row_key(row)
             if k in added:
+                added[k].setdefault("merged_findings", [added[k]["finding"]]).append(row["finding"])
                 added[k]["finding"] = f"{added[k]['finding']} / {row['finding']}"
                 continue
             if s1:
@@ -3688,20 +4119,240 @@ def verify_gate(project_dir: Path, rnd: int, ids: Optional[Sequence[str]] = None
             findings.append(row)
             added[k] = row
             new += 1
+    # R4-H03 / R5-H01 / R6-H01 / R6-H02: always re-run deterministic checks before verify_gate can ever unblock
+    # keyframes, refuse to silently upgrade checks_version, refuse to bless unreviewed beat/bible/manifest edits
+    # made outside review_gate(), and persist full-review context across rounds so deleting review_state.json,
+    # chapter lens answers, or reviewed_hashes always fails closed without overwriting reviewed_hashes!
+    prev_cv = report.get("checks_version")
+    cur_cv = _checks_version(bible)
+    cv_changed = isinstance(prev_cv, str) and bool(prev_cv.strip()) and prev_cv.strip() != cur_cv
+    raw_prev_rh = report.get("reviewed_hashes")
+    has_prev_hashes_dict = isinstance(raw_prev_rh, dict) and bool(raw_prev_rh)
+    prev_hashes = raw_prev_rh if has_prev_hashes_dict else {}
+    has_full_hashes_key = "full_review_hashes" in report
+    full_hashes_raw = report.get("full_review_hashes") if isinstance(report.get("full_review_hashes"), dict) else {}
+    has_prior_verify_key = "verify" in report and report.get("verify") is not None
+    prev_verify_doc = report.get("verify") if isinstance(report.get("verify"), dict) else {}
+    # R7-H02: once a report has lenses_verified=True, a verify block, or a reviewed_hashes key, reviewed_hashes MUST
+    # remain present and complete (never silently reconstructed from full_review_hashes after deletion or truncation)!
+    rh_must_exist = (
+        report.get("lenses_verified") is True
+        or has_prior_verify_key
+        or ("reviewed_hashes" in report)
+    )
+    report_missing_expected_hashes = (
+        (rh_must_exist and not has_prev_hashes_dict)
+        or (has_full_hashes_key and (not isinstance(report.get("full_review_hashes"), dict) or not full_hashes_raw))
+        or (
+            any(k in report for k in ("schema_version", "checks_version", "lenses_verified", "verify"))
+            and not has_prev_hashes_dict
+            and not full_hashes_raw
+        )
+    )
+    base_hashes = prev_hashes if rh_must_exist else (full_hashes_raw or prev_hashes)
+    ans_dir_check = project_dir / "preprod" / "answers"
+    rdir_check = project_dir / "preprod" / "review"
+    rs_p = rdir_check / "review_state.json"
+    has_rs = rs_p.is_file()
+    has_chapter_answers = (
+        (ans_dir_check.is_dir() and any(ans_dir_check.glob("review_*.json")))
+        or ((ans_dir_check / STALE_DIR).is_dir() and any((ans_dir_check / STALE_DIR).glob("review_*.json")))
+    )
+    has_rdir_full_files = rdir_check.is_dir() and any(
+        p_chk.name.startswith("review_")
+        or (p_chk.name.endswith("_view.md") and not p_chk.name.startswith("verify_"))
+        or p_chk.name in ("applied_patches.json", "merge_state.json")
+        for p_chk in rdir_check.iterdir()
+    )
+    prior_vst_had_full = False
+    if rdir_check.is_dir():
+        for vp_chk in rdir_check.glob("verify_r*_state.json"):
+            if not vp_chk.is_file():
+                continue
+            try:
+                vp_doc = json.loads(vp_chk.read_text(encoding="utf-8-sig"))
+                if not isinstance(vp_doc, dict) or vp_doc.get("had_full_review") is True:
+                    prior_vst_had_full = True
+                    break
+            except (OSError, ValueError):
+                prior_vst_had_full = True
+                break
+    had_full_review = bool(
+        has_rs
+        or base_hashes.get("review_state_sha256")
+        or base_hashes.get("answers_sha256")
+        or has_chapter_answers
+        or has_rdir_full_files
+        or prev_verify_doc.get("had_full_review") is True
+        or prior_vst_had_full
+        or rnd > 1
+        or report_missing_expected_hashes
+        or (isinstance(prev_cv, str) and bool(prev_cv.strip()) and not prev_verify_doc)
+    )
+    beats_v = None
+    man_v = None
+    beats_corrupt = False
+    if (project_dir / "beats.json").is_file() and (project_dir / "shots_manifest.json").is_file():
+        try:
+            raw_bv = json.loads((project_dir / "beats.json").read_text(encoding="utf-8-sig"))
+            beats_v = raw_bv if isinstance(raw_bv, list) else (list(raw_bv.get("beats") or []) if isinstance(raw_bv, dict) else None)
+            raw_mv = json.loads((project_dir / "shots_manifest.json").read_text(encoding="utf-8-sig"))
+            man_v = raw_mv if isinstance(raw_mv, dict) else None
+            if beats_v is None or man_v is None:
+                beats_corrupt = True
+        except (OSError, ValueError):
+            beats_corrupt = True
+    full_review_tampered = bool(report_missing_expected_hashes)
+    # R8-H03: invalidation is sticky (a retry of the same or a later round never clears it, only review_gate() does), a
+    # deleted verify block cannot hide a recorded verify pass, and an earlier round on disk must still be intact
+    if report.get("full_review_invalidated") is True or prev_verify_doc.get("full_review_invalidated") is True:
+        full_review_tampered = True
+    if not has_prior_verify_key and any(k in prev_hashes for k in ("verify_state_sha256", "verify_answers_sha256")):
+        full_review_tampered = True
+    if _verify_history_broken(project_dir, rnd, findings, s1_on=s1):
+        full_review_tampered = True
+    if has_prev_hashes_dict and full_hashes_raw:
+        for fk_cmp in ("beats_sha256", "bible_sha256", "manifest_sha256", "review_state_sha256", "answers_sha256"):
+            if (fk_cmp in full_hashes_raw or fk_cmp in prev_hashes) and full_hashes_raw.get(fk_cmp) != prev_hashes.get(fk_cmp):
+                full_review_tampered = True
+    # R7-H02: if an earlier verify round existed on a full-reviewed report, verify its state and answers are still intact!
+    if has_prior_verify_key and (had_full_review or rh_must_exist):
+        pv_ok, pv_rnd = _is_valid_verify_block(report.get("verify"))
+        if not pv_ok or pv_rnd is None:
+            full_review_tampered = True
+        elif pv_rnd != rnd or (had_full_review and report.get("lenses_verified") is True):
+            want_pvst = prev_hashes.get("verify_state_sha256")
+            pvst_path = rdir_check / f"verify_r{pv_rnd:02d}_state.json"
+            pv_ans_h = prev_hashes.get("verify_answers_sha256")
+            if (
+                not _is_sha256_hex(want_pvst)
+                or _file_sha256_safe(pvst_path) != want_pvst
+                or not isinstance(pv_ans_h, dict)
+                or not pv_ans_h
+            ):
+                full_review_tampered = True
+            else:
+                try:
+                    pvst_doc = json.loads(pvst_path.read_text(encoding="utf-8-sig"))
+                    pv_tasks = pvst_doc.get("tasks") if isinstance(pvst_doc, dict) else None
+                    pv_skipped = {str(x) for x in (prev_verify_doc.get("skipped") or [])}
+                    if not isinstance(pv_tasks, list) or not pv_tasks or pvst_doc.get("applied") != prev_verify_doc:
+                        full_review_tampered = True
+                    else:
+                        for pvt in pv_tasks:
+                            if not isinstance(pvt, dict):
+                                full_review_tampered = True
+                                break
+                            pvlens = str(pvt.get("lens") or "").strip()
+                            if pvlens in pv_skipped:
+                                continue
+                            pvname = Path(str(pvt.get("answer") or "")).name
+                            pvap = ans_dir_check / pvname
+                            if not pvname or pvname not in pv_ans_h or _file_sha256_safe(pvap) != pv_ans_h.get(pvname):
+                                full_review_tampered = True
+                                break
+                            pv_data, pv_err = P._load_answer(pvap)
+                            if pv_err or validate_verify_answer(pv_data, pvlens, pvst_doc.get("beats") or [], pvt.get("keys") or [], pv_rnd):
+                                full_review_tampered = True
+                                break
+                except (OSError, ValueError):
+                    full_review_tampered = True
+    if had_full_review:
+        want_rsha = base_hashes.get("review_state_sha256")
+        if not has_rs or not _is_sha256_hex(want_rsha) or _file_sha256_safe(rs_p) != want_rsha:
+            full_review_tampered = True
+        for fn_chk, hk_chk in (
+            ("beats.json", "beats_sha256"),
+            ("story_bible.json", "bible_sha256"),
+            ("shots_manifest.json", "manifest_sha256"),
+        ):
+            want_fsha = base_hashes.get(hk_chk)
+            if not _is_sha256_hex(want_fsha) or _file_sha256_safe(project_dir / fn_chk) != want_fsha:
+                full_review_tampered = True
+        if has_rs and beats_v is not None:
+            try:
+                rs_doc_v = json.loads(rs_p.read_text(encoding="utf-8-sig"))
+                if _stale_chapters(rs_doc_v, beats_v, bible, manifest_sha=_file_sha256_safe(project_dir / "shots_manifest.json")):
+                    full_review_tampered = True
+            except (OSError, ValueError):
+                full_review_tampered = True
+        prev_ans_h = base_hashes.get("answers_sha256")
+        if not isinstance(prev_ans_h, dict) or not prev_ans_h:
+            full_review_tampered = True
+        else:
+            ans_dir_v = project_dir / "preprod" / "answers"
+            for aname_v, want_asha_v in prev_ans_h.items():
+                if not _is_sha256_hex(want_asha_v) or _file_sha256_safe(ans_dir_v / Path(aname_v).name) != want_asha_v:
+                    full_review_tampered = True
+                    break
+            if not full_review_tampered and has_rs:
+                _, unans_v, exp_ans_v = _pending_lens_tasks(project_dir)
+                if unans_v > 0 or any(en not in prev_ans_h for en in exp_ans_v):
+                    full_review_tampered = True
+            if not full_review_tampered:
+                if _unsettled_blocking_lens_finding(ans_dir_v, prev_ans_h, findings, s1_on=s1) is not None:
+                    full_review_tampered = True
+    has_full_review_ctx = has_rs or had_full_review
+    if beats_v is not None and man_v is not None:
+        if has_full_review_ctx:
+            fresh_code = code_checks(beats_v, bible, man_v) + _runtime_rows(project_dir, bible, man_v)
+        else:
+            # Minimal synthetic verify fixture (no full review_state/checks_version yet): still enforce P1 drama, causality, and runtime!
+            from . import director_pass as _dp_vg, sequence_continuity as _seq_vg
+            fresh_code = _runtime_rows(project_dir, bible, man_v)
+            if _dp_vg.scene_drama_enabled(bible):
+                for _dr_i in _dp_vg.validate_scene_drama_contract(beats_v, bible):
+                    fresh_code.append(_finding(_dr_i["code"], "HARD", _dr_i.get("beat_id"), _dr_i["message"]))
+            for _pb_v in _seq_vg.merge_and_check_causal_dependencies(beats_v, list(man_v.get("shots") or []), bible=bible):
+                fresh_code.append(_finding("CAUSAL_PRECONDITION_BROKEN", "HARD", _pb_v.get("shot_id"), _pb_v["issue"]))
+        fresh_hard = [r for r in fresh_code if r.get("severity") == "HARD"]
+        # Replace stale code HARD rows from prior verify passes with fresh deterministic HARDs (preserving waivers if s1 is on)
+        findings[:] = [
+            f for f in findings
+            if not (f.get("source") == "code" and f.get("verify_code_refresh") is True)
+        ]
+        existing_open_keys = {row_key(f) for f in findings if f.get("source") == "code" and f.get("status", "open") in ("open", "waived")}
+        for cr in fresh_hard:
+            if s1:
+                _s1_judge(cr, waivers)
+            if cr.get("status") != "waived":
+                cr["status"] = "open"
+            ck = row_key(cr)
+            if ck not in existing_open_keys:
+                cr["verify_code_refresh"] = True
+                findings.append(cr)
+                existing_open_keys.add(ck)
     report["findings"] = findings
     report["summary"] = _summary(findings, s1)
-    report["keyframes_blocked"] = bool(hard_open(findings)) or bool(report.get("lens_pending"))
+    report["keyframes_blocked"] = (
+        bool(hard_open(findings))
+        or bool(report.get("lens_pending"))
+        or cv_changed
+        or beats_corrupt
+        or full_review_tampered
+    )
     info = {"round": rnd, "beats": state["beats"], "closed": closed, "kept_open": kept_n, "new": new,
-            "skipped": list(state["skipped"]), "answered": sorted(answers)}
+            "skipped": list(state["skipped"]), "answered": sorted(answers), "had_full_review": bool(had_full_review)}
+    if cv_changed:
+        info["checks_version_changed"] = {"previous": prev_cv, "current": cur_cv}
+    if full_review_tampered:
+        info["full_review_invalidated"] = True
+        report["full_review_invalidated"] = True
     report["verify"] = info
+    state["had_full_review"] = bool(had_full_review)
     state["applied"] = info
     P._write_json(paths["state"], state)
     report["schema_version"] = P.SCHEMA_VERSION
-    report["checks_version"] = _checks_version(bible)
+    if not cv_changed:
+        report["checks_version"] = cur_cv
     if not report["keyframes_blocked"]:
         report["lenses_verified"] = True
         report["exit_code"] = 0
         report["reviewed_hashes"] = _collect_reviewed_hashes(project_dir, verify_rnd=rnd)
+    else:
+        if full_review_tampered or cv_changed or beats_corrupt:
+            report["lenses_verified"] = False
+        report["exit_code"] = EXIT_REVIEW_OPEN
     P._write_json(project_dir / REPORT_FILE, report)
     _write_md(project_dir / "PREPROD_REVIEW.md", report)
     return 0, {"verify": info, "rejected": rejected}

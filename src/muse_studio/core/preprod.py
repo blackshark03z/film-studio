@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import re
 import shutil
 import time
@@ -132,7 +133,7 @@ def _manifest_path(project_dir: Path) -> Path:
 
 
 def _read_json(path: Path) -> Any:
-    return json.loads(Path(path).read_text(encoding="utf-8"))
+    return json.loads(Path(path).read_text(encoding="utf-8-sig"))
 
 
 def _write_json(path: Path, data: Any) -> None:
@@ -146,6 +147,211 @@ def _sha256(path: Path) -> str:
 
 def _now_iso() -> str:
     return datetime.now().isoformat(timespec="seconds")
+
+
+# ---------------------------------------------------------------------------- G02: script-to-manifest provenance ledger
+PROVENANCE_LEDGER_NAME = "provenance_ledger.json"
+RUNTIME_DECISION_NAME = "runtime_decision.json"
+
+
+def _sha256_safe(path: Path) -> Optional[str]:
+    try:
+        p = Path(path)
+        return _sha256(p) if p.is_file() else None
+    except OSError:
+        return None
+
+
+def _is_canon_sha256(val: Any) -> bool:
+    return isinstance(val, str) and len(val) == 64 and val == val.lower() and all(ch in "0123456789abcdef" for ch in val)
+
+
+def validate_provenance_ledger(doc: Any) -> Tuple[bool, str]:
+    """Validate provenance ledger integrity (Audit G02 / M02 / R2-M02 / R3-07 / R3-M01): exact schema_version,
+    event field & nested 64-hex hash types, contiguous 1..N event_ids, and exact key/type/value summary equality."""
+    if not isinstance(doc, dict):
+        return False, "provenance ledger must be a JSON object"
+    if doc.get("schema_version") != SCHEMA_VERSION or type(doc.get("schema_version")) is not str:
+        return False, f"invalid provenance ledger schema_version={doc.get('schema_version')!r}"
+    events = doc.get("events")
+    if not isinstance(events, list):
+        return False, "provenance ledger events must be a list"
+    for idx, ev in enumerate(events, start=1):
+        if not isinstance(ev, dict):
+            return False, f"event[{idx - 1}] is not an object"
+        eid = ev.get("event_id")
+        if type(eid) is not int or eid != idx:
+            return False, f"non-contiguous event_id at index {idx - 1}: expected {idx}, got {eid!r}"
+        st = ev.get("stage")
+        if not isinstance(st, str) or not st.strip():
+            return False, f"event {idx} missing non-empty stage"
+        for str_opt in ("mode", "author", "timestamp", "resumed_from"):
+            if str_opt in ev and ev[str_opt] is not None and not isinstance(ev[str_opt], str):
+                return False, f"event {idx} invalid {str_opt} type ({type(ev[str_opt]).__name__})"
+        if "source_sha256" in ev and ev["source_sha256"] is not None:
+            if not _is_canon_sha256(ev["source_sha256"]):
+                return False, f"event {idx} invalid source_sha256 ({ev['source_sha256']!r})"
+        if "decisions" in ev and ev["decisions"] is not None:
+            if not isinstance(ev["decisions"], list) or not all(isinstance(d, dict) for d in ev["decisions"]):
+                return False, f"event {idx} invalid decisions list"
+        if "pending_tasks" in ev and ev["pending_tasks"] is not None:
+            if not isinstance(ev["pending_tasks"], list) or not all(isinstance(t, str) for t in ev["pending_tasks"]):
+                return False, f"event {idx} invalid pending_tasks list"
+        for map_opt in ("input_hashes", "output_hashes"):
+            if map_opt in ev:
+                mval = ev[map_opt]
+                if not isinstance(mval, dict):
+                    return False, f"event {idx} invalid {map_opt} dict (got {type(mval).__name__})"
+                for hk, hv in mval.items():
+                    if not isinstance(hk, str) or not hk.strip() or not _is_canon_sha256(hv):
+                        return False, f"event {idx} invalid {map_opt}[{hk!r}] hash ({hv!r})"
+    summary = doc.get("summary")
+    if not isinstance(summary, dict):
+        return False, "provenance ledger missing summary object"
+    if not events:
+        if not summary:
+            return True, ""
+        empty_exp = {
+            "event_count": 0,
+            "stages": [],
+            "modes_seen": [],
+            "authors_seen": [],
+            "resumed_count": 0,
+            "decision_count": 0,
+            "raw_source_sha256": None,
+            "latest_manifest_sha256": None,
+            "last_event": None,
+        }
+        if set(summary.keys()) != set(empty_exp.keys()):
+            return False, "empty events list has inconsistent summary keys"
+        for k_e, v_e in empty_exp.items():
+            if type(summary[k_e]) is not type(v_e) or summary[k_e] != v_e:
+                return False, f"empty events list conflicts with summary.{k_e}={summary[k_e]!r}"
+        return True, ""
+    latest_manifest_sha = next(
+        (
+            e["output_hashes"].get("shots_manifest.json")
+            for e in reversed(events)
+            if isinstance(e.get("output_hashes"), dict) and e["output_hashes"].get("shots_manifest.json")
+        ),
+        None,
+    )
+    last_ev = events[-1]
+    expected_summary = {
+        "event_count": len(events),
+        "stages": [e["stage"] for e in events],
+        "modes_seen": sorted({str(e.get("mode") or "manual") for e in events}),
+        "authors_seen": sorted({str(e.get("author") or "") for e in events if e.get("author")}),
+        "resumed_count": sum(1 for e in events if e.get("resumed_from")),
+        "decision_count": sum(len(e.get("decisions") or []) for e in events),
+        "raw_source_sha256": next((e.get("source_sha256") for e in events if e.get("source_sha256")), None),
+        "latest_manifest_sha256": latest_manifest_sha,
+        "last_event": {k: last_ev.get(k) for k in ("event_id", "timestamp", "stage", "mode", "author", "pending_tasks", "resumed_from")},
+    }
+    if set(summary.keys()) != set(expected_summary.keys()):
+        return False, "provenance ledger summary keys mismatch"
+    for k_sum, exp_val in expected_summary.items():
+        got_val = summary[k_sum]
+        if type(got_val) is not type(exp_val) or got_val != exp_val:
+            return False, f"summary.{k_sum} mismatch (expected {exp_val!r}, got {got_val!r})"
+    # Also enforce exact type check on last_event.event_id (prevent bool True == 1)
+    if type(summary["last_event"].get("event_id")) is not int:
+        return False, "summary.last_event.event_id must be int"
+    return True, ""
+
+
+def read_provenance_ledger(project_dir: Path) -> Dict[str, Any]:
+    """Read & validate `<project>/preprod/provenance_ledger.json` (fails visibly on corruption/tampering, never silent empty)."""
+    root = Path(project_dir).resolve()
+    lp = preprod_dir(root) / PROVENANCE_LEDGER_NAME
+    if not lp.is_file():
+        return {"ok": True, "corrupted": False, "schema_version": SCHEMA_VERSION, "project_dir": str(root), "events": [], "summary": {}}
+    try:
+        doc = json.loads(lp.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError) as exc:
+        return {
+            "ok": False, "corrupted": True, "error": f"unreadable provenance ledger ({type(exc).__name__})",
+            "schema_version": SCHEMA_VERSION, "project_dir": str(root), "events": [], "summary": {},
+        }
+    ok, err = validate_provenance_ledger(doc)
+    if not ok:
+        return {
+            "ok": False, "corrupted": True, "error": err,
+            "schema_version": SCHEMA_VERSION, "project_dir": str(root), "events": [], "summary": {},
+        }
+    return {"ok": True, "corrupted": False, **doc}
+
+
+def record_provenance_event(
+    project_dir: Path,
+    *,
+    stage: str,
+    mode: str = "manual",
+    author: str = "preprod",
+    source_sha256: Optional[str] = None,
+    input_hashes: Optional[Dict[str, Optional[str]]] = None,
+    output_hashes: Optional[Dict[str, Optional[str]]] = None,
+    pending_tasks: Optional[Sequence[str]] = None,
+    decisions: Optional[Sequence[Dict[str, Any]]] = None,
+    resumed_from: Optional[str] = None,
+    extra: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """Append one immutable provenance event recording script->manifest decisions, pending tasks, resume time,
+    author, raw inputs, and post-edit outputs (Audit G02). Refuses to overwrite a corrupted/tampered ledger."""
+    pdir_root = Path(project_dir).resolve()
+    pp = preprod_dir(pdir_root)
+    pp.mkdir(parents=True, exist_ok=True)
+    ledger = read_provenance_ledger(pdir_root)
+    if ledger.get("corrupted"):
+        raise ValueError(f"cannot append to corrupted provenance ledger: {ledger.get('error')}")
+    events: List[Dict[str, Any]] = list(ledger.get("events") or [])
+    prev_ev = events[-1] if events else None
+    auto_resumed_from = resumed_from
+    if auto_resumed_from is None and prev_ev is not None:
+        if prev_ev.get("pending_tasks") or prev_ev.get("stage") in ("waves_plan", "auto_step", "run_callable"):
+            auto_resumed_from = str(prev_ev.get("timestamp") or "")
+    ev: Dict[str, Any] = {
+        "event_id": len(events) + 1,
+        "timestamp": _now_iso(),
+        "stage": str(stage),
+        "mode": str(mode),
+        "author": str(author),
+        "source_sha256": source_sha256 or (prev_ev.get("source_sha256") if prev_ev else None),
+        "input_hashes": {k: v for k, v in (input_hashes or {}).items() if v},
+        "output_hashes": {k: v for k, v in (output_hashes or {}).items() if v},
+        "pending_tasks": [str(x) for x in (pending_tasks or [])],
+        "resumed_from": auto_resumed_from or None,
+        "decisions": [dict(d) for d in (decisions or []) if isinstance(d, dict)],
+    }
+    if extra:
+        ev["extra"] = dict(extra)
+    events.append(ev)
+    latest_manifest_sha = next(
+        (
+            e["output_hashes"].get("shots_manifest.json")
+            for e in reversed(events)
+            if isinstance(e.get("output_hashes"), dict) and e["output_hashes"].get("shots_manifest.json")
+        ),
+        None,
+    )
+    ledger = {
+        "schema_version": SCHEMA_VERSION,
+        "project_dir": str(pdir_root),
+        "events": events,
+        "summary": {
+            "event_count": len(events),
+            "stages": [e["stage"] for e in events],
+            "modes_seen": sorted({str(e.get("mode") or "manual") for e in events}),
+            "authors_seen": sorted({str(e.get("author") or "") for e in events if e.get("author")}),
+            "resumed_count": sum(1 for e in events if e.get("resumed_from")),
+            "decision_count": sum(len(e.get("decisions") or []) for e in events),
+            "raw_source_sha256": next((e.get("source_sha256") for e in events if e.get("source_sha256")), None),
+            "latest_manifest_sha256": latest_manifest_sha,
+            "last_event": {k: ev[k] for k in ("event_id", "timestamp", "stage", "mode", "author", "pending_tasks", "resumed_from")},
+        },
+    }
+    _write_json(pp / PROVENANCE_LEDGER_NAME, ledger)
+    return ev
 
 
 def _words(text: str) -> int:
@@ -938,7 +1144,7 @@ def _mf2_prepare(project_dir: Path) -> bool:
 
 def prepare(project_dir: Path, source_path: Path, chapters_path: Optional[Path] = None,
             chunk_segments: int = DEFAULT_CHUNK_SEGMENTS, title: Optional[str] = None,
-            target_minutes: Optional[float] = None) -> Dict[str, Any]:
+            target_minutes: Optional[float] = None, _mode: str = "manual") -> Dict[str, Any]:
     """Machine step 1: segments, chunks and task files under `<P>/preprod/`. Returns the preprod manifest."""
     t0 = time.perf_counter()
     project_dir = Path(project_dir).resolve()
@@ -1009,6 +1215,23 @@ def prepare(project_dir: Path, source_path: Path, chapters_path: Optional[Path] 
     }
     manifest.update(_carried_over(project_dir, old))
     _write_json(_manifest_path(project_dir), manifest)
+    record_provenance_event(
+        project_dir,
+        stage="prepare",
+        mode=_mode,
+        author="preprod:prepare",
+        source_sha256=source_sha,
+        input_hashes={source_path.name: source_sha},
+        output_hashes={
+            "preprod/manifest.json": _sha256_safe(_manifest_path(project_dir)),
+            "preprod/segments.json": _sha256_safe(pdir / "segments.json"),
+        },
+        pending_tasks=["bible"] + [str(c["chunk_id"]) for c in chunks],
+        decisions=(
+            [{"kind": "cta_drop", "target": str(d), "source": "preprod.prepare", "reason": "dropped non-story CTA/header"} for d in dropped[:20]]
+            + ([{"kind": "target_budget", "target": "film", "source": "preprod.prepare", "reason": f"target_minutes={target_minutes}"}] if target_minutes else [])
+        ),
+    )
     return manifest
 
 
@@ -1076,14 +1299,43 @@ KEPT_MIN_S = 1.5
 KEPT_TOLERANCE = 0.10
 
 
+def _validate_runtime_shots(shots: Any) -> Optional[str]:
+    """Fail-closed validation of manifest shots before runtime drift gating (R3-H01)."""
+    if not isinstance(shots, list) or not shots:
+        return "shots_manifest.json has no valid shots"
+    for idx, sh in enumerate(shots):
+        if not isinstance(sh, Mapping):
+            return f"shots_manifest.json shot[{idx}] is not a JSON object ({type(sh).__name__})"
+        sid = str(sh.get("shot_id") or f"shot[{idx}]")
+        if "duration_s" in sh and sh["duration_s"] is not None:
+            d = sh["duration_s"]
+            if isinstance(d, bool) or not isinstance(d, (int, float)) or not math.isfinite(float(d)) or float(d) <= 0.0:
+                return f"{sid}: invalid duration_s ({d!r})"
+        if "target_trim_duration_s" in sh and sh["target_trim_duration_s"] is not None:
+            t = sh["target_trim_duration_s"]
+            if isinstance(t, bool) or not isinstance(t, (int, float)) or not math.isfinite(float(t)) or float(t) < 0.0:
+                return f"{sid}: invalid target_trim_duration_s ({t!r})"
+        if "pre_action_s" in sh and sh["pre_action_s"] is not None:
+            pa = sh["pre_action_s"]
+            if isinstance(pa, bool) or not isinstance(pa, (int, float)) or not math.isfinite(float(pa)) or float(pa) < 0.0:
+                return f"{sid}: invalid pre_action_s ({pa!r})"
+    return None
+
+
 def kept_seconds(shot: Dict[str, Any]) -> float:
     """Expected seconds one shot (a manifest shot or a beat) contributes to the master."""
     try:
-        clip = float(shot.get("duration_s") or 10.0)
+        raw_d = shot.get("duration_s")
+        clip = 10.0 if (raw_d is None or isinstance(raw_d, bool)) else float(raw_d)
+        if not math.isfinite(clip) or clip <= 0.0:
+            clip = 10.0
     except (TypeError, ValueError):
         clip = 10.0
     try:
-        trim = float(shot.get("target_trim_duration_s") or 0)
+        raw_t = shot.get("target_trim_duration_s")
+        trim = 0.0 if (raw_t is None or isinstance(raw_t, bool)) else float(raw_t)
+        if not math.isfinite(trim) or trim < 0.0:
+            trim = 0.0
     except (TypeError, ValueError):
         trim = 0.0
     staging = shot.get("staging") or shot.get("staging_plan")   # compiled shot / beat
@@ -1094,28 +1346,94 @@ def kept_seconds(shot: Dict[str, Any]) -> float:
         speech = _words(line) / dialogue_budget.SPEECH_WORDS_PER_S
         pre = shot.get("pre_action_s")
         lead = KEPT_LEAD_S
-        if isinstance(pre, (int, float)) and not isinstance(pre, bool) and pre > 0:
-            lead = dialogue_budget.SPEECH_START_S + pre
+        if isinstance(pre, (int, float)) and not isinstance(pre, bool) and math.isfinite(float(pre)) and pre > 0:
+            lead = dialogue_budget.SPEECH_START_S + float(pre)
         return round(min(clip, max(KEPT_MIN_S, lead + speech + KEPT_HOLD_S)), 2)
     return round(min(clip, trim) if trim > 0 else min(clip, 3.5 if clip <= 5.5 else 7.5), 2)
 
 
+def _shot_runtime_components(shot: Dict[str, Any]) -> Tuple[float, float, float, float]:
+    """Return `(kept_s, dialogue_s, action_s, silence_s)` for one shot where components sum to `kept_s` (G04)."""
+    kept = kept_seconds(shot)
+    staging = shot.get("staging") or shot.get("staging_plan")
+    if isinstance(staging, dict) and staging.get("kind") == "source_action":
+        return kept, 0.0, kept, 0.0
+    line = shot.get("dialogue")
+    vo_line = shot.get("voiceover_text") if str(shot.get("audio_mode") or "").upper() == "HYBRID_VO" else None
+    spoken_text = line if (isinstance(line, str) and _words(line)) else (vo_line if (isinstance(vo_line, str) and _words(vo_line)) else None)
+    if spoken_text:
+        speech_raw = _words(spoken_text) / dialogue_budget.SPEECH_WORDS_PER_S
+        pre = shot.get("pre_action_s")
+        pre_s = float(pre) if (isinstance(pre, (int, float)) and not isinstance(pre, bool) and pre > 0) else 0.0
+        dlg_s = round(min(kept, speech_raw), 2)
+        act_s = round(min(max(0.0, kept - dlg_s), pre_s), 2)
+        sil_s = round(max(0.0, kept - dlg_s - act_s), 2)
+        return kept, dlg_s, act_s, sil_s
+    is_insert = (
+        "insert" in str(shot.get("framing") or "").lower()
+        or bool(shot.get("is_macro_insert"))
+        or str(shot.get("cutaway_type") or "") == "prop_insert"
+    )
+    act_txt = str(shot.get("action_summary") or "").strip()
+    if is_insert or not act_txt:
+        return kept, 0.0, 0.0, kept
+    has_prop_act = bool(shot.get("preserve_prop_action")) or str(shot.get("continuity_role") or "") in (
+        "character_entrance", "character_cross", "character_exit", "arrival_bridge", "reveal_action",
+    )
+    if has_prop_act:
+        act_s = round(max(0.0, kept - KEPT_HOLD_S), 2) if kept > KEPT_HOLD_S + 0.5 else kept
+        sil_s = round(max(0.0, kept - act_s), 2)
+        return kept, 0.0, act_s, sil_s
+    # Silent beat with physical movement + motivated stillness: split action vs hold
+    act_s = round(kept * 0.5, 2)
+    sil_s = round(max(0.0, kept - act_s), 2)
+    return kept, 0.0, act_s, sil_s
+
+
 def kept_runtime_estimate(shots: List[Dict[str, Any]], target_s: Optional[float] = None,
                           chapter_budgets: Optional[Dict[str, float]] = None,
-                          tolerance: float = KEPT_TOLERANCE) -> Dict[str, Any]:
-    """Read-only runtime plan of `shots` by expected kept seconds, per scene (chapter). With `target_s`, `warning` names
-    the miss when the estimate is off by more than `tolerance`; with `chapter_budgets` ({chapter_id: seconds}) every
-    scene row carries its budget and `delta_pct`. The clip-length plan (`clip_s`) is returned beside it for contrast."""
+                          tolerance: float = KEPT_TOLERANCE,
+                          animatic_s: Optional[float] = None) -> Dict[str, Any]:
+    """Read-only runtime plan of `shots` by expected kept seconds:
+    - `per_scene`: backward-compatible chapter grouping (`scene` = `chapter_id`)
+    - `per_scene_breakdown`: granular `scene_id` breakdown measuring `dialogue_s`, `action_s`, and motivated `silence_s` (G04)
+    - `breakdown`: film-wide totals (`dialogue_s`, `action_s`, `silence_s`)
+    - `animatic_s` / `animatic_delta_pct`: optional comparison against rendered placeholder animatic."""
     scenes: Dict[str, Dict[str, Any]] = {}
-    for sh in shots:
-        row = scenes.setdefault(str(sh.get("chapter_id") or "-"), {"scene": str(sh.get("chapter_id") or "-"),
-                                                                    "shots": 0, "kept_s": 0.0, "clip_s": 0.0})
-        row["shots"] += 1
-        row["kept_s"] += kept_seconds(sh)
+    scene_id_rows: Dict[str, Dict[str, Any]] = {}
+    valid_shots = [sh for sh in shots if isinstance(sh, Mapping)]
+    tot_kept_cs = 0
+    tot_clip_cs = 0
+    tot_dlg = tot_act = tot_sil = 0.0
+    for sh in valid_shots:
+        ch_key = str(sh.get("chapter_id") or "-")
+        sc_key = str(sh.get("scene_id") or ch_key)
+        k_s, d_s, a_s, si_s = _shot_runtime_components(sh)
         try:
-            row["clip_s"] += float(sh.get("duration_s") or 10.0)
+            c_s = float(sh.get("duration_s") or 10.0)
+            if not math.isfinite(c_s) or c_s <= 0.0:
+                c_s = 10.0
         except (TypeError, ValueError):
-            row["clip_s"] += 10.0
+            c_s = 10.0
+        tot_kept_cs += int(round(k_s * 100))
+        tot_clip_cs += int(round(c_s * 100))
+        row = scenes.setdefault(ch_key, {"scene": ch_key, "shots": 0, "kept_s": 0.0, "clip_s": 0.0})
+        row["shots"] += 1
+        row["kept_s"] += k_s
+        row["clip_s"] += c_s
+        srow = scene_id_rows.setdefault(sc_key, {
+            "scene_id": sc_key, "chapter_id": ch_key, "shots": 0,
+            "kept_s": 0.0, "clip_s": 0.0, "dialogue_s": 0.0, "action_s": 0.0, "silence_s": 0.0,
+        })
+        srow["shots"] += 1
+        srow["kept_s"] += k_s
+        srow["clip_s"] += c_s
+        srow["dialogue_s"] += d_s
+        srow["action_s"] += a_s
+        srow["silence_s"] += si_s
+        tot_dlg += d_s
+        tot_act += a_s
+        tot_sil += si_s
     rows = list(scenes.values())
     for row in rows:
         row["kept_s"], row["clip_s"] = round(row["kept_s"], 1), round(row["clip_s"], 1)
@@ -1123,13 +1441,36 @@ def kept_runtime_estimate(shots: List[Dict[str, Any]], target_s: Optional[float]
         if budget:
             row["budget_s"] = round(float(budget), 1)
             row["delta_pct"] = round(100.0 * (row["kept_s"] - budget) / budget, 1)
-    kept = round(sum(r["kept_s"] for r in rows), 1)
-    out: Dict[str, Any] = {"estimate_s": kept, "clip_s": round(sum(r["clip_s"] for r in rows), 1), "shots": len(shots),
-                           "target_s": None, "delta_pct": None, "warning": "", "per_scene": rows}
+    bd_rows = list(scene_id_rows.values())
+    for srow in bd_rows:
+        for k_f in ("kept_s", "clip_s", "dialogue_s", "action_s", "silence_s"):
+            srow[k_f] = round(srow[k_f], 1)
+    kept_exact = tot_kept_cs / 100.0
+    kept = round(kept_exact, 1)
+    out: Dict[str, Any] = {
+        "estimate_s": kept,
+        "exact_estimate_s": round(kept_exact, 2),
+        "clip_s": round(tot_clip_cs / 100.0, 1),
+        "shots": len(valid_shots),
+        "target_s": None,
+        "delta_pct": None,
+        "warning": "",
+        "per_scene": rows,
+        "per_scene_breakdown": bd_rows,
+        "breakdown": {
+            "dialogue_s": round(tot_dlg, 1),
+            "action_s": round(tot_act, 1),
+            "silence_s": round(tot_sil, 1),
+        },
+    }
+    if isinstance(animatic_s, (int, float)) and not isinstance(animatic_s, bool) and math.isfinite(float(animatic_s)) and float(animatic_s) > 0:
+        out["animatic_s"] = round(float(animatic_s), 2)
     if target_s and target_s > 0:
         out["target_s"] = round(float(target_s), 1)
-        out["delta_pct"] = round(100.0 * (kept - target_s) / target_s, 1)
-        if abs(kept - target_s) > tolerance * target_s:
+        out["delta_pct"] = round(100.0 * (kept_exact - target_s) / target_s, 1)
+        if "animatic_s" in out:
+            out["animatic_delta_pct"] = round(100.0 * (out["animatic_s"] - target_s) / target_s, 1)
+        if abs(kept_exact - target_s) > tolerance * target_s + 1e-9:
             worst = sorted((r for r in rows if "delta_pct" in r), key=lambda r: -abs(r["delta_pct"]))[:3]
             where = "; ".join(f"{r['scene']} {r['kept_s']:.0f}s vs {r['budget_s']:.0f}s ({r['delta_pct']:+.0f}%)"
                               for r in worst)
@@ -1137,6 +1478,266 @@ def kept_runtime_estimate(shots: List[Dict[str, Any]], target_s: Optional[float]
                               f"({out['delta_pct']:+.0f}%; clip length alone would say {out['clip_s']:.0f} s)"
                               + (f"; largest scene gaps: {where}" if where else ""))
     return out
+
+
+def _pos_finite_num(val: Any, name: str) -> Tuple[Optional[float], Optional[str]]:
+    if val is None:
+        return None, None
+    if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(float(val)) or float(val) <= 0.0:
+        return None, f"invalid {name} ({val!r})"
+    return float(val), None
+
+
+def _resolve_authored_target_info(
+    project_dir: Optional[Path], bible: Optional[Mapping[str, Any]] = None
+) -> Tuple[Optional[float], Optional[str]]:
+    """Resolve `(target_s, error)` across `story_bible.json`, `route_init.json`, and `preprod/manifest.json`
+    (R3-H02: validate ALL present target files unconditionally, reject non-numeric/bool/negative targets, and
+    fail closed on target conflict between story_bible and route_init.json)."""
+    b = bible if isinstance(bible, Mapping) else {}
+    wr = b.get("world_rules") if isinstance(b.get("world_rules"), Mapping) else {}
+    bible_t: Optional[float] = None
+    for fld, raw in (("story_bible.target_runtime_s", b.get("target_runtime_s")), ("world_rules.target_runtime_s", wr.get("target_runtime_s"))):
+        v, err = _pos_finite_num(raw, fld)
+        if err:
+            return None, err
+        if v is not None:
+            if bible_t is not None and abs(bible_t - v) > 0.5:
+                return None, f"TARGET_CONFLICT: conflicting {fld} ({v:.1f}s vs {bible_t:.1f}s)"
+            if bible_t is None:
+                bible_t = v
+    for fld, raw_m in (("story_bible.target_minutes", b.get("target_minutes")), ("world_rules.target_minutes", wr.get("target_minutes"))):
+        v, err = _pos_finite_num(raw_m, fld)
+        if err:
+            return None, err
+        if v is not None:
+            v_sec = v * 60.0
+            if bible_t is not None and abs(bible_t - v_sec) > 0.5:
+                return None, f"TARGET_CONFLICT: conflicting {fld} ({v_sec:.1f}s vs {bible_t:.1f}s)"
+            if bible_t is None:
+                bible_t = v_sec
+
+    ri_t: Optional[float] = None
+    pm_t: Optional[float] = None
+    if project_dir is not None:
+        pdir = Path(project_dir)
+        ri_p = pdir / "route_init.json"
+        if ri_p.is_file():
+            try:
+                ri_doc = _read_json(ri_p)
+            except (OSError, ValueError):
+                return None, "route_init.json is malformed or unreadable JSON"
+            if not isinstance(ri_doc, dict):
+                return None, "route_init.json must be a JSON object"
+            tgt = ri_doc.get("target")
+            if tgt is not None and not isinstance(tgt, dict):
+                return None, "route_init.json target field must be an object"
+            if isinstance(tgt, dict):
+                v_ts, e_ts = _pos_finite_num(tgt.get("target_s"), "route_init.target.target_s")
+                if e_ts:
+                    return None, e_ts
+                v_tm, e_tm = _pos_finite_num(tgt.get("target_minutes"), "route_init.target.target_minutes")
+                if e_tm:
+                    return None, e_tm
+                if v_ts is not None and v_tm is not None and abs(v_ts - v_tm * 60.0) > 0.5:
+                    return None, f"TARGET_CONFLICT: route_init.json target_s ({v_ts:.1f}s) conflicts with target_minutes ({v_tm * 60.0:.1f}s)"
+                if v_ts is not None:
+                    ri_t = v_ts
+                elif v_tm is not None:
+                    ri_t = v_tm * 60.0
+        mp = _manifest_path(pdir)
+        if mp.is_file():
+            try:
+                man = _read_json(mp)
+            except (OSError, ValueError):
+                return None, "preprod/manifest.json is malformed or unreadable JSON"
+            if not isinstance(man, dict):
+                return None, "preprod/manifest.json must be a JSON object"
+            v_pm, e_pm = _pos_finite_num(man.get("target_minutes"), "preprod/manifest.json target_minutes")
+            if e_pm:
+                return None, e_pm
+            if v_pm is not None:
+                pm_t = v_pm * 60.0
+    if bible_t is not None and ri_t is not None and abs(bible_t - ri_t) > 0.15:
+        return None, f"TARGET_CONFLICT: story_bible target ({bible_t:.1f}s) conflicts with route_init.json ({ri_t:.1f}s)"
+    if bible_t is not None:
+        return bible_t, None
+    if ri_t is not None:
+        return ri_t, None
+    if pm_t is not None:
+        return pm_t, None
+    return None, None
+
+
+def _resolve_authored_target_s(project_dir: Optional[Path], bible: Optional[Mapping[str, Any]] = None) -> Optional[float]:
+    """Resolve an authored runtime target in seconds (never raw clip-length sum `shots_manifest.target_duration_s`)."""
+    val, _ = _resolve_authored_target_info(project_dir, bible)
+    return val
+
+
+def _read_animatic_info(project_dir: Optional[Path]) -> Tuple[Optional[float], Optional[str], Optional[str]]:
+    """Return `(duration_s, sha256, error)` for `ANIMATIC/animatic_report.json` (fails closed on corrupt/invalid report)."""
+    if project_dir is None:
+        return None, None, None
+    rp = Path(project_dir) / "ANIMATIC" / "animatic_report.json"
+    if not rp.is_file():
+        return None, None, None
+    rsha = _sha256_safe(rp)
+    try:
+        doc = json.loads(rp.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError):
+        return None, rsha, "ANIMATIC/animatic_report.json is malformed or unreadable JSON"
+    if not isinstance(doc, dict):
+        return None, rsha, "ANIMATIC/animatic_report.json must be a JSON object"
+    d = doc.get("duration_s")
+    if isinstance(d, bool) or not isinstance(d, (int, float)) or not math.isfinite(float(d)) or float(d) <= 0:
+        return None, rsha, f"ANIMATIC/animatic_report.json has invalid duration_s ({d!r})"
+    return float(d), rsha, None
+
+
+def _read_animatic_duration_s(project_dir: Optional[Path]) -> Optional[float]:
+    dur, _, _ = _read_animatic_info(project_dir)
+    return dur
+
+
+def evaluate_runtime_drift_decision(
+    project_dir: Optional[Path],
+    shots: Sequence[Dict[str, Any]],
+    bible: Optional[Mapping[str, Any]] = None,
+    *,
+    tolerance: float = KEPT_TOLERANCE,
+    target_s_override: Optional[float] = None,
+) -> Dict[str, Any]:
+    """Audit G04: measure per-scene kept runtime + animatic duration vs authored target; require a fresh, hash-bound
+    decision (`runtime_decision.json` or `bible.runtime_decision`) bound to manifest_sha256, target_s, and
+    animatic_report_sha256 (when present) before keyframes when any measurement drifts > tolerance."""
+    pdir = Path(project_dir) if project_dir is not None else None
+    shot_err = _validate_runtime_shots(list(shots) if isinstance(shots, (list, tuple)) else shots)
+    target_err: Optional[str] = None
+    if (
+        isinstance(target_s_override, (int, float))
+        and not isinstance(target_s_override, bool)
+        and math.isfinite(float(target_s_override))
+        and float(target_s_override) > 0
+    ):
+        target_s: Optional[float] = float(target_s_override)
+    else:
+        target_s, target_err = _resolve_authored_target_info(pdir, bible)
+    anim_s, anim_sha, anim_err = _read_animatic_info(pdir)
+    safe_shots = [s for s in (shots or []) if isinstance(s, Mapping)] if isinstance(shots, (list, tuple)) else []
+    plan = kept_runtime_estimate(safe_shots, target_s=target_s, tolerance=tolerance, animatic_s=anim_s)
+    if shot_err:
+        return {"ok": False, "status": "MANIFEST_SHOTS_INVALID", "detail": shot_err, "runtime_plan": plan}
+    if target_err:
+        st_te = "TARGET_CONFLICT" if "TARGET_CONFLICT" in target_err else "ROUTE_INIT_UNREADABLE"
+        return {"ok": False, "status": st_te, "detail": target_err, "runtime_plan": plan}
+    if anim_err:
+        return {"ok": False, "status": "ANIMATIC_REPORT_UNREADABLE", "detail": anim_err, "runtime_plan": plan}
+
+    # Always inspect runtime_decision.json when present (R3-H02: restage_script / corrupt decision / orphan digest hold even without target!)
+    dec_doc: Optional[Dict[str, Any]] = None
+    dec_src = ""
+    if pdir is not None and (pdir / RUNTIME_DECISION_NAME).is_file():
+        try:
+            raw_d = json.loads((pdir / RUNTIME_DECISION_NAME).read_text(encoding="utf-8-sig"))
+            if isinstance(raw_d, dict):
+                dec_doc = raw_d
+                dec_src = RUNTIME_DECISION_NAME
+            else:
+                return {"ok": False, "status": "DECISION_UNREADABLE", "detail": f"{RUNTIME_DECISION_NAME} must be a JSON object", "runtime_plan": plan}
+        except (OSError, ValueError):
+            return {"ok": False, "status": "DECISION_UNREADABLE", "detail": f"{RUNTIME_DECISION_NAME} is malformed JSON", "runtime_plan": plan}
+    elif isinstance(bible, Mapping) and isinstance(bible.get("runtime_decision"), Mapping):
+        dec_doc = dict(bible["runtime_decision"])
+        dec_src = "story_bible.runtime_decision"
+
+    if target_s is None or target_s <= 0:
+        if dec_doc is not None:
+            _ch_nt = dec_doc.get("decision").strip().lower() if isinstance(dec_doc.get("decision"), str) else ""
+            _ra_nt = dec_doc.get("animatic_report_sha256").strip().lower() if isinstance(dec_doc.get("animatic_report_sha256"), str) else ""
+            if _ra_nt and anim_sha is None:
+                return {"ok": False, "status": "DECISION_STALE", "detail": f"{dec_src}: decision references animatic_report_sha256 but ANIMATIC/animatic_report.json is missing", "runtime_plan": plan}
+            if _ch_nt == "restage_script":
+                return {"ok": False, "status": "RESTAGE_REQUIRED", "detail": f"{dec_src}: decision=restage_script holds keyframes until restaged", "runtime_plan": plan}
+        return {"ok": True, "status": "NO_TARGET", "detail": "no authored target_minutes / target_runtime_s", "runtime_plan": plan}
+
+    kept_exact = float(plan.get("exact_estimate_s", plan["estimate_s"]))
+    kept_drift = abs(kept_exact - target_s) > tolerance * target_s + 1e-9
+    anim_drift = (anim_s is not None) and (abs(anim_s - target_s) > tolerance * target_s + 1e-9)
+
+    if not kept_drift and not anim_drift:
+        if dec_doc is not None:
+            _ch_nd = dec_doc.get("decision").strip().lower() if isinstance(dec_doc.get("decision"), str) else ""
+            _ra_nd = dec_doc.get("animatic_report_sha256").strip().lower() if isinstance(dec_doc.get("animatic_report_sha256"), str) else ""
+            if _ra_nd and anim_sha is None:
+                return {"ok": False, "status": "DECISION_STALE", "detail": f"{dec_src}: decision references animatic_report_sha256 but ANIMATIC/animatic_report.json is missing", "runtime_plan": plan}
+            if _ch_nd == "restage_script":
+                return {"ok": False, "status": "RESTAGE_REQUIRED", "detail": f"{dec_src}: decision=restage_script holds keyframes until restaged", "runtime_plan": plan}
+        return {"ok": True, "status": "WITHIN_TARGET", "detail": f"kept={plan['estimate_s']}s vs target={target_s:.1f}s", "runtime_plan": plan}
+
+    # Drift beyond tolerance -> require explicit, fresh, hash- & target-bound, direction-consistent decision!
+    if dec_doc is None:
+        return {
+            "ok": False,
+            "status": "UNDECIDED",
+            "detail": (
+                f"runtime drift exceeds {int(tolerance * 100)}% (kept={plan['estimate_s']}s"
+                + (f", animatic={anim_s:.1f}s" if anim_s is not None else "")
+                + f" vs target={target_s:.1f}s); record {RUNTIME_DECISION_NAME} before keyframes"
+            ),
+            "runtime_plan": plan,
+        }
+    raw_choice = dec_doc.get("decision")
+    raw_by = dec_doc.get("decided_by")
+    raw_reason = dec_doc.get("reason")
+    choice = raw_choice.strip().lower() if isinstance(raw_choice, str) else ""
+    if choice not in ("accept_shortfall", "accept_overrun", "adjust_target", "restage_script"):
+        return {"ok": False, "status": "INVALID_DECISION", "detail": f"{dec_src}: invalid decision {raw_choice!r}", "runtime_plan": plan}
+    if (
+        not isinstance(raw_by, str)
+        or not raw_by.strip()
+        or not isinstance(raw_reason, str)
+        or len(raw_reason.strip()) < 10
+    ):
+        return {"ok": False, "status": "INVALID_DECISION", "detail": f"{dec_src}: requires string decided_by and reason (>=10 chars)", "runtime_plan": plan}
+    decided_by = raw_by.strip()
+    if pdir is not None and (pdir / "shots_manifest.json").is_file():
+        cur_msha = _sha256_safe(pdir / "shots_manifest.json")
+        rec_msha = str(dec_doc.get("manifest_sha256") or "").strip().lower()
+        if not rec_msha or (cur_msha and rec_msha != cur_msha.lower()):
+            return {"ok": False, "status": "DECISION_STALE", "detail": f"{dec_src}: manifest_sha256 missing or stale vs current shots_manifest.json", "runtime_plan": plan}
+    rec_tgt = dec_doc.get("target_s")
+    if isinstance(rec_tgt, bool) or not isinstance(rec_tgt, (int, float)) or not math.isfinite(float(rec_tgt)) or abs(float(rec_tgt) - target_s) > 0.15:
+        return {"ok": False, "status": "DECISION_STALE", "detail": f"{dec_src}: target_s ({rec_tgt!r}) missing or stale vs current target={target_s:.1f}s", "runtime_plan": plan}
+    rec_asha = str(dec_doc.get("animatic_report_sha256") or "").strip().lower()
+    if anim_sha is not None:
+        if not rec_asha or rec_asha != anim_sha.lower():
+            return {"ok": False, "status": "DECISION_STALE", "detail": f"{dec_src}: animatic_report_sha256 missing or stale vs current ANIMATIC/animatic_report.json", "runtime_plan": plan}
+    elif rec_asha:
+        return {"ok": False, "status": "DECISION_STALE", "detail": f"{dec_src}: decision references animatic_report_sha256 but ANIMATIC/animatic_report.json is missing", "runtime_plan": plan}
+    if choice == "restage_script":
+        return {"ok": False, "status": "RESTAGE_REQUIRED", "detail": f"{dec_src}: decision=restage_script holds keyframes until restaged", "runtime_plan": plan}
+    drifting_vals: List[Tuple[str, float]] = []
+    if kept_drift:
+        drifting_vals.append(("kept", kept_exact))
+    if anim_drift and anim_s is not None:
+        drifting_vals.append(("animatic", anim_s))
+    if choice == "accept_shortfall":
+        bad_over = [f"{lbl}={val:.1f}s>{target_s:.1f}s" for lbl, val in drifting_vals if val >= target_s]
+        if bad_over:
+            return {"ok": False, "status": "DECISION_DIRECTION_MISMATCH", "detail": f"{dec_src}: accept_shortfall cannot waive overrun ({', '.join(bad_over)})", "runtime_plan": plan}
+    if choice == "accept_overrun":
+        bad_under = [f"{lbl}={val:.1f}s<{target_s:.1f}s" for lbl, val in drifting_vals if val <= target_s]
+        if bad_under:
+            return {"ok": False, "status": "DECISION_DIRECTION_MISMATCH", "detail": f"{dec_src}: accept_overrun cannot waive shortfall ({', '.join(bad_under)})", "runtime_plan": plan}
+    if choice == "adjust_target":
+        nt = dec_doc.get("new_target_s")
+        if isinstance(nt, bool) or not isinstance(nt, (int, float)) or not math.isfinite(float(nt)) or float(nt) <= 0:
+            return {"ok": False, "status": "INVALID_DECISION", "detail": f"{dec_src}: adjust_target requires positive numeric new_target_s", "runtime_plan": plan}
+        nt_f = float(nt)
+        if abs(kept_exact - nt_f) > tolerance * nt_f + 1e-9 or (anim_s is not None and abs(anim_s - nt_f) > tolerance * nt_f + 1e-9):
+            return {"ok": False, "status": "INVALID_DECISION", "detail": f"{dec_src}: new_target_s={nt_f:.1f}s still disagrees with measured runtime by >{int(tolerance * 100)}%", "runtime_plan": plan}
+    return {"ok": True, "status": "DECIDED", "detail": f"{choice} by {decided_by} ({dec_src})", "decision": dec_doc, "runtime_plan": plan}
 
 
 def seg_est_s(seg: Dict[str, Any]) -> float:
@@ -1347,6 +1948,20 @@ def apply_condense(project_dir: Path, tolerance: float = 0.25) -> Dict[str, Any]
                                               "segments_full")}
     _write_json(_manifest_path(project_dir), man)
     _write_json(pdir / "condense_report.json", report)
+    record_provenance_event(
+        project_dir,
+        stage="condense_apply",
+        mode="manual",
+        author="preprod:condense",
+        source_sha256=man.get("source_sha256"),
+        output_hashes={"preprod/manifest.json": _sha256_safe(_manifest_path(project_dir))},
+        pending_tasks=["bible"] + [str(c["chunk_id"]) for c in chunks],
+        decisions=[
+            {"kind": "condense", "target": str(r["chapter_id"]), "source": "preprod.apply_condense",
+             "reason": f"kept_est_s={r.get('kept_est_s')} within_tolerance={r.get('within_tolerance')}"}
+            for r in rows
+        ],
+    )
     return report
 
 
@@ -1693,6 +2308,8 @@ def build_story_bible(ans: Dict[str, Any], source_path: str) -> Dict[str, Any]:
         out["motifs"] = _g1.motif_rows(ans)
         for prop, authored in zip(props, ans.get("props") or []):
             prop.update(_g1.prop_extra(authored))
+    if isinstance(ans.get("scene_drama"), dict) and ans["scene_drama"]:
+        out["scene_drama"] = dict(ans["scene_drama"])
     return out
 
 
@@ -1875,13 +2492,18 @@ def merge_answers(project_dir: Path, man: Dict[str, Any], segments: List[Dict[st
             base["narration"] = " ".join(seg_by_id[i]["text"] for i in nar_ids)
         if snd_ids:
             base["sound_cues"] = [seg_by_id[i]["text"].strip("[]") for i in snd_ids]
-        for k in ("camera_angle", "subtext", "transition_in"):
+        for k in ("camera_angle", "subtext", "transition_in", "transition_motivation", "scene_transition"):
             if _nonempty_str(b.get(k)):
                 base[k] = b[k].strip()
+        for k_caus in ("requires_beat_id", "requires_shot_id", "causal_precondition_beat_id", "causal_precondition_shot_id", "transition_bridge_for"):
+            if b.get(k_caus):
+                base[k_caus] = b[k_caus]
         if (bible.get("world_rules") or {}).get("craft_s2_v1") is True:
             for field in ("scene_turn", "emotion"):
                 if field in b:
                     base[field] = b[field]
+        elif (bible.get("world_rules") or {}).get("scene_drama_contract_v1") is True and "scene_turn" in b:
+            base["scene_turn"] = b["scene_turn"]
         if (persona_mod.enabled(bible) or (bible.get("world_rules") or {}).get("craft_s2_v1") is True) \
                 and _nonempty_str(b.get("performance")):
             base["performance"] = b["performance"].strip()
@@ -2636,7 +3258,7 @@ def _warning_codes(warnings: List[str]) -> Dict[str, int]:
 
 def finish(project_dir: Path, audio_mode: str = "native_drama", cinematic_cutaways: bool = False,
            force: bool = False, max_restage_rounds: int = 2,
-           flag_overrides: Optional[Dict[str, Optional[bool]]] = None) -> Tuple[int, Dict[str, Any]]:
+           flag_overrides: Optional[Dict[str, Optional[bool]]] = None, _mode: str = "manual") -> Tuple[int, Dict[str, Any]]:
     """Machine step 2. Returns (exit_code, report). Exit: 0 ok, 2 missing answers, 3 rejected answers,
     4 coverage hole, 5 compile/bible error, 6 (world_rules.stale_lock_v1) locked beats keep stale staging: files are
     written, `stale_locked_beats` in the report lists them (`cli unlock-stale`)."""
@@ -2654,6 +3276,33 @@ def finish(project_dir: Path, audio_mode: str = "native_drama", cinematic_cutawa
         phases["finish_total"] = round(time.perf_counter() - t_all, 3)
         report["exit_code"] = code
         _write_json(project_dir / "preprod_report.json", report)
+        _raw_in: Dict[str, Optional[str]] = {"bible.json": _sha256_safe(resolve_preprod_path(project_dir, man["bible"]["answer"]))}
+        for _c_p in man.get("chunks") or []:
+            _raw_in[str(_c_p.get("chunk_id") or "chunk")] = _sha256_safe(resolve_preprod_path(project_dir, _c_p["answer"]))
+        _decs: List[Dict[str, Any]] = []
+        for _rk, _rv in (report.get("validation", {}).get("rejected") or {}).items():
+            _decs.append({"kind": "validation_reject", "target": str(_rk), "source": "preprod.finish", "reason": "; ".join(str(x) for x in (_rv or [])[:3])})
+        for _rs in (report.get("restaged") or []):
+            if isinstance(_rs, dict):
+                _decs.append({"kind": "restage_red", "target": str(_rs.get("beat_id") or _rs.get("shot_id") or ""), "source": "preprod.restage_red", "reason": str(_rs.get("reason") or _rs.get("change") or "RED restage")})
+        if report.get("director_pass"):
+            _decs.append({"kind": "director_pass", "target": "beats", "source": "director_wiring.direct", "reason": str(report["director_pass"])})
+        record_provenance_event(
+            project_dir,
+            stage="finish",
+            mode=_mode,
+            author="preprod:finish",
+            source_sha256=man.get("source_sha256"),
+            input_hashes=_raw_in,
+            output_hashes={
+                "story_bible.json": _sha256_safe(project_dir / "story_bible.json"),
+                "beats.json": _sha256_safe(project_dir / "beats.json"),
+                "shots_manifest.json": _sha256_safe(project_dir / "shots_manifest.json"),
+            },
+            pending_tasks=list(report.get("validation", {}).get("rerun") or []),
+            decisions=_decs,
+            extra={"exit_code": code},
+        )
         return code, report
 
     t = time.perf_counter()
@@ -2871,10 +3520,12 @@ def finish(project_dir: Path, audio_mode: str = "native_drama", cinematic_cutawa
         manifest_path.write_text(text, encoding="utf-8")
     _write_review_md(project_dir / "generability_review.md", manifest, ratings, {b["beat_id"]: b for b in work})
 
-    # Finding 7: plan the runtime from what the cut will KEEP of each shot (not the clip length); warn when it misses.
+    # Finding 7 / G04: plan runtime per chapter AND per scene_id (dialogue/action/silence) + animatic contrast.
     budgets = {c["chapter_id"]: c["budget_s"] for c in man.get("chapters") or [] if c.get("budget_s")}
-    target_s = float(man["target_minutes"]) * 60.0 if man.get("target_minutes") else None
-    report["runtime_plan"] = kept_runtime_estimate(manifest["shots"], target_s, budgets)
+    target_s = float(man["target_minutes"]) * 60.0 if man.get("target_minutes") else _resolve_authored_target_s(project_dir, bible)
+    report["runtime_plan"] = kept_runtime_estimate(
+        manifest["shots"], target_s, budgets, animatic_s=_read_animatic_duration_s(project_dir),
+    )
     if report["runtime_plan"]["warning"]:
         report.setdefault("warnings", []).append(report["runtime_plan"]["warning"])
 
@@ -2956,8 +3607,19 @@ def status(project_dir: Path) -> Dict[str, Any]:
             state = "rejected" if ans.is_file() else "pending"
         rows.append({"task": name, "state": state, "task_file": str(task), "answer_file": str(ans),
                      "errors": (val.get("rejected") or {}).get(name, [])[:5]})
-    return {"project_dir": str(project_dir), "chunks": len(man["chunks"]),
-            "segments": man["segments_total"], "words": man["words_total"], "tasks": rows}
+    ledger = read_provenance_ledger(project_dir)
+    prov_summary = dict(ledger.get("summary") or {})
+    if ledger.get("corrupted"):
+        prov_summary["corrupted"] = True
+        prov_summary["error"] = ledger.get("error")
+    return {
+        "project_dir": str(project_dir),
+        "chunks": len(man["chunks"]),
+        "segments": man["segments_total"],
+        "words": man["words_total"],
+        "tasks": rows,
+        "provenance": prov_summary,
+    }
 
 
 # --------------------------------------------------------------------------------------------------- waves
@@ -3024,7 +3686,7 @@ def stage_units(project_dir: Path, kind: str) -> List[Dict[str, Any]]:
 
 
 def plan_waves(project_dir: Path, kind: str = "chunks", wave_size: int = DEFAULT_WAVE_SIZE,
-               limit_hit: Optional[str] = None) -> Dict[str, Any]:
+               limit_hit: Optional[str] = None, _mode: str = "manual") -> Dict[str, Any]:
     """Build (or refresh) the resumable wave plan of one stage and write `preprod/checkpoint.json`.
     Order: [bible] -> probe (1 unit, only while nothing is answered yet) -> waves of `wave_size` units. Units already
     answered are skipped, so re-running after a usage-limit stop resumes where it stopped."""
@@ -3066,6 +3728,16 @@ def plan_waves(project_dir: Path, kind: str = "chunks", wave_size: int = DEFAULT
           "done": [u["name"] for u in units if u["done"]], "pending": [u["name"] for u in pending],
           "waves": waves, "next_wave": waves[0] if waves else None, "updated": _now_iso(), "usage_limit": limit}
     _write_json(cp_path, cp)
+    record_provenance_event(
+        project_dir,
+        stage="waves_plan",
+        mode=_mode,
+        author="preprod:plan_waves",
+        source_sha256=man.get("source_sha256"),
+        pending_tasks=list(cp["pending"]),
+        decisions=([{"kind": "usage_limit_stop", "target": kind, "source": "preprod.plan_waves", "reason": str(limit_hit)[:200]}] if limit_hit else []),
+        extra={"kind": kind, "done": cp["done"]},
+    )
     return cp
 
 
@@ -3140,8 +3812,27 @@ def run_with_callable(project_dir: Path, llm_callable: Callable[[str], Any], max
     out: Dict[str, Any] = {"timings_s": timings, "errors": errors}
     if wave_size:
         cp = plan_waves(project_dir, "chunks", wave_size,
-                        limit_hit=next((e for e in errors.values() if is_usage_limit_error(e)), None))
+                        limit_hit=next((e for e in errors.values() if is_usage_limit_error(e)), None),
+                        _mode="auto")
         out["checkpoint"] = {"done": len(cp["done"]), "pending": cp["pending"]}
     if stopped:
         out["stopped"] = stopped
+    caller_name = getattr(llm_callable, "__name__", type(llm_callable).__name__)
+    record_provenance_event(
+        project_dir,
+        stage="run_callable",
+        mode="auto",
+        author=f"callable:{caller_name}",
+        source_sha256=man.get("source_sha256"),
+        input_hashes={
+            "bible.json": _sha256_safe(bible_answer),
+            **{str(c["chunk_id"]): _sha256_safe(resolve_preprod_path(project_dir, c["answer"])) for c in man["chunks"]},
+        },
+        pending_tasks=list((out.get("checkpoint") or {}).get("pending") or list(errors.keys())),
+        decisions=[
+            {"kind": "auto_task_error", "target": str(ek), "source": f"callable:{caller_name}", "reason": str(ev)[:200]}
+            for ek, ev in errors.items()
+        ],
+        extra={"stopped": stopped, "answered_chunks": len(timings)},
+    )
     return out

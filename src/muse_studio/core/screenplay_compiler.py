@@ -3486,6 +3486,20 @@ class ScreenplayCompiler:
                     shots[-1][k_dt_num] = float(b[k_dt_num])
             if "is_scene_turn" in b:
                 shots[-1]["is_scene_turn"] = bool(b["is_scene_turn"])
+            if "scene_turn" in b and isinstance(b["scene_turn"], bool):
+                shots[-1]["scene_turn"] = b["scene_turn"]
+            for k_p1_str in ("transition_motivation", "scene_transition"):
+                if isinstance(b.get(k_p1_str), str) and b[k_p1_str].strip():
+                    shots[-1][k_p1_str] = b[k_p1_str].strip()
+            for k_p1_caus in (
+                "requires_beat_id",
+                "requires_shot_id",
+                "causal_precondition_beat_id",
+                "causal_precondition_shot_id",
+                "transition_bridge_for",
+            ):
+                if b.get(k_p1_caus):
+                    shots[-1][k_p1_caus] = b[k_p1_caus]
             if force_native_cam or "force_native_camera_motion" in b:
                 shots[-1]["force_native_camera_motion"] = bool(force_native_cam)
             if isinstance(b.get("scene_cast"), list):
@@ -3520,13 +3534,11 @@ class ScreenplayCompiler:
                 _b_cont = b.get("continuity") if isinstance(b.get("continuity"), dict) else {}
                 if _b_cont.get("time_jump"):
                     shots[-1]["time_jump"] = True
-                if str(b.get("scene_id") or "").strip():
-                    shots[-1]["scene_id"] = str(b["scene_id"]).strip()
                 _b_dp = b.get("director_pass") if isinstance(b.get("director_pass"), dict) else {}
                 if _b_dp.get("inserted"):
                     shots[-1]["director_pass"] = {
                         k: _b_dp[k] for k in ("inserted", "class", "anchor_beat_id") if k in _b_dp}
-            elif (cinematic_cam_on or spatial_cont_on) and str(b.get("scene_id") or "").strip():
+            if str(b.get("scene_id") or "").strip():
                 shots[-1]["scene_id"] = str(b["scene_id"]).strip()
             if isinstance(b.get("speaker_id"), str) and b["speaker_id"].strip():
                 shots[-1]["speaker_id"] = b["speaker_id"].strip()

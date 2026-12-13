@@ -2136,8 +2136,17 @@ def _counts(findings: Sequence[Mapping[str, Any]]) -> Dict[str, Any]:
     return {**by, **{f"from_{k}": v for k, v in src.items()}, "total": len(findings)}
 
 
-def _wait(info: Dict[str, Any], stage: str, tasks: Sequence[Mapping[str, Any]], note: str = "") -> Tuple[int, Dict]:
+def _wait(project_dir: Path, info: Dict[str, Any], stage: str, tasks: Sequence[Mapping[str, Any]], note: str = "") -> Tuple[int, Dict]:
     info.update(code=EXIT_WAIT, stage=stage, tasks=list(tasks), note=note)
+    P.record_provenance_event(
+        project_dir,
+        stage=f"auto_wait:{stage}",
+        mode="auto",
+        author="auto:preprod_director",
+        pending_tasks=[Path(str(t.get("answer") or t.get("task") or "")).name for t in tasks if isinstance(t, Mapping)],
+        decisions=([{"kind": "auto_wait", "target": stage, "source": "preprod_director.auto_step", "reason": note}] if note else []),
+        extra={"stage": stage},
+    )
     return EXIT_WAIT, info
 
 
@@ -2161,6 +2170,20 @@ def _verdict(project_dir: Path, st: Dict[str, Any], findings: Sequence[Mapping[s
     P._write_json(path, rep)
     st["verdict"] = verdict
     _save_state(project_dir, st)
+    P.record_provenance_event(
+        project_dir,
+        stage="auto_verdict",
+        mode="auto",
+        author="auto:preprod_director",
+        output_hashes={
+            "story_bible.json": P._sha256_safe(project_dir / "story_bible.json"),
+            "beats.json": P._sha256_safe(project_dir / "beats.json"),
+            "shots_manifest.json": P._sha256_safe(project_dir / "shots_manifest.json"),
+        },
+        pending_tasks=[],
+        decisions=[{"kind": "auto_verdict", "target": verdict, "source": "preprod_director.auto_step", "reason": why}],
+        extra={"rounds": st["round"], "open_s1": len(s1), "waived": len(waived)},
+    )
     per = ", ".join(f"r{r['round']} {r['counts']['total']}" for r in st["reviews"])
     c = _counts(still)
     line = (f"preprod auto: {verdict} after {st['round']} director round(s) ({why}); open S1 {c['S1']} S2 {c['S2']} "
@@ -2257,7 +2280,7 @@ def _per_beat_step(project_dir: Path, st: Dict[str, Any], info: Dict[str, Any], 
     t = {"task": str(task), "answer": str(ans), "model": "opus", "rejected": list(shown), "previous": str(rej)}
     if earlier:
         t["earlier"] = earlier
-    return _wait(info, f"director r{rnd:02d} (rejected: {len(errs)} errors, all listed below and in the task)", [t])
+    return _wait(project_dir, info, f"director r{rnd:02d} (rejected: {len(errs)} errors, all listed below and in the task)", [t])
 
 
 def auto_step(project_dir: Path, srt: Optional[Path] = None, force: bool = False, audio_mode: str = "native_drama",
@@ -2280,7 +2303,7 @@ def auto_step(project_dir: Path, srt: Optional[Path] = None, force: bool = False
         if srt is None:
             return fail(EXIT_ERROR, "not prepared: give --srt <source> (or run `preprod prepare`)")
         project_dir.mkdir(parents=True, exist_ok=True)
-        P.prepare(project_dir, Path(srt).resolve())
+        P.prepare(project_dir, Path(srt).resolve(), _mode="auto")
     if not force and _dw._takes_shot_ids(project_dir):
         return fail(EXIT_ERROR, "takes exist for this project; pre-production would re-cut them (use --force)")
     if fresh:   # before any WAIT: a `--fresh` call that stops at a chunk wave has still started the new run
@@ -2301,13 +2324,13 @@ def auto_step(project_dir: Path, srt: Optional[Path] = None, force: bool = False
         if st0.get("max_rounds") != int(max_rounds):
             st0["max_rounds"] = int(max_rounds)
             _save_state(project_dir, st0)
-    cp = P.plan_waves(project_dir, "chunks", wave_size)
+    cp = P.plan_waves(project_dir, "chunks", wave_size, _mode="auto")
     if cp["next_wave"]:
         if cp["next_wave"]["wave"] != "bible":
             bad = P.axis_mod.verify_briefs(project_dir)
             if not bad["ok"]:
                 return fail(EXIT_ERROR, f"chunk briefs lack the bible screen axis ({bad['problems'][0]['problem']})")
-        return _wait(info, f"chunks:{cp['next_wave']['wave']}", cp["next_wave"]["tasks"])
+        return _wait(project_dir, info, f"chunks:{cp['next_wave']['wave']}", cp["next_wave"]["tasks"])
     st = _load_state(project_dir)
     max_rounds = int(MAX_ROUNDS if st.get("max_rounds") is None else st["max_rounds"])
     if st.get("verdict"):
@@ -2317,9 +2340,9 @@ def auto_step(project_dir: Path, srt: Optional[Path] = None, force: bool = False
         fp = _fingerprint(project_dir, {"audio": audio_mode, "cut": cinematic_cutaways, "director": director})
         if fp != st.get("finish_fp") or not (project_dir / "beats.json").is_file():
             code, rep = P.finish(project_dir, audio_mode=audio_mode, cinematic_cutaways=cinematic_cutaways,
-                                 force=force, flag_overrides=flags)
+                                 force=force, flag_overrides=flags, _mode="auto")
             if code == 2:
-                return _wait(info, "finish", [], "chunk answers missing: re-run `preprod waves`")
+                return _wait(project_dir, info, "finish", [], "chunk answers missing: re-run `preprod waves`")
             if code:
                 return fail(code, f"finish: {rep.get('error') or rep.get('validation', {}).get('rejected') or rep.get('coverage')}")
             # MF2: this finish may have just written the flag (and so the code version) into the bible
@@ -2332,9 +2355,9 @@ def auto_step(project_dir: Path, srt: Optional[Path] = None, force: bool = False
         if st.get("reviewed_for") != st["review_for"]:
             if not (R.review_dir(project_dir) / "review_state.json").is_file():
                 R.review_prepare(project_dir)
-            cpr = P.plan_waves(project_dir, "review", wave_size)
+            cpr = P.plan_waves(project_dir, "review", wave_size, _mode="auto")
             if cpr["next_wave"]:
-                return _wait(info, f"review r{st['round']:02d}", cpr["next_wave"]["tasks"])
+                return _wait(project_dir, info, f"review r{st['round']:02d}", cpr["next_wave"]["tasks"])
             # the gate appends its feedback to a rejected lens task: take the answer times first
             lens_t = {Path(t["answer"]).name: (t, _mtimes(Path(t["task"]), Path(t["answer"])))
                       for t in P._read_json(R.review_dir(project_dir) / "review_state.json")["lens_tasks"]}
@@ -2386,18 +2409,18 @@ def auto_step(project_dir: Path, srt: Optional[Path] = None, force: bool = False
                         if earlier:
                             tasks[-1]["earlier"] = earlier
                 _save_state(project_dir, st)
-                return _wait(info, f"review r{st['round']:02d} (rejected answers)", tasks)
+                return _wait(project_dir, info, f"review r{st['round']:02d} (rejected answers)", tasks)
             if code == R.EXIT_REVIEW_WAITING and (rep.get("merge") or {}).get("tasks"):
                 # R5: same-field lens collisions wait on their merge tasks; the gate counts and caps their rejects
                 _save_state(project_dir, st)
-                return _wait(info, f"review r{st['round']:02d} (merge)", rep["merge"]["tasks"])
+                return _wait(project_dir, info, f"review r{st['round']:02d} (merge)", rep["merge"]["tasks"])
             if code == R.EXIT_REVIEW_WAITING:  # stale or missing lens answers (D30): the gate rewrote the tasks
-                cpr = P.plan_waves(project_dir, "review", wave_size)
+                cpr = P.plan_waves(project_dir, "review", wave_size, _mode="auto")
                 if cpr["next_wave"]:
                     _save_state(project_dir, st)
-                    return _wait(info, f"review r{st['round']:02d}", cpr["next_wave"]["tasks"])
+                    return _wait(project_dir, info, f"review r{st['round']:02d}", cpr["next_wave"]["tasks"])
             if code not in (0, R.EXIT_REVIEW_OPEN):
-                return _wait(info, f"review r{st['round']:02d}", [], f"review exit {code}")
+                return _wait(project_dir, info, f"review r{st['round']:02d}", [], f"review exit {code}")
             harvest_lens_patches(project_dir, st["round"])
             # the harvested lens patch is already in beats.json: it does not call for another finish
             st["finish_fp"] = _fingerprint(project_dir, {"audio": audio_mode, "cut": cinematic_cutaways,
@@ -2438,14 +2461,14 @@ def auto_step(project_dir: Path, srt: Optional[Path] = None, force: bool = False
                          for t in vstate["tasks"]}
                 code, vinfo = R.verify_gate(project_dir, vrnd, ids)
                 if code == R.EXIT_REVIEW_WAITING:
-                    return _wait(info, f"verify r{vrnd:02d}", vinfo["tasks"])
+                    return _wait(project_dir, info, f"verify r{vrnd:02d}", vinfo["tasks"])
                 rej = vinfo.get("rejected") or {}
                 for name, (t, tm) in times.items():
                     if tm:
                         _log_answer(st, "verify", Path(t["task"]), Path(t["answer"]), rej.get(name) or [], tm)
                 if code == R.EXIT_REVIEW_REJECTED:
                     _save_state(project_dir, st)
-                    return _wait(info, f"verify r{vrnd:02d} (rejected answers)", vinfo["tasks"])
+                    return _wait(project_dir, info, f"verify r{vrnd:02d} (rejected answers)", vinfo["tasks"])
                 v = vinfo["verify"]
                 st["verified"] = vrnd
                 for r in st["reviews"]:
@@ -2470,7 +2493,7 @@ def auto_step(project_dir: Path, srt: Optional[Path] = None, force: bool = False
         if not task.is_file():
             write_director_task(project_dir, rnd, live, max_rounds=max_rounds)
         if not ans.is_file():
-            return _wait(info, f"director r{rnd:02d}", [{"task": str(task), "answer": str(ans), "model": "opus"}])
+            return _wait(project_dir, info, f"director r{rnd:02d}", [{"task": str(task), "answer": str(ans), "model": "opus"}])
         if P.patch_per_beat_enabled(P._read_json(project_dir / "story_bible.json")):
             waiting = _per_beat_step(project_dir, st, info, found, live, rnd, task, ans, audio_mode,
                                      cinematic_cutaways, max_rounds)
@@ -2490,7 +2513,7 @@ def auto_step(project_dir: Path, srt: Optional[Path] = None, force: bool = False
                                                         f"({len(errs)} errors): " + " | ".join(errs))
             # WP P round 4: every error goes back, in the task and on the WAIT line (round 3 read only the first)
             write_director_task(project_dir, rnd, live, rejected=errs, max_rounds=max_rounds, prev_answer=kept)
-            return _wait(info, f"director r{rnd:02d} (rejected: {len(errs)} errors, all listed below and in the task)",
+            return _wait(project_dir, info, f"director r{rnd:02d} (rejected: {len(errs)} errors, all listed below and in the task)",
                          [{"task": str(task), "answer": str(ans), "model": "opus", "rejected": list(errs),
                            "previous": str(kept)}])
         st["round"] = rnd

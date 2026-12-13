@@ -768,6 +768,223 @@ def scene_turn_findings(beats: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     return rows
 
 
+# ------------------------------------------------------------------------------ G05: cross-route scene drama contract
+
+SCENE_DRAMA_FLAG = "scene_drama_contract_v1"
+_INVISIBLE_INTERNAL_RE = re.compile(
+    r"\b(?:feels?|felt|feeling|thinks?|thought|thinking|wonders?|wondered|wondering|"
+    r"realizes?|realized|realizing|remembers?|remembered|imagines?|imagined|imagining|"
+    r"dreams?|dreamed|wishes?|wished|pretends?|pretended|fantasizes?|silently\s+decides?|internally|"
+    r"in\s+his\s+mind|in\s+her\s+mind|in\s+their\s+mind|deep\s+down|knows\s+inside)\b",
+    re.IGNORECASE,
+)
+_NOMINAL_NOUN_DRAMA_RE = re.compile(
+    r"\b(?:(?:his|her|their|my|your|our|the|a|an|both|two|bare|empty|open|closed|pocketed|visible|with|in|on|by|from|of)\s+"
+    r"(?:hands?|tears?|locks?|steps?|turns?|looks?|glances?|holds?|pauses?|stops?|rings?|clicks?|cuts?|breaks?|"
+    r"drops?|picks?|draws?|signs?|passes?|pulls?|pushes?|slams?|waves?|nods?|shakes?|stares?|grips?|presses?|"
+    r"taps?|knocks?|stamps?|seals?|checks?|reads?|counts?|measures?|blocks?|bends?)"
+    r"|(?:his|her|their|my|your|our|the|a|an)\s+"
+    r"(?:(?:cold|warm|hot|wet|dry|old|new|rusty|brass|iron|steel|silver|gold|heavy|light|pale|bare|empty|"
+    r"open|closed|locked|broken|small|large|tiny|dark|quiet|silent|still|scarred|weathered|trembling|shaking|"
+    r"clenched|folded|tucked|pocketed|bitter|stale|salty|sharp|dull|soft|hard|raw|red|blue|white|black|grey|gray|"
+    r"own|both|two|left|right)\s+){1,2}"
+    r"(?:hands?|tears?|locks?|rings?|keys?|looks?|glances?|steps?|turns?)"
+    r"|hands?\s+(?:in|inside|on|at|by|behind|out|stay|remain|rest|resting|kept|tucked|folded|clenched|visible|heavy|trembling|shaking|still))\b",
+    re.IGNORECASE,
+)
+_NEGATED_OR_IMAGINED_ACTION_RE = re.compile(
+    r"(?:\b(?:imagines?|imagined|imagining|dreams?|dreamed|wishes?|wished|pretends?|pretended|fantasizes?|"
+    r"remembers?\s+(?:how|when|that|if|whether|she|he|they)|thinks?\s+(?:about|of|that|how|whether|if|she|he|they)|"
+    r"wonders?\s+(?:how|when|if|whether)|"
+    r"(?:considers?|considered|considering|debates?|debated|ponders?|pondered|contemplates?|contemplated|"
+    r"decides?|decided|hopes?|hoped|fears?|feared|dreads?|dreaded|suspects?|believes?|expects?|intends?|plans?|"
+    r"refuses?|refused|refusing|declines?|declined|hesitates?|hesitated|"
+    r"unsure|uncertain|undecided|doubtful|reluctant)"
+    r"\s+(?:whether|if|how|when|why|that|about|of|to)|"
+    r"(?:has|have|had)\s+no\s+(?:intention|plan|desire|will)\s+to)\b[^.;!?]*"
+    r"|\b(?:never|not|hardly|barely|scarcely|doesn't|does\s+not|didn't|did\s+not|don't|do\s+not|"
+    r"cannot|can't|won't|will\s+not|wouldn't|would\s+not|couldn't|could\s+not|fails?\s+to|unable\s+to)\s+"
+    r"(?:[a-z]+\s+){0,2}[a-z]+\b)",
+    re.IGNORECASE,
+)
+_OBSERVABLE_VERB_RE = re.compile(
+    r"\b(?:walks?|steps?|strides?|paces?|turns?|opens?|closes?|shuts?|locks?|unlocks?|signs?|writes?|draws?|"
+    r"hands?|gives?|passes?|slides?|nudges?|shoves?|sets?|places?|puts?|takes?|removes?|lifts?|lowers?|drops?|picks?|"
+    r"tears?|rips?|cuts?|breaks?|crushes?|burns?|strikes?|slams?|throws?|tosses?|catches?|grabs?|grips?|seizes?|"
+    r"presses?|taps?|knocks?|flips?|switches?|pours?|wipes?|brushes?|hangs?|stamps?|seals?|fastens?|unfastens?|"
+    r"carries?|brings?|checks?|reads?|scans?|inspects?|examines?|counts?|measures?|blocks?|kneels?|crouches?|bends?|"
+    r"points?|gestures?|waves?|nods?|shakes?|glances?|looks?|stares?|leans?|sits?|stands?|rises?|exits?|"
+    r"enters?|reaches?|pulls?|pushes?|clicks?|rings?|speaks?|says?|asks?|whispers?|holds?|"
+    r"rests?|waits?|freezes?|pauses?|stops?|crosses?|folds?|unfolds?|tucks?|clenches?|fumbles?)\b",
+    re.IGNORECASE,
+)
+
+
+def scene_drama_enabled(bible: Optional[Dict[str, Any]]) -> bool:
+    rules = (bible or {}).get("world_rules") if isinstance((bible or {}).get("world_rules"), dict) else {}
+    return rules.get(SCENE_DRAMA_FLAG) is True
+
+
+def _norm_drama_text(val: Any) -> str:
+    if isinstance(val, str):
+        return val.strip()
+    if isinstance(val, list):
+        return "; ".join(str(x).strip() for x in val if str(x).strip())
+    return ""
+
+
+def _scene_drama_entry(scene_key: str, sc_beats: Sequence[Dict[str, Any]], bible: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    b_map = (bible or {}).get("scene_drama") if isinstance((bible or {}).get("scene_drama"), dict) else {}
+    raw_sc_id = str(sc_beats[0].get("scene_id") or "").strip() if sc_beats else ""
+    entry: Dict[str, Any] = {}
+    for k_try in (raw_sc_id, scene_key):
+        if k_try and isinstance(b_map.get(k_try), dict):
+            entry = dict(b_map[k_try])
+            break
+    if not entry and isinstance((bible or {}).get("scenes"), list):
+        for sc in bible["scenes"]:
+            if isinstance(sc, dict) and str(sc.get("scene_id") or "").strip() in (raw_sc_id, scene_key):
+                entry = dict(sc)
+                break
+    # Merge beat-level overrides / fallbacks so SRT, CS handoff, and Fountain routes all resolve cleanly
+    obj = _norm_drama_text(entry.get("objective")) or next(
+        (_norm_drama_text(b.get("scene_objective") or b.get("objective")) for b in sc_beats if _norm_drama_text(b.get("scene_objective") or b.get("objective"))),
+        "",
+    )
+    obs = _norm_drama_text(entry.get("obstacle")) or next(
+        (_norm_drama_text(b.get("scene_obstacle") or b.get("obstacle")) for b in sc_beats if _norm_drama_text(b.get("scene_obstacle") or b.get("obstacle"))),
+        "",
+    )
+    vs = entry.get("value_shift") or next((b.get("value_shift") for b in sc_beats if isinstance(b.get("value_shift"), dict)), None)
+    has_vs_change = (
+        isinstance(vs, dict)
+        and bool(str(vs.get("from") or "").strip())
+        and bool(str(vs.get("to") or "").strip())
+        and str(vs.get("from")).strip().lower() != str(vs.get("to")).strip().lower()
+    )
+    authored_turns = sum(1 for b in sc_beats if _authored_turn(b) or (b.get("is_scene_turn") is True))
+    raw_turn_desc = _norm_drama_text(entry.get("turn"))
+    has_meaningful_turn_desc = len(raw_turn_desc) >= 8 and len(re.findall(r"[A-Za-z]{2,}", raw_turn_desc)) >= 2
+    has_turn = (
+        authored_turns >= 1
+        or has_meaningful_turn_desc
+        or has_vs_change
+    )
+    aud_before = _norm_drama_text(entry.get("audience_before")) or next(
+        (_norm_drama_text(b.get("audience_before") or b.get("knows")) for b in sc_beats if _norm_drama_text(b.get("audience_before") or b.get("knows"))),
+        "",
+    )
+    aud_after = _norm_drama_text(entry.get("audience_after")) or next(
+        (_norm_drama_text(b.get("audience_after") or b.get("reveals")) for b in reversed(sc_beats) if _norm_drama_text(b.get("audience_after") or b.get("reveals"))),
+        "",
+    )
+    explicit_perceptible = _norm_drama_text(entry.get("perceptible_action"))
+    beat_actions = [
+        " ".join(str(b.get(k) or "") for k in ("perceptible_action", "performance", "action_summary")).strip()
+        for b in sc_beats
+    ]
+    all_act_text = " ".join([explicit_perceptible] + beat_actions).strip()
+    norm_act_text = all_act_text.replace("\u2019", "'").replace("\u2018", "'").replace("\u2032", "'")
+    scrubbed_act = _NOMINAL_NOUN_DRAMA_RE.sub(" ", _NEGATED_OR_IMAGINED_ACTION_RE.sub(" ", norm_act_text))
+    has_observable_action = bool(_OBSERVABLE_VERB_RE.search(scrubbed_act))
+    only_invisible_internal = bool(all_act_text) and bool(_INVISIBLE_INTERNAL_RE.search(all_act_text)) and not has_observable_action
+    return {
+        "scene_id": raw_sc_id or scene_key,
+        "objective": obj,
+        "obstacle": obs,
+        "authored_turns": authored_turns,
+        "has_turn": has_turn,
+        "audience_before": aud_before,
+        "audience_after": aud_after,
+        "has_observable_action": has_observable_action,
+        "only_invisible_internal": only_invisible_internal,
+    }
+
+
+def validate_scene_drama_contract(
+    beats: List[Dict[str, Any]],
+    bible: Optional[Dict[str, Any]] = None,
+    *,
+    severity: str = "HARD",
+) -> List[Dict[str, Any]]:
+    """Audit G05: verify every scene defines objective, obstacle, single dramatic turn, perceptible on-camera action,
+    and an audience knowledge shift (`audience_before -> audience_after`) across all routes."""
+    out: List[Dict[str, Any]] = []
+    if not beats:
+        return out
+    by_scene: Dict[str, List[Dict[str, Any]]] = {}
+    for b in beats:
+        sk = str(b.get("scene_id") or _scene_key(b))
+        by_scene.setdefault(sk, []).append(b)
+    for sk, sc_beats in by_scene.items():
+        first_b = sc_beats[0]
+        info = _scene_drama_entry(sk, sc_beats, bible)
+        if not info["objective"]:
+            out.append(_finding("SCENE_OBJECTIVE_MISSING", first_b, f"{sk}: missing scene objective", severity=severity))
+        if not info["obstacle"]:
+            out.append(_finding("SCENE_OBSTACLE_MISSING", first_b, f"{sk}: missing scene obstacle", severity=severity))
+        if not info["has_turn"]:
+            out.append(_finding("SCENE_TURN_MISSING", first_b, f"{sk}: missing authored scene turn or non-trivial value_shift", severity=severity))
+        elif info["authored_turns"] > 1:
+            out.append(_finding(
+                "SCENE_TURN_DUPLICATE", first_b,
+                f"{sk}: {info['authored_turns']} authored scene turns; author exactly one scene_turn: true",
+                severity=severity,
+            ))
+        if info["only_invisible_internal"] or not info["has_observable_action"]:
+            out.append(_finding(
+                "SCENE_PERCEPTIBLE_ACTION_INVISIBLE", first_b,
+                f"{sk}: scene relies on invisible internal states or lacks concrete observable on-camera action",
+                severity=severity,
+            ))
+        if (
+            not info["audience_before"]
+            or not info["audience_after"]
+            or info["audience_before"].lower() == info["audience_after"].lower()
+        ):
+            out.append(_finding(
+                "SCENE_AUDIENCE_KNOWLEDGE_FLAT", first_b,
+                f"{sk}: missing or unchanged audience_before -> audience_after knowledge delta",
+                severity=severity,
+            ))
+    return out
+
+
+def build_cold_scene_brief(beats: Sequence[Dict[str, Any]], bible: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    """Build a blind-reader scene packet (G05) containing ONLY visible/audible beat elements plus declared
+    audience-before/after claims, strictly stripping hidden `subtext`, `director_notes`, and `truth_graph`."""
+    by_scene: Dict[str, List[Dict[str, Any]]] = {}
+    for b in beats:
+        sk = str(b.get("scene_id") or _scene_key(b))
+        by_scene.setdefault(sk, []).append(b)
+    scenes_out: List[Dict[str, Any]] = []
+    for sk, sc_beats in by_scene.items():
+        info = _scene_drama_entry(sk, sc_beats, bible)
+        visible_beats = [
+            {
+                "beat_id": b.get("beat_id"),
+                "location": b.get("location"),
+                "framing": b.get("framing"),
+                "characters_present": list(b.get("characters_present") or []),
+                "opening_state": b.get("opening_state") or "",
+                "action_summary": b.get("action_summary") or "",
+                "speaker": b.get("speaker"),
+                "dialogue": b.get("dialogue") or "",
+                "voiceover_text": b.get("voiceover_text") if str(b.get("audio_mode") or "").upper() == "HYBRID_VO" else "",
+            }
+            for b in sc_beats
+        ]
+        scenes_out.append({
+            "scene_id": sk,
+            "claimed_objective": info["objective"],
+            "claimed_obstacle": info["obstacle"],
+            "claimed_audience_before": info["audience_before"],
+            "claimed_audience_after": info["audience_after"],
+            "beats": visible_beats,
+        })
+    return {"schema_version": 1, "blind_reader_mode": True, "stripped_fields": ["subtext", "director_notes", "truth_graph"], "scenes": scenes_out}
+
+
 # --------------------------------------------------------------------------------------------- statistics
 
 def size_histogram(beats: Iterable[Dict[str, Any]]) -> Dict[str, int]:

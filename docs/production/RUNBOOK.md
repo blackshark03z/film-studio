@@ -1,5 +1,8 @@
 # Operator runbook: from `film.py new` to `deliver --accept`
 
+> **HISTORICAL — LEGACY AFP/FLOW ROUTE (`R1`–`R10`):** This runbook documents the legacy AFP/Flow package workflow (`tools/film.py`, old 256.8 credit cap, Flow stills). **Live Film Studio production runs on Muse** under [`docs/production/OWNER_POLICY.md`](OWNER_POLICY.md), [`docs/muse/PIPELINE_SOT_NATIVE_FILM.md`](../muse/PIPELINE_SOT_NATIVE_FILM.md), and [`docs/production/MODEL_FIRST_STUDIO_WORKFLOW.md`](MODEL_FIRST_STUDIO_WORKFLOW.md). To initialize a project with its active route, authority, runtime lane, effective profile, target budget, and recommended next step, run:
+> `python -m muse_studio.cli route-init <project_dir>`
+
 One film, one package `films/<id>/`. Commands run from the repo root with `PYTHONPATH=src`. `film.py status --film F` prints the
 next action and the step of this runbook it belongs to (`runbook: docs/production/RUNBOOK.md R<n>`).
 Every command below is checked against the CLI parser by `tests/test_production_runbook.py`.
