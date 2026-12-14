@@ -49,7 +49,9 @@ def _kf(tmp_path, beats: List[Dict[str, Any]]) -> Dict[str, str]:
 def test_at_rest_prop_insert_keeps_the_hand_out_of_video_and_keyframe(tmp_path):
     beats = [_beat("P1", [A], "Extreme Close-up", action=REST, cutaway_type="prop_insert")]
     on, off = _compile(True, beats)["P1"], _compile(False, beats)["P1"]
-    assert "The hand settles" in off["compiled_prompt"]                      # the defect: the hand enters anyway
+    # G09 protects an explicitly untouched insert even with optional blocking disabled.
+    assert "The hand settles" not in off["compiled_prompt"]
+    assert "No hand, finger or person enters the frame" in off["compiled_prompt"]
     p = on["compiled_prompt"]
     assert on["prop_at_rest"] is True and "showing only the prop, no hands" in p
     assert "The hand settles" not in p and "hovering" not in p and "one hand" not in p and "fingers in focus" not in p

@@ -273,6 +273,16 @@ def test_qc_speech_defects_route_to_the_registry_not_an_unknown_stop():
     assert all(v in DEFECTS for v in la.DEFECT_MAP.values())
 
 
+def test_unverified_camera_measurement_cannot_trigger_an_automatic_retake():
+    from types import SimpleNamespace
+    from film_pipeline.agentic import lane_autopilot as la
+    status = []
+    ctx = SimpleNamespace(video={"V1": {}}, set_status=lambda *args: status.append(args))
+    la.Ctx._route(ctx, "V1", ["DEFECT_TAKE_SIZE_DRIFT: x", "DEFECT_CAMERA_TRAJECTORY_UNVERIFIED: y"])
+    assert status == [("video", "V1", "FLAGGED", "CAMERA_TRAJECTORY_UNVERIFIED")]
+    assert ctx.video["V1"]["route"]["action"] == "CLASSIFY"
+
+
 def test_every_film_qc_engine_defect_code_is_mapped():
     import re
     from pathlib import Path

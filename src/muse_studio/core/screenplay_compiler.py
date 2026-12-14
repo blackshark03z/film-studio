@@ -2483,10 +2483,10 @@ class ScreenplayCompiler:
                         if oc in (blk.get("in_frame") or []) and other_desc:
                             listener = f"In frame: {other_desc.rstrip('.')}. "
                     subject_block = f"{listener}{pname} speaks from off screen and is never shown."
-                    off_line = " No one in frame mouths the line; every visible person in frame keeps lips firmly closed with zero mouth movement."
+                    off_line = " No one in frame mouths the line. Every visible person in frame keeps lips firmly closed with zero mouth movement."
                     if listen_cast:
                         subject_block = f"Subject: {char_desc_punct}{persona_cue} {subject_block}"
-                        off_line += f" {heard_by} listens silently with lips resting closed."
+                        off_line += f" {heard_by} listens with lips resting closed."
                 elif is_offscreen_vo:
                     off_line = (
                         ". Any characters visible in frame keep their mouths completely closed with zero mouth opening and zero lip movement."

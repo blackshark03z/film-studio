@@ -527,9 +527,9 @@ def test_lens_retry_keeps_every_earlier_rejection_binding(tmp_path, no_fact_audi
     lines = []
     real_wait = pd._wait
 
-    def wait(info, stage, tasks, note=""):
+    def wait(project_dir, info, stage, tasks, note=""):
         lines.extend(pd.wait_lines({"stage": stage, "tasks": tasks}))
-        return real_wait(info, stage, tasks, note)
+        return real_wait(project_dir, info, stage, tasks, note)
     monkeypatch.setattr(pd, "_wait", wait)
     pd.auto_run(P, model, max_rounds=1)
     third = prompts[2]
@@ -591,9 +591,9 @@ def test_director_retry_keeps_every_earlier_rejection_binding(tmp_path, no_fact_
     lines = []
     real_wait = pd._wait
 
-    def wait(info, stage, tasks, note=""):
+    def wait(project_dir, info, stage, tasks, note=""):
         lines.extend(pd.wait_lines({"stage": stage, "tasks": tasks}))
-        return real_wait(info, stage, tasks, note)
+        return real_wait(project_dir, info, stage, tasks, note)
     monkeypatch.setattr(pd, "_wait", wait)
     pd.auto_run(P, _flagged(_fake_model(P, segs, man, director=director), flag), max_rounds=1)
     assert len(tries) == 3, len(tries)
@@ -891,9 +891,9 @@ def test_auto_waits_on_the_merge_task_and_writes_the_merged_value(tmp_path, no_f
     stages = []
     real_wait = pd._wait
 
-    def wait(info, stage, tasks, note=""):
+    def wait(project_dir, info, stage, tasks, note=""):
         stages.append((stage, note))
-        return real_wait(info, stage, tasks, note)
+        return real_wait(project_dir, info, stage, tasks, note)
     monkeypatch.setattr(pd, "_wait", wait)
     code, info = pd.auto_run(P, model, max_rounds=1)
     assert merges and any(s.endswith("(merge)") for s, _ in stages), stages

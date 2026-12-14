@@ -87,7 +87,7 @@ DEFECT_MAP = {"FACE_IDENTITY_DRIFT": "IDENTITY_DRIFT", "CAMERA_DRIFT": "CAMERA_I
                                                     "CAMERA_TRAJECTORY_REVERSAL", "CAMERA_UNINTENDED_ZOOM",
                                                     "DOLLY_FACE_LOST")},
               # Preserve an inconclusive measurement as a stop, never a resendable glitch.
-              "CAMERA_TRAJECTORY_UNVERIFIED": "CAMERA_TRAJECTORY_UNVERIFIED",
+              "CAMERA_TRAJECTORY_UNVERIFIED": "CAMERA_INSTABILITY",
               "MOVING_BG_ANOMALY": "PROP_CONTINUITY_BREAK",
               "MOVING_CAM_UNATTENDED_OBJECT_MOTION": "PROP_CONTINUITY_BREAK",
               "SPECIALTY_SPEECH_OVERFLOW": "DIALOGUE_TRUNCATED",
@@ -2649,6 +2649,11 @@ class Ctx:
     def _route(self, sid: str, lines: List[str]) -> None:
         it = self.video[sid]
         codes = defect_codes(lines)
+        if any(re.search(r"\bDEFECT_CAMERA_TRAJECTORY_UNVERIFIED\b", str(ln)) for ln in lines):
+            it.update(last_defect="CAMERA_TRAJECTORY_UNVERIFIED", rejected=True,
+                      route={"action": "CLASSIFY", "defect_codes": codes, "actions": ["CLASSIFY"]})
+            self.set_status("video", sid, "FLAGGED", "CAMERA_TRAJECTORY_UNVERIFIED")
+            return
         drift = take_drift_codes(lines)
         if drift and self._route_take_drift(sid, lines, drift):
             return

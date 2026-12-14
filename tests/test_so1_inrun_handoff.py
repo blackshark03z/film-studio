@@ -590,7 +590,33 @@ def test_real_slice_promote_order_binds_each_shot_once(tmp_path, monkeypatch, mo
                pull=(mode == "pull"), flags=ON, max_sends=200, max_attempts_per_shot=4)
     w.still_script = {k: list(v) for k, v in script.items()}
     w.seed_reviewed_input()
+    # The mock describes one frame at a time. The old review MUST become
+    # stale before the test reviewer checks and accepts the new opening.
+    reviewed = w.manifest()
+    checked = []
+
+    def review_opening(sid, when):
+        if when == "before":
+            return
+        current = w.manifest()
+        assert {k for k in current if current[k] != reviewed[k]} == {sid}
+        assert "shots_manifest.json changed after review" in AP.keyframes_block(w.muse)
+        changed = {k for k in current[sid] if current[sid][k] != reviewed[sid].get(k)}
+        assert changed == {"compiled_prompt", "shot_design"}
+        binding = w._binding(sid)
+        assert binding["source"] == "model" and binding["frame_sha"] == binding["rec_sha"]
+        assert "the farmer stands at the gate holding a pail" in binding["prompt"]
+        report_path = w.muse / "PREPROD_REVIEW.json"
+        fixture = json.loads(report_path.read_text(encoding="utf-8"))
+        fixture["reviewed_hashes"]["manifest_sha256"] = _sha(w.muse / "shots_manifest.json")
+        report_path.write_text(json.dumps(fixture), encoding="utf-8")
+        assert not AP.keyframes_block(w.muse)
+        reviewed[sid] = current[sid]
+        checked.append(sid)
+
+    w.apply_hook = review_opening
     out, code = w.go()
+    assert sorted(checked) == sorted(video)
     assert (code, out["code"]) == (0, "DONE"), json.dumps({k: (x.get("status"), x.get("reason") or x.get("last_defect")) for g in ("stills", "video") for k, x in w.state()[g].items() if x.get("status") != "PASS"})
     assert set(out["items"]["video"].values()) == {"PASS"}
     prom, man, rows = _promoted(w), w.manifest(), w.openings()

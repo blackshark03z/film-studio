@@ -1917,17 +1917,21 @@ def prepare_bridge_jobs(
             if is_tight_closeup or had_prior_reject:
                 effective_item_lane = "paid_omni"
 
-        eff_flow_model = "veo-3.1-lite" if effective_item_lane in ("relaxed_free", "lite", "hybrid_saver") else "omni-1.2-flash"
         raw_dur = shot.get("duration_s", 8)
         has_dialogue = _shot_has_native_dialogue(shot)
         exact_req = bool(shot.get("exact_duration_required", False))
         snapped_dur = snap_duration_for_bridge(
             raw_dur,
             lane=effective_item_lane,
-            model=eff_flow_model,
             has_dialogue=has_dialogue,
             exact_duration_required=exact_req,
         )
+        # Resolve the actual model after snapping. A hybrid job can be longer
+        # than Lite permits. An explicit zero-credit job must still fail closed.
+        eff_flow_model = route_ultra_job(FlowQueueItem(
+            job_id=sid, prompt_file=project_dir / "prompt", out_mp4=clip_mp4,
+            lane=effective_item_lane, duration_s=snapped_dur,
+        )).model
 
         beat_obj = beat_by_id.get(str(shot.get("beat_id") or "").strip())
         prompt_text = resolve_shot_prompt(

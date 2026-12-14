@@ -248,8 +248,13 @@ def test_l116_prune_scratch_reclaims_premix_wavs_and_concat_before_chapters(tmp_
     assert rep["success"] is True and out_mp4.is_file() and rep["stem_ok"] is True
     wdir = out_mp4.parent / "_build_master"
     assert not (wdir / "concat_video.mp4").exists()
-    assert not list((wdir / "audio").glob("*.wav"))
+    # Pkg57 preserves editable beds until the separate full post-delivery prune.
+    beds = {p.name for p in (wdir / "audio").glob("*.wav")}
+    assert beds == {"scene_ambience.wav", "foley_sfx.wav"}
     assert not list((wdir / "audio" / "buses").glob("*.wav"))
+    MasterAssembler.prune_assemble_scratch(out_mp4, remove_norm_clips=True)
+    assert not list((wdir / "audio").rglob("*.wav"))
+    assert out_mp4.is_file()
 
 
 def test_gpt_sol_review_asr_name_and_ordinal_negatives_and_qc_version_bump(monkeypatch, tmp_path: Path):

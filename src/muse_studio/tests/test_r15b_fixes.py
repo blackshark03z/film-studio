@@ -58,11 +58,12 @@ def test_ensure_directories_does_not_create_accounts_file(tmp_path: Path, monkey
 # ---- 2. bulk import passes only supplied fields; increment is atomic ---------------------------------------------
 def test_bulk_import_does_not_overwrite_fields_it_did_not_supply(tmp_path: Path):
     mgr = AccountManager(storage_file=tmp_path / "accounts.json", profiles_dir=tmp_path / "profiles")
-    mgr.bulk_import_accounts("t1@example.test|inv1|pw-old|cookie-old|proxy-old")
-    acc = mgr.get_account_by_email("t1@example.test")
+    email = f"import-{tmp_path.name}@example.invalid"
+    mgr.bulk_import_accounts(f"{email}|inv1|pw-old|cookie-old|proxy-old")
+    acc = mgr.get_account_by_email(email)
     # A concurrent relogin saves a newer cookie and proxy after the importer read its copy.
     mgr.update_account(acc["id"], raw_cookie="cookie-new", proxy="proxy-new")
-    mgr.bulk_import_accounts("t1@example.test|inv2")  # supplies only the invite code
+    mgr.bulk_import_accounts(f"{email}|inv2")  # supplies only the invite code
     after = mgr.get_account(acc["id"])
     assert after["invite_code"] == "inv2"
     assert after["raw_cookie"] == "cookie-new" and after["proxy"] == "proxy-new" and after["password"] == "pw-old"
@@ -137,7 +138,11 @@ def test_promote_take_refuses_an_excluded_clip_and_deletes_nothing(tmp_path: Pat
 def test_assemble_drops_clips_excluded_after_the_audit(tmp_path: Path, monkeypatch, capsys):
     proj = _seed_manifest_project(tmp_path / "proj", num_shots=1)
     sid, _, c2 = _two_take_audit(proj, monkeypatch, capsys)
+    # Start with a valid take-2 audit so the exclusion check is reached after SHA validation.
+    assert cli.main(["promote-take", str(proj), sid, "2"]) == 0
+    capsys.readouterr()
     audit = _audit(proj)
+    assert Path(audit["passed_clips"][sid]).read_bytes() == c2.read_bytes()
     audit["passed_clips"] = {sid: str(c2)}
     (proj / "qc_audit_report.json").write_text(json.dumps(audit), encoding="utf-8")
     BatchPackager.record_integrity_failure(c2.parent.parent, c2.name)

@@ -179,6 +179,12 @@ def test_cli_lane_design_fast_import_and_no_heavy_modules(tmp_path: Path) -> Non
 
 # ---------------------------------------------------------------------- Turbo v3: FilmQCEngine caches & lazy init
 def test_film_qc_lazy_models_and_stat_caches(tmp_path: Path, monkeypatch) -> None:
+    # Earlier ASR tests can legitimately have loaded a model. Check a fresh
+    # import independently, then verify that silent probing never loads it.
+    subprocess.run([sys.executable, "-c",
+                    "from muse_studio.core.film_qc_engine import FilmQCEngine as QC; "
+                    "assert QC._whisper_model is None"], check=True)
+    monkeypatch.setattr(FilmQCEngine, "_whisper_model", None)
     FilmQCEngine.clear_caches()
 
     # 1) Importing FilmQCEngine or running silent pre-probe never triggers faster-whisper loading
@@ -200,6 +206,7 @@ def test_film_qc_lazy_models_and_stat_caches(tmp_path: Path, monkeypatch) -> Non
     p2, err2 = FilmQCEngine.probe_clip(clip)
     assert err1 is None and err2 is None
     assert ffprobe_calls == 1, f"Expected 1 ffprobe call across 2 probes, got {ffprobe_calls}"
+    assert FilmQCEngine._whisper_model is None
     assert p1 is not None and p2 is not None and p1["width"] == 1280 and p2["height"] == 720
     st = FilmQCEngine.cache_stats()
     assert st["probe_misses"] == 1 and st["probe_hits"] == 1

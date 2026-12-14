@@ -2920,7 +2920,8 @@ def _promote_take(args) -> int:
     canonical_strip.parent.mkdir(parents=True, exist_ok=True)
     strip_raw = chosen.get("strip_path")
     strip_out: Optional[str] = None
-    if strip_raw and Path(strip_raw).is_file():
+    if (strip_raw and Path(strip_raw).is_file()
+            and not (canonical_strip.exists() and Path(strip_raw).samefile(canonical_strip))):
         # The take's own strip; the canonical strip itself is never trusted (it may belong to another take).
         _copy_canonical_file(Path(strip_raw), canonical_strip)
         strip_out = str(canonical_strip)

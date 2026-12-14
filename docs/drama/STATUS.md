@@ -4,6 +4,7 @@ Read [Owner policy](../production/OWNER_POLICY.md), [the ship stop line](../prod
 
 ## Current decision
 
+- Verification remains scoped to DEV. A broad sweep found 59 pipeline failures and 52 Muse failures. The affected pipeline modules passed on replay. All 52 Muse failures reproduced on the earlier DEV revision `7c5edad1`. After repairs, 18 of those cases pass and 34 remain open, including legacy output comparisons, cross-scene geography and QC. Keep the original comparison data and hold production. The local handoff records each run separately.
 - Current DEV task ends before video. The Owner flagged static cinematography on the existing two-minute master. Preserve that master and all historical receipts. The offline replacement plan uses three lateral moves, two pushes and one fixed-camera focus change over the same 120 seconds. No replacement take has been shot.
 - Three independently written five-minute studies were compiled for Muse and Flow, with one blind reader per film. All three Flow variants scored zero for staging or eyeline clarity before repairs. After correction, all 150 text contracts compile and the 55 dialogue lines survive both adapters. Missing approved first frames still block all 150 shots. No image from the nine-panel concept board is a production approval. Use the local DEV resume pointer for the blind packets and run receipts.
 
