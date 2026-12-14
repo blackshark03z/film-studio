@@ -223,6 +223,28 @@ def test_existing_usage_stays_on_general(no_sleep, monkeypatch):
     assert AccountManager._extract_usage_info_sync(FakePage())["weekly_remaining_pct"] == 60
 
 
+def test_settings_navigation_may_render_after_dialog(no_sleep, monkeypatch):
+    from unittest.mock import Mock
+
+    dialog = FakeLocator("Settings")
+    dialog.inner_text = Mock(side_effect=["Settings", "Settings\nGeneral\nWallet", DIALOG_TEXT])
+    wallet = Mock()
+    wallet.count.return_value = 1
+    dialog.get_by_text = Mock(return_value=wallet)
+    monkeypatch.setattr(AccountManager, "_open_settings_dialog_sync", lambda p: dialog)
+    assert AccountManager._extract_usage_info_sync(FakePage())["weekly_remaining_pct"] == 60
+    wallet.click.assert_called_once()
+
+
+def test_settings_error_does_not_log_private_content(no_sleep, monkeypatch, capsys):
+    def fail(page):
+        raise RuntimeError("private-detail")
+    monkeypatch.setattr(AccountManager, "_open_settings_dialog_sync", fail)
+    assert AccountManager._extract_usage_info_sync(FakePage()) is None
+    log = capsys.readouterr().out
+    assert "stage=settings" in log and "private-detail" not in log
+
+
 @pytest.mark.parametrize("kwargs", [
     {"evaluate_raises": True},
     {"evaluate_result": None},

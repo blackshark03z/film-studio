@@ -975,6 +975,7 @@ class AccountManager:
                 return fast
         except Exception:
             pass
+        stage = "settings"
         try:
             dlg = AccountManager._open_settings_dialog_sync(page)
             if dlg.count() > 0 and dlg.is_visible():
@@ -985,26 +986,30 @@ class AccountManager:
                     wait_s = max(5.0, float(os.environ.get("MUSE_USAGE_DIALOG_WAIT_S", "45")))
                 except (TypeError, ValueError):
                     wait_s = 45.0
-                txt = dlg.inner_text(timeout=2500)
                 # Some versions open General with a separate Wallet navigation item.
                 # Only navigate to a unique, visible, exact label inside Settings.
                 # Never click a purchase, top-up, or account-management action.
                 wallet_opened = False
-                labels = {line.strip() for line in txt.splitlines()}
-                if {"Settings", "General", "Wallet"} <= labels and "Usage" not in labels:
-                    wallet = dlg.get_by_text("Wallet", exact=True)
-                    if wallet.count() == 1 and wallet.is_visible():
-                        wallet.click(timeout=2500)
-                        wallet_opened = True
-                        txt = dlg.inner_text(timeout=2500)
                 deadline = time.time() + wait_s
-                while not re.search(r"\bUsage\b.*?\d\s*%\s*used\b", txt, re.I | re.S) and time.time() < deadline:
-                    time.sleep(1.0)
+                while True:
+                    stage = "wallet_content" if wallet_opened else "general_content"
                     txt = dlg.inner_text(timeout=2500)
+                    labels = {line.strip() for line in txt.splitlines()}
+                    if not wallet_opened and {"Settings", "General", "Wallet"} <= labels and "Usage" not in labels:
+                        stage = "wallet_navigation"
+                        wallet = dlg.get_by_text("Wallet", exact=True)
+                        if wallet.count() == 1 and wallet.is_visible():
+                            wallet.click(timeout=5000)
+                            wallet_opened = True
+                            continue
+                    if re.search(r"\bUsage\b.*?\d\s*%\s*used\b", txt, re.I | re.S) or time.time() >= deadline:
+                        break
+                    time.sleep(1.0)
+                stage = "close_settings"
                 page.keyboard.press("Escape")
                 time.sleep(0.3)
                 parsed = AccountManager.parse_usage_from_settings_text(txt)
-                if parsed is None:
+                if not parsed or parsed.get("weekly_remaining_pct") is None:
                     # Settings can contain personal data. Log only known UI states.
                     print(f"[!] Usage unavailable: wallet_opened={wallet_opened}, "
                           f"usage_heading={'Usage' in txt}, weekly_limit={'Weekly limit' in txt}, "
@@ -1013,8 +1018,9 @@ class AccountManager:
                     parsed["raw_usage_snippet"] = txt[:600]
                     parsed["source"] = "settings_dialog"
                 return parsed
-        except Exception:
-            pass
+            print("[!] Usage unavailable: settings_not_visible")
+        except Exception as exc:
+            print(f"[!] Usage unavailable: stage={stage}, error={type(exc).__name__}")
         return None
 
     @staticmethod

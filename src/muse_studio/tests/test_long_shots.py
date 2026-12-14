@@ -307,6 +307,23 @@ def test_animatic_uses_the_trim_and_not_the_4s_clamp_when_long_shots_is_on(tmp_p
     assert 15.3 <= long <= 16.1           # 8 s trim + 7.5 s for the untrimmed dialogue shot
 
 
+def test_animatic_fractional_cuts_share_one_audio_clock(tmp_path):
+    import subprocess
+
+    shots = [dict(_animatic_shots()[0], shot_id=f"S{i}", target_trim_duration_s=0.6)
+             for i in range(10)]
+    (tmp_path / "shots_manifest.json").write_text(json.dumps({"shots": shots}), encoding="utf-8")
+    preview = AnimaticBuilder.build_animatic(tmp_path, fps=12, scratch_audio=False)
+    streams = json.loads(subprocess.check_output([
+        "ffprobe", "-v", "error", "-show_streams", "-of", "json", preview["animatic_mp4"],
+    ]))["streams"]
+    video, audio = streams
+    assert int(video["nb_frames"]) == 72
+    assert abs(float(video["duration"]) - 6) < 0.01
+    assert abs(float(audio["duration"]) - 6) < 0.002
+    assert int(audio["nb_frames"]) <= 2 + 6 * AnimaticBuilder.SAMPLE_RATE // 1024
+
+
 # ------------------------------------------------------------------------------------------------ director_pass
 def test_director_pass_fills_stay_short_when_long_shots_is_on():
     from muse_studio.core.director_pass import run_director_pass

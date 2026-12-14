@@ -640,7 +640,19 @@ class AnimaticBuilder:
                     for idx, dur in enumerate(durs, start=1)
                 ]
 
-            for idx, (shot, dur, wav_p) in enumerate(zip(shots, durs, seg_wavs), start=1):
+            # Encode audio once across the edit. Concatenating per-shot AAC
+            # repeats encoder priming and moves dialogue away from its cut.
+            mix = tmp_p / "timeline.wav"
+            with wave.open(str(mix), "wb") as dst:
+                dst.setparams((2, 2, cls.SAMPLE_RATE, 0, "NONE", "not compressed"))
+                for wav_p in seg_wavs:
+                    with wave.open(str(wav_p), "rb") as src:
+                        if src.getparams()[:3] != dst.getparams()[:3]:
+                            raise ValueError("Animatic segment audio format differs from the timeline")
+                        dst.writeframesraw(src.readframes(src.getnframes()))
+
+            frames_written = 0
+            for idx, (shot, dur) in enumerate(zip(shots, durs), start=1):
                 sid = str(shot.get("shot_id") or f"S{idx:03d}")
                 frame_img, used_real = cls._render_frame_with_hud(shot, project_dir, dur, loc_map)
                 if used_real:
@@ -653,25 +665,23 @@ class AnimaticBuilder:
                 frame_png = tmp_p / f"frame_{idx:03d}.png"
                 frame_img.save(frame_png, format="PNG")
                 seg_mp4 = tmp_p / f"seg_{idx:03d}.mp4"
+                end_frame = round((cur_time + dur) * fps)
+                frame_count = max(1, end_frame - frames_written)
+                frames_written += frame_count
 
                 cmd_seg = [
                     "ffmpeg", "-y",
                     "-loop", "1",
                     "-framerate", str(fps),
-                    "-t", f"{dur:.3f}",
                     "-i", str(frame_png),
-                    "-i", str(wav_p),
+                    "-frames:v", str(frame_count),
                     "-c:v", "libx264",
                     "-preset", "ultrafast",
                     "-threads", "2",
                     "-pix_fmt", "yuv420p",
                     "-r", str(fps),
                     "-vf", "scale=1280:720:flags=bilinear,format=yuv420p",
-                    "-c:a", "aac",
-                    "-ar", str(cls.SAMPLE_RATE),
-                    "-ac", "2",
-                    "-b:a", "128k",
-                    "-t", f"{dur:.3f}",
+                    "-an",
                     str(seg_mp4),
                 ]
                 seg_jobs.append((cmd_seg, seg_mp4))
@@ -714,7 +724,9 @@ class AnimaticBuilder:
                 "-f", "concat",
                 "-safe", "0",
                 "-i", str(concat_txt),
-                "-c", "copy",
+                "-i", str(mix),
+                "-map", "0:v:0", "-map", "1:a:0",
+                "-c:v", "copy", "-c:a", "aac", "-b:a", "128k",
                 "-movflags", "+faststart",
                 str(out_mp4),
             ]
