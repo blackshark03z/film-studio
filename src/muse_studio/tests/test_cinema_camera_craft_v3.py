@@ -727,7 +727,7 @@ def test_end_to_end_15_shot_sequence_integration_and_assembly_duration_caps(tmp_
             "characters_present": ["CHAR_GAVIN"],
             "speaker_id": "CHAR_GAVIN",
             "dialogue": "Give me five minutes.",
-            "action_summary": "Gavin stops calmly in the corridor.",
+            "action_summary": "Gavin stops at the threshold, then turns the handle of Room 214.",
             "target_trim_duration_s": 3.5,
         }
     )
@@ -754,6 +754,9 @@ def test_end_to_end_15_shot_sequence_integration_and_assembly_duration_caps(tmp_
             b_item["addressee"] = adr
             b_item["dialogue"] = f"Check line {i} on the clinic receipt."
             b_item["action_summary"] = f"{spk} holds firm eye contact."
+            if i == 8:
+                b_item["transition_motivation"] = "Match cut on the door handle as Gavin enters from the corridor."
+                b_item["action_summary"] = "Gavin steps through the open door and looks directly at Walter."
         beats.append(b_item)
 
     cn = {c["id"]: c["name"] for c in bible["characters"]}
@@ -761,6 +764,10 @@ def test_end_to_end_15_shot_sequence_integration_and_assembly_duration_caps(tmp_
     man = ScreenplayCompiler.compile_shots(bible, beats, strict_bible=False, anchors_dir=dirs["anchors"])
     ok_pf, pf_findings = FilmQCEngine.validate_manifest_preflight(man, bible=bible)
     assert ok_pf is True, f"Expected clean preflight on 15-shot v3 sequence, got: {pf_findings}"
+    broken = copy.deepcopy(man)
+    del broken["shots"][7]["transition_motivation"]
+    ok, issues = FilmQCEngine.validate_manifest_preflight(broken, bible=bible)
+    assert not ok and any("SEQ_CROSS_SCENE_UNMOTIVATED_JUMP" in x["error"] for x in issues)
 
     planned = kc.KeyframeComposer.plan_missing_scene_keyframes(bible, man, proj)
     assert planned
@@ -1765,10 +1772,11 @@ def test_phase2b_dramatic_4beat_arrival_grammar_and_end_mark_lock(tmp_path: Path
         # Entering scene in Room 214: Gavin & Walter already inside; Miriam enters on B005 after B004 establish
         {
             "beat_id": "B004", "scene_id": "S03", "chapter_id": "CH01", "location": "LOC_ROOM_214",
+            "transition_motivation": "Match cut from Miriam pushing the door to the same door opening behind Gavin.",
             "time_of_day": "NIGHT", "characters_present": ["CHAR_GAVIN", "CHAR_WALTER"],
             "speaker_id": "CHAR_GAVIN", "addressee": "CHAR_WALTER",
             "dialogue": "You do not have another choice.",
-            "action_summary": "Gavin leans forward waiting for an answer.",
+            "action_summary": "The door opens slightly behind Gavin as he leans forward waiting for an answer.",
         },
         {
             "beat_id": "B005", "scene_id": "S03", "chapter_id": "CH01", "location": "LOC_ROOM_214",
@@ -1799,6 +1807,10 @@ def test_phase2b_dramatic_4beat_arrival_grammar_and_end_mark_lock(tmp_path: Path
     ok_pf, pf_findings = FilmQCEngine.validate_manifest_preflight(man, bible=bible)
     hard_pf = [f for f in pf_findings if str(f.get("severity") or "").upper() == "HARD"]
     assert ok_pf and not hard_pf, f"Unexpected preflight hard findings: {hard_pf}"
+    broken = copy.deepcopy(man)
+    del broken["shots"][3]["transition_motivation"]
+    ok, issues = FilmQCEngine.validate_manifest_preflight(broken, bible=bible)
+    assert not ok and any("SEQ_CROSS_SCENE_UNMOTIVATED_CUT" in x["error"] for x in issues)
 
     roles = [str(s.get("continuity_role") or "") for s in man["shots"]]
     assert "v3_arrival_tilt_feet_to_hand" in roles, roles

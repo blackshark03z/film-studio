@@ -72,7 +72,14 @@ def test_flag_off_compiler_director_persona_and_drift_bytes(legacy, flag):
     beats = [_line(beat_id="B1", present=("CHAR_ANDRE",), framing="Medium Shot", emotion="fear"),
              _line(beat_id="B2", present=("CHAR_ANDRE",), framing="Medium Close-up", scene_turn=True),
              _line(beat_id="B3", dialogue="", action_summary="Andre opens the door and drops the cup.")]
-    assert blob(compile_(b, beats)) == blob(compile_(b, beats, legacy["screenplay_compiler"].ScreenplayCompiler))
+    expected = compile_(b, beats, legacy["screenplay_compiler"].ScreenplayCompiler)
+    # G07 carries scene membership and the authored turn independently of S2.
+    for shot, beat in zip(expected["shots"], beats, strict=True):
+        assert shot["beat_id"] == beat["beat_id"]
+        shot["scene_id"] = beat["scene_id"]
+        if "scene_turn" in beat:
+            shot["scene_turn"] = beat["scene_turn"]
+    assert blob(compile_(b, beats)) == blob(expected)
     for method in ("validate", "run_director_pass"):
         assert blob(getattr(dp, method)(copy.deepcopy(beats), b)) == blob(
             getattr(legacy["director_pass"], method)(copy.deepcopy(beats), b))

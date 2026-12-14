@@ -1505,6 +1505,7 @@ class ScreenplayCompiler:
         g3_on = _causal.gap_g3_enabled(bible)   # gap_g3_v1 (default OFF): chapter charge, voice pin warnings, face-free insert text
         g3_charge = _causal.read_charge(treatment_dir) if g3_on else {}
         addressee_on = (bible.get("world_rules") or {}).get("addressee_v1") is True   # default OFF
+        from muse_studio.core import framing_gate as _framing_gate
         scene_boundary_on = (bible.get("world_rules") or {}).get("scene_boundary_v1") is True   # default OFF
         readable_insert_on = _readable_insert.enabled(bible)   # readable_insert_v1, default OFF
         persona_on = (bible.get("world_rules") or {}).get("persona_v1") is True   # default OFF
@@ -3438,7 +3439,9 @@ class ScreenplayCompiler:
                 shots[-1]["intentional_camera_motion"] = dict(b["intentional_camera_motion"]) if isinstance(b["intentional_camera_motion"], dict) else b["intentional_camera_motion"]
             if "director_angle_locked" in b:
                 shots[-1]["director_angle_locked"] = bool(b["director_angle_locked"])
-            if "lead_face_required" in b:
+            # A machine waiver must never be mistaken for an authored exemption.
+            # The director pass copies machine decisions together with their provenance.
+            if "lead_face_required" in b and not _framing_gate.machine_marked(b):
                 shots[-1]["lead_face_required"] = b["lead_face_required"]
             if b.get("flow_model_hint"):
                 shots[-1]["flow_model_hint"] = str(b["flow_model_hint"])

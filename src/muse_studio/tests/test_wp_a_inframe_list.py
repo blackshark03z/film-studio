@@ -192,7 +192,12 @@ def test_sixpart_style_carries_the_listener_clause_in_characters():
 def test_flag_off_prompts_are_byte_identical_to_the_pre_change_source():
     off = _compile(False)
     assert SOLO in off["D2"]["compiled_prompt"] and "listens" not in off["D2"]["compiled_prompt"]
-    text = json.dumps({k: v["compiled_prompt"] for k, v in off.items()}, sort_keys=True)
+    prompts = {k: v["compiled_prompt"] for k, v in off.items()}
+    # The pre-WP-A fixture had a double stop at this single dialogue join.
+    join = "faded plaid work shirt. [0-0.5s]"
+    assert prompts["T5"].count(join) == 1
+    prompts["T5"] = prompts["T5"].replace(join, "faded plaid work shirt.. [0-0.5s]")
+    text = json.dumps(prompts, sort_keys=True)
     assert hashlib.sha256(text.encode("utf-8")).hexdigest() == SNAPSHOT_OFF   # taken on HEAD before WP-A
 
 

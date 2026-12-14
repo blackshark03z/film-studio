@@ -15,7 +15,7 @@ import pytest
 
 import muse_studio.cli as cli
 from muse_studio.core.autoprod_orchestrator import _render_fingerprint
-from muse_studio.core.film_qc_engine import FilmQCEngine
+from muse_studio.core.film_qc_engine import FilmQCEngine, QC_ENGINE_VERSION
 from muse_studio.tests.test_parallel_pool_nx6 import _seed_manifest_project
 from muse_studio.tests.test_review6_fixes import _audit, _make_batch, _shots
 
@@ -112,8 +112,25 @@ def test_flag_off_matches_the_golden_bytes_and_never_prefetches(tmp_path, monkey
     def boom(*a, **k):
         raise AssertionError("phase A ran with the flag off")
     monkeypatch.setattr(cli, "_qc_prefetch", boom)
+    # The pinned scenario is cold even if a preceding integration test loaded Whisper.
+    monkeypatch.setattr(FilmQCEngine, "whisper_device", staticmethod(lambda: None))
     got = _off_scenario(tmp_path, monkeypatch)
-    assert got == json.loads(GOLDEN.read_text(encoding="utf-8"))
+    expected = json.loads(GOLDEN.read_text(encoding="utf-8"))
+    # Compare exact report/cache bytes against the original fixture plus the
+    # current cache version and G13's required hash of each selected take.
+    for scope in ("full", "scoped"):
+        for kind in ("report", "cache"):
+            key = f"{scope}_{kind}"
+            old = '"engine_version": "2026-11-26.8"'
+            assert expected[key].count(old) == 1
+            expected[key] = expected[key].replace(old, f'"engine_version": "{QC_ENGINE_VERSION}"')
+        key = f"{scope}_report"
+        report = json.loads(expected[key])
+        for row in report["per_shot_qc"].values():
+            assert "sha256" not in row
+            row["sha256"] = row["copy_sha256"]
+        expected[key] = json.dumps(report, ensure_ascii=False, indent=2)
+    assert got == expected
     assert got["store"] is False
 
 

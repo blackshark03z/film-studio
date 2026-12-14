@@ -265,7 +265,15 @@ def test_master_assembler_1080p_ebur128_and_single_tag(tmp_path: Path):
     assert ok_dec is True, dec_msg
 
 
-def test_cli_pipeline_simulate_e2e(tmp_path: Path):
+def test_cli_pipeline_simulate_e2e(tmp_path: Path, capsys, monkeypatch):
+    from muse_studio.core.video_processor import VideoProcessor
+
+    # Exercise real QC on a moving test pattern. The default solid-colour transport
+    # placeholder is intentionally too small to qualify as a usable take.
+    def pattern(output_path, duration_s, text):
+        return _make_dynamic_720p_clip(output_path, duration_s=duration_s).is_file()
+
+    monkeypatch.setattr(VideoProcessor, "create_synthetic_test_clip", staticmethod(pattern))
     pdir = tmp_path / "proj_sim"
     anchors = pdir / "assets" / "anchors"
     _make_clean_16_9_png(anchors / "brianna.png")
@@ -297,19 +305,31 @@ def test_cli_pipeline_simulate_e2e(tmp_path: Path):
     assert cli_main(["preflight", str(pdir)]) == 0
     assert cli_main(["run-pool", str(pdir), "--simulate"]) == 0
     out_master = pdir / "final_sim.mp4"
+    # A simulated pool result is a transport receipt. It must still go through QC.
+    capsys.readouterr()
+    assert cli_main(["assemble", str(pdir), "--output", str(out_master)]) == 1
+    assert json.loads(capsys.readouterr().out)["error"] == "QC_VERDICT_CONTRADICTION"
+    assert not out_master.exists()
+    assert cli_main(["qc-audit", str(pdir)]) == 0
+    audit = json.loads((pdir / "qc_audit_report.json").read_text(encoding="utf-8"))
+    assert audit["passed_count"] == 1, audit["per_shot_qc"]
+    sid, clip = next(iter(audit["passed_clips"].items()))
+    assert audit["per_shot_qc"][sid]["verdict"] == "PASS"
+    assert audit["per_shot_qc"][sid]["sha256"] == compute_sha256(Path(clip))
     assert cli_main(["assemble", str(pdir), "--output", str(out_master)]) == 0
     assert out_master.exists() and out_master.stat().st_size > 10000
 
 
-def test_tempmail_snapshot_preserves_new_otp():
+def test_tempmail_snapshot_preserves_new_otp(tmp_path):
+    mailbox = f"inbox-{tmp_path.name}@example.invalid"
     # Mail arrives right after snapshot_seen_ids() before wait_for_otp_code() runs
     with patch.object(TempMailClient, "get_inbox") as mock_inbox:
         mock_inbox.side_effect = [
             {"mail_list": [{"mail_id": "100", "subject": "Old mail"}]},
             {"mail_list": [{"mail_id": "101", "subject": "Muse code 918273"}, {"mail_id": "100", "subject": "Old mail"}]},
         ]
-        seen = TempMailClient.snapshot_seen_ids("a@merepost.com")
-        otp = TempMailClient.wait_for_otp_code("a@merepost.com", timeout_seconds=5, check_interval=0.01, initial_seen_ids=seen)
+        seen = TempMailClient.snapshot_seen_ids(mailbox)
+        otp = TempMailClient.wait_for_otp_code(mailbox, timeout_seconds=5, check_interval=0.01, initial_seen_ids=seen)
         assert otp == "918273"
 
 
@@ -342,6 +362,25 @@ def test_internal_scene_cut_detected_by_histogram(tmp_path: Path):
     res = FilmQCEngine.evaluate_generated_clip(cut_clip, {"id": "CUT_TEST"}, min_duration_s=2.0)
     assert res["verdict"] == "REJECT"
     assert any("DEFECT_INTERNAL_SCENE_CUT" in d for d in res["defects"])
+    assert res["metrics"]["spatial_continuity"]["clean_seg_duration_s"] < 2.0
+
+
+@pytest.mark.parametrize("cut_frame, rejected", [(47, True), (48, False)])
+def test_native_cut_boundary_does_not_round_a_frame_up(tmp_path, monkeypatch, cut_frame, rejected):
+    import numpy as np
+
+    left, right = np.eye(2, dtype=np.float32)
+
+    def grid(path, *, native=False):
+        step = 1 if native else 6
+        frames = range(0, 84, step)
+        return ([[left if i < cut_frame else right] * 9 for i in frames],
+                [i / 24 for i in frames], 3.5, step / 24)
+
+    monkeypatch.setattr(FilmQCEngine, "_extract_spatial_grid", staticmethod(grid))
+    result = FilmQCEngine.analyze_spatial_continuity(tmp_path / "cut.mp4", False, min_duration_s=2.0)
+    assert result["has_internal_cut"] is rejected
+    assert result["clean_seg_duration_s"] == round(cut_frame / 24, 2)
 
 
 def test_account_usage_quota_parsing_and_api(tmp_path: Path):

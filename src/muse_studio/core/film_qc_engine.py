@@ -69,7 +69,7 @@ def _run_qc_subprocess(cmd: List[str], **kwargs: Any) -> subprocess.CompletedPro
 # so BUMP IT (any new string) whenever a change can alter what `evaluate_generated_clip` returns for the same clip and
 # shot: a threshold, a gate, a defect rule, the quality score, a metric, the ASR model or its normalisation. Pure
 # refactors, logging and selection-only changes (`choose_best_result`) need no bump.
-QC_ENGINE_VERSION = "2026-12-13.1"
+QC_ENGINE_VERSION = "2026-12-14.1"
 
 # --- Burned-in text (lesson L66): a take with a subtitle drawn into the picture is a QC_REJECT ---------------------
 # Native-audio dialogue takes sometimes burn the spoken line into the frame ("Msr. Quinna" typo, farmer25 S910). The
@@ -1001,11 +1001,11 @@ class FilmQCEngine:
 
     @staticmethod
     def _extract_spatial_grid(
-        clip_path: Path,
+        clip_path: Path, *, native: bool = False,
     ) -> Tuple[List[List[np.ndarray]], List[float], float, float]:
-        """Extract 3x3 HSV histogram grid at 4fps once per unchanged clip file (shared across Gate 3C & _trim_facts)."""
+        """Cache 3x3 HSV grids independently for 4 fps screening and native cut verification."""
         st_key = FilmQCEngine._stat_cache_key(Path(clip_path))
-        sg_key = (*st_key, id(cv2.VideoCapture)) if st_key is not None else None
+        sg_key = (*st_key, id(cv2.VideoCapture), native) if st_key is not None else None
         if sg_key is not None:
             with FilmQCEngine._CACHE_LOCK:
                 cached = FilmQCEngine._SPATIAL_GRID_CACHE.get(sg_key)
@@ -1015,7 +1015,7 @@ class FilmQCEngine:
 
         cap = cv2.VideoCapture(str(clip_path))
         fps = cap.get(cv2.CAP_PROP_FPS) or 24.0
-        step = max(1, int(round(fps / 4.0)))
+        step = 1 if native else max(1, int(round(fps / 4.0)))
         sample_dt = step / float(fps)
         hs: List[List[np.ndarray]] = []
         ts: List[float] = []
@@ -1036,7 +1036,7 @@ class FilmQCEngine:
                             cv2.normalize(h, h, 0, 1, cv2.NORM_MINMAX)
                             cells.append(h)
                     hs.append(cells)
-                    ts.append(round(idx / fps, 2))
+                    ts.append(idx / fps if native else round(idx / fps, 2))
                 idx += 1
         finally:
             cap.release()
@@ -1106,6 +1106,7 @@ class FilmQCEngine:
             }
 
         dynamic_camera_ok = bool(is_walking_shot or allow_camera_motion)
+        req_seg_s = max(min_duration_s, 4.5 if ts[-1] >= 7.5 else min_duration_s)
         cuts = [0] + [k + 1 for k, val in enumerate(adj) if val < 0.70] + [len(hs)]
         best_a, best_b, best_dur = 0, len(hs) - 1, -1.0
         for j in range(len(cuts) - 1):
@@ -1119,7 +1120,9 @@ class FilmQCEngine:
                     if _gcorr(k, ref_b) >= 0.65:
                         a = min(ref_b, k + 1)
                         break
-            seg_dur = min(clip_dur_s, (ts[b] - ts[a]) + sample_dt) if clip_dur_s > 0 else (ts[b] - ts[a]) + sample_dt
+            seg_dur = (ts[b] - ts[a]) + sample_dt
+            if clip_dur_s > 0:
+                seg_dur = min(clip_dur_s - ts[a], seg_dur)
             if seg_dur > best_dur:
                 best_a, best_b, best_dur = a, b, seg_dur
 
@@ -1127,8 +1130,24 @@ class FilmQCEngine:
             best_a, best_b = 0, len(hs) - 1
             best_dur = min(clip_dur_s, (ts[best_b] - ts[best_a]) + sample_dt) if clip_dur_s > 0 else (ts[best_b] - ts[best_a]) + sample_dt
 
-        req_seg_s = max(min_duration_s, 4.5 if ts[-1] >= 7.5 else min_duration_s)
         end_corr = _gcorr(best_a, max(best_a, best_b - 1))
+        # At 4 fps the outgoing span may include part of the following shot.
+        # Native samples may shorten this span, never remove an existing cut.
+        if best_b + 1 < len(hs) and req_seg_s <= best_dur <= req_seg_s + sample_dt:
+            try:
+                frames, times, _, dt = FilmQCEngine._extract_spatial_grid(clip_path, native=True)
+                if len(frames) < 2 or times[-1] + dt < ts[best_b + 1] - 0.005:
+                    return {"has_internal_cut": True, "error": "incomplete native cut verification"}
+                for k in range(1, len(frames)):
+                    if not ts[best_b] < times[k] <= ts[best_b + 1] + 0.005:
+                        continue
+                    corr = np.mean([cv2.compareHist(a, b, cv2.HISTCMP_CORREL)
+                                    for a, b in zip(frames[k - 1], frames[k])])
+                    if corr < 0.70:
+                        best_dur = min(best_dur, times[k] - ts[best_a])
+                        break
+            except (OSError, ValueError, RuntimeError, cv2.error) as exc:
+                return {"has_internal_cut": True, "error": f"native cut verification failed: {exc}"}
         has_internal_cut = (best_dur < req_seg_s) or (not dynamic_camera_ok and end_corr < 0.48)
         return {
             "has_internal_cut": has_internal_cut,

@@ -230,6 +230,26 @@ def test_cleanup_refuses_a_junction_above_the_project_root(tmp_path, monkeypatch
 
 
 # ---- F7: a feed stop is set under cond before any worker can take another wave ----
+@pytest.mark.parametrize("stop", ["", "AUTOPILOT_STOP: test"])
+def test_dependency_waits_for_feed_decision_but_independent_work_can_run(tmp_path, stop):
+    plan = make_plan(tmp_path, [wave("w1", accounts=["A"]), wave("w2", accounts=["B"], after=["w1"]),
+                                wave("independent", accounts=["B"])])
+    runner = LR.LaneRunner(plan, runner=Fake(), sleep=lambda s: None, base_env={},
+                           feed=lambda *_: ([], stop))
+    first, child = runner.waves["w1"], runner.waves["w2"]
+    runner._finish(first, "DONE")
+    with runner.cond:
+        assert not runner._ready(child, "B")
+    assert runner._next("A") == ("FEED", "w1")
+    with runner.cond:
+        assert not runner._ready(child, "B")
+        assert runner._ready(runner.waves["independent"], "B")
+    runner._run_feed("w1")
+    with runner.cond:
+        assert runner._ready(child, "B") is (not stop)
+        assert child.state == ("NOT_RUN" if stop else "PENDING")
+
+
 def test_a_feed_stop_is_in_force_when_the_feed_lock_is_released(tmp_path):
     seen = {}
     plan = make_plan(tmp_path, [wave("w1", accounts=["A"]), wave("w2", accounts=["B"], after=["w1"])])

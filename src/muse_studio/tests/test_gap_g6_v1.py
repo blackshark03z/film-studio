@@ -1,5 +1,8 @@
 """G6 post: read-only shared scene keys and VO-aware laps, offline only."""
 import copy
+import hashlib
+import json
+import os
 import shutil
 import subprocess
 import types
@@ -142,6 +145,22 @@ def test_non_true_flag_matches_base_graphs_specs_and_pcm(
     assert normalize(current[1]) == normalize(base[1])
 
 
+def _with_source_custody(baseline, clips):
+    """Extend both pinned one-second timelines with the later source custody fields."""
+    report, files, *_ = baseline
+    lock = json.loads(files["master_lock.json"])
+    assert lock["shot_timeline"] == report["shot_timeline"]
+    assert [row["shot_id"] for row in report["shot_timeline"]] == ["A", "B"]
+    for i, row in enumerate(report["shot_timeline"]):
+        assert row["start_s"] == i and row["duration_s"] == 1.0
+        tail = {k: row.pop(k) for k in ("ov_in_s", "ov_out_s", "norm_clip")}
+        row.update(end_s=float(i + 1), duration_s=row.pop("duration_s"), trim_in_s=0.0, trim_out_s=1.0, speed_factor=1.0,
+                   clip_sha256=hashlib.sha256(clips[row["shot_id"]].read_bytes()).hexdigest(), **tail)
+    lock["shot_timeline"] = report["shot_timeline"]
+    files["master_lock.json"] = json.dumps(lock, indent=2, ensure_ascii=False).replace("\n", os.linesep).encode()
+    return baseline
+
+
 def test_flag_off_report_and_sidecar_dicts_match_base_with_stubbed_media(tmp_path, monkeypatch, base_assembler):
     """Full assembler control flow even on hosts without ffmpeg; this is not encoded-media proof."""
     def wav(path):
@@ -187,7 +206,7 @@ def test_flag_off_report_and_sidecar_dicts_match_base_with_stubbed_media(tmp_pat
         sidecars = {p.name: p.read_bytes() for p in output.parent.iterdir() if p.is_file() and p != output}
         return report, sidecars
 
-    baseline = render(base_assembler)
+    baseline = _with_source_custody(render(base_assembler), clips)
     for flag in (None, False, "true", 1):
         if flag is not None:
             bible["world_rules"]["gap_g6_v1"] = flag
@@ -225,7 +244,7 @@ def test_flag_off_full_master_report_and_sidecars_match_base(tmp_path, monkeypat
         files = {p.name: p.read_bytes() for p in output.parent.iterdir() if p.is_file()}
         return report, files, sorted(graphs)
 
-    baseline = render(base_assembler)
+    baseline = _with_source_custody(render(base_assembler), clips)
     for flag in (None, False):
         if flag is not None:
             bible["world_rules"]["gap_g6_v1"] = flag

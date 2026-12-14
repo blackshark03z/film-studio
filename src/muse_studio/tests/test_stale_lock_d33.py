@@ -385,6 +385,13 @@ def test_a_lens_only_source_edit_on_an_untouched_beat_is_found(tmp_path):
 
 
 def test_a_failed_move_leaves_the_binding_and_the_stills_untouched(tmp_path, monkeypatch):
+    from datetime import datetime
+
+    class SameTick(datetime):
+        @classmethod
+        def now(cls):
+            return cls(2026, 12, 14, 10, 14, 23, 288178)
+
     P = _project(tmp_path)
     _edit_beat(P, "B003")
     _compile(P)
@@ -398,15 +405,25 @@ def test_a_failed_move_leaves_the_binding_and_the_stills_untouched(tmp_path, mon
         if str(src).endswith(".png"):
             raise PermissionError("file in use")
         return real(src, dst)
-    monkeypatch.setattr(sl.os, "replace", boom)
-    with pytest.raises(PermissionError):
-        sl.unlock(P, apply=True)
-    monkeypatch.undo()
+    monkeypatch.setattr(sl, "datetime", SameTick)
+    with monkeypatch.context() as ctx:
+        ctx.setattr(sl.os, "replace", boom)
+        with pytest.raises(PermissionError):
+            sl.unlock(P, apply=True)
+    root = P / "assets" / sl.ARCHIVE_DIR
+    first, = [p for p in root.iterdir() if p.is_dir()]
+    originals = {p: p.read_bytes() for p in first.rglob("*") if p.is_file()}
+    assert originals
     assert _index(P) == index and still.is_file()                    # still bound, still there: retry is possible
     if sidecar is not None:
         assert (_kf(P) / "keyframe_bindings.json").read_bytes() == sidecar
     assert [r["beat_id"] for r in _rows(P)] == ["B003"]              # the beat is still reported as locked
-    assert not sl.unlock(P, apply=True)["blocked"]                   # and the retry works
+    result = sl.unlock(P, apply=True)
+    assert not result["blocked"] and result["applied"]
+    assert {p: p.read_bytes() for p in first.rglob("*") if p.is_file()} == originals
+    archived = Path(result["moved"][str(still.resolve())])
+    assert archived.is_file() and archived.is_relative_to(root) and not archived.is_relative_to(first)
+    assert _load(root, sl.LOG_NAME)[-1]["moved"] == result["moved"]
     assert sid not in _index(P) and not still.exists()
 
 

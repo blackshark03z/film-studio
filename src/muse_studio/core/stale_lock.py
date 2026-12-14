@@ -20,6 +20,7 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import tempfile
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Set
@@ -289,11 +290,16 @@ def _unlock_locked(project_dir: Path, bible: Mapping[str, Any], beat_ids: Option
     report["kept"] = {k: kept_index[k] for k in sorted(set(rebind) | set(repointed))}
     stamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
     archive = project_dir / "assets" / ARCHIVE_DIR / stamp
+    if apply:
+        try:
+            archive.mkdir(parents=True, exist_ok=False)
+        except FileExistsError:
+            # A failed move preserves its evidence. A retry can share its clock tick.
+            archive = Path(tempfile.mkdtemp(prefix=stamp + "_", dir=archive.parent))
     report["moved"] = {str(p): str(archive / p.relative_to(kf_dir)) for p in sorted(retire)}
     if not apply:
         return report
 
-    archive.mkdir(parents=True, exist_ok=False)
     shutil.copy2(index_path, archive / index_path.name)   # the bindings as they were
     sidecar = kf_dir / keyframe_bindings.SIDECAR
     had_sidecar = sidecar.is_file()

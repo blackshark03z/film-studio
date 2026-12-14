@@ -26,8 +26,24 @@ def compile_cases(**extra):
 
 
 def _golden_bytes() -> bytes:
-    # git autocrlf may check the fixture out with CRLF; JSON itself never contains a raw CR.
-    return GOLDEN.read_bytes().replace(b"\r\n", b"\n")
+    # Keep the pre-sixpart bytes as the source of truth. Apply only the later
+    # punctuation fix and the explicit native-dolly bit, including its wire order.
+    raw = GOLDEN.read_bytes().replace(b"\r\n", b"\n")
+    cases = json.loads(raw)
+    assert dump(cases).encode("utf-8") == raw
+    for manifest in cases.values():
+        shots = {s["beat_id"]: s for s in manifest["shots"]}
+        for beat in ("B3", "B8"):
+            prompt = shots[beat]["compiled_prompt"]
+            assert prompt.count("orange jacket.. Prop continuity") == 1
+            shots[beat]["compiled_prompt"] = prompt.replace("orange jacket.. Prop continuity",
+                                                           "orange jacket. Prop continuity")
+        dolly = shots["B10"]
+        assert dolly["camera_motion"] == "slow dolly in" and dolly["post_camera_motion"] == "static"
+        assert "force_native_camera_motion" not in dolly
+        timing = dolly.pop("dialogue_timing")
+        dolly.update(force_native_camera_motion=True, dialogue_timing=timing)
+    return dump(cases).encode("utf-8")
 
 
 def dump(cases) -> str:

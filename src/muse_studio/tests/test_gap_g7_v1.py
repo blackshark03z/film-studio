@@ -287,13 +287,23 @@ def test_flag_off_golden(media_stub, monkeypatch):
         assert hashlib.sha256(_bytes(output)).hexdigest() == "72024e477afd45c4f851a3a4bead20a72ca356ce2947df14039317559bce9346"
 
 
-def test_qc_audit_wiring_flag_rides_on_shot_record_only_when_on():
+def test_qc_audit_wiring_flag_rides_on_shot_record_only_when_on(tmp_path):
     from muse_studio import cli
+    shot = {"shot_id": "S1", "world_rules": {"other_rule": True}}
+
+    def record(bible):
+        return cli._qc_eval_shot(shot, tmp_path, bible, [], None, None, None, False)
+
     assert cli._gap_g7_on({"world_rules": {"gap_g7_v1": True}}) is True
+    active = record({"world_rules": {"gap_g7_v1": True}})
+    assert active["world_rules"] == {"other_rule": True, "gap_g7_v1": True}
+    assert active["gap_g7"] == QC.GAP_G7_VERSION
+    assert shot == {"shot_id": "S1", "world_rules": {"other_rule": True}}
     for bible in ({"world_rules": {"gap_g7_v1": "true"}}, {"world_rules": {}}, {}, None):
         assert cli._gap_g7_on(bible) is False
-    src = Path(cli.__file__).read_text(encoding="utf-8")
-    assert '"world_rules": {"gap_g7_v1": True}, "gap_g7": FilmQCEngine.GAP_G7_VERSION' in src
+        inactive = record(bible)
+        assert inactive["world_rules"] == {"other_rule": True}
+        assert "gap_g7" not in inactive
 
 
 # --- Codex review r1 (63f89e79) reproductions ---

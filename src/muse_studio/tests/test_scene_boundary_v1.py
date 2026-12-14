@@ -304,7 +304,9 @@ def test_compiler_carries_the_boundary_facts_onto_the_shot_only_when_the_flag_is
     assert on["B2"]["time_jump"] is True
     assert on["B3"]["director_pass"] == {"inserted": True, "class": "time"}
     assert all(s["scene_card_overlay_authored"] is None for s in on.values())
-    boundary_fields = ("scene_id", "time_jump", "director_pass", "scene_transition_in", "scene_card_overlay_authored")
+    # G07 checks cross-scene jumps independently of the optional scene-boundary overlay.
+    assert {k: s["scene_id"] for k, s in off.items()} == {"B1": "SC01", "B2": "SC01", "B3": "SC01"}
+    boundary_fields = ("time_jump", "director_pass", "scene_transition_in", "scene_card_overlay_authored")
     for k in boundary_fields:
         assert all(k not in s for s in off.values()), k
     # everything else is identical
@@ -419,7 +421,13 @@ LEGACY_STAGE_SHA256 = {
 @pytest.mark.parametrize("off", [None, False, "true", 1])
 @pytest.mark.parametrize("stage", LEGACY_STAGE_SHA256)
 def test_flag_off_stage_bytes_match_pre_wp_revision(stage, off):
-    data = json.dumps(_legacy_stage_payloads(off)[stage], sort_keys=True, ensure_ascii=False,
+    payload = _legacy_stage_payloads(off)[stage]
+    if stage in ("compiler_shots", "scene_rows"):
+        # G07 added the authored scene ID even when the boundary overlay is off.
+        # Check it independently before comparing the entire pre-G07 record.
+        shots = payload if stage == "compiler_shots" else [s for _, row in payload for s in row]
+        assert [s.pop("scene_id") for s in shots] == ["SC1", "SC1", "SC1", "SC1", "SC2", "SC1"]
+    data = json.dumps(payload, sort_keys=True, ensure_ascii=False,
                       separators=(",", ":")).encode("utf-8")
     assert hashlib.sha256(data).hexdigest() == LEGACY_STAGE_SHA256[stage]
 

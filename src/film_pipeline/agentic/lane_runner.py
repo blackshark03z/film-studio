@@ -1017,7 +1017,10 @@ class LaneRunner:
         if w.cap_wait_acct and acct != w.cap_wait_acct and self.clock() < w.cap_wait_until:
             return False   # R2a: the cap backoff belongs to the wave, not only to the refused worker
         want = ("DONE",) if self.plan["dep_policy"] == "done" else ("DONE", "FAILED")
-        return all(self.waves[d].state in want for d in w.after)
+        # A settled dependency can still stop the lane in its feed callback.
+        # _next holds cond while moving that callback from due to running.
+        return all(self.waves[d].state in want and d not in self._feeding and d not in self._feed_due
+                   for d in w.after)
 
     def _idle_sleep(self, secs: float) -> None:
         """Sleep ``secs`` s; end early on a stop or once no wave is left to run (so a lane waiting out a long quota park

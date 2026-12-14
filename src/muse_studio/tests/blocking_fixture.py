@@ -137,8 +137,12 @@ def digest(project: Path) -> Tuple[str, Dict[str, Any]]:
         "kf": [{"id": k.kf_id, "prompt": k.prompt, "refs": [Path(r).name for r in k.reference_images]} for k in kfs],
         "plates": [{"id": k.kf_id, "prompt": k.prompt, "refs": [Path(r).name for r in k.reference_images]} for k in plates],
     }
+    return document_digest(project, doc), doc
+
+
+def document_digest(project: Path, doc: Dict[str, Any]) -> str:
     text = json.dumps(doc, sort_keys=True, ensure_ascii=False, default=str)
     for p in {str(project), str(project).replace("\\", "/"), str(project).replace("\\", "\\\\"),
               json.dumps(str(project))[1:-1]}:
         text = text.replace(p, "<P>")
-    return hashlib.sha256(text.encode("utf-8")).hexdigest(), doc
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()

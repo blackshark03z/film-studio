@@ -17,7 +17,23 @@ from muse_studio.core.keyframe_composer import KeyframeComposer
 from muse_studio.core.screenplay_compiler import ScreenplayCompiler
 
 GOLDEN_OFF = "61cd2d1d0b0bb892361f8807d7f1fbdfb446cda9861550d5c37e6c933f57124e"
-GOLDEN_OFF_BLOCKING = "0fd1805ed966a57f6fdb7deb02dae90d7d263b9dd74db5733a66c6a73c7a64cd"  # re-taken after WP-O: blocking_v1 on turns a 3-person "Two-Shot" into "Group Shot" (B2)
+WP_O_BLOCKING = "0fd1805ed966a57f6fdb7deb02dae90d7d263b9dd74db5733a66c6a73c7a64cd"
+GOLDEN_OFF_BLOCKING = "3a5bc3f1a1ab2541275be0760ee2894ed0f0cbafa53f38956e0649a830eb4128"
+
+
+def test_only_b11_midground_gaze_changed_since_wp_o(tmp_path):
+    project = cf.make_project(tmp_path / "p", blocking=True)
+    digest, doc = cf.digest(project)
+    assert digest == GOLDEN_OFF_BLOCKING
+    shot = doc["manifest"]["shots"][10]
+    assert shot["beat_id"] == "B11"
+    assert shot["blocking"]["marks"]["CHAR_KID"]["side"] == "right"
+    frame = doc["kf"][10]
+    assert frame["id"] == shot["keyframe_key"]
+    mark = "grey hoodie (looking screen-left), on screen-right in the mid-ground"
+    assert frame["prompt"].count(mark) == 1
+    frame["prompt"] = frame["prompt"].replace(mark, mark.replace("screen-left", "screen-right"))
+    assert cf.bf.document_digest(project, doc) == WP_O_BLOCKING
 
 
 def _compile(project: Path):
