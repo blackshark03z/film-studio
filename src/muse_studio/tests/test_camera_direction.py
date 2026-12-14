@@ -117,6 +117,26 @@ def test_invalid_camera_contracts_stop_before_compilation(invalid):
         camera.check_prompts(shot, 4000)
 
 
+@pytest.mark.parametrize("move", ["lateral_slider", "locked_static"])
+def test_opening_marks_do_not_freeze_two_actors(tmp_path, move):
+    source = _shot()
+    source["camera_contract"]["motion_primitive"] = move
+    bible, shot, _ = _compile(tmp_path, source)
+    bible["characters"].append({"id": "C2", "name": "The apprentice", "age": 26})
+    shot["blocking"] = {"in_frame": ["C1", "C2"]}
+    shot["characters_present"] = ["C1", "C2"]
+    shot["action_summary"] = "Both climb the steps together."
+    prompt = flow.build_flow_cinema_prompt(shot, story_bible=bible, duration_s=6)
+    assert "climb the steps together" in prompt
+    assert "Start at the marks and poses in Image 1" in prompt
+    assert "changing position or posture only as directed" in prompt
+    assert "Preserve identities and screen order" in prompt
+    assert "holds their opening" not in prompt
+    del shot["camera_direction"]
+    legacy = flow.build_flow_cinema_prompt(shot, story_bible=bible, duration_s=6)
+    assert "holds their opening" in legacy
+
+
 def test_coverage_does_not_count_focus_as_travel_or_invent_motion():
     shot = _shot()
     shot["camera_contract"].update(motion_primitive="rack_focus", focus_direction="fg_to_bg")

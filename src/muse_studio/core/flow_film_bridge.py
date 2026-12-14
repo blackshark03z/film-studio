@@ -660,9 +660,16 @@ def build_flow_cinema_prompt(
     elif len(in_frame) == 1 and not blk.get("enter_side"):
         pieces.append("Solo single-person frame: no extra people, hands, or arms entering from off-screen edges.")
     elif len(in_frame) >= 2 and not str(shot.get("ots_shoulder_cid") or src_b.get("ots_shoulder_cid") or "").strip():
-        pieces.append(
-            "Multi-character spatial lock: every person in frame holds their opening screen-left/screen-right mark and seated/standing posture from Image 1 without swapping sides or vanishing."
-        )
+        if plan:
+            # The opening marks bind frame one. Actors can move even with a locked camera.
+            pieces.append(
+                "Start at the marks and poses in Image 1. Follow the described action, changing position "
+                "or posture only as directed. Preserve identities and screen order without sudden swaps or disappearances."
+            )
+        else:
+            pieces.append(
+                "Multi-character spatial lock: every person in frame holds their opening screen-left/screen-right mark and seated/standing posture from Image 1 without swapping sides or vanishing."
+            )
     if in_frame:
         gear_probe = " ".join(
             f"{char_map_flow.get(str(c), {}).get('look_verbatim', '')} {char_map_flow.get(str(c), {}).get('visual_description', '')}"
