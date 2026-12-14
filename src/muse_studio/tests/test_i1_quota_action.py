@@ -190,6 +190,39 @@ def test_fast_path_used_and_no_keys_pressed(no_sleep):
     assert page.keyboard.calls == []
 
 
+@pytest.mark.parametrize("count,visible,after,expected_clicks,remaining", [
+    (1, True, DIALOG_TEXT, 1, 60),
+    (1, True, "Wallet\nCredits 400\nTop up\n100% used", 1, None),
+    (2, True, DIALOG_TEXT, 0, None),
+    (1, False, DIALOG_TEXT, 0, None),
+])
+def test_settings_wallet_navigation(no_sleep, monkeypatch, capsys, count, visible, after,
+                                    expected_clicks, remaining):
+    from unittest.mock import Mock
+
+    dialog = FakeLocator("Settings\nGeneral\nWallet\nprivate-detail")
+    wallet = Mock()
+    wallet.count.return_value = count
+    wallet.is_visible.return_value = visible
+    wallet.click.side_effect = lambda **kwargs: setattr(dialog, "_text", after)
+    dialog.get_by_text = Mock(return_value=wallet)
+    page = FakePage()
+    monkeypatch.setattr(AccountManager, "_open_settings_dialog_sync", lambda p: dialog)
+    clock = iter([0, 100, 200])
+    monkeypatch.setattr("core.account_manager.time.time", lambda: next(clock, 300))
+    info = AccountManager._extract_usage_info_sync(page)
+    dialog.get_by_text.assert_called_once_with("Wallet", exact=True)
+    assert wallet.click.call_count == expected_clicks
+    assert "private-detail" not in capsys.readouterr().out
+    assert (info["weekly_remaining_pct"] if info else None) == remaining
+
+
+def test_existing_usage_stays_on_general(no_sleep, monkeypatch):
+    dialog = FakeLocator("Settings\nGeneral\nWallet\n" + DIALOG_TEXT)
+    monkeypatch.setattr(AccountManager, "_open_settings_dialog_sync", lambda p: dialog)
+    assert AccountManager._extract_usage_info_sync(FakePage())["weekly_remaining_pct"] == 60
+
+
 @pytest.mark.parametrize("kwargs", [
     {"evaluate_raises": True},
     {"evaluate_result": None},

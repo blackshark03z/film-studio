@@ -148,6 +148,28 @@ def measure_same_location_set_drift(img_a_bgr: np.ndarray, img_b_bgr: np.ndarray
     }
 
 
+def _camera_frames(project: Path, bible: Mapping[str, Any]) -> Optional[Dict[str, Path]]:
+    """For directed openings only the compiled, composition-bound frame is evidence."""
+    if (bible.get("world_rules") or {}).get(mfc.camera.FLAG) is not True:
+        return None
+    manifest = project / "shots_manifest.json"
+    if not manifest.is_file():
+        return {}
+    frames: Dict[str, Path] = {}
+    seen = set()
+    for row in json.loads(manifest.read_text(encoding="utf-8")).get("shots", []):
+        sid = row.get("shot_id")
+        if not sid or sid in seen:
+            return {}
+        seen.add(sid)
+        if not mfc.camera.frame_matches(row):
+            continue
+        path = (project / row["first_frame_path"]).resolve()
+        if path.is_relative_to(project.resolve()) and path.is_file():
+            frames[sid] = path
+    return frames
+
+
 def _resolve_shot_image_path(project_dir: Path, shot: Mapping[str, Any]) -> Optional[Path]:
     sid = str(shot.get("shot_id") or "")
     ff = str(shot.get("first_frame_path") or shot.get("first_frame_rel") or "").strip()
@@ -373,6 +395,7 @@ def build_continuity_forensics_pack(
     shot_tails: Dict[str, np.ndarray] = {}
     shot_times: Dict[str, Tuple[float, float]] = {}
     ever_seen_chars: set = set()
+    directed = _camera_frames(pdir, bible) if st == "keyframes" else None
 
     for idx, sh in enumerate(shots):
         sid = str(sh.get("shot_id") or f"SHOT_{idx + 1:03d}")
@@ -386,7 +409,7 @@ def build_continuity_forensics_pack(
                 bgr_head, bgr_tail, t0, t1 = master_frames[sid]
                 shot_times[sid] = (t0, t1)
         else:
-            kp = _resolve_shot_image_path(pdir, sh)
+            kp = directed.get(sid) if directed is not None else _resolve_shot_image_path(pdir, sh)
             if kp is not None:
                 file_hashes[f"kf:{sid}"] = _sha256_file(kp)
                 bgr_head = cv2.imread(str(kp))
@@ -540,7 +563,7 @@ def build_continuity_forensics_pack(
             })
 
     if st == "keyframes":
-        for name in ("authored_shots.json", "shots_manifest.json", "scene_packages.json"):
+        for name in ("authored_shots.json", "shots_manifest.json", "scene_packages.json", "story_bible.json"):
             if (pdir / name).is_file():
                 file_hashes[name] = _sha256_file(pdir / name)
     pack_sha = _pack_fingerprint(file_hashes)
@@ -700,7 +723,10 @@ def check_cold_audience_gate(
         if _pack_fingerprint(bound) != pkt.get("pack_sha256"):
             return {"ok": False, "stage": st, "reason": "STALE_PACK_SHA256"}
         shots = {}
+        directed = None
         if st == "keyframes":
+            bible_path = pdir / "story_bible.json"
+            directed = _camera_frames(pdir, json.loads(bible_path.read_text(encoding="utf-8")) if bible_path.is_file() else {})
             if (pdir / mfc.AUTHORED_SHOTS_FILE).is_file():
                 _, rows = mfc.load_authored_shots(pdir)
             else:
@@ -708,7 +734,7 @@ def check_cold_audience_gate(
             shots = {s["shot_id"]: s for s in rows}
         for key, expected in bound.items():
             if key.startswith("kf:"):
-                file = _resolve_shot_image_path(pdir, shots.get(key[3:], {}))
+                file = directed.get(key[3:]) if directed is not None else _resolve_shot_image_path(pdir, shots.get(key[3:], {}))
             elif key == "master_mp4":
                 file = pdir / "MASTER_OUTPUT/final_master_1080p.mp4"
             else:

@@ -986,15 +986,29 @@ class AccountManager:
                 except (TypeError, ValueError):
                     wait_s = 45.0
                 txt = dlg.inner_text(timeout=2500)
+                # Some versions open General with a separate Wallet navigation item.
+                # Only navigate to a unique, visible, exact label inside Settings.
+                # Never click a purchase, top-up, or account-management action.
+                wallet_opened = False
+                labels = {line.strip() for line in txt.splitlines()}
+                if {"Settings", "General", "Wallet"} <= labels and "Usage" not in labels:
+                    wallet = dlg.get_by_text("Wallet", exact=True)
+                    if wallet.count() == 1 and wallet.is_visible():
+                        wallet.click(timeout=2500)
+                        wallet_opened = True
+                        txt = dlg.inner_text(timeout=2500)
                 deadline = time.time() + wait_s
-                while "% used" not in txt and time.time() < deadline:
+                while not re.search(r"\bUsage\b.*?\d\s*%\s*used\b", txt, re.I | re.S) and time.time() < deadline:
                     time.sleep(1.0)
                     txt = dlg.inner_text(timeout=2500)
                 page.keyboard.press("Escape")
                 time.sleep(0.3)
                 parsed = AccountManager.parse_usage_from_settings_text(txt)
                 if parsed is None:
-                    print(f"[!] Usage text unparsed: {txt[:350]!r}")
+                    # Settings can contain personal data. Log only known UI states.
+                    print(f"[!] Usage unavailable: wallet_opened={wallet_opened}, "
+                          f"usage_heading={'Usage' in txt}, weekly_limit={'Weekly limit' in txt}, "
+                          f"credits={'credits' in txt.lower()}, percent_used={'% used' in txt.lower()}")
                 else:
                     parsed["raw_usage_snippet"] = txt[:600]
                     parsed["source"] = "settings_dialog"

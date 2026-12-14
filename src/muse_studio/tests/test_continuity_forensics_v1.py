@@ -25,6 +25,39 @@ from muse_studio.core import continuity_forensics as cf
 from muse_studio.core import model_first_contracts as mfc
 
 
+def test_camera_forensics_uses_compiled_bytes_and_never_falls_back(tmp_path):
+    sid = "SHOT_001"
+    authored = {"shot_id": sid, "first_frame_rel": "assets/setups/KF_SHOT_001.png",
+                "characters_present": ["actor"]}
+    (tmp_path / "authored_shots.json").write_text(json.dumps({"shots": [authored]}))
+    (tmp_path / "story_bible.json").write_text(json.dumps({"world_rules": {mfc.camera.FLAG: True}}))
+    stale = tmp_path / authored["first_frame_rel"]
+    stale.parent.mkdir(parents=True)
+    pixels = np.full((180, 320, 3), 140, np.uint8)
+    cv2.imwrite(str(stale), pixels)
+    assert cf.build_continuity_forensics_pack(tmp_path)["anatomy_cards_count"] == 0
+    prompt = "16:9. Medium. A bench."
+    suffix = mfc.camera.frame_suffix("room", "V", prompt, [])
+    target = stale.with_stem(stale.stem + suffix)
+    row = dict(authored, first_frame_path=str(target), camera_direction={"opening": "Medium."},
+               authored_keyframe_prompt=prompt, location="room", view_id="V")
+    manifest = tmp_path / "shots_manifest.json"
+    manifest.write_text(json.dumps({"shots": [row]}))
+    assert cf.build_continuity_forensics_pack(tmp_path)["anatomy_cards_count"] == 0
+    cv2.imwrite(str(target), pixels + 15)
+    pkt = cf.build_continuity_forensics_pack(tmp_path)
+    assert pkt["anatomy_cards_count"] == 1
+    assert pkt["reviewed_files"]["kf:" + sid] == cf._sha256_file(target)
+    checks = {k: {"verdict": "PASS", "evidence": "fixture"} for k in cf.REQUIRED_COLD_CHECKS}
+    cf.record_cold_audience_verdict(tmp_path, stage="keyframes", verdict_doc={"reviewer": "test", "checks": checks})
+    assert cf.check_cold_audience_gate(tmp_path, stage="keyframes")["ok"]
+    cv2.imwrite(str(target), pixels)
+    assert not cf.check_cold_audience_gate(tmp_path, stage="keyframes")["ok"]
+    row["authored_keyframe_prompt"] += " Changed."
+    manifest.write_text(json.dumps({"shots": [row]}))
+    assert cf.build_continuity_forensics_pack(tmp_path)["anatomy_cards_count"] == 0
+
+
 def test_master_endpoint_sampling_follows_locked_trims_and_binds_media(tmp_path, monkeypatch):
     folder = tmp_path / "MASTER_OUTPUT"
     folder.mkdir()
